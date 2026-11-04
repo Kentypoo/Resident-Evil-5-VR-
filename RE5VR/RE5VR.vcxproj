@@ -125,6 +125,7 @@
     <ClCompile Include="src\hooks\filter_patch.cpp" />
     <ClCompile Include="src\hooks\hud_probe.cpp" />
     <ClCompile Include="src\hooks\culling_patch.cpp" />
+    <ClCompile Include="src\hooks\partner_collision_patch.cpp" />
     <ClCompile Include="src\hooks\query_probe.cpp" />
     <ClCompile Include="src\render\bone_palette.cpp" />
     <ClCompile Include="src\render\stereo_test.cpp" />
@@ -177,6 +178,7 @@
     <ClInclude Include="srchooks	remor_patch.h" />
     <ClInclude Include="src\hooks\hud_probe.h" />
     <ClInclude Include="src\hooks\culling_patch.h" />
+    <ClInclude Include="src\hooks\partner_collision_patch.h" />
     <ClInclude Include="src\hooks\query_probe.h" />
     <ClInclude Include="src\render\bone_palette.h" />
     <ClInclude Include="src\render\stereo_test.h" />

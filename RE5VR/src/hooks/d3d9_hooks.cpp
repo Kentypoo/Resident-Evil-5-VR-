@@ -11,6 +11,7 @@
 #include "fade_probe.h"
 #include "fade_patch.h"
 #include "culling_patch.h"
+#include "partner_collision_patch.h"
 #include "query_probe.h"
 #include "skeleton_probe.h"
 #include "state_probe.h"
@@ -440,6 +441,7 @@ void Hooks_OnDeviceCreated(IDirect3DDevice9* pDevice)
     CameraRigHook_Install();
     FadePatch_Install();
     CullingPatch_Install();
+    PartnerCollisionPatch_Install();
     LaserPatch_Install();
     TremorPatch_Install();
     Ammo_Install();

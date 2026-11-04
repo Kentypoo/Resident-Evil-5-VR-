@@ -2,6 +2,7 @@
 #include "input_block.h"
 #include "../vr/xr_input.h"
 #include "../hooks/camera_rig_hook.h"
+#include "../hooks/partner_collision_patch.h"
 #include "../hooks/filter_patch.h"
 #include "../hooks/laser_patch.h"
 #include "../hooks/tremor_patch.h"
@@ -1114,6 +1115,12 @@ void DrawCameraTab(AllSettings& s, bool& changed)
     HelpMarker("Holding locate swings the view onto your partner. On a flat screen that is a convenience; in "
                "a headset it is somebody taking hold of your head and turning it.\n\n"
                "The locate icons still show. Only the camera move goes.");
+    bool noPartnerBump = PartnerCollision_GetDisabled();
+    if (ImGui::Checkbox("Disable partner push collision (walk through Sheva)", &noPartnerBump)) {
+        PartnerCollision_SetDisabled(noPartnerBump);
+        changed = true;
+    }
+    HelpMarker("Allows Chris and Sheva to walk through each other freely with zero bumping, pushing, or blocking doorways. Enemy physical attacks and wall collisions remain fully functional.");
     changed |= ImGui::Checkbox("Scoped weapons stay in third person", &s.cam.scopeThirdPerson);
     HelpMarker("A scope in a headset fills one eye and blocks everything else, so rifles that zoom are more "
                "or less unusable.\n\n"
