@@ -1338,6 +1338,18 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         for (int i = 0; i < 3; ++i)
             basis.camPos[i] += basis.right[i] * offset;
 
+        // Neck pivot model (in-game 3D camera):
+        // Eyes sit ~9 cm forward of the cervical spine pivot axis.
+        // Revolving around the circumference instead of the center:
+        // (basis.forward - baseBasis.forward) * dAhead
+        // When facing straight ahead, displacement is strictly 0 (identical to golden baseline).
+        if (inBody) {
+            const float unitsPerMetre = g_halfSeparation > 0.01f ? g_halfSeparation / 0.0318f : 86.0f;
+            const float dAhead = unitsPerMetre * 0.09f;
+            for (int i = 0; i < 3; ++i)
+                basis.camPos[i] += (basis.forward[i] - baseBasis.forward[i]) * dAhead;
+        }
+
         // Leaning (2026-09-17). The headset's position has been published in
         // metres all along and nothing has ever used it: the eye sat wherever
         // the character's head joint was, so leaning out from behind a corner
