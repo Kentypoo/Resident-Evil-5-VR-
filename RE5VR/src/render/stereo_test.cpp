@@ -77,6 +77,7 @@ constexpr unsigned long long kRigTrackDurationMs = 20000;
 constexpr unsigned long long kRigTrackSampleEveryMs = 100;
 
 constexpr float kDefaultHalfSeparation = 2.75f;
+std::atomic<float> g_neckYawOffsetUnits{ -7.5f };
 float g_halfSeparation = kDefaultHalfSeparation;
 // 0.25 rather than 0.5: with the projection/scissor bug fixed (see
 // FitEyeFovToViewportHalf) the remaining stereo complaint is doubling on
@@ -1372,10 +1373,10 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const float headFwdLen = std::sqrt(basis.forward[0] * basis.forward[0] + basis.forward[2] * basis.forward[2]);
             const float headFwdX = headFwdLen > 1e-4f ? basis.forward[0] / headFwdLen : 0.0f;
             const float headFwdZ = headFwdLen > 1e-4f ? basis.forward[2] / headFwdLen : 1.0f;
-            constexpr float kNeckRadius = 15.0f; // matches kEyeAheadOfPivot in camera_rig_hook
-            basis.camPos[0] -= (headFwdX - baseFwdX) * kNeckRadius;
+            const float neckOffset = g_neckYawOffsetUnits.load(std::memory_order_relaxed);
+            basis.camPos[0] += (headFwdX - baseFwdX) * neckOffset;
             // Y axis is untouched: pitch tilts at ear height with zero vertical elevator float
-            basis.camPos[2] -= (headFwdZ - baseFwdZ) * kNeckRadius;
+            basis.camPos[2] += (headFwdZ - baseFwdZ) * neckOffset;
         }
 
 
@@ -2951,6 +2952,27 @@ void StereoTest_OnEndScene(IDirect3DDevice9* pDevice)
     }
     prevF5Down = f5Down;
 #endif // RE5VR_DIAGNOSTICS
+
+    // Live neck offset adjustment hotkeys:
+    // '[' (VK_OEM_4) steps by -0.5 units, ']' (VK_OEM_6) steps by +0.5 units
+    {
+        static bool s_prevBracketLeft = false;
+        static bool s_prevBracketRight = false;
+        const bool bLeft = (GetAsyncKeyState(VK_OEM_4) & 0x8000) != 0;
+        const bool bRight = (GetAsyncKeyState(VK_OEM_6) & 0x8000) != 0;
+        if (bLeft && !s_prevBracketLeft) {
+            float val = g_neckYawOffsetUnits.load(std::memory_order_relaxed) - 0.5f;
+            g_neckYawOffsetUnits.store(val, std::memory_order_relaxed);
+            Log_Printf("StereoTest: Neck yaw offset now %.1f units", val);
+        }
+        if (bRight && !s_prevBracketRight) {
+            float val = g_neckYawOffsetUnits.load(std::memory_order_relaxed) + 0.5f;
+            g_neckYawOffsetUnits.store(val, std::memory_order_relaxed);
+            Log_Printf("StereoTest: Neck yaw offset now %.1f units", val);
+        }
+        s_prevBracketLeft = bLeft;
+        s_prevBracketRight = bRight;
+    }
 }
 
 void StereoTest_SetSuppressed(bool suppressed)
