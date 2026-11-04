@@ -294,10 +294,12 @@ HRESULT FilterDeviceState(IDirectInputDevice8A* dev, DWORD cb, LPVOID data, HRES
             }
             // The clicks that go with it: aim is the right button in this
             // mode, fire the left.
-            if (MouseAimMode()) {
-                if (MotionKeyDown(VK_LBUTTON))
+            float dummyPos[3];
+            const bool inPlay = CameraRigHook_GetPlayerWorldPos(dummyPos);
+            if (MouseAimMode() || !inPlay) {
+                if (MotionKeyDown(VK_LBUTTON) || MotionKeyDown(VK_SPACE))
                     m->rgbButtons[0] = 0x80;
-                if (MotionKeyDown(VK_RBUTTON))
+                if (MouseAimMode() && MotionKeyDown(VK_RBUTTON))
                     m->rgbButtons[1] = 0x80;
             }
         }
@@ -316,22 +318,37 @@ HRESULT FilterDeviceState(IDirectInputDevice8A* dev, DWORD cb, LPVOID data, HRES
             // movement through DirectInput, not the Win32 key calls, so
             // answering only those left WASD dead while aiming and turning
             // worked: "you can't move".
+            float dummyPosKbd[3];
+            const bool inPlayKbd = CameraRigHook_GetPlayerWorldPos(dummyPosKbd);
+            if (MouseAimMode() || !inPlayKbd) {
+                struct KeyMap {
+                    int vk;
+                    BYTE dik;
+                };
+                static const KeyMap kActionKeys[] = {
+                    { VK_SPACE, 0x39 },
+                    { VK_ESCAPE, 0x01 },
+                };
+                auto* keys = static_cast<BYTE*>(data);
+                for (const KeyMap& k : kActionKeys) {
+                    if (MotionKeyDown(k.vk))
+                        keys[k.dik] = 0x80;
+                }
+            }
             if (MouseAimMode()) {
                 struct KeyMap {
                     int vk;
                     BYTE dik;
                 };
-                static const KeyMap kKeys[] = {
+                static const KeyMap kMoveKeys[] = {
                     { 'W', 0x11 },
                     { 'A', 0x1E },
                     { 'S', 0x1F },
                     { 'D', 0x20 },
                     { 'R', 0x13 },
-                    { VK_SPACE, 0x39 },
-                    { VK_ESCAPE, 0x01 },
                 };
                 auto* keys = static_cast<BYTE*>(data);
-                for (const KeyMap& k : kKeys) {
+                for (const KeyMap& k : kMoveKeys) {
                     if (MotionKeyDown(k.vk))
                         keys[k.dik] = 0x80;
                 }
