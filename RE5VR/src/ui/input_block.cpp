@@ -774,6 +774,12 @@ DWORD WINAPI hkXInputGetState(DWORD index, XINPUT_STATE* state)
         if (MergeMotionPad(vr.Gamepad)) {
             static DWORD s_packet = 0;
             vr.dwPacketNumber = ++s_packet;
+            float dummyPosIn2[3];
+            if (!CameraRigHook_GetPlayerWorldPos(dummyPosIn2)) {
+                if (vr.Gamepad.wButtons & XINPUT_GAMEPAD_A) {
+                    vr.Gamepad.wButtons |= XINPUT_GAMEPAD_START;
+                }
+            }
             *state = vr;
             if (g_blocking.load(std::memory_order_relaxed))
                 std::memset(&state->Gamepad, 0, sizeof(state->Gamepad));
@@ -784,8 +790,15 @@ DWORD WINAPI hkXInputGetState(DWORD index, XINPUT_STATE* state)
     if (r != ERROR_SUCCESS || !state || index >= XUSER_MAX_COUNT)
         return r;
     XINPUT_GAMEPAD& g = state->Gamepad;
-    if (index == 0)
+    if (index == 0) {
         MergeMotionPad(g);
+        float dummyPosIn[3];
+        if (!CameraRigHook_GetPlayerWorldPos(dummyPosIn)) {
+            if (g.wButtons & XINPUT_GAMEPAD_A) {
+                g.wButtons |= XINPUT_GAMEPAD_START;
+            }
+        }
+    }
     if (g_blocking.load(std::memory_order_relaxed)) {
         std::memset(&g, 0, sizeof(g));
         return r;
