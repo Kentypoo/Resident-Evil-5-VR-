@@ -77,7 +77,7 @@ constexpr unsigned long long kRigTrackDurationMs = 20000;
 constexpr unsigned long long kRigTrackSampleEveryMs = 100;
 
 constexpr float kDefaultHalfSeparation = 2.75f;
-std::atomic<float> g_neckYawOffsetUnits{ -7.5f };
+std::atomic<float> g_neckYawOffsetUnits{ -1.5f };
 float g_halfSeparation = kDefaultHalfSeparation;
 // 0.25 rather than 0.5: with the projection/scissor bug fixed (see
 // FitEyeFovToViewportHalf) the remaining stereo complaint is doubling on
@@ -1361,22 +1361,16 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         for (int i = 0; i < 3; ++i)
             basis.camPos[i] += basis.right[i] * offset;
 
-        // Horizontal anatomical neck pivot model (matching menu theatre stability):
-        // In ComputeBodyEye, the eyes were placed kEyeAheadOfPivot (15 cm) in front of
-        // the neck along the BODY direction (baseBasis.forward). As the player's head yaws
-        // left or right in VR, the eyes must revolve around the cervical spine along the HEAD yaw,
-        // without touching the Y axis (pitch) so looking up and down stays perfectly locked.
+        // Smooth horizontal neck pivot model (matching menu theatre 90 Hz OpenXR stability):
+        // Uses pure OpenXR head rotation delta directly without subtracting noisy game camera matrices,
+        // eliminating the game-tick jitter while keeping horizontal neck pivot smooth.
         if (haveBodyEye) {
-            const float baseFwdLen = std::sqrt(baseBasis.forward[0] * baseBasis.forward[0] + baseBasis.forward[2] * baseBasis.forward[2]);
-            const float baseFwdX = baseFwdLen > 1e-4f ? baseBasis.forward[0] / baseFwdLen : 0.0f;
-            const float baseFwdZ = baseFwdLen > 1e-4f ? baseBasis.forward[2] / baseFwdLen : 1.0f;
-            const float headFwdLen = std::sqrt(basis.forward[0] * basis.forward[0] + basis.forward[2] * basis.forward[2]);
-            const float headFwdX = headFwdLen > 1e-4f ? basis.forward[0] / headFwdLen : 0.0f;
-            const float headFwdZ = headFwdLen > 1e-4f ? basis.forward[2] / headFwdLen : 1.0f;
             const float neckOffset = g_neckYawOffsetUnits.load(std::memory_order_relaxed);
-            basis.camPos[0] += (headFwdX - baseFwdX) * neckOffset;
-            // Y axis is untouched: pitch tilts at ear height with zero vertical elevator float
-            basis.camPos[2] += (headFwdZ - baseFwdZ) * neckOffset;
+            // delta.m[6] is OpenXR horizontal yaw sin, delta.m[8] is OpenXR horizontal yaw cos
+            const float dYawX = delta.m[6];
+            const float dYawZ = delta.m[8] - 1.0f;
+            for (int i = 0; i < 3; ++i)
+                basis.camPos[i] += (baseBasis.right[i] * dYawX + baseBasis.forward[i] * dYawZ) * neckOffset;
         }
 
 
@@ -2954,21 +2948,21 @@ void StereoTest_OnEndScene(IDirect3DDevice9* pDevice)
 #endif // RE5VR_DIAGNOSTICS
 
     // Live neck offset adjustment hotkeys:
-    // '[' (VK_OEM_4) steps by -0.5 units, ']' (VK_OEM_6) steps by +0.5 units
+    // '[' (VK_OEM_4) steps by -0.1 units, ']' (VK_OEM_6) steps by +0.1 units
     {
         static bool s_prevBracketLeft = false;
         static bool s_prevBracketRight = false;
         const bool bLeft = (GetAsyncKeyState(VK_OEM_4) & 0x8000) != 0;
         const bool bRight = (GetAsyncKeyState(VK_OEM_6) & 0x8000) != 0;
         if (bLeft && !s_prevBracketLeft) {
-            float val = g_neckYawOffsetUnits.load(std::memory_order_relaxed) - 0.5f;
+            float val = g_neckYawOffsetUnits.load(std::memory_order_relaxed) - 0.1f;
             g_neckYawOffsetUnits.store(val, std::memory_order_relaxed);
-            Log_Printf("StereoTest: Neck yaw offset now %.1f units", val);
+            Log_Printf("StereoTest: Neck yaw offset now %.2f units", val);
         }
         if (bRight && !s_prevBracketRight) {
-            float val = g_neckYawOffsetUnits.load(std::memory_order_relaxed) + 0.5f;
+            float val = g_neckYawOffsetUnits.load(std::memory_order_relaxed) + 0.1f;
             g_neckYawOffsetUnits.store(val, std::memory_order_relaxed);
-            Log_Printf("StereoTest: Neck yaw offset now %.1f units", val);
+            Log_Printf("StereoTest: Neck yaw offset now %.2f units", val);
         }
         s_prevBracketLeft = bLeft;
         s_prevBracketRight = bRight;
