@@ -1460,9 +1460,14 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             relX = std::clamp(relX, -20.0f, 20.0f);
             relZ = std::clamp(relZ, -20.0f, 20.0f);
 
-            const float dx = relX * scale;
+            // Cancel horizontal head rotation arc so pure head turning does NOT move Chris's roomscale capsule:
+            constexpr float kHeadPivotRadiusMeters = 0.09f;
+            const float capsuleRelX = relX - hx * kHeadPivotRadiusMeters;
+            const float capsuleRelZ = relZ - (hz - 1.0f) * kHeadPivotRadiusMeters;
+
+            const float dx = capsuleRelX * scale;
             const float dy = relY * scale;
-            const float dz = relZ * scale;
+            const float dz = capsuleRelZ * scale;
 
             const bool roomscaleCapsuleActive = haveBodyEye && !departed && XrInput_GetSettings().roomStep;
             if (roomscaleCapsuleActive) {
