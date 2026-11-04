@@ -1360,6 +1360,24 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         for (int i = 0; i < 3; ++i)
             basis.camPos[i] += basis.right[i] * offset;
 
+        // Horizontal anatomical neck pivot model (matching menu theatre stability):
+        // In ComputeBodyEye, the eyes were placed kEyeAheadOfPivot (15 cm) in front of
+        // the neck along the BODY direction (baseBasis.forward). As the player's head yaws
+        // left or right in VR, the eyes must revolve around the cervical spine along the HEAD yaw,
+        // without touching the Y axis (pitch) so looking up and down stays perfectly locked.
+        if (haveBodyEye) {
+            const float baseFwdLen = std::sqrt(baseBasis.forward[0] * baseBasis.forward[0] + baseBasis.forward[2] * baseBasis.forward[2]);
+            const float baseFwdX = baseFwdLen > 1e-4f ? baseBasis.forward[0] / baseFwdLen : 0.0f;
+            const float baseFwdZ = baseFwdLen > 1e-4f ? baseBasis.forward[2] / baseFwdLen : 1.0f;
+            const float headFwdLen = std::sqrt(basis.forward[0] * basis.forward[0] + basis.forward[2] * basis.forward[2]);
+            const float headFwdX = headFwdLen > 1e-4f ? basis.forward[0] / headFwdLen : 0.0f;
+            const float headFwdZ = headFwdLen > 1e-4f ? basis.forward[2] / headFwdLen : 1.0f;
+            constexpr float kNeckRadius = 15.0f; // matches kEyeAheadOfPivot in camera_rig_hook
+            basis.camPos[0] += (headFwdX - baseFwdX) * kNeckRadius;
+            // Y axis is untouched: pitch tilts at ear height with zero vertical elevator float
+            basis.camPos[2] += (headFwdZ - baseFwdZ) * kNeckRadius;
+        }
+
 
 
         // Leaning (2026-09-17). The headset's position has been published in
