@@ -15,6 +15,7 @@
 #include <d3d11.h>
 #include <dxgiformat.h>
 #include <windows.h>
+#include <cstdint>
 
 struct D3D12AddonBridgeInfo
 {
@@ -62,7 +63,14 @@ bool D3D12AddonBridge_IsActive();
 // present a swapchain image nothing was written into.
 bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
     ID3D11Texture2D* leftDst, ID3D11Texture2D* rightDst, UINT eyeWidth, UINT eyeHeight,
-    int* outSlot = nullptr, double maxWaitMs = 0.0, bool* outCopied = nullptr);
+    int* outSlot = nullptr, double maxWaitMs = 0.0, bool* outCopied = nullptr,
+    uint64_t* outPoseId = nullptr);
+
+// Sets the pose ID that the upcoming frame being presented was rendered with.
+void D3D12AddonBridge_SetNextFramePoseId(uint64_t poseId);
+
+// Reads the pose ID stored with a specific addon slot.
+uint64_t D3D12AddonBridge_GetSlotPoseId(int slot);
 
 // Which slot the producer most recently published, or -1 if none yet.
 // Called on the game thread at Present to tag the just-finished frame.
