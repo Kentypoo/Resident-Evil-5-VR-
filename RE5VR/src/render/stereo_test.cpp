@@ -1359,6 +1359,17 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         for (int i = 0; i < 3; ++i)
             basis.camPos[i] += basis.right[i] * offset;
 
+        // Anatomical neck pivot model (player / in-game 3D camera):
+        // Eyes sit ~9 cm forward of the cervical spine axis.
+        // As the head rotates (basis.forward), the eyes revolve in an arc around the neck.
+        // When facing straight ahead (basis.forward == baseBasis.forward), displacement is strictly zero.
+        {
+            const float unitsPerMetre = g_halfSeparation > 0.01f ? g_halfSeparation / 0.0318f : 86.0f;
+            const float dAhead = unitsPerMetre * 0.09f;
+            for (int i = 0; i < 3; ++i)
+                basis.camPos[i] += (basis.forward[i] - baseBasis.forward[i]) * dAhead;
+        }
+
         // Leaning (2026-09-17). The headset's position has been published in
         // metres all along and nothing has ever used it: the eye sat wherever
         // the character's head joint was, so leaning out from behind a corner
@@ -2575,10 +2586,14 @@ void ComposeTheatreNow(IDirect3DDevice9* dev)
         const float halfX0 = eye ? halfW : 0.0f;
 
         // Where this eye is: half an inter-pupillary distance along its own
-        // right. The screen does not move, so the two views of it differ by
-        // exactly this, which is what gives it a place in the room.
+        // right, plus the forward offset of the eyes from the neck pivot (~9 cm).
         const float side = (eye == 0 ? -0.5f : 0.5f) * ipd;
-        const float eyeAt[3] = { E[0] * side, E[1] * side, E[2] * side };
+        constexpr float kNeckForwardMeters = 0.09f;
+        const float eyeAt[3] = {
+            E[0] * side + E[6] * kNeckForwardMeters,
+            E[1] * side + E[7] * kNeckForwardMeters,
+            E[2] * side + E[8] * kNeckForwardMeters
+        };
 
         TheatreVertex quad[4];
         bool ok = true;
@@ -2587,7 +2602,7 @@ void ComposeTheatreNow(IDirect3DDevice9* dev)
             const float sy = (c < 2) ? 1.0f : -1.0f;
             float p[3];
             for (int i = 0; i < 3; ++i)
-                p[i] = g_screenFwd[i] * dist + g_screenRight[i] * (halfWm * sx) - eyeAt[i];
+                p[i] = g_screenFwd[i] * (dist + kNeckForwardMeters) + g_screenRight[i] * (halfWm * sx) - eyeAt[i];
             p[1] += halfHm * sy;
             const float vx = p[0] * E[0] + p[1] * E[1] + p[2] * E[2];
             const float vy = p[0] * E[3] + p[1] * E[4] + p[2] * E[5];
