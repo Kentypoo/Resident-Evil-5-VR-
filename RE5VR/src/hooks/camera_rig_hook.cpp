@@ -3584,6 +3584,14 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         s_anchorSet = true;
     }
 
+    if (g_recenterRoomscale.exchange(false, std::memory_order_acquire)) {
+        s_anchorX = pos[0];
+        s_anchorZ = pos[2];
+        s_lastWrittenX = pos[0];
+        s_lastWrittenZ = pos[2];
+        Log_Printf("CameraRigHook: roomscale recentered at (%.1f, %.1f) - anchor updated", s_anchorX, s_anchorZ);
+    }
+
     // Detect game locomotion (thumbstick walk, running, animations, ladder):
     const float gameMovedX = pos[0] - s_lastWrittenX;
     const float gameMovedZ = pos[2] - s_lastWrittenZ;

@@ -1759,6 +1759,11 @@ void PumpXrEvents()
                 g_xrSessionRunning = false;
                 Log_Printf("XRBridge: xrEndSession called (STOPPING)");
             }
+        } else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+            const auto& spaceEvent = reinterpret_cast<const XrEventDataReferenceSpaceChangePending&>(event);
+            Log_Printf("XRBridge: OpenXR reference space changed (type=%d) -> triggering full recenter",
+                       static_cast<int>(spaceEvent.referenceSpaceType));
+            VRBridge_RequestRecenter("Meta button OpenXR system recenter");
         }
         event = { XR_TYPE_EVENT_DATA_BUFFER };
     }
