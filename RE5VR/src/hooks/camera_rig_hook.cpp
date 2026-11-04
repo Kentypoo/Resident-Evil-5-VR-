@@ -3573,6 +3573,12 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     static unsigned char* s_lastChar = nullptr;
     static bool s_anchorSet = false;
 
+    static float s_prevLeanX = 0.0f;
+    static float s_prevLeanZ = 0.0f;
+    static float s_prevRoomDx = 0.0f;
+    static float s_prevRoomDz = 0.0f;
+    static bool s_prevLeanValid = false;
+
     float* pos = reinterpret_cast<float*>(character + kOffCharacterPos);
 
     if (!s_anchorSet || character != s_lastChar) {
@@ -3582,13 +3588,28 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         s_lastWrittenZ = pos[2];
         s_lastChar = character;
         s_anchorSet = true;
+        s_prevLeanValid = false;
     }
+
+    float lean[3] = {};
+    float roomDx = 0.0f, roomDz = 0.0f;
+    float bRight[3] = {}, bFwd[3] = {};
+    const bool haveLean = StereoTest_GetLeanData(lean, &roomDx, &roomDz, bRight, bFwd);
 
     if (g_recenterRoomscale.exchange(false, std::memory_order_acquire)) {
         s_anchorX = pos[0];
         s_anchorZ = pos[2];
         s_lastWrittenX = pos[0];
         s_lastWrittenZ = pos[2];
+        if (haveLean) {
+            s_prevLeanX = lean[0];
+            s_prevLeanZ = lean[2];
+            s_prevRoomDx = roomDx;
+            s_prevRoomDz = roomDz;
+            s_prevLeanValid = true;
+        } else {
+            s_prevLeanValid = false;
+        }
         Log_Printf("CameraRigHook: roomscale recentered at (%.1f, %.1f) - anchor updated", s_anchorX, s_anchorZ);
     }
 
@@ -3600,15 +3621,47 @@ void UpdateRoomscaleCapsule(unsigned char* character)
             // Discontinuity or teleport (> 5m): re-anchor directly
             s_anchorX = pos[0];
             s_anchorZ = pos[2];
+            s_prevLeanValid = false;
         } else {
             s_anchorX += gameMovedX;
             s_anchorZ += gameMovedZ;
         }
     }
 
-    float lean[3] = {};
-    if (!StereoTest_GetLeanWorld(lean))
+    if (!haveLean)
         return;
+
+    if (!s_prevLeanValid) {
+        s_prevLeanX = lean[0];
+        s_prevLeanZ = lean[2];
+        s_prevRoomDx = roomDx;
+        s_prevRoomDz = roomDz;
+        s_prevLeanValid = true;
+    } else {
+        // Physical walk delta in room tracking space:
+        const float dWalkX = roomDx - s_prevRoomDx;
+        const float dWalkZ = roomDz - s_prevRoomDz;
+        // Physical walk delta projected into world space using current heading:
+        const float walkWorldX = bRight[0] * dWalkX + bFwd[0] * dWalkZ;
+        const float walkWorldZ = bRight[2] * dWalkX + bFwd[2] * dWalkZ;
+
+        // Total change in leanWorld:
+        const float totalLeanChangeX = lean[0] - s_prevLeanX;
+        const float totalLeanChangeZ = lean[2] - s_prevLeanZ;
+
+        // The portion of lean change caused purely by rotation of playspace heading:
+        const float rotLeanChangeX = totalLeanChangeX - walkWorldX;
+        const float rotLeanChangeZ = totalLeanChangeZ - walkWorldZ;
+
+        // Shift anchor to cancel rotational swing, keeping the player's physical head/feet as rotation pivot:
+        s_anchorX -= rotLeanChangeX;
+        s_anchorZ -= rotLeanChangeZ;
+
+        s_prevLeanX = lean[0];
+        s_prevLeanZ = lean[2];
+        s_prevRoomDx = roomDx;
+        s_prevRoomDz = roomDz;
+    }
 
     // Chris's capsule stays exactly at the player's physical feet in roomscale:
     pos[0] = s_anchorX + lean[0];

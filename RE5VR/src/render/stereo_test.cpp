@@ -77,7 +77,13 @@ constexpr unsigned long long kRigTrackDurationMs = 20000;
 constexpr unsigned long long kRigTrackSampleEveryMs = 100;
 
 constexpr float kDefaultHalfSeparation = 2.75f;
+std::atomic<float> g_neckYawOffsetUnits{ -7.5f };
 float g_halfSeparation = kDefaultHalfSeparation;
+static SRWLOCK s_leanLock = SRWLOCK_INIT;
+static float g_leanRoomDx = 0.0f;
+static float g_leanRoomDz = 0.0f;
+static float g_leanRight[3] = {};
+static float g_leanForward[3] = {};
 // 0.25 rather than 0.5: with the projection/scissor bug fixed (see
 // FitEyeFovToViewportHalf) the remaining stereo complaint is doubling on
 // the near character, and the plausible landing zone for that is roughly
@@ -1344,17 +1350,41 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         (leftView.positionMeters[1] + rightView.positionMeters[1]) * 0.5f,
         (leftView.positionMeters[2] + rightView.positionMeters[2]) * 0.5f };
 
+    // Symmetrical head forward vector across both eyes (cancels lens toe-in / canting):
+    const float fx = leftView.rotationDelta[6] + rightView.rotationDelta[6];
+    const float fz = leftView.rotationDelta[8] + rightView.rotationDelta[8];
+    const float headLen = std::sqrt(fx * fx + fz * fz);
+    const float hx = headLen > 1e-4f ? fx / headLen : 0.0f;
+    const float hz = headLen > 1e-4f ? fz / headLen : 1.0f;
+
+    // Horizontal head yaw displacement relative to neutral forward (0, 1):
+    // hx is sin(yaw), hz - 1.0f is cos(yaw) - 1.0f.
+    const float dYawX = hx;
+    const float dYawZ = hz - 1.0f;
+
+    const float neckOffset = g_neckYawOffsetUnits.load(std::memory_order_relaxed);
+    float sharedNeckDisp[3] = {};
+    if (haveBodyEye) {
+        for (int i = 0; i < 3; ++i) {
+            sharedNeckDisp[i] = (baseBasis.right[i] * dYawX + baseBasis.forward[i] * dYawZ) * neckOffset;
+        }
+    }
+
     auto buildEyeBasis = [&](const XRBridgeEyeView& view, bool leftEye) {
         CameraBasis basis = baseBasis;
         if (haveBodyEye) {
             std::memcpy(basis.camPos, bodyEye, sizeof(bodyEye));
         }
 
-
-
         Mat3 delta{};
         std::memcpy(delta.m, view.rotationDelta, sizeof(delta.m));
         ApplyHeadRotation(basis, delta);
+
+        // Apply shared horizontal neck pivot offset symmetrically to both eyes before IPD:
+        if (haveBodyEye) {
+            for (int i = 0; i < 3; ++i)
+                basis.camPos[i] += sharedNeckDisp[i];
+        }
 
         const float offset = leftEye ? -g_halfSeparation : g_halfSeparation;
         for (int i = 0; i < 3; ++i)
@@ -1461,9 +1491,15 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                     basis.camPos[i] += baseBasis.right[i] * dx + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
             }
             if (leftEye) {
+                AcquireSRWLockExclusive(&s_leanLock);
                 for (int i = 0; i < 3; ++i)
                     g_leanWorld[i] = baseBasis.right[i] * dx + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
+                g_leanRoomDx = dx;
+                g_leanRoomDz = dz;
+                std::memcpy(g_leanRight, baseBasis.right, sizeof(g_leanRight));
+                std::memcpy(g_leanForward, baseBasis.forward, sizeof(g_leanForward));
                 g_haveLeanWorld = true;
+                ReleaseSRWLockExclusive(&s_leanLock);
 
                 // Roomscale (2026-09-23). Second pass, and the first one was
                 // wrong in two ways that the user felt immediately: "roomscale
@@ -2933,6 +2969,27 @@ void StereoTest_OnEndScene(IDirect3DDevice9* pDevice)
     }
     prevF5Down = f5Down;
 #endif // RE5VR_DIAGNOSTICS
+
+    // Live neck offset adjustment hotkeys:
+    // '[' (VK_OEM_4) steps by -0.1 units, ']' (VK_OEM_6) steps by +0.1 units
+    {
+        static bool s_prevBracketLeft = false;
+        static bool s_prevBracketRight = false;
+        const bool bLeft = (GetAsyncKeyState(VK_OEM_4) & 0x8000) != 0;
+        const bool bRight = (GetAsyncKeyState(VK_OEM_6) & 0x8000) != 0;
+        if (bLeft && !s_prevBracketLeft) {
+            float val = g_neckYawOffsetUnits.load(std::memory_order_relaxed) - 0.1f;
+            g_neckYawOffsetUnits.store(val, std::memory_order_relaxed);
+            Log_Printf("StereoTest: Neck yaw offset now %.2f units", val);
+        }
+        if (bRight && !s_prevBracketRight) {
+            float val = g_neckYawOffsetUnits.load(std::memory_order_relaxed) + 0.1f;
+            g_neckYawOffsetUnits.store(val, std::memory_order_relaxed);
+            Log_Printf("StereoTest: Neck yaw offset now %.2f units", val);
+        }
+        s_prevBracketLeft = bLeft;
+        s_prevBracketRight = bRight;
+    }
 }
 
 void StereoTest_SetSuppressed(bool suppressed)
@@ -3113,6 +3170,7 @@ StereoSettings StereoTest_GetSettings()
     s.headPositionTracking = g_headPositionTracking;
     s.leanScale = g_leanScale;
     s.nearPlaneUnits = g_nearPlaneUnits;
+    s.neckYawOffset = g_neckYawOffsetUnits.load(std::memory_order_relaxed);
     s.pictureTurnMode = g_pictureTurnMode.load(std::memory_order_relaxed);
     s.hudDistanceMeters = g_hudDistanceMeters;
     s.hudScale = g_hudScale;
@@ -3154,6 +3212,7 @@ void StereoTest_ApplySettings(const StereoSettings& in)
     g_leanScale = s.leanScale;
     s.nearPlaneUnits = clamp(s.nearPlaneUnits, 0.0f, 40.0f);
     g_nearPlaneUnits = s.nearPlaneUnits;
+    g_neckYawOffsetUnits.store(clamp(s.neckYawOffset, -30.0f, 30.0f), std::memory_order_relaxed);
     // Pinned (2026-09-18, user: "double, culling fixed should be the only
     // camera option, we just need to steady those micro movements"). The
     // other four were the 2026-09-15 experiments and this one won. Leaving
@@ -3222,12 +3281,37 @@ bool StereoTest_GetRoomStep(float* rightMetres, float* forwardMetres)
     return true;
 }
 
+bool StereoTest_GetLeanData(float leanWorld[3], float* outRoomDx, float* outRoomDz, float outRight[3], float outForward[3])
+{
+    if (!g_headPositionTracking || !g_haveLeanWorld)
+        return false;
+    AcquireSRWLockShared(&s_leanLock);
+    if (!g_haveLeanWorld) {
+        ReleaseSRWLockShared(&s_leanLock);
+        return false;
+    }
+    if (leanWorld) std::memcpy(leanWorld, g_leanWorld, sizeof(g_leanWorld));
+    if (outRoomDx) *outRoomDx = g_leanRoomDx;
+    if (outRoomDz) *outRoomDz = g_leanRoomDz;
+    if (outRight) std::memcpy(outRight, g_leanRight, sizeof(g_leanRight));
+    if (outForward) std::memcpy(outForward, g_leanForward, sizeof(g_leanForward));
+    ReleaseSRWLockShared(&s_leanLock);
+    return true;
+}
+
 bool StereoTest_GetLeanWorld(float out[3])
 {
-    if (!g_headPositionTracking || !g_haveLeanWorld || !out)
-        return false;
-    std::memcpy(out, g_leanWorld, sizeof(g_leanWorld));
-    return true;
+    return StereoTest_GetLeanData(out, nullptr, nullptr, nullptr, nullptr);
+}
+
+float StereoTest_GetNeckYawOffset()
+{
+    return g_neckYawOffsetUnits.load(std::memory_order_relaxed);
+}
+
+void StereoTest_SetNeckYawOffset(float offset)
+{
+    g_neckYawOffsetUnits.store(offset, std::memory_order_relaxed);
 }
 
 void StereoTest_AdvanceRoomReference(float worldDx, float worldDz)
@@ -3240,8 +3324,10 @@ void StereoTest_AdvanceRoomReference(float worldDx, float worldDz)
 
 void StereoTest_RecentreLean()
 {
+    AcquireSRWLockExclusive(&s_leanLock);
     g_leanReferenceSet = false;
     g_haveLeanWorld = false;
+    ReleaseSRWLockExclusive(&s_leanLock);
 }
 
 bool StereoTest_IsEnabled()
