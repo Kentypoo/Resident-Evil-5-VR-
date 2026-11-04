@@ -310,7 +310,7 @@ void ApplySettings(const AllSettings& in)
     X("VR", "LeanAndPeek", stereo.headPositionTracking)              \
     X("VR", "LeanScale", stereo.leanScale)                           \
     X("VR", "NearClip", stereo.nearPlaneUnits)                       \
-    X("VR", "NeckYawOffset", stereo.neckYawOffset)                   \
+    X("VR", "NeckRadius", stereo.neckRadius)                         \
     X("VR", "MotionControllers", xrInput.enabled)                    \
     X("VR", "MotionDpadMethod", xrInput.dpadMethod)                  \
     X("VR", "MotionDeadzone", xrInput.deadzone)                      \
@@ -1724,13 +1724,13 @@ void DrawVrTab(AllSettings& s, bool& changed)
     changed |= ImGui::SliderFloat("World scale", &s.stereo.halfSeparation, 0.5f, 8.0f, "%.2f");
     HelpMarker("Eye separation in game units. Higher makes the world look smaller, lower makes it look bigger. "
                "2.75 was measured to make Sheva, guns and doors feel life-size.");
-    changed |= ImGui::SliderFloat("Neck pivot offset", &s.stereo.neckYawOffset, -20.0f, 20.0f, "%.1f");
-    HelpMarker("Cancels horizontal floor slide during head rotation. Hotkeys: [ and ] step by 0.1.");
+    changed |= ImGui::SliderFloat("Neck pivot radius (cm)", &s.stereo.neckRadius, 0.0f, 25.0f, "%.1f");
+    HelpMarker("Physical distance from cervical spine (neck) to headset tracking center. Eliminates floor slide during head turn. Hotkeys: [ and ] step by 0.5 cm.");
     if (ResetButton("vrview")) {
         s.cam.vrEyeUp = g_defaults.cam.vrEyeUp;
         s.cam.vrEyeAhead = g_defaults.cam.vrEyeAhead;
         s.stereo.halfSeparation = g_defaults.stereo.halfSeparation;
-        s.stereo.neckYawOffset = g_defaults.stereo.neckYawOffset;
+        s.stereo.neckRadius = g_defaults.stereo.neckRadius;
         changed = true;
     }
 

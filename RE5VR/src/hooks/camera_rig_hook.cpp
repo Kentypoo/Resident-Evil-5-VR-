@@ -826,7 +826,7 @@ struct EyeOffsetScale {
 // from the skeleton eye, which frames the gun well. 1.0/1.0 is the
 // anatomically right 6-foot view, a few presses away.
 EyeOffsetScale g_flatEye = { 0.9f, -0.4f };
-EyeOffsetScale g_vrEye = { 1.0f, 0.2f };
+EyeOffsetScale g_vrEye = { 1.0f, 0.0f };
 constexpr float kEyeScaleStep = 0.1f;
 constexpr float kEyeScaleMax = 2.0f;   // forward
 constexpr float kEyeUpMax = 3.0f;      // height: the user wants to reach Chris's full 6 feet
@@ -6252,10 +6252,13 @@ bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[
     const float flat = std::sqrt(forward[0] * forward[0] + forward[2] * forward[2]);
     const float aheadX = flat > 1e-4f ? forward[0] / flat : 0.0f;
     const float aheadZ = flat > 1e-4f ? forward[2] / flat : 1.0f;
+    const bool vrActive = g_vrActive.load(std::memory_order_relaxed);
+    const float aheadScale = vrActive ? g_vrEye.ahead : 1.0f;
+    const float aheadDist = kEyeAheadOfPivot * aheadScale;
     // The same running lead the rig applies, so the two placements agree.
-    outEye[0] = pivot[0] + aheadX * kEyeAheadOfPivot + g_leadX.load(std::memory_order_relaxed);
+    outEye[0] = pivot[0] + aheadX * aheadDist + g_leadX.load(std::memory_order_relaxed);
     outEye[1] = pivot[1] + eyeAbove;
-    outEye[2] = pivot[2] + aheadZ * kEyeAheadOfPivot + g_leadZ.load(std::memory_order_relaxed);
+    outEye[2] = pivot[2] + aheadZ * aheadDist + g_leadZ.load(std::memory_order_relaxed);
     return true;
 }
 
@@ -6978,10 +6981,13 @@ bool BuildHeadLockedView(void* self, float* out)
     const float flat = std::sqrt(dir[0] * dir[0] + dir[2] * dir[2]);
     const float aheadX = flat > 1e-4f ? dir[0] / flat : 0.0f;
     const float aheadZ = flat > 1e-4f ? dir[2] / flat : 1.0f;
+    const bool vrActive = g_vrActive.load(std::memory_order_relaxed);
+    const float aheadScale = vrActive ? g_vrEye.ahead : 1.0f;
+    const float aheadDist = kEyeAheadOfPivot * aheadScale;
     float newEye[3] = {
-        pivot[0] + aheadX * kEyeAheadOfPivot,
+        pivot[0] + aheadX * aheadDist,
         pivot[1] + eyeAbove,
-        pivot[2] + aheadZ * kEyeAheadOfPivot,
+        pivot[2] + aheadZ * aheadDist,
     };
     float newTarget[3];
     for (int i = 0; i < 3; ++i)
