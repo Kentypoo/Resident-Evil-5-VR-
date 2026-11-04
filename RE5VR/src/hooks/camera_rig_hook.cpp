@@ -6168,15 +6168,8 @@ bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[
     float pivot[3];
     if (!TryRead(pivot, g_lastPlayerHead + kOffJointWorldPos, sizeof(pivot)))
         return false;
-    if (camPos) {
-        const float away[3] = { camPos[0] - pivot[0], camPos[1] - pivot[1], camPos[2] - pivot[2] };
-        if (Length3(away) > g_headLockMaxDistance.load(std::memory_order_relaxed)) {
-            // Which grabs and cutscenes are being refused, and by how much -
-            // exactly what a sudden wild rotation looks like.
-            ViewRefused("the camera is beyond the head lock reach");
-            return false;
-        }
-    }
+    // Pure first-person: always compute body eye unconditionally without 3rd-person dropouts
+    (void)camPos;
     float eyeAbove = kEyeAbovePivot;
     if (g_vrEyeOnNeck.load(std::memory_order_relaxed) && g_lastPlayerJoints) {
         unsigned char links[4] = {};
@@ -6426,24 +6419,9 @@ bool BuildHeadLockedView(void* self, float* out)
     // reach again. Taking the view and keeping it are different questions, so
     // once it is held the reach is doubled before it will let go. Same
     // hysteresis as the departure test, for the same reason.
-    static bool s_holding = false;
-    const float reach = g_headLockMaxDistance.load(std::memory_order_relaxed) * (s_holding ? 2.0f : 1.0f);
-    if (distance > reach) {
-#if RE5VR_DIAGNOSTICS
-        static ULONGLONG s_ms = 0;
-        const ULONGLONG now = GetTickCount64();
-        if (now - s_ms > 2000) {
-            s_ms = now;
-            Log_Printf("HeadLock: left alone - the camera is %.0f units from your head, past the %.0f unit reach",
-                distance, g_headLockMaxDistance.load(std::memory_order_relaxed));
-        }
-#endif
-        s_holding = false;
-        return false; // a chosen shot: leave it alone
-    }
-    s_holding = true;
-    if (distance < 1.0f && !XrInput_GetSettings().cameraFollowsEye)
-        return false; // already there, nothing to do
+    // Pure first-person: NEVER surrender to third-person camera
+    static bool s_holding = true;
+    (void)distance;
 
     // NOT FROM THE PINNED EYE (2026-09-27, user: "this stutter thing is also
     // annoying, that shit needs to go").
