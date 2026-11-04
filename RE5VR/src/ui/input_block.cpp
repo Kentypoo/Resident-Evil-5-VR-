@@ -2,6 +2,7 @@
 #include "../util/log.h"
 #include "../vr/xr_input.h"
 #include "../hooks/camera_rig_hook.h"
+#include "../render/stereo_test.h"
 
 #define DIRECTINPUT_VERSION 0x0800
 #include <dinput.h>
@@ -297,7 +298,7 @@ HRESULT FilterDeviceState(IDirectInputDevice8A* dev, DWORD cb, LPVOID data, HRES
             float dummyPos[3];
             const bool inPlay = CameraRigHook_GetPlayerWorldPos(dummyPos);
             if (MouseAimMode() || !inPlay) {
-                if (MotionKeyDown(VK_LBUTTON) || MotionKeyDown(VK_SPACE))
+                if (MotionKeyDown(VK_LBUTTON) || MotionKeyDown(VK_SPACE) || MotionKeyDown(VK_RETURN))
                     m->rgbButtons[0] = 0x80;
                 if (MouseAimMode() && MotionKeyDown(VK_RBUTTON))
                     m->rgbButtons[1] = 0x80;
@@ -314,19 +315,16 @@ HRESULT FilterDeviceState(IDirectInputDevice8A* dev, DWORD cb, LPVOID data, HRES
             std::memset(data, 0, cb);
         } else {
             ApplyMask(static_cast<BYTE*>(data), g_keyMask, 256, g_captureKeyMask);
-            // The controllers as keys, for mouse mode (2026-09-16). RE5 reads
-            // movement through DirectInput, not the Win32 key calls, so
-            // answering only those left WASD dead while aiming and turning
-            // worked: "you can't move".
-            float dummyPosKbd[3];
-            const bool inPlayKbd = CameraRigHook_GetPlayerWorldPos(dummyPosKbd);
-            if (MouseAimMode() || !inPlayKbd) {
-                struct KeyMap {
-                    int vk;
-                    BYTE dik;
-                };
+            struct KeyMap {
+                int vk;
+                BYTE dik;
+            };
+            float dummyPos[3];
+            const bool inPlay = CameraRigHook_GetPlayerWorldPos(dummyPos);
+            if (MouseAimMode() || !inPlay) {
                 static const KeyMap kActionKeys[] = {
                     { VK_SPACE, 0x39 },
+                    { VK_RETURN, 0x1C },
                     { VK_ESCAPE, 0x01 },
                 };
                 auto* keys = static_cast<BYTE*>(data);
@@ -336,10 +334,6 @@ HRESULT FilterDeviceState(IDirectInputDevice8A* dev, DWORD cb, LPVOID data, HRES
                 }
             }
             if (MouseAimMode()) {
-                struct KeyMap {
-                    int vk;
-                    BYTE dik;
-                };
                 static const KeyMap kMoveKeys[] = {
                     { 'W', 0x11 },
                     { 'A', 0x1E },
@@ -640,11 +634,13 @@ bool MotionKeyDown(int vk)
     case 'D':
         return vr.sThumbLX > kStick;
     case VK_SPACE:
-        return (vr.wButtons & XINPUT_GAMEPAD_A) != 0;
+        return (vr.wButtons & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_X)) != 0;
+    case VK_RETURN:
+        return (vr.wButtons & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START)) != 0;
     case 'R':
-        return (vr.wButtons & XINPUT_GAMEPAD_B) != 0;
+        return (vr.wButtons & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X)) != 0;
     case VK_ESCAPE:
-        return (vr.wButtons & XINPUT_GAMEPAD_START) != 0;
+        return (vr.wButtons & (XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK)) != 0;
     default:
         return false;
     }
@@ -668,6 +664,8 @@ bool MotionKeyDown(int vk)
 // coming-back is noticed - they are simply not shown to the game.
 bool MotionPadIsTheActiveDevice()
 {
+    if (XrInput_GetSettings().enabled)
+        return true;
     const unsigned long long motion = g_lastMotionInputMs.load(std::memory_order_relaxed);
     const unsigned long long kbm = g_lastKbmInputMs.load(std::memory_order_relaxed);
     if (!kbm)
@@ -711,7 +709,12 @@ bool MergeMotionPad(XINPUT_GAMEPAD& g)
     g.sThumbLX = add(g.sThumbLX, vr.sThumbLX);
     g.sThumbLY = add(g.sThumbLY, vr.sThumbLY);
     g.sThumbRX = add(g.sThumbRX, vr.sThumbRX);
-    g.sThumbRY = add(g.sThumbRY, vr.sThumbRY);
+    if (StereoTest_IsEnabled()) {
+        // In VR, the headset controls pitch directly. Never let stick tilt the camera pitch.
+        g.sThumbRY = 0;
+    } else {
+        g.sThumbRY = add(g.sThumbRY, vr.sThumbRY);
+    }
 
     // 3DOF aiming: the servo's push, so the gun's pitch catches up with where
     // the controller points. It replaces the stick rather than adding to it,
@@ -725,7 +728,9 @@ bool MergeMotionPad(XINPUT_GAMEPAD& g)
     float aimX = 0.0f, aimY = 0.0f;
     if (CameraRigHook_GetAimStick(&aimX, &aimY)) {
         g.sThumbRX = add(g.sThumbRX, static_cast<SHORT>(aimX * 32767.0f));
-        g.sThumbRY = add(g.sThumbRY, static_cast<SHORT>(aimY * 32767.0f));
+        if (!StereoTest_IsEnabled()) {
+            g.sThumbRY = add(g.sThumbRY, static_cast<SHORT>(aimY * 32767.0f));
+        }
     }
 
     // A briefly also meant Start while the game held the camera, to make
@@ -791,12 +796,6 @@ DWORD WINAPI hkXInputGetState(DWORD index, XINPUT_STATE* state)
         if (MergeMotionPad(vr.Gamepad)) {
             static DWORD s_packet = 0;
             vr.dwPacketNumber = ++s_packet;
-            float dummyPosIn2[3];
-            if (!CameraRigHook_GetPlayerWorldPos(dummyPosIn2)) {
-                if (vr.Gamepad.wButtons & XINPUT_GAMEPAD_A) {
-                    vr.Gamepad.wButtons |= XINPUT_GAMEPAD_START;
-                }
-            }
             *state = vr;
             if (g_blocking.load(std::memory_order_relaxed))
                 std::memset(&state->Gamepad, 0, sizeof(state->Gamepad));
@@ -807,15 +806,10 @@ DWORD WINAPI hkXInputGetState(DWORD index, XINPUT_STATE* state)
     if (r != ERROR_SUCCESS || !state || index >= XUSER_MAX_COUNT)
         return r;
     XINPUT_GAMEPAD& g = state->Gamepad;
-    if (index == 0) {
+    if (index == 0)
         MergeMotionPad(g);
-        float dummyPosIn[3];
-        if (!CameraRigHook_GetPlayerWorldPos(dummyPosIn)) {
-            if (g.wButtons & XINPUT_GAMEPAD_A) {
-                g.wButtons |= XINPUT_GAMEPAD_START;
-            }
-        }
-    }
+    if (StereoTest_IsEnabled())
+        g.sThumbRY = 0;
     if (g_blocking.load(std::memory_order_relaxed)) {
         std::memset(&g, 0, sizeof(g));
         return r;
@@ -1224,7 +1218,9 @@ SHORT WINAPI hkGetKeyState(int vk)
         CaptureWinKeyMaskIfPending();
         if (MaskedAfterClose(vk))
             return 0;
-        if (MouseAimMode() && MotionKeyDown(vk))
+        float dummyPos[3];
+        const bool inPlay = CameraRigHook_GetPlayerWorldPos(dummyPos);
+        if ((MouseAimMode() || (!inPlay && (vk == VK_SPACE || vk == VK_RETURN))) && MotionKeyDown(vk))
             return static_cast<SHORT>(0x8000);
     }
     return oGetKeyState(vk);
@@ -1240,7 +1236,9 @@ SHORT WINAPI hkGetAsyncKeyState(int vk)
         CaptureWinKeyMaskIfPending();
         if (MaskedAfterClose(vk))
             return 0;
-        if (MouseAimMode() && MotionKeyDown(vk))
+        float dummyPos[3];
+        const bool inPlay = CameraRigHook_GetPlayerWorldPos(dummyPos);
+        if ((MouseAimMode() || (!inPlay && (vk == VK_SPACE || vk == VK_RETURN))) && MotionKeyDown(vk))
             return static_cast<SHORT>(0x8000);
     }
     return oGetAsyncKeyState(vk);
@@ -1260,8 +1258,16 @@ BOOL WINAPI hkGetKeyboardState(PBYTE keys)
     for (int vk = 1; vk < 256; ++vk)
         if (g_winKeyMask[vk] && MaskedAfterClose(vk))
             keys[vk] = 0;
+    float dummyPos[3];
+    const bool inPlay = CameraRigHook_GetPlayerWorldPos(dummyPos);
+    if (MouseAimMode() || !inPlay) {
+        if (MotionKeyDown(VK_SPACE))
+            keys[VK_SPACE] = 0x80;
+        if (MotionKeyDown(VK_RETURN))
+            keys[VK_RETURN] = 0x80;
+    }
     if (MouseAimMode()) {
-        static const int kMotionKeys[] = { VK_RBUTTON, VK_LBUTTON, 'W', 'A', 'S', 'D', VK_SPACE, 'R', VK_ESCAPE };
+        static const int kMotionKeys[] = { VK_RBUTTON, VK_LBUTTON, 'W', 'A', 'S', 'D', 'R', VK_ESCAPE };
         for (const int vk : kMotionKeys) {
             if (MotionKeyDown(vk))
                 keys[vk] = 0x80;

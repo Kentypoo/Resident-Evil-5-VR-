@@ -1,5 +1,6 @@
 #include "openxr_bridge.h"
 #include "../render/stereo_test.h"
+#include "../hooks/camera_rig_hook.h"
 #include "../render/mat3.h"
 #include "../proxy/real_d3d9.h"
 #include "../util/build_config.h"
@@ -126,10 +127,7 @@ struct RenderedPose {
     std::atomic<double> presentedMs{ 0.0 };
     std::atomic<XRBridgePoseId> id{ 0 }; // written last: id != 0 means the entry is complete
 };
-constexpr size_t kPoseRingSize = 64;
-static XrPosef s_lastGoodSubmitPose[2] = {};
-static XrFovf s_lastGoodSubmitFov[2] = {};
-static bool s_haveLastGoodSubmitPose = false;
+constexpr size_t kPoseRingSize = 16;
 RenderedPose g_poseRing[kPoseRingSize];
 std::atomic<XRBridgePoseId> g_nextPoseId{ 1 };
 std::atomic<XRBridgePoseId> g_currentPoseId{ 0 };
@@ -1915,6 +1913,9 @@ void XrSubmitOneFrame()
                 if (g_recenterRequested.exchange(false, std::memory_order_acquire)) {
                     g_haveEyeReference[0] = false;
                     g_haveEyeReference[1] = false;
+                    StereoTest_RecentreLean();
+                    CameraRigHook_RecenterRoomscale();
+                    StereoTest_RecenterTheatre();
                     Log_Printf("XRBridge: recentering - forward is now wherever the headset faces (yaw only)");
                 }
                 for (int eye = 0; eye < static_cast<int>(viewCount); ++eye) {
@@ -2096,13 +2097,24 @@ void XrSubmitOneFrame()
                 g_eyeViewsPoseId = poseId;
                 g_haveEyeViews = true;
                 // The frame the deltas are measured against, published with
-                // them (2026-09-17). Arm IK needs it: a controller's position
-                // arrives in the runtime's raw tracking space, where forward is
-                // wherever the play space was set up, while everything the mod
-                // does downstream is in the recentred frame. Expressing an
-                // offset in these three rows is what puts the two in step.
+                // them. Up must be strictly gravity-aligned (0, 1, 0) so that
+                // turning or pitching the head can never tilt or shift the physical floor.
                 if (g_haveEyeReference[kEyeLeft]) {
-                    std::memcpy(g_trackingFrame, g_eyeReference[kEyeLeft].m, sizeof(g_trackingFrame));
+                    const float* m = g_eyeReference[kEyeLeft].m;
+                    float fwdX = m[6], fwdZ = m[8];
+                    float fwdLen = std::sqrt(fwdX * fwdX + fwdZ * fwdZ);
+                    if (fwdLen < 1e-4f) {
+                        fwdX = 0.0f; fwdZ = -1.0f; fwdLen = 1.0f;
+                    }
+                    fwdX /= fwdLen;
+                    fwdZ /= fwdLen;
+                    // In OpenXR: +X right, +Y up, -Z forward.
+                    // Right vector perpendicular to horizontal forward:
+                    const float rgtX = -fwdZ;
+                    const float rgtZ = fwdX;
+                    g_trackingFrame[0] = rgtX; g_trackingFrame[1] = 0.0f; g_trackingFrame[2] = rgtZ;
+                    g_trackingFrame[3] = 0.0f; g_trackingFrame[4] = 1.0f; g_trackingFrame[5] = 0.0f;
+                    g_trackingFrame[6] = fwdX; g_trackingFrame[7] = 0.0f; g_trackingFrame[8] = fwdZ;
                     g_haveTrackingFrame = true;
                 }
                 ReleaseSRWLockExclusive(&g_eyeViewsLock);
@@ -2195,7 +2207,6 @@ void XrSubmitOneFrame()
 
                 if (acquired[0] && acquired[1]) {
                     int addonSlot = -1;
-                    uint64_t addonPose = 0;
                     bool copied = false;
                     ScopedTimer t("DirectSubmitCopy", logThisIteration);
                     StallWatch sw("copying the game frame into the headset images");
@@ -2207,23 +2218,18 @@ void XrSubmitOneFrame()
                     if (D3D12AddonBridge_CopyToEyeSlots(g_d3d11Context,
                             g_xrSwapchainImages[kEyeLeft][imageIndex[kEyeLeft]].texture,
                             g_xrSwapchainImages[kEyeRight][imageIndex[kEyeRight]].texture,
-                            g_eyeWidth, g_eyeHeight, &addonSlot, kDirectSubmitWaitMs, &copied, &addonPose)
+                            g_eyeWidth, g_eyeHeight, &addonSlot, kDirectSubmitWaitMs, &copied)
                         && addonSlot >= 0 && copied) {
                         // Pose the game rendered THIS addon frame with.
-                        const XRBridgePoseId tagged = (addonPose != 0) ? addonPose :
+                        const XRBridgePoseId tagged =
                             g_addonSlotPoseId[addonSlot].load(std::memory_order_acquire);
-                        bool tagValid = false;
                         if (tagged != 0) {
                             const RenderedPose& entry = g_poseRing[tagged % kPoseRingSize];
                             if (entry.id.load(std::memory_order_acquire) == tagged) {
-                                tagValid = true;
                                 for (int eye = 0; eye < 2; ++eye) {
                                     submitPose[eye] = entry.pose[eye];
                                     submitFov[eye] = entry.fov[eye];
-                                    s_lastGoodSubmitPose[eye] = submitPose[eye];
-                                    s_lastGoodSubmitFov[eye] = submitFov[eye];
                                 }
-                                s_haveLastGoodSubmitPose = true;
                                 const double nowMsSubmit = NowMillis();
                                 const double ageMs = nowMsSubmit - entry.publishedMs;
                                 NoteAgeSplit(entry, nowMsSubmit);
@@ -2239,16 +2245,11 @@ void XrSubmitOneFrame()
                                 // can still describe it honestly.
                                 for (int eye = 0; eye < 2; ++eye)
                                     g_imagePoseId[eye][imageIndex[eye] % kMaxSwapchainImages] = tagged;
+                            } else {
+                                ++g_poseMisses;
                             }
-                        }
-                        if (!tagValid) {
+                        } else {
                             ++g_poseMisses;
-                            if (s_haveLastGoodSubmitPose) {
-                                for (int eye = 0; eye < 2; ++eye) {
-                                    submitPose[eye] = s_lastGoodSubmitPose[eye];
-                                    submitFov[eye] = s_lastGoodSubmitFov[eye];
-                                }
-                            }
                         }
                     } else {
                         // Nothing was written into the images we acquired, so
@@ -2258,7 +2259,6 @@ void XrSubmitOneFrame()
                         // is what made this path hitch while turning. Use the
                         // pose those pixels really were rendered with, and the
                         // compositor reprojects them correctly instead.
-                        bool heldValid = false;
                         for (int eye = 0; eye < 2; ++eye) {
                             const XRBridgePoseId held = g_imagePoseId[eye][imageIndex[eye] % kMaxSwapchainImages];
                             if (held == 0)
@@ -2267,13 +2267,6 @@ void XrSubmitOneFrame()
                             if (e.id.load(std::memory_order_acquire) == held) {
                                 submitPose[eye] = e.pose[eye];
                                 submitFov[eye] = e.fov[eye];
-                                heldValid = true;
-                            }
-                        }
-                        if (!heldValid && s_haveLastGoodSubmitPose) {
-                            for (int eye = 0; eye < 2; ++eye) {
-                                submitPose[eye] = s_lastGoodSubmitPose[eye];
-                                submitFov[eye] = s_lastGoodSubmitFov[eye];
                             }
                         }
                         ++g_poseMisses;

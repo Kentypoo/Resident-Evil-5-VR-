@@ -277,7 +277,6 @@ HRESULT WINAPI hkPresent(IDirect3DDevice9* This, const RECT* pSourceRect, const 
         QueryPerformanceCounter(&now);
         FrameTimes_Note(kPhaseMenu, now.QuadPart - pStart.QuadPart);
     }
-    StereoTest_PrePresent();
     const HRESULT hr = oPresent(This, pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion);
     LARGE_INTEGER afterPresent;
     QueryPerformanceCounter(&afterPresent);

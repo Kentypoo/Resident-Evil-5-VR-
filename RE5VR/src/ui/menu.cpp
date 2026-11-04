@@ -283,6 +283,10 @@ void ApplySettings(const AllSettings& in)
     X("Camera", "FlatFov", cam.flatFovDeg)                           \
     X("Camera", "FlatEyeHeight", cam.flatEyeUp)                      \
     X("Camera", "FlatEyeForward", cam.flatEyeAhead)                  \
+    X("Camera", "HeadLock", cam.headLock)                            \
+    X("Camera", "HeadLockReach", cam.headLockReach)                  \
+    X("Camera", "HeadLockDirection", cam.headLockDirection)          \
+    X("Camera", "ViewTurnLimit", cam.viewTurnLimitDeg)               \
     X("Graphics", "RemoveColourFilter", filterRemoved)               \
     X("Graphics", "ForceLaserSight", laserSight)                     \
     X("Graphics", "SteadyHands", steadyHands)                        \
@@ -297,7 +301,6 @@ void ApplySettings(const AllSettings& in)
     X("VR", "EyeSeparation", stereo.halfSeparation)                  \
     X("VR", "FovWiden", stereo.fovWiden)                             \
     X("VR", "MonoPostProcess", stereo.monoSmallTargets)              \
-\
     X("VR", "HudScale", stereo.hudScale)                             \
     X("VR", "Theatre", stereo.theatre)                               \
     X("VR", "TheatreFollowsHead", stereo.theatreFollowsHead)         \
@@ -306,10 +309,6 @@ void ApplySettings(const AllSettings& in)
     X("VR", "LeanAndPeek", stereo.headPositionTracking)              \
     X("VR", "LeanScale", stereo.leanScale)                           \
     X("VR", "NearClip", stereo.nearPlaneUnits)                       \
-    X("Camera", "HeadLock", cam.headLock)                            \
-    X("Camera", "HeadLockReach", cam.headLockReach)                  \
-    X("Camera", "HeadLockDirection", cam.headLockDirection)          \
-    X("Camera", "ViewTurnLimit", cam.viewTurnLimitDeg)               \
     X("VR", "MotionControllers", xrInput.enabled)                    \
     X("VR", "MotionDpadMethod", xrInput.dpadMethod)                  \
     X("VR", "MotionDeadzone", xrInput.deadzone)                      \
@@ -324,6 +323,7 @@ void ApplySettings(const AllSettings& in)
     X("VR", "CharacterLeftHanded", xrInput.characterLeftHanded)      \
     X("VR", "StickPitch", xrInput.stickPitch)                        \
     X("VR", "HeadTurn", xrInput.headTurn)                            \
+    X("VR", "BodyFollowsHead", xrInput.bodyFollowsHead)              \
     X("VR", "HeadTurnDead", xrInput.headTurnDeadDeg)                 \
     X("VR", "HeadTurnFull", xrInput.headTurnFullDeg)                 \
     X("VR", "SpineLean", xrInput.spineLean)                          \
@@ -356,10 +356,6 @@ void ApplySettings(const AllSettings& in)
     X("VR", "CutStepsHandsRight", xrInput.cutStepsUp[1][1])          \
     X("VR", "ReloadSounds", xrInput.reloadSounds)                    \
     X("VR", "ReloadSoundVolume", xrInput.reloadSoundVolume)          \
-    X("CoOp", "SendMyArms", ikSync.enabled)                            \
-    X("CoOp", "PartnerAddress", ikSync.partnerIp)                    \
-    X("CoOp", "Port", ikSync.port)                                   \
-    X("CoOp", "Loopback", ikSync.loopback)                           \
     RE5VR_SETTINGS_AIM(X)                                            \
     RE5VR_SETTINGS_AIM_DEV(X)                                        \
     X("VR", "HeadPredictionMs", vr.headPredictMs)                    \
@@ -369,8 +365,11 @@ void ApplySettings(const AllSettings& in)
     X("VR", "ViewSteady", cam.vrViewSteady)                          \
     X("VR", "EyeOnNeck", cam.vrEyeOnNeck)                            \
     X("VR", "EyeAboveNeck", cam.vrEyeAboveNeck)                      \
+    X("CoOp", "SendMyArms", ikSync.enabled)                          \
+    X("CoOp", "PartnerAddress", ikSync.partnerIp)                    \
+    X("CoOp", "Port", ikSync.port)                                   \
+    X("CoOp", "Loopback", ikSync.loopback)                           \
     X("Menu", "Scale", menu.uiScale)                                 \
-\
     X("Menu", "OpenWithBothSticks", menu.padChord)                   \
     X("Menu", "StartupHint", menu.startupHint)                       \
     X("Menu", "CheckForUpdates", menu.checkForUpdates)
@@ -1266,6 +1265,10 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "modifier. The thumbrest option only exists on Quest and Rift Touch controllers.");
         changed |= ImGui::SliderFloat("Stick deadzone", &s.xrInput.deadzone, 0.0f, 0.5f, "%.2f");
         HelpMarker("How much of the stick's centre to ignore. Raise it if you drift while standing still.");
+        changed |= ImGui::Checkbox("Body follows your head", &s.xrInput.bodyFollowsHead);
+        HelpMarker("Your character's body always faces where your headset faces, and the right stick turns the "
+                   "whole room. Your view, hands and walking direction all stay true to your real head. Not "
+                   "applied while aiming - the gun takes the body then. Replaces 'Look to turn'.");
         changed |= ImGui::Checkbox("Look to turn", &s.xrInput.headTurn);
         HelpMarker("Turn your head and your character turns to face the same way, so his body is always where "
                    "you are looking. Your thumb still works; the two add together. Turning back stops him, "
@@ -1349,11 +1352,8 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "movement, and it does nothing while you are aiming because the game will not let you walk "
                    "then. This is the only kind of dodging that moves what an enemy can hit.");
         ImGui::BeginDisabled(!s.xrInput.roomStep);
-        changed |= ImGui::SliderFloat("Before he starts", &s.xrInput.roomStepDeadM, 0.05f, 0.40f, "%.2f m");
-        HelpMarker("How far you can lean and shift about before his legs get involved. Too small and he "
-                   "shuffles while you stand still; too large and a real step does nothing.");
-        changed |= ImGui::SliderFloat("Flat out at", &s.xrInput.roomStepFullM, 0.20f, 1.50f, "%.2f m");
-        HelpMarker("How far out of place you have to be before he is running to catch up.");
+        changed |= ImGui::SliderFloat("Before he starts", &s.xrInput.roomStepDeadM, 0.00f, 0.40f, "%.2f m");
+        HelpMarker("How far you can lean and shift about before the capsule steps (0.00 m = direct 1:1 roomscale follow).");
         ImGui::EndDisabled();
         changed |= ImGui::Checkbox("Holsters", &s.xrInput.holsters);
         HelpMarker("Reach to a spot on your body and squeeze the gun hand's grip to draw from it. Over your "

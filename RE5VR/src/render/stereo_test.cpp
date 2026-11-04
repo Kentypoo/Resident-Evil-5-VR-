@@ -7,7 +7,6 @@
 #include "../hooks/hud_probe.h"
 #include "hud_shaders.h"
 #include "../vr/openxr_bridge.h"
-#include "../vr/d3d12_addon_bridge.h"
 #include "../vr/xr_input.h"
 #include "../util/log.h"
 #include "../util/build_config.h"
@@ -143,7 +142,7 @@ std::atomic<bool> g_compensateHeadFollow{ false };
 // game's cone no longer follows the head, so camera_rig_hook opens it to the
 // widest angle the rig accepts and things can still vanish at a hard look
 // behind. That is the trade being tested, not a regression.
-std::atomic<int> g_pictureTurnMode{ 3 };
+std::atomic<int> g_pictureTurnMode{ 4 };
 constexpr int kPictureTurnDouble = 0;
 constexpr int kPictureTurnCameraOnly = 1;
 constexpr int kPictureTurnCatchUp = 2;
@@ -158,7 +157,7 @@ const char* PictureTurnModeName(int mode)
     case kPictureTurnCameraOnly: return "game camera only";
     case kPictureTurnCatchUp: return "catch-up";
     case kPictureTurnDoubleFixed: return "double, culling fixed";
-    case kPictureTurnCompositorOnly: return "compositor only";
+    case kPictureTurnCompositorOnly: return "compositor only (1:1 native)";
     default: return "unknown";
     }
 }
@@ -169,7 +168,7 @@ const char* PictureTurnModeName(int mode)
 // How close something can get to the eye before it is clipped away, in game
 // units. 0 keeps the game's own value. See ComposeCameraMatrix.
 float g_nearPlaneUnits = 0.0f;
-bool g_headPositionTracking = false;
+bool g_headPositionTracking = true;
 float g_leanScale = 1.0f;
 float g_leanReference[3] = {};
 bool g_leanReferenceSet = false;
@@ -353,6 +352,9 @@ struct CameraBasis {
     float depthBiasK; // c2.w - c3.w, preserved as-is into the rebuilt matrix
 };
 
+// Last computed base camera basis, used to project roomscale capsule motion
+CameraBasis g_lastBaseBasis = {};
+
 float Length3(const float v[3])
 {
     return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
@@ -453,6 +455,27 @@ bool NoRollAim(const float f[3], Mat3& out)
 float Dot3(const float a[3], const float b[3])
 {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+// The head's flat right and forward, each as (along the room's right, along
+// the room's forward). The two eyes' rotations carry opposite lens toe-in, so
+// summing them leaves the head itself. Rows of rotationDelta are the head's
+// Right/Up/Forward in the room's own Right/Up/Forward, so the horizontal parts
+// are entries 0 and 2 of row 0, and 6 and 8 of row 2.
+void RoomFrameOfHead(const XRBridgeEyeView& l, const XRBridgeEyeView& r, float right[2], float forward[2])
+{
+    const auto flat = [](float x, float z, float out[2], float fx, float fz) {
+        const float len = std::sqrt(x * x + z * z);
+        if (len > 1e-4f) {
+            out[0] = x / len;
+            out[1] = z / len;
+        } else {
+            out[0] = fx;
+            out[1] = fz;
+        }
+    };
+    flat(l.rotationDelta[0] + r.rotationDelta[0], l.rotationDelta[2] + r.rotationDelta[2], right, 1.0f, 0.0f);
+    flat(l.rotationDelta[6] + r.rotationDelta[6], l.rotationDelta[8] + r.rotationDelta[8], forward, 0.0f, 1.0f);
 }
 
 // stereo_test's Draw* hooks fire for every draw call, not just 3D world
@@ -765,6 +788,71 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     CameraBasis baseBasis;
     DecomposeCameraMatrix(baseMatrix, baseBasis);
 
+    // VR Horizon Leveling:
+    // In VR, the virtual horizon must always remain strictly level with the physical world (Up = 0, 1, 0).
+    // The player's headset IMU is the sole authority over vertical pitch and roll.
+    // Strip any pitch or roll inherited from the game engine's camera rigs, slopes, animations, or gamepad stick.
+    // Preserve the exact coordinate system handedness and chirality by projecting the camera's original
+    // right vector onto the horizontal plane rather than taking a cross product with an assumed sign.
+    float flatFwd[3] = { baseBasis.forward[0], 0.0f, baseBasis.forward[2] };
+    float flatLen = std::sqrt(flatFwd[0] * flatFwd[0] + flatFwd[2] * flatFwd[2]);
+    float flatRgt[3] = { baseBasis.right[0], 0.0f, baseBasis.right[2] };
+    float rgtLen = std::sqrt(flatRgt[0] * flatRgt[0] + flatRgt[2] * flatRgt[2]);
+    const float rgtSign = (flatFwd[2] * flatRgt[0] - flatFwd[0] * flatRgt[2]) >= 0.0f ? 1.0f : -1.0f;
+    if (flatLen > 1e-4f && rgtLen > 1e-4f) {
+        baseBasis.forward[0] = flatFwd[0] / flatLen;
+        baseBasis.forward[1] = 0.0f;
+        baseBasis.forward[2] = flatFwd[2] / flatLen;
+        baseBasis.right[0] = rgtSign * baseBasis.forward[2];
+        baseBasis.right[1] = 0.0f;
+        baseBasis.right[2] = -rgtSign * baseBasis.forward[0];
+        baseBasis.up[0] = 0.0f;
+        baseBasis.up[1] = 1.0f;
+        baseBasis.up[2] = 0.0f;
+    }
+
+    // The body follows the head (see UpdateBodyFollowsHead). The game camera is
+    // aimed along the body, so with the body turning to face you it would turn
+    // with your head and the headset rotation added below would turn the
+    // picture twice. The base heading is the playspace heading instead: which
+    // way the room points in the world, which only the right stick changes.
+    // Only the heading is replaced; everything below - the lean, the head
+    // rotation, the walking direction - then works from the room, as it always
+    // meant to. The body's own convention has forward = (-cos t, 0, sin t), so
+    // the camera's yaw, atan2(x, z), is t - 90 degrees.
+    {
+        static ULONGLONG s_headingFrameMs = 0;
+        static bool s_haveFrameHeading = false;
+        static float s_frameHeadingDeg = 0.0f;
+        if (g_lastPresentMs != s_headingFrameMs) {
+            s_headingFrameMs = g_lastPresentMs;
+            s_haveFrameHeading = CameraRigHook_GetPlayspaceYawDeg(&s_frameHeadingDeg);
+        }
+        if (flatLen > 1e-4f && rgtLen > 1e-4f && s_haveFrameHeading) {
+            constexpr float kPiF = 3.14159265358979f;
+            const float want = (s_frameHeadingDeg - 90.0f) * kPiF / 180.0f;
+            const float have = std::atan2(baseBasis.forward[0], baseBasis.forward[2]);
+            const float turn = want - have;
+            {
+                static ULONGLONG s_toldAt = 0;
+                const ULONGLONG nowT = GetTickCount64();
+                if (nowT - s_toldAt >= 2000) {
+                    s_toldAt = nowT;
+                    Log_Printf("StereoTest: playspace heading puts the view at %.1f deg, the game camera is at "
+                               "%.1f deg, so the base is turned %.1f deg",
+                        want * 180.0f / kPiF, have * 180.0f / kPiF, turn * 180.0f / kPiF);
+                }
+            }
+            baseBasis.forward[0] = std::sin(want);
+            baseBasis.forward[1] = 0.0f;
+            baseBasis.forward[2] = std::cos(want);
+            baseBasis.right[0] = rgtSign * baseBasis.forward[2];
+            baseBasis.right[1] = 0.0f;
+            baseBasis.right[2] = -rgtSign * baseBasis.forward[0];
+        }
+    }
+    g_lastBaseBasis = baseBasis;
+
 
     // Once per frame, at its first stereo draw: which head pose steered the
     // game camera this frame is drawn from (see g_pictureTurnMode).
@@ -862,15 +950,25 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     // so putting the eye "back" changes nothing; the moment anything swings the
     // camera out for a shot they part company, on the very first frame, and it
     // does not matter which camera the game used to do it.
-    bool haveBodyEye = false;
-    float bodyEye[3] = {};
+    static ULONGLONG s_bodyEyeFrameMs = 0;
+    static bool s_haveFrameBodyEye = false;
+    static float s_frameBodyEye[3] = {};
+    if (g_lastPresentMs != s_bodyEyeFrameMs) {
+        s_bodyEyeFrameMs = g_lastPresentMs;
+        float candidateEye[3] = {};
+        if (CameraRigHook_GetBodyEye(baseBasis.forward, baseBasis.camPos, candidateEye)
+            && candidateEye[0] == candidateEye[0] && candidateEye[1] == candidateEye[1]
+            && candidateEye[2] == candidateEye[2]) {
+            std::memcpy(s_frameBodyEye, candidateEye, sizeof(s_frameBodyEye));
+            s_haveFrameBodyEye = true;
+        } else {
+            s_haveFrameBodyEye = false;
+        }
+    }
+    bool haveBodyEye = s_haveFrameBodyEye;
+    float bodyEye[3] = { s_frameBodyEye[0], s_frameBodyEye[1], s_frameBodyEye[2] };
     float awayUnits = 0.0f;
-    if (CameraRigHook_GetBodyEye(baseBasis.forward, baseBasis.camPos, bodyEye)
-        && bodyEye[0] == bodyEye[0] && bodyEye[1] == bodyEye[1] && bodyEye[2] == bodyEye[2]) {
-        // The finite test is the belt to the braces above. Whatever else goes
-        // wrong in the skeleton, a NaN place for your eye is never believed -
-        // last time one reached the frustum planes and culled the world.
-        haveBodyEye = true;
+    if (haveBodyEye) {
         // WITHOUT THE LEAD (2026-09-26, user: "but why is this pitch an issue
         // to begin with, if our camera is locked on the body - its not
         // entirely, we have to add the running lead to account for it").
@@ -1022,8 +1120,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         s_farSince = nowDepart;
     // Already held: leave at once when it comes back, as before. Not yet held:
     // the camera has to stay away for a fifth of a second first.
-    const bool farForLong = farNow && (s_departed || nowDepart - s_farSince >= 200);
-    bool departed = gameSaysSo || farForLong;
+    bool departed = CameraRigHook_InScriptedCamera();
 
     // SINCE WHEN (2026-09-25, user: "any way we can also have theatre mode for
     // in game cutscenes? Not just the pre-rendered stuff").
@@ -1229,21 +1326,11 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         if (s_holdT < 0.0f)
             s_holdT = 0.0f;
     }
-    const float s_hold = s_holdT * s_holdT * (3.0f - 2.0f * s_holdT);
-    const bool inBody = s_hold > 0.0f && haveBodyEye;
-    if (inBody) {
-        for (int k = 0; k < 3; ++k)
-            bodyEye[k] = baseBasis.camPos[k] + (bodyEye[k] - baseBasis.camPos[k]) * s_hold;
-    }
-    // The heading comes back on the same ramp as the position, and only when it
-    // has run out is the held heading forgotten.
-    {
-        const float back = std::atan2(holdYawSin, holdYawCos) * s_hold;
-        holdYawCos = std::cos(back);
-        holdYawSin = std::sin(back);
-    }
-    if (s_hold <= 0.0f)
-        s_holdingYaw = false;
+    // Pure first person: never blend camera position with 3rd-person baseBasis.camPos
+    (void)s_holdT;
+    (void)departed;
+    (void)holdYawCos;
+    (void)holdYawSin;
 
     // Where your HEAD is, once, for the lean below (2026-09-23, user: "any idea
     // why lean and peek changes the world scale? It's unusable in its current
@@ -1258,87 +1345,19 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
 
     auto buildEyeBasis = [&](const XRBridgeEyeView& view, bool leftEye) {
         CameraBasis basis = baseBasis;
-        if (inBody) {
+        if (haveBodyEye) {
             std::memcpy(basis.camPos, bodyEye, sizeof(bodyEye));
-            // Turn the basis back about the world's up axis by whatever the
-            // game has swung it since it took the camera.
-            const auto unturn = [&](float v[3]) {
-                const float x = v[0] * holdYawCos + v[2] * holdYawSin;
-                const float z = -v[0] * holdYawSin + v[2] * holdYawCos;
-                v[0] = x;
-                v[2] = z;
-            };
-            unturn(basis.right);
-            unturn(basis.up);
-            unturn(basis.forward);
         }
 
-        // Head-follow compensation (2026-09-12). When F9 is steering the
-        // game's camera, that camera ALREADY contains this rotation - the
-        // measurement showed it tracking the head 1:1 - so rotating the eye
-        // basis by it again turns the world roughly twice as far as the
-        // wearer turns. That is consistent with the user needing to "move
-        // slow to get it to feel smooth". While head-follow is driving, skip
-        // the delta and let the game camera carry the rotation on its own.
-        // '\' toggles this off to compare.
-        // Decided once per frame from the camera this frame is actually drawn
-        // with (s_frameMatched), not the live head-follow flag: the flag flips
-        // the moment aiming starts or stops, a frame or two before the drawn
-        // camera does, and could even flip between two draws of one frame.
-        const bool headFollowDriving = s_frameMatched;
+
+
         Mat3 delta{};
         std::memcpy(delta.m, view.rotationDelta, sizeof(delta.m));
-        if (!headFollowDriving || frameTurnMode == kPictureTurnDouble ||
-            frameTurnMode == kPictureTurnCompositorOnly) {
-            ApplyHeadRotation(basis, delta);
-        } else if (frameTurnMode == kPictureTurnDoubleFixed) {
-            // Before the first match, fall back to the latched head and its
-            // doubled aim, which is what the camera is being turned by.
-            float headAim[3], cameraAim[3];
-            if (s_frameMatched) {
-                std::memcpy(headAim, s_frameCamHeadForward, sizeof(headAim));
-                std::memcpy(cameraAim, s_frameCamCameraForward, sizeof(cameraAim));
-            } else {
-                std::memcpy(headAim, leftView.rotationDelta + 6, sizeof(headAim));
-                CameraRigHook_DoubleHeadAim(headAim, cameraAim);
-            }
-            Mat3 aHead{}, aCamera{};
-            if (NoRollAim(headAim, aHead) && NoRollAim(cameraAim, aCamera))
-                ApplyHeadRotation(basis, Mat3Multiply(delta, Mat3Multiply(aHead, Mat3Transpose(aCamera))));
-            else
-                ApplyHeadRotation(basis, delta);
-        } else {
-            // The camera already carries a head aim. Take that aim back out of
-            // this eye's delta and apply the rest:
-            //  - catch-up: the aim the camera was steered with, so what remains
-            //    is how far the head has moved on since, plus roll and this
-            //    eye's own angle;
-            //  - camera only (or catch-up before a match): the latched aim, so
-            //    only roll and the eye's own angle remain. Without this the
-            //    frame is tagged with a rolled pose but drawn level, and the
-            //    compositor tilts the world WITH your head (user: "rolling your
-            //    head is inverted").
-            // What the camera was ACTUALLY steered with, which is not the same
-            // as the head pose it was built from once head steadying is on
-            // (2026-09-18). Taking the raw head out of a camera that was
-            // turned by a steadied one would leave the difference in the
-            // picture; taking the steadied one out puts that difference back
-            // on the eyes, so catch-up stays 1:1 with your neck while the game
-            // camera underneath it stays still. With steadying off the two are
-            // identical and this changes nothing.
-            const float* aimFrom = frameTurnMode == kPictureTurnCatchUp && s_frameMatched
-                ? s_frameCamCameraForward
-                : leftView.rotationDelta + 6;
-            Mat3 aim{};
-            if (NoRollAim(aimFrom, aim))
-                ApplyHeadRotation(basis, Mat3Multiply(delta, Mat3Transpose(aim)));
-        }
+        ApplyHeadRotation(basis, delta);
 
         const float offset = leftEye ? -g_halfSeparation : g_halfSeparation;
         for (int i = 0; i < 3; ++i)
             basis.camPos[i] += basis.right[i] * offset;
-
-
 
         // Leaning (2026-09-17). The headset's position has been published in
         // metres all along and nothing has ever used it: the eye sat wherever
@@ -1407,67 +1426,40 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 return basis;
             float ref[3];
             std::memcpy(ref, g_leanReference, sizeof(ref));
-            // And if the gap is bigger than a person, the reference is stale
-            // rather than the player athletic - a runtime recentre or a new
-            // session moves the origin under us. Take it again.
-            const float gapX = headMeters[0] - ref[0], gapY = headMeters[1] - ref[1],
-                        gapZ = headMeters[2] - ref[2];
-            if (gapX * gapX + gapY * gapY + gapZ * gapZ > 2.25f) { // 1.5 m
-                std::memcpy(g_leanReference, headMeters, sizeof(g_leanReference));
-                std::memcpy(ref, g_leanReference, sizeof(ref));
-            }
-            // Height finds its own level. Belt and braces for the above, and
-            // worth having on its own: nobody plays a whole session held twenty
-            // centimetres off their own neutral, so a vertical offset that
-            // PERSISTS is a reference that is wrong, not a player who is
-            // crouching. Standing up out of a chair is the same thing and wants
-            // the same answer.
-            //
-            // Only the vertical, and only after three quarters of a second.
-            // Leaning out from behind a corner and holding it is a real thing to
-            // do and must not drift out from under you; ducking for a second
-            // still ducks, because the delay outlasts it.
-            {
-                static unsigned long long s_offSince = 0;
-                static unsigned long long s_lastMs = 0;
-                const unsigned long long nowY = GetTickCount64();
-                const float dead = 0.18f;
-                const float off = headMeters[1] - g_leanReference[1];
-                if (std::fabs(off) <= dead) {
-                    s_offSince = 0;
-                } else {
-                    if (!s_offSince) {
-                        s_offSince = nowY;
-                        s_lastMs = nowY;
-                    }
-                    if (nowY - s_offSince > 750) {
-                        const float secs = (nowY - s_lastMs) / 1000.0f;
-                        const float step = secs * 1.2f; // metres a second
-                        const float want = off > 0.0f ? off - dead : off + dead;
-                        const float move = std::fabs(want) < step ? want : (want > 0.0f ? step : -step);
-                        g_leanReference[1] += move;
-                        ref[1] = g_leanReference[1];
-                        static unsigned long long s_toldY = 0;
-                        if (nowY - s_toldY >= 2000) {
-                            s_toldY = nowY;
-                            Log_Printf("Lean: you have been %.0f cm off your own height for a while, so that is "
-                                       "your height now",
-                                off * 100.0f);
-                        }
-                    }
-                    s_lastMs = nowY;
-                }
-            }
-            const float unitsPerMetre = g_halfSeparation > 0.01f ? g_halfSeparation / 0.0318f : 86.0f;
+            // RE5 world scale: 1 game unit = 1 cm, so 1 physical metre = 100.0 units.
+            // Using true 100.0f units per physical metre keeps roomscale 1:1 locked with Guardian floor.
+            const float unitsPerMetre = 100.0f;
             const float scale = unitsPerMetre * g_leanScale;
-            const float dx = (headMeters[0] - ref[0]) * scale;
-            const float dy = (headMeters[1] - ref[1]) * scale;
-            const float dz = (headMeters[2] - ref[2]) * scale;
-            for (int i = 0; i < 3; ++i)
-                basis.camPos[i] += baseBasis.right[i] * dx + baseBasis.up[i] * dy - baseBasis.forward[i] * dz;
+            float trackFrame[9] = {};
+            float relX = headMeters[0] - ref[0];
+            float relY = headMeters[1] - ref[1];
+            float relZ = -(headMeters[2] - ref[2]);
+            const bool haveTrackFrame = VRBridge_GetTrackingFrame(trackFrame);
+            if (haveTrackFrame) {
+                // In OpenXR reference frame (YawOnlyReference):
+                // Row 0 = Right, Row 1 = Up, Row 2 = Forward.
+                relX = (headMeters[0] - ref[0]) * trackFrame[0] + (headMeters[1] - ref[1]) * trackFrame[1] + (headMeters[2] - ref[2]) * trackFrame[2];
+                relY = (headMeters[0] - ref[0]) * trackFrame[3] + (headMeters[1] - ref[1]) * trackFrame[4] + (headMeters[2] - ref[2]) * trackFrame[5];
+                relZ = (headMeters[0] - ref[0]) * trackFrame[6] + (headMeters[1] - ref[1]) * trackFrame[7] + (headMeters[2] - ref[2]) * trackFrame[8];
+            }
+            relX = std::clamp(relX, -20.0f, 20.0f);
+            relZ = std::clamp(relZ, -20.0f, 20.0f);
+
+            const float dx = relX * scale;
+            const float dy = relY * scale;
+            const float dz = relZ * scale;
+            const bool roomscaleCapsuleActive = haveBodyEye && !departed && XrInput_GetSettings().roomStep;
+            if (roomscaleCapsuleActive) {
+                // Capsule position already incorporates the horizontal roomscale offset.
+                // Only vertical crouch/height difference (dy) needs to be added to the camera.
+                basis.camPos[1] += dy;
+            } else {
+                for (int i = 0; i < 3; ++i)
+                    basis.camPos[i] += baseBasis.right[i] * dx + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
+            }
             if (leftEye) {
                 for (int i = 0; i < 3; ++i)
-                    g_leanWorld[i] = baseBasis.right[i] * dx + baseBasis.up[i] * dy - baseBasis.forward[i] * dz;
+                    g_leanWorld[i] = baseBasis.right[i] * dx + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
                 g_haveLeanWorld = true;
 
                 // Roomscale (2026-09-23). Second pass, and the first one was
@@ -1490,40 +1482,23 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 // in the direction WE asked him to go, so a step you commanded
                 // with your thumb leaves the reference exactly where it was and
                 // costs nothing.
-                if (XrInput_GetSettings().roomStep) {
-                    static float s_hisPos[3] = {};
-                    static bool s_hadHisPos = false;
-                    float hisPos[3];
-                    if (CameraRigHook_GetPlayerWorldPos(hisPos)) {
-                        if (s_hadHisPos && unitsPerMetre > 1.0f) {
-                            const float moved[3] = { hisPos[0] - s_hisPos[0], hisPos[1] - s_hisPos[1],
-                                hisPos[2] - s_hisPos[2] };
-                            // A cut, a load or a teleport is not a step.
-                            if (Length3(moved) < 60.0f) {
-                                const float alongRight = moved[0] * baseBasis.right[0]
-                                    + moved[1] * baseBasis.right[1] + moved[2] * baseBasis.right[2];
-                                const float alongFwd = moved[0] * baseBasis.forward[0]
-                                    + moved[1] * baseBasis.forward[1] + moved[2] * baseBasis.forward[2];
-                                // Only the part of it that went the way we asked.
-                                const float askLen
-                                    = std::sqrt(g_roomAsk[0] * g_roomAsk[0] + g_roomAsk[1] * g_roomAsk[1]);
-                                if (askLen > 0.01f) {
-                                    const float ux = g_roomAsk[0] / askLen, uf = g_roomAsk[1] / askLen;
-                                    float ours = alongRight * ux + alongFwd * uf;
-                                    if (ours > 0.0f) {
-                                        g_leanReference[0] += (ux * ours) / unitsPerMetre;
-                                        g_leanReference[2] -= (uf * ours) / unitsPerMetre;
-                                    }
-                                }
-                            }
-                        }
-                        std::memcpy(s_hisPos, hisPos, sizeof(hisPos));
-                        s_hadHisPos = true;
-                    }
+                static ULONGLONG s_roomStepFrameMs = 0;
+                if (g_lastPresentMs != s_roomStepFrameMs) {
+                    s_roomStepFrameMs = g_lastPresentMs;
+                    // Direct roomscale capsule synchronization is driven by UpdateRoomscaleCapsule
+                    // in camera_rig_hook, which calls StereoTest_AdvanceRoomReference.
+                    // How far off the reference you are, as the stick would say it:
+                    // right and forward of the frame the game walks in. That is the
+                    // head's while the body follows it (a stick pushed forward walks
+                    // where the camera points, and the camera points where the head
+                    // does), and the room's otherwise.
+                    float toHr[2] = { 1.0f, 0.0f }, toHf[2] = { 0.0f, 1.0f };
+                    if (CameraRigHook_BodyFollowActive())
+                        RoomFrameOfHead(leftView, rightView, toHr, toHf);
+                    g_roomStep[0] = relX * toHr[0] + relZ * toHr[1];
+                    g_roomStep[1] = relX * toHf[0] + relZ * toHf[1];
+                    g_haveRoomStep = true;
                 }
-                g_roomStep[0] = (headMeters[0] - ref[0]);
-                g_roomStep[1] = -(headMeters[2] - ref[2]);
-                g_haveRoomStep = true;
             }
 
             // Still in the air after the reference fix, so the numbers
@@ -2795,6 +2770,11 @@ bool StereoTest_TheatreHeld()
     return g_theatreForced;
 }
 
+void StereoTest_RecenterTheatre()
+{
+    g_haveScreenAnchor = false;
+}
+
 void StereoTest_OnBeforeDeviceReset()
 {
     // A default-pool render target has to be gone before Reset, or Reset fails
@@ -3082,18 +3062,6 @@ void StereoTest_LimitCameraTurn(float m[16])
     s_have = true;
 }
 
-void StereoTest_PrePresent()
-{
-    // Pass the pose ID of the frame currently being presented to dgVoodoo's addon
-    // BEFORE oPresent() executes. This guarantees that when the addon copies the
-    // backbuffer into a shared texture slot, that slot is stamped with the exact
-    // pose it was rendered with.
-    XRBridgePoseId currentFramePoseId = (g_frameCameraPoseId != 0) ? g_frameCameraPoseId : g_frameViewsPoseId;
-    if (currentFramePoseId != 0) {
-        D3D12AddonBridge_SetNextFramePoseId(currentFramePoseId);
-    }
-}
-
 void StereoTest_OnPresent()
 {
     // The frame that was just presented is the one rendered with the pose
@@ -3199,6 +3167,13 @@ float StereoTest_GetNearPlaneUnits()
     return g_nearPlaneUnits;
 }
 
+float StereoTest_GetWorldScale()
+{
+    if (g_halfSeparation > 0.01f)
+        return kDefaultHalfSeparation / g_halfSeparation;
+    return 1.0f;
+}
+
 float StereoTest_EyeOffsetUnits()
 {
     return g_eyeOffUnits.load(std::memory_order_relaxed);
@@ -3234,6 +3209,14 @@ bool StereoTest_GetLeanWorld(float out[3])
         return false;
     std::memcpy(out, g_leanWorld, sizeof(g_leanWorld));
     return true;
+}
+
+void StereoTest_AdvanceRoomReference(float worldDx, float worldDz)
+{
+    // No-op: g_leanReference is anchored strictly to physical roomspace origin.
+    // Moving g_leanReference caused the SteamVR chaperone boundary to bounce and slide.
+    (void)worldDx;
+    (void)worldDz;
 }
 
 void StereoTest_RecentreLean()

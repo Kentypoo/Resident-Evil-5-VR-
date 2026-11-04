@@ -32,10 +32,6 @@ void StereoTest_Install(IDirect3DDevice9* pDevice);
 // toggle hotkey.
 void StereoTest_OnEndScene(IDirect3DDevice9* pDevice);
 
-// Call right before IDirect3DDevice9::Present: tells the D3D12 addon which
-// pose ID this frame was rendered with so it can stamp it atomically with the copy.
-void StereoTest_PrePresent();
-
 // Call right after every IDirect3DDevice9::Present: latches the head pose
 // that every draw of the next frame will use.
 void StereoTest_OnPresent();
@@ -56,6 +52,9 @@ void StereoTest_SetSuppressed(bool suppressed);
 // underlying stereo rendering, since there's nothing to submit to the
 // headset otherwise.
 void StereoTest_SetEnabled(bool enabled);
+
+// Reset the anchored orientation of the theatre screen so it hangs directly in front of the new heading.
+void StereoTest_RecenterTheatre();
 
 // The real backbuffer aspect (width / height), or 16:9 before the first
 // frame has been seen. Authoritative, unlike inferring it from whatever
@@ -93,7 +92,7 @@ struct StereoSettings {
     float fovWiden = 1.0f;
     bool monoSmallTargets = true;      // the light-leak fix
     bool compensateHeadFollow = false; // developer (superseded by pictureTurnMode)
-    int pictureTurnMode = 3;           // test: see the kPictureTurnMode values above
+    int pictureTurnMode = 4;           // kPictureTurnModeCompositorOnly (1:1 native VR)
     float hudDistanceMeters = 2.0f;
     float hudScale = 0.67f;
     bool theatre = true;             // menus and cutscenes play on a flat screen
@@ -110,6 +109,10 @@ struct StereoSettings {
 // constant_probe.cpp as well as by the stereo matrices here.
 float StereoTest_GetNearPlaneUnits();
 
+// Ratio of default half-separation (2.75) to current half-separation.
+// 1.0 = 100% normal size. 0.85 = 85% world scale.
+float StereoTest_GetWorldScale();
+
 // Takes where your head is now as the new centre for leaning. Call when the
 // player asks to recentre, or when leaning is switched on.
 void StereoTest_RecentreLean();
@@ -119,6 +122,10 @@ void StereoTest_RecentreLean();
 // move by it too, which is the difference between leaning the camera and
 // leaning the man. False when leaning is off or no reference has been taken.
 bool StereoTest_GetLeanWorld(float out[3]);
+
+// Advances the room reference by the player's physical capsule movement in game units,
+// so that moving the character capsule in the world does not double-translate the camera.
+void StereoTest_AdvanceRoomReference(float worldDx, float worldDz);
 
 // How far your character still has to walk to stand where you are standing,
 // in metres, along the view's own right and forward. This is what is left of

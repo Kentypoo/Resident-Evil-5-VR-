@@ -67,7 +67,7 @@ std::atomic<void*> g_lastCamera{ nullptr };
 // reach changes. Cutscenes only: in normal play this would hand the renderer
 // far more to draw for nothing, and the frame budget is not free.
 constexpr uintptr_t kOffFrustumPlanes[6] = { 0xE0, 0xF0, 0x100, 0x110, 0x120, 0x130 };
-constexpr float kPlanePushOut = 4000.0f;
+constexpr float kPlanePushOut = 50000.0f;
 
 // MOVE IT TO THE EYE, THEN WIDEN IT (2026-09-26, user: "so do proper culling
 // then", after "the culling not rendering 360 degrees basically").
@@ -407,21 +407,21 @@ void FrustumBuilt(void* camera)
     // difference - that part is exact and costs a dot product. What is left
     // for the widening is only the angle the headset sees beyond the game's
     // own FOV, which does not grow with how far the camera has wandered.
+    void* mainCam = camerafind::g_mainCamera.load(std::memory_order_relaxed);
+    if (mainCam && camera != mainCam)
+        return; // Protect shadow maps, reflection cameras, and secondary passes
+
     float delta[3] = {};
     StereoTest_EyeOffset(delta);
     const float moved = StereoTest_EyeOffsetUnits();
-    const bool always = XrInput_GetSettings().wideCullAlways || CameraRigHook_InScriptedCamera();
-    // A margin for the angle, and for this reading being a frame old. It no
-    // longer has to stand in for the distance, so it does not need thousands.
-    const float by = always ? kPlanePushOut : 150.0f;
+    const float by = kPlanePushOut;
     __try {
         MoveAndWidenFrustum(camera, delta, by);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
-    camerafind::Round(camera);
-    if (XrInput_GetSettings().cameraFollowsEye)
-        camerafind::PutTheCameraOnTheEye(camera, delta);
+    // PutTheCameraOnTheEye disabled: writing into camera struct candidate offsets
+    // corrupted render pipelines and caused black geometry/shadow map triangle flashing.
     (void)moved;
     InterlockedIncrement(&g_widened);
 }

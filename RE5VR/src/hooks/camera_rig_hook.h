@@ -84,6 +84,22 @@ void CameraRigHook_OnPresent();
 // render thread every 100 ms). Safe to call from any thread.
 bool CameraRigHook_IsVrActive();
 
+// Signal roomscale capsule tracking to re-anchor cleanly on next tick
+void CameraRigHook_RecenterRoomscale();
+
+// The heading the VR view, the hands and the walking direction are measured
+// from while the body follows the head, in the body's own degrees (the ones
+// BodyFacingDegrees reports; turning right lowers it). False when it is not in
+// use - the setting is off, the gun is not the only thing driving, or the game
+// has the camera - and callers then use the game's camera and the body's real
+// facing as they always did.
+bool CameraRigHook_GetPlayspaceYawDeg(float* outDeg);
+// True while the body is following the head, which is when the right stick
+// belongs to the playspace and not to the game.
+bool CameraRigHook_BodyFollowActive();
+// The right stick's turn, -1..1 (right is positive), for the playspace heading.
+void CameraRigHook_SetLookTurn(float x);
+
 // True while the game has taken the camera away from us: a cutscene, a vault,
 // a stomp, a scripted action. The same signal the head watchdog runs on - the
 // camera hook has gone quiet, which only happens when the game's own camera

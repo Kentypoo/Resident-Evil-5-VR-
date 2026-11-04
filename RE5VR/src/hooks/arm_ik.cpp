@@ -2709,6 +2709,22 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
     float across[3] = { row0[0], 0.0f, row0[2] };
     if (!Normalise3(across))
         return;
+    // Your hands are measured in the room, not against where your body happens
+    // to point. With the body following the head those are different the
+    // moment you turn, and laying a room-relative hand onto the body's axes
+    // would swing it round the shoulder by exactly the angle of your head. So
+    // the player's own axes come from the playspace heading, which is the
+    // body's own angle when nothing is following - row 0 of the transform is
+    // (sin t, 0, cos t) - and so changes nothing then. Never the partner's:
+    // theirs arrive already in their body's frame.
+    if (!remote) {
+        float headingDeg = 0.0f;
+        if (CameraRigHook_GetPlayspaceYawDeg(&headingDeg)) {
+            const float t = headingDeg * 3.14159265358979f / 180.0f;
+            across[0] = std::sin(t);
+            across[2] = std::cos(t);
+        }
+    }
     float right[3] = { -across[0], 0.0f, -across[2] };
     // Unchanged, and deliberately still built from row 0 as it lies: this is
     // the direction the head lock confirmed the character faces.

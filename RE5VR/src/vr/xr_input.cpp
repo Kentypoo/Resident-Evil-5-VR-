@@ -8,6 +8,7 @@
 #include "openxr_bridge.h"
 #include "../hooks/arm_ik.h"
 #include "../render/stereo_test.h"
+#include "../hooks/camera_rig_hook.h"
 
 #define XR_USE_PLATFORM_WIN32
 #include <windows.h>
@@ -917,34 +918,9 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // It closes its own loop: the offset is measured against a reference that
     // walks with him, so every step he takes takes the gap away with it and he
     // stops on his own. Nothing here needs to know how fast he walks.
+    // Direct roomscale capsule synchronization is driven directly in camera_rig_hook
+    // (UpdateRoomscaleCapsule), avoiding synthetic thumbstick input fighting user thumbsticks.
     float askRight = 0.0f, askFwd = 0.0f;
-    if (settings.roomStep) {
-        float toRight = 0.0f, toFront = 0.0f;
-        if (StereoTest_GetRoomStep(&toRight, &toFront)) {
-            const float away = std::sqrt(toRight * toRight + toFront * toFront);
-            float dead = settings.roomStepDeadM;
-            float full = settings.roomStepFullM;
-            if (!(dead >= 0.0f))
-                dead = 0.15f;
-            if (!(full > dead + 0.05f))
-                full = dead + 0.05f;
-            if (away > dead) {
-                float push = (away - dead) / (full - dead);
-                if (push > 1.0f)
-                    push = 1.0f;
-                const float k = push / away;
-                askRight = toRight * k;
-                askFwd = toFront * k;
-                moveX += askRight;
-                moveY += askFwd;
-                const float len = std::sqrt(moveX * moveX + moveY * moveY);
-                if (len > 1.0f) {
-                    moveX /= len;
-                    moveY /= len;
-                }
-            }
-        }
-    }
     StereoTest_SetRoomAsk(askRight, askFwd);
 
     // The d-pad. Whichever stick is standing in for it stops being a stick
@@ -990,7 +966,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // Turning with your head (2026-09-24). After the d-pad has had its say, so
     // that looking around cannot be read as a d-pad direction, and added to
     // your thumb rather than replacing it.
-    if (settings.headTurn) {
+    const bool bodyFollows = CameraRigHook_BodyFollowActive();
+    if (settings.headTurn && !bodyFollows) {
         XRBridgeEyeView htL, htR;
         if (VRBridge_GetEyeViews(htL, htR)) {
             const float* look = &htL.rotationDelta[6];
@@ -1015,9 +992,14 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         }
     }
 
-    pad.sThumbRX = ToAxis(lookX);
-    // The head owns up and down unless you ask otherwise.
-    pad.sThumbRY = settings.stickPitch ? ToAxis(lookY) : 0;
+    // While the body follows the head, the look stick turns the room rather
+    // than the game's camera - the game would turn the body, and the body is
+    // the head's now - so it goes to the playspace heading and the game sees
+    // none of it. Aiming gives it straight back.
+    CameraRigHook_SetLookTurn(bodyFollows ? lookX : 0.0f);
+    pad.sThumbRX = bodyFollows ? 0 : ToAxis(lookX);
+    // The head owns up and down exclusively in VR. Never pitch the camera via stick.
+    pad.sThumbRY = 0;
 
     // Where the gun hand points, for 3DOF aiming. Rotation only: the hand's
     // position in the room is deliberately ignored.

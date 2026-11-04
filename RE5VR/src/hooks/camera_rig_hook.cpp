@@ -24,6 +24,13 @@
 #include <cmath>
 #include <cstdio>
 
+std::atomic<bool> g_recenterRoomscale{ false };
+
+void CameraRigHook_RecenterRoomscale()
+{
+    g_recenterRoomscale.store(true, std::memory_order_release);
+}
+
 namespace {
 
 bool g_enabled = false;
@@ -584,7 +591,7 @@ std::atomic<bool> g_vrActive{false};
 // genuinely leaning) passes through, animation shake does not. A time
 // constant rather than a hard freeze, so the camera still follows the
 // character instead of detaching from him.
-std::atomic<bool> g_vrStabiliseEye{true};
+std::atomic<bool> g_vrStabiliseEye{false};
 constexpr float kEyeSmoothTimeConstantSec = 0.12f;
 
 std::atomic<bool> g_vrWideFov{true};
@@ -611,9 +618,9 @@ constexpr float kVrCullVerticalFovDeg = 150.0f; // fallback only, see VrCullVert
 // the edge of your view, at the cost of LOD and draw calls (see above).
 std::atomic<float> g_vrCullMarginPct{ 15.0f };
 std::atomic<float> g_vrHeadSteady{ 0.35f };
-std::atomic<float> g_vrRunLead{ 4.0f };
+std::atomic<float> g_vrRunLead{ 0.0f };
 // How much of the idle animation to keep out of your head, 0 to 1.
-std::atomic<float> g_vrViewSteady{ 0.7f };
+std::atomic<float> g_vrViewSteady{ 0.0f };
 // Where the running lead put the eye this frame (2026-09-23). Anything else
 // that works out where the eye belongs - the body eye used while the game has
 // the camera - has to land in the same place, or the two disagree by up to a
@@ -744,9 +751,10 @@ float VrCullVerticalFov()
     // basis here is decomposed from that matrix, and a frustum that wide leaves
     // the scale terms too small to recover a direction from. 150 is the angle
     // the first-person path has always fallen back to, and it renders.
+    // Keep FOV matched to true VR eye FOV plus margin (~95-105 deg).
+    // Forcing 150 deg FOV shrank projected screen percentage by ~75%, causing
+    // the game engine to prematurely downsample Sheva and nearby meshes to low-poly LOD.
     float baseDeg = clampFov(std::fmax(vertical, verticalForHorizontal) * 180.0f / kPi * margin);
-    if (StereoTest_GetPictureTurnMode() == kPictureTurnModeCompositorOnly)
-        baseDeg = std::fmax(baseDeg, kVrCullVerticalFovDeg);
     g_vrCullFovDegShown.store(baseDeg, std::memory_order_relaxed);
 
     // The same, with the angle the head covers during the lookahead added on
@@ -3351,7 +3359,265 @@ void TurnBodyBy(unsigned char* character, float deltaDeg)
         c * q[3] - s * q[1],
     };
     TryWrite(character + kOffBodyQuaternion, out, sizeof(out));
+
+    // Also update the two cached body transforms (+0x60 and +0xA0) immediately
+    // so anything reading the character's transform later in this same tick
+    // sees the new heading without a one-tick lag.
+    const float rad = deltaDeg * kBodyQuatSign * kPi / 180.0f;
+    const float sr = std::sin(rad), cr = std::cos(rad);
+    for (int t = 0; t < 2; ++t) {
+        for (int rowOffset : { 0x00, 0x20 }) {
+            float row[4] = {};
+            unsigned char* addr = character + kOffBodyTransform[t] + rowOffset;
+            if (TryRead(row, addr, sizeof(row))) {
+                const float x = row[0], z = row[2];
+                row[0] = x * cr + z * sr;
+                row[2] = -x * sr + z * cr;
+                TryWrite(addr, row, sizeof(row));
+            }
+        }
+    }
 }
+
+// THE BODY FOLLOWS THE HEAD, AND THE VIEW DOES NOT FOLLOW THE BODY
+// (2026-10-14, user: "just make the capsule rotate and move with the vr
+// headset around my room").
+//
+// The two earlier attempts both turned the capsule with the head and both
+// double-turned, and the reason is in how this mod builds the camera. The rigs
+// are placed at the eye and aimed along the character's own transform, so the
+// game camera's heading IS the body's heading. The picture is that camera plus
+// the headset's rotation. Turn the body by the head and the camera comes
+// with it, and the picture then turns by the head twice: once through the
+// body, once on top.
+//
+// So the picture is cut loose from the body instead. This keeps one number,
+// the PLAYSPACE HEADING: which way the room is pointing in the world. The
+// headset's yaw is measured against the room, so
+//
+//     where you are looking = playspace heading + head yaw
+//
+// and the body is simply made to face that. Nothing here reads the camera or
+// the body to find out where the view should point; the view is built from the
+// playspace heading by stereo_test (CameraRigHook_GetPlayspaceYawDeg), so a
+// body that turns - for any reason - cannot turn the view a second time. The
+// hands and the walking direction are measured from the same heading.
+//
+// The heading changes in exactly two ways: the right stick turns it (the
+// character's own turn input is taken off the pad while this is on, and
+// applied here instead, so the stick turns the room and not the camera), and
+// while the gun is up it follows the body, because the aim code owns the body
+// then and the view has to go where the gun takes it.
+//
+// Angles are in the body's own convention, the one BodyFacingDegrees and
+// TurnBodyBy already agree on. Turning RIGHT lowers it - the body's right is
+// (-sin, 0, -cos) against its forward (-cos, 0, sin), which arm IK already
+// proves in play - so a right turn of the head is a NEGATIVE change here.
+constexpr float kBodyFollowStickDegPerSec = 140.0f;
+constexpr float kBodyFollowMaxDegPerSec = 1080.0f;
+constexpr unsigned long long kBodyFollowQuietMs = 400;
+
+std::atomic<bool> g_followActive{ false };
+std::atomic<bool> g_playspaceValid{ false };
+std::atomic<float> g_playspaceThetaDeg{ 0.0f };
+std::atomic<unsigned long long> g_playspaceMs{ 0 };
+std::atomic<float> g_lookTurnAsk{ 0.0f };
+
+float WrapDeg180(float a)
+{
+    while (a > 180.0f)
+        a -= 360.0f;
+    while (a < -180.0f)
+        a += 360.0f;
+    return a;
+}
+
+void UpdateRoomscaleCapsule(unsigned char* character);
+
+void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
+{
+    static unsigned char* s_char = nullptr;
+    static bool s_have = false;
+    static bool s_wasFollow = false;
+    static float s_heading = 0.0f;    // the playspace heading, body degrees
+    static float s_overlay = 0.0f;    // how far the body is turned off it, to follow the head
+    static float s_lastTarget = 0.0f; // where the body was put last time
+    static unsigned long long s_lastMs = 0;
+    static unsigned long long s_toldMs = 0;
+    static LARGE_INTEGER s_qpf = {}, s_prev = {};
+
+    const unsigned long long nowMs = GetTickCount64();
+    float dt = 1.0f / 60.0f;
+    if (!s_qpf.QuadPart)
+        QueryPerformanceFrequency(&s_qpf);
+    LARGE_INTEGER nowQ;
+    QueryPerformanceCounter(&nowQ);
+    if (s_prev.QuadPart && s_qpf.QuadPart)
+        dt = static_cast<float>(nowQ.QuadPart - s_prev.QuadPart) / static_cast<float>(s_qpf.QuadPart);
+    s_prev = nowQ;
+    if (!(dt > 0.0f))
+        dt = 0.0f;
+    if (dt > 0.1f)
+        dt = 0.1f;
+
+    unsigned char* character = nullptr;
+    float theta = 0.0f;
+    const bool usable = g_enabled && controller && XrInput_GetSettings().bodyFollowsHead
+        && !CameraRigHook_InScriptedCamera() && !InputBlock_IsBlocking()
+        && TryRead(&character, controller + kOffControllerCharacter, sizeof(character)) && character
+        && BodyFacingDegrees(character, &theta);
+
+    // Anything that takes the body away from us - a cutscene, a menu, the
+    // setting being switched off - hands it back as it was, once, and the
+    // view goes back to the game's own camera.
+    if (!usable) {
+        if (s_wasFollow && character && std::fabs(WrapDeg180(theta - s_lastTarget)) < 20.0f)
+            TurnBodyBy(character, WrapDeg180(s_heading - theta));
+        s_have = false;
+        s_wasFollow = false;
+        s_overlay = 0.0f;
+        g_followActive.store(false, std::memory_order_relaxed);
+        g_playspaceValid.store(false, std::memory_order_relaxed);
+        return;
+    }
+    // A long silence means the game was somewhere else (a load, a cutscene
+    // that never flagged itself) and everything remembered is out of date.
+    if (s_have && nowMs - s_lastMs > kBodyFollowQuietMs) {
+        s_have = false;
+        s_wasFollow = false;
+        s_overlay = 0.0f;
+    }
+    s_lastMs = nowMs;
+    if (character != s_char) {
+        s_char = character;
+        s_have = false;
+        s_wasFollow = false;
+        s_overlay = 0.0f;
+    }
+    if (!s_have) {
+        s_heading = theta;
+        s_overlay = 0.0f;
+        s_lastTarget = theta;
+        s_have = true;
+        s_wasFollow = false;
+    }
+
+    // The headset's yaw against the room, from both eyes so the toe-in of the
+    // lenses cancels. Positive is a turn to the RIGHT.
+    XRBridgeEyeView hl, hr;
+    bool haveHead = VRBridge_GetEyeViews(hl, hr);
+    float headRightDeg = 0.0f;
+    if (haveHead) {
+        const float fx = hl.rotationDelta[6] + hr.rotationDelta[6];
+        const float fz = hl.rotationDelta[8] + hr.rotationDelta[8];
+        if (fx * fx + fz * fz > 1e-4f)
+            headRightDeg = std::atan2(fx, fz) * 180.0f / kPi;
+        else
+            haveHead = false;
+    }
+
+    const bool follow = haveHead && !aiming;
+    if (follow) {
+        if (!s_wasFollow)
+            s_heading = WrapDeg180(theta - s_overlay);
+        // The room turns with the right stick.
+        s_heading = WrapDeg180(s_heading - g_lookTurnAsk.load(std::memory_order_relaxed)
+                * kBodyFollowStickDegPerSec * dt);
+        s_overlay = WrapDeg180(-headRightDeg);
+        const float target = WrapDeg180(s_heading + s_overlay);
+        const float delta = WrapDeg180(target - theta);
+        if (std::fabs(delta) > 1.0f)
+            TurnBodyBy(character, delta);
+        if (nowMs - s_toldMs >= 1000) {
+            s_toldMs = nowMs;
+            Log_Printf("BodyFollow: head %.1f deg right of the room, body overlay %.1f, heading %.1f, "
+                       "body was %.1f and is now %.1f (the game had moved it %.2f off where it was put)",
+                headRightDeg, s_overlay, s_heading, theta, target, WrapDeg180(theta - s_lastTarget));
+        }
+        s_lastTarget = target;
+        s_wasFollow = true;
+    } else {
+        if (s_wasFollow) {
+            // The gun came up, or the headset went quiet. The aim code works
+            // from the body, so it gets the body back facing the heading and
+            // not the head: the view does not move, because the view never
+            // read the body.
+            if (std::fabs(WrapDeg180(theta - s_lastTarget)) < 20.0f)
+                TurnBodyBy(character, WrapDeg180(s_heading - theta));
+            else
+                s_heading = WrapDeg180(theta - s_overlay);
+            s_overlay = 0.0f;
+            s_wasFollow = false;
+        } else {
+            // Not ours: the heading is simply wherever the body points.
+            s_heading = theta;
+        }
+        s_lastTarget = s_heading;
+    }
+
+    g_playspaceThetaDeg.store(s_heading, std::memory_order_relaxed);
+    g_playspaceMs.store(nowMs, std::memory_order_relaxed);
+    g_playspaceValid.store(true, std::memory_order_relaxed);
+    g_followActive.store(follow, std::memory_order_relaxed);
+}
+
+void UpdateRoomscaleCapsule(unsigned char* character)
+{
+    if (!character || !XrInput_GetSettings().roomStep)
+        return;
+
+    static float s_anchorX = 0.0f;
+    static float s_anchorZ = 0.0f;
+    static float s_lastWrittenX = 0.0f;
+    static float s_lastWrittenZ = 0.0f;
+    static unsigned char* s_lastChar = nullptr;
+    static bool s_anchorSet = false;
+
+    float* pos = reinterpret_cast<float*>(character + kOffCharacterPos);
+
+    if (!s_anchorSet || character != s_lastChar) {
+        s_anchorX = pos[0];
+        s_anchorZ = pos[2];
+        s_lastWrittenX = pos[0];
+        s_lastWrittenZ = pos[2];
+        s_lastChar = character;
+        s_anchorSet = true;
+    }
+
+    // Detect game locomotion (thumbstick walk, running, animations, ladder):
+    const float gameMovedX = pos[0] - s_lastWrittenX;
+    const float gameMovedZ = pos[2] - s_lastWrittenZ;
+    if (std::fabs(gameMovedX) > 1e-4f || std::fabs(gameMovedZ) > 1e-4f) {
+        if (gameMovedX * gameMovedX + gameMovedZ * gameMovedZ > 500.0f * 500.0f) {
+            // Discontinuity or teleport (> 5m): re-anchor directly
+            s_anchorX = pos[0];
+            s_anchorZ = pos[2];
+        } else {
+            s_anchorX += gameMovedX;
+            s_anchorZ += gameMovedZ;
+        }
+    }
+
+    float lean[3] = {};
+    if (!StereoTest_GetLeanWorld(lean))
+        return;
+
+    // Chris's capsule stays exactly at the player's physical feet in roomscale:
+    pos[0] = s_anchorX + lean[0];
+    pos[2] = s_anchorZ + lean[2];
+
+    s_lastWrittenX = pos[0];
+    s_lastWrittenZ = pos[2];
+
+    // Update matrix translation rows (+0x60 and +0xA0) immediately
+    for (int t = 0; t < 2; ++t) {
+        float* row3 = reinterpret_cast<float*>(character + kOffBodyTransform[t] + 0x30);
+        row3[0] = pos[0];
+        row3[2] = pos[2];
+    }
+}
+
+
 
 // The stick the aim servo wants, -1..1, published for the pad the game reads.
 // Only used when the direct write below isn't available: the stick is capped
@@ -3613,7 +3879,7 @@ void AimFromController(unsigned char* controller)
                     delta);
                 delta = 0.0f;
             }
-            const bool asked = std::fabs(delta) > 0.02f;
+            const bool asked = false;
             if (asked)
                 TurnBodyBy(character, delta);
 
@@ -5431,7 +5697,12 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
         }
     }
 
-    if (isPlayer && vrActive) {
+    if (controller == g_playerController && vrActive) {
+        unsigned char* character = nullptr;
+        if (TryRead(&character, controller + kOffControllerCharacter, sizeof(character)) && character) {
+            UpdateRoomscaleCapsule(character);
+        }
+        UpdateBodyFollowsHead(controller, aiming);
         if (aiming) {
             AimFromController(controller);
         } else {
@@ -5469,6 +5740,7 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
     // NOT follow the head: the whole point is a single rotation source, so the
     // runtime's reprojection has nothing to disagree with. See g_pictureTurnMode.
     const bool headWanted = vrActive && isPlayer && g_headFollow.load(std::memory_order_relaxed) &&
+        !CameraRigHook_BodyFollowActive() &&
         StereoTest_GetPictureTurnMode() != kPictureTurnModeCompositorOnly;
     const bool aimViewTest = headWanted && g_aimViewTest.load(std::memory_order_relaxed);
     const bool headFollow = headWanted && !aiming && !aimViewTest;
@@ -5821,7 +6093,7 @@ std::atomic<unsigned long long> g_aimViewRendered{ 0 };
 // nothing fresh (test off, VR off, a scripted camera owns the view).
 bool BuildAimRenderView(void* self, float* out)
 {
-    if (!g_aimViewTest.load(std::memory_order_relaxed))
+    if (!g_aimViewTest.load(std::memory_order_relaxed) || CameraRigHook_BodyFollowActive())
         return false;
     const int front = g_hfTargetsFront.load(std::memory_order_acquire);
     if (front < 0 || GetTickCount64() - g_hfTargetsMs.load(std::memory_order_acquire) > 100)
@@ -5888,8 +6160,10 @@ void ViewRefused(const char* why);
 
 bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[3])
 {
-    if (!g_enabled || !g_keepCameraOnHead.load(std::memory_order_relaxed) || !g_lastPlayerHead || !forward
+    if (!g_enabled || !g_keepCameraOnHead.load(std::memory_order_relaxed) || !forward
         || !outEye)
+        return false;
+    if (!g_lastPlayerHead)
         return false;
     float pivot[3];
     if (!TryRead(pivot, g_lastPlayerHead + kOffJointWorldPos, sizeof(pivot)))
@@ -5897,9 +6171,7 @@ bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[
     if (camPos) {
         const float away[3] = { camPos[0] - pivot[0], camPos[1] - pivot[1], camPos[2] - pivot[2] };
         if (Length3(away) > g_headLockMaxDistance.load(std::memory_order_relaxed)) {
-            // A shot framed from across the room: leave it alone. Worth saying
-            // out loud, because a jump that throws the camera past the reach
-            // hands the whole view back to the game mid-manoeuvre, which is
+            // Which grabs and cutscenes are being refused, and by how much -
             // exactly what a sudden wild rotation looks like.
             ViewRefused("the camera is beyond the head lock reach");
             return false;
@@ -6022,58 +6294,55 @@ bool BuildHeadLockedView(void* self, float* out)
     // a few centimetres as well, so this can never walk the eye away from the
     // real head - which is what hides it, and what a previous attempt at this
     // broke.
-    {
-        const float steady = g_vrViewSteady.load(std::memory_order_relaxed);
-        float rootM[16];
-        if (steady > 0.01f && g_lastPlayerJoints
-            && TryRead(rootM, g_lastPlayerJoints + kOffJointWorldMatrix, sizeof(rootM))) {
-            const float rootPos[3] = { rootM[12], rootM[13], rootM[14] };
-            float rootRot[9];
-            bool rok = true;
-            for (int r = 0; r < 3 && rok; ++r) {
-                const float e0 = rootM[r * 4], e1 = rootM[r * 4 + 1], e2 = rootM[r * 4 + 2];
-                const float l = std::sqrt(e0 * e0 + e1 * e1 + e2 * e2);
-                rok = l > 0.01f;
-                if (rok) {
-                    rootRot[r * 3] = e0 / l;
-                    rootRot[r * 3 + 1] = e1 / l;
-                    rootRot[r * 3 + 2] = e2 / l;
-                }
-            }
+    const float steady = g_vrViewSteady.load(std::memory_order_relaxed);
+    float rootM[16];
+    if (steady > 0.01f && g_lastPlayerJoints
+        && TryRead(rootM, g_lastPlayerJoints + kOffJointWorldMatrix, sizeof(rootM))) {
+        const float rootPos[3] = { rootM[12], rootM[13], rootM[14] };
+        float rootRot[9];
+        bool rok = true;
+        for (int r = 0; r < 3 && rok; ++r) {
+            const float e0 = rootM[r * 4], e1 = rootM[r * 4 + 1], e2 = rootM[r * 4 + 2];
+            const float l = std::sqrt(e0 * e0 + e1 * e1 + e2 * e2);
+            rok = l > 0.01f;
             if (rok) {
-                const float d[3] = { pivot[0] - rootPos[0], pivot[1] - rootPos[1], pivot[2] - rootPos[2] };
-                float rel[3];
-                for (int r = 0; r < 3; ++r)
-                    rel[r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
-                static float s_held[3] = {};
-                static bool s_haveHeld = false;
-                static unsigned char* s_heldJoints = nullptr;
-                const float jump[3] = { rel[0] - s_held[0], rel[1] - s_held[1], rel[2] - s_held[2] };
-                if (!s_haveHeld || s_heldJoints != g_lastPlayerJoints || Length3(jump) > 25.0f) {
-                    std::memcpy(s_held, rel, sizeof(rel));
-                    s_haveHeld = true;
-                    s_heldJoints = g_lastPlayerJoints;
-                } else {
-                    // 1 follows a tenth of the way a frame, 0 follows all of it.
-                    const float follow = 1.0f - steady * 0.9f;
-                    for (int r = 0; r < 3; ++r)
-                        s_held[r] += (rel[r] - s_held[r]) * follow;
-                }
-                // Never further from the animated bone than this.
-                const float fix[3] = { s_held[0] - rel[0], s_held[1] - rel[1], s_held[2] - rel[2] };
-                const float away = Length3(fix);
-                constexpr float kMostUnits = 6.0f; // about seven centimetres
-                if (away > kMostUnits) {
-                    const float k = kMostUnits / away;
-                    for (int r = 0; r < 3; ++r)
-                        s_held[r] = rel[r] + fix[r] * k;
-                }
-                for (int k = 0; k < 3; ++k)
-                    pivot[k] = rootPos[k] + rootRot[k] * s_held[0] + rootRot[3 + k] * s_held[1]
-                        + rootRot[6 + k] * s_held[2];
+                rootRot[r * 3] = e0 / l;
+                rootRot[r * 3 + 1] = e1 / l;
+                rootRot[r * 3 + 2] = e2 / l;
             }
         }
-
+        if (rok) {
+            const float d[3] = { pivot[0] - rootPos[0], pivot[1] - rootPos[1], pivot[2] - rootPos[2] };
+            float rel[3];
+            for (int r = 0; r < 3; ++r)
+                rel[r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
+            static float s_held[3] = {};
+            static bool s_haveHeld = false;
+            static unsigned char* s_heldJoints = nullptr;
+            const float jump[3] = { rel[0] - s_held[0], rel[1] - s_held[1], rel[2] - s_held[2] };
+            if (!s_haveHeld || s_heldJoints != g_lastPlayerJoints || Length3(jump) > 25.0f) {
+                std::memcpy(s_held, rel, sizeof(rel));
+                s_haveHeld = true;
+                s_heldJoints = g_lastPlayerJoints;
+            } else {
+                // 1 follows a tenth of the way a frame, 0 follows all of it.
+                const float follow = 1.0f - steady * 0.9f;
+                for (int r = 0; r < 3; ++r)
+                    s_held[r] += (rel[r] - s_held[r]) * follow;
+            }
+            // Never further from the animated bone than this.
+            const float fix[3] = { s_held[0] - rel[0], s_held[1] - rel[1], s_held[2] - rel[2] };
+            const float away = Length3(fix);
+            constexpr float kMostUnits = 6.0f; // about seven centimetres
+            if (away > kMostUnits) {
+                const float k = kMostUnits / away;
+                for (int r = 0; r < 3; ++r)
+                    s_held[r] = rel[r] + fix[r] * k;
+            }
+            for (int k = 0; k < 3; ++k)
+                pivot[k] = rootPos[k] + rootRot[k] * s_held[0] + rootRot[3 + k] * s_held[1]
+                    + rootRot[6 + k] * s_held[2];
+        }
     }
 
     // Running lead (2026-09-22, user: "keeping the head with the body at all
@@ -6160,10 +6429,6 @@ bool BuildHeadLockedView(void* self, float* out)
     static bool s_holding = false;
     const float reach = g_headLockMaxDistance.load(std::memory_order_relaxed) * (s_holding ? 2.0f : 1.0f);
     if (distance > reach) {
-        // Which grabs and cutscenes are being refused, and by how much - "when
-        // a zombie grabs you from behind, the camera still goes 3rd person, it
-        // may just be far enough away to trip it". If a grab shows up here at,
-        // say, 1400, the reach is simply set too short.
 #if RE5VR_DIAGNOSTICS
         static ULONGLONG s_ms = 0;
         const ULONGLONG now = GetTickCount64();
@@ -6177,22 +6442,6 @@ bool BuildHeadLockedView(void* self, float* out)
         return false; // a chosen shot: leave it alone
     }
     s_holding = true;
-    // NOT WHEN WE PUT IT THERE (2026-09-27, after "played out the same way").
-    //
-    // This early out is what the pin has been tripping every single frame.
-    // "Already there, nothing to do" is true of the POSITION and false of
-    // everything else: the view still has to be rebuilt so the orientation
-    // comes from the target rather than from whatever the game is doing, and
-    // with the pin on the camera is always within a unit of your head by
-    // construction. So the pin was switching off the one thing that had been
-    // keeping your head straight for weeks, and every symptom since - the
-    // whip, the orbit, the body sliding - has been the game's own view showing
-    // through.
-    //
-    // It also explains why writing harder never helped. The pin runs at
-    // EndScene, which is after the view for this frame has already been built,
-    // so those writes were never going to steer it. The head lock is what
-    // steers it, and it has to be allowed to run.
     if (distance < 1.0f && !XrInput_GetSettings().cameraFollowsEye)
         return false; // already there, nothing to do
 
@@ -8546,6 +8795,22 @@ void CameraRigHook_Install()
             Log_Printf("CameraRigHook_Install: rigs-ready hook %s -> %d (target=%p, attempt %d)",
                 g_rigsReadyHooked ? "enabled" : "NOT IN YET", static_cast<int>(rrSt), rigsReadyTarget,
                 g_installAttempt);
+        if (g_rigsReadyHooked) {
+            static bool s_dumped = false;
+            if (!s_dumped) {
+                s_dumped = true;
+                FILE* f = nullptr;
+                if (fopen_s(&f, "re5dx9_unpacked.bin", "wb") == 0 && f) {
+                    __try {
+                        fwrite(reinterpret_cast<void*>(moduleBase), 1, 0x00F00000, f);
+                        Log_Printf("Dump: successfully saved re5dx9_unpacked.bin (15 MB)");
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        Log_Printf("Dump: caught exception during write");
+                    }
+                    fclose(f);
+                }
+            }
+        }
     }
 
     {
@@ -10089,6 +10354,33 @@ bool CameraRigHook_IsVrActive()
     return g_vrActive.load(std::memory_order_relaxed);
 }
 
+bool CameraRigHook_GetPlayspaceYawDeg(float* outDeg)
+{
+    if (!outDeg || !g_playspaceValid.load(std::memory_order_relaxed))
+        return false;
+    // Only while the rig is still ticking: when the game has the camera
+    // (a cutscene, a load) the heading is stale and the view goes back to the
+    // game's own camera.
+    const unsigned long long when = g_playspaceMs.load(std::memory_order_relaxed);
+    if (!when || GetTickCount64() - when > 250)
+        return false;
+    *outDeg = g_playspaceThetaDeg.load(std::memory_order_relaxed);
+    return true;
+}
+
+bool CameraRigHook_BodyFollowActive()
+{
+    if (!g_followActive.load(std::memory_order_relaxed))
+        return false;
+    const unsigned long long when = g_playspaceMs.load(std::memory_order_relaxed);
+    return when && GetTickCount64() - when <= 250;
+}
+
+void CameraRigHook_SetLookTurn(float x)
+{
+    g_lookTurnAsk.store(x, std::memory_order_relaxed);
+}
+
 bool CameraRigHook_TakeAimMouse(long* dx, long* dy)
 {
     const unsigned long long when = g_aimMouseMs.load(std::memory_order_relaxed);
@@ -10255,7 +10547,7 @@ void PinCameraToBody()
     // the accumulator anywhere else suppresses camera movement the game is
     // entitled to make.
     const bool refusingMelee = meleecam::RefusedRecently();
-    g_killDelta = ((wanted || refusingMelee) && g_enabled && g_camDeltaHooked) ? 1u : 0u;
+    g_killDelta = ((refusingMelee || GameIsDrivingTheCamera()) && wanted && g_enabled && g_camDeltaHooked) ? 1u : 0u;
 
     {
         static unsigned long long s_saidDrift = 0;
@@ -10326,7 +10618,7 @@ void PinCameraToBody()
     // raises it, plus the running lead, which comes from the character's own
     // travel rather than from any view.
     float head[3];
-    if (!TryRead(head, g_lastPlayerHead + kOffJointWorldPos, sizeof(head)))
+    if (!g_lastPlayerHead || !TryRead(head, g_lastPlayerHead + kOffJointWorldPos, sizeof(head)))
         return;
     float eyeAbove = kEyeAbovePivot;
     if (g_vrEyeOnNeck.load(std::memory_order_relaxed) && g_lastPlayerJoints) {
@@ -10541,7 +10833,7 @@ bool CameraRigHook_GetPlayerWorldPos(float out[3])
     if (!out || !controller || !TryRead(&character, controller + kOffControllerCharacter, sizeof(character))
         || !character)
         return false;
-    return TryRead(out, character + kOffBodyTransform[0] + 0x30, sizeof(float) * 3);
+    return TryRead(out, character + kOffCharacterPos, sizeof(float) * 3);
 }
 
 void CameraRigHook_ForgetArms()

@@ -10,21 +10,18 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
     switch (reason) {
     case DLL_PROCESS_ATTACH: {
         DisableThreadLibraryCalls(hModule);
+        Log_Init();
+        Log_Printf("RE5VR proxy DLL attached (module=%p)", hModule);
+        CrashLog_Install();
 
         char exePath[MAX_PATH] = {};
-        GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* slash = strrchr(exePath, '\\');
-        const char* exeName = slash ? slash + 1 : exePath;
-
-        // If loaded by Launcher.exe or any other tool, act as transparent pass-through.
+        GetModuleFileNameA(NULL, exePath, MAX_PATH);
+        const char* exeName = strrchr(exePath, '\\');
+        exeName = exeName ? exeName + 1 : exePath;
         if (_stricmp(exeName, "re5dx9.exe") != 0) {
             RealD3D9_Init();
             return TRUE;
         }
-
-        Log_Init();
-        Log_Printf("RE5VR proxy DLL attached (module=%p, exe=%s)", hModule, exeName);
-        CrashLog_Install();
 
         // re5dx9.exe statically imports at least one d3d9.dll export
         // (D3DPERF_GetStatus) that the loader/game-startup code calls

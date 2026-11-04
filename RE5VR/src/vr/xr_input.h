@@ -103,7 +103,7 @@ struct XrInputSettings {
     // Developer diagnostic: widen the culling frustum on EVERY camera, not just
     // while the game looks like it has taken the camera. Costs frames; the point
     // is to tell a fix that did not work from a fix that never ran.
-    bool wideCullAlways = false;
+    bool wideCullAlways = true;
     // Developer: work out which joints are the arms, and report them. The first
     // step of arm IK - see FindArms in camera_rig_hook.cpp.
     bool findArms = false;
@@ -128,10 +128,10 @@ struct XrInputSettings {
     float gunScale = 1.0f;
     // Point with the body: the character turns to the heading the controller
     // points at, instead of a servo asking the stick to get there.
-    bool absoluteYaw = true;
+    bool absoluteYaw = false;
     // 6DOF: each of your hands drives the matching arm, so where you hold a
     // controller is where the character's hand goes. See hooks/arm_ik.cpp.
-    bool armIk = false;
+    bool armIk = true;
     // How much of the way from the animation's hand to yours the arm is moved.
     // 1 is all the way; lower leaves some of the game's own pose showing.
     float armIkWeight = 1.0f;
@@ -229,6 +229,15 @@ struct XrInputSettings {
     // Added to the look stick rather than replacing it, so your thumb still
     // works and the two sum instead of fighting.
     bool headTurn = false;
+    // The character's capsule faces where your head faces, at all times, and
+    // the right stick turns the whole room rather than only the camera
+    // (2026-10-14, user: "just make the capsule rotate and move with the vr
+    // headset around my room"). The headset's own yaw is the only thing that
+    // decides which way the body points; the picture, the hands and the
+    // walking direction are all measured from a heading this owns, so the
+    // game camera - which follows the body - can never turn the view a second
+    // time. Not while aiming: the gun's own yaw logic has the body then.
+    bool bodyFollowsHead = true;
     // How far you can look before he starts turning, and how far before he is
     // turning as fast as the stick would.
     float headTurnDeadDeg = 25.0f;
@@ -257,10 +266,10 @@ struct XrInputSettings {
     //
     // Off until tried, and it does nothing while you are aiming, because the
     // game will not let you walk then.
-    bool roomStep = false;
+    bool roomStep = true;
     // How far you can stray before his legs start, and how far before they
     // are going flat out, in metres.
-    float roomStepDeadM = 0.15f;
+    float roomStepDeadM = 0.00f;
     float roomStepFullM = 0.50f;
     // How much of your lean the body takes, and how far it is allowed to go.
     float spineLeanAmount = 1.0f;
