@@ -77,7 +77,6 @@ constexpr unsigned long long kRigTrackDurationMs = 20000;
 constexpr unsigned long long kRigTrackSampleEveryMs = 100;
 
 constexpr float kDefaultHalfSeparation = 2.75f;
-std::atomic<float> g_neckRadiusUnits{ 10.0f };
 float g_halfSeparation = kDefaultHalfSeparation;
 static SRWLOCK s_leanLock = SRWLOCK_INIT;
 static float g_leanRoomDx = 0.0f;
@@ -2955,28 +2954,7 @@ void StereoTest_OnEndScene(IDirect3DDevice9* pDevice)
     prevF5Down = f5Down;
 #endif // RE5VR_DIAGNOSTICS
 
-    // Live neck radius adjustment hotkeys:
-    // '[' (VK_OEM_4) steps by -0.5 cm, ']' (VK_OEM_6) steps by +0.5 cm
-    {
-        static bool s_prevBracketLeft = false;
-        static bool s_prevBracketRight = false;
-        const bool bLeft = (GetAsyncKeyState(VK_OEM_4) & 0x8000) != 0;
-        const bool bRight = (GetAsyncKeyState(VK_OEM_6) & 0x8000) != 0;
-        if (bLeft && !s_prevBracketLeft) {
-            float val = g_neckRadiusUnits.load(std::memory_order_relaxed) - 0.5f;
-            if (val < 0.0f) val = 0.0f;
-            g_neckRadiusUnits.store(val, std::memory_order_relaxed);
-            Log_Printf("StereoTest: Neck radius now %.1f cm", val);
-        }
-        if (bRight && !s_prevBracketRight) {
-            float val = g_neckRadiusUnits.load(std::memory_order_relaxed) + 0.5f;
-            if (val > 30.0f) val = 30.0f;
-            g_neckRadiusUnits.store(val, std::memory_order_relaxed);
-            Log_Printf("StereoTest: Neck radius now %.1f cm", val);
-        }
-        s_prevBracketLeft = bLeft;
-        s_prevBracketRight = bRight;
-    }
+
 }
 
 void StereoTest_SetSuppressed(bool suppressed)
@@ -3159,7 +3137,6 @@ StereoSettings StereoTest_GetSettings()
     s.headPositionTracking = g_headPositionTracking;
     s.leanScale = g_leanScale;
     s.nearPlaneUnits = g_nearPlaneUnits;
-    s.neckRadius = g_neckRadiusUnits.load(std::memory_order_relaxed);
     s.pictureTurnMode = g_pictureTurnMode.load(std::memory_order_relaxed);
     s.hudDistanceMeters = g_hudDistanceMeters;
     s.hudScale = g_hudScale;
@@ -3201,7 +3178,6 @@ void StereoTest_ApplySettings(const StereoSettings& in)
     g_leanScale = s.leanScale;
     s.nearPlaneUnits = clamp(s.nearPlaneUnits, 0.0f, 40.0f);
     g_nearPlaneUnits = s.nearPlaneUnits;
-    g_neckRadiusUnits.store(clamp(s.neckRadius, 0.0f, 30.0f), std::memory_order_relaxed);
     // Pinned (2026-09-18, user: "double, culling fixed should be the only
     // camera option, we just need to steady those micro movements"). The
     // other four were the 2026-09-15 experiments and this one won. Leaving
@@ -3293,15 +3269,8 @@ bool StereoTest_GetLeanWorld(float out[3])
     return StereoTest_GetLeanData(out, nullptr, nullptr, nullptr, nullptr);
 }
 
-float StereoTest_GetNeckRadius()
-{
-    return g_neckRadiusUnits.load(std::memory_order_relaxed);
-}
 
-void StereoTest_SetNeckRadius(float radius)
-{
-    g_neckRadiusUnits.store(std::clamp(radius, 0.0f, 30.0f), std::memory_order_relaxed);
-}
+
 
 void StereoTest_AdvanceRoomReference(float worldDx, float worldDz)
 {

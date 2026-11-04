@@ -106,7 +106,6 @@ struct StereoSettings {
     bool headPositionTracking = false; // lean and peek: your head's real movement moves the view
     float leanScale = 1.0f;            // how far the game moves for how far you do
     float nearPlaneUnits = 0.0f;       // 0 = the game's own; larger clips your own body away
-    float neckRadius = 10.0f;          // anatomical neck pivot radius in room tracking (cm) to eliminate floor slide
 };
 
 // Symmetrically retrieves the current roomscale lean data:
@@ -115,8 +114,6 @@ struct StereoSettings {
 // outRight, outForward: the basis axes used to project room displacement into world space
 bool StereoTest_GetLeanData(float leanWorld[3], float* outRoomDx, float* outRoomDz, float outRight[3], float outForward[3]);
 
-float StereoTest_GetNeckRadius();
-void StereoTest_SetNeckRadius(float radius);
 
 // How close something can get to the eye before it is clipped away, in game
 // units, or 0 for the game's own. Read by the flat-screen path in
