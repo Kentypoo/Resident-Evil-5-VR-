@@ -127,7 +127,10 @@ struct RenderedPose {
     std::atomic<double> presentedMs{ 0.0 };
     std::atomic<XRBridgePoseId> id{ 0 }; // written last: id != 0 means the entry is complete
 };
-constexpr size_t kPoseRingSize = 16;
+constexpr size_t kPoseRingSize = 64;
+static XrPosef s_lastGoodSubmitPose[2] = {};
+static XrFovf s_lastGoodSubmitFov[2] = {};
+static bool s_haveLastGoodSubmitPose = false;
 RenderedPose g_poseRing[kPoseRingSize];
 std::atomic<XRBridgePoseId> g_nextPoseId{ 1 };
 std::atomic<XRBridgePoseId> g_currentPoseId{ 0 };
@@ -2207,6 +2210,7 @@ void XrSubmitOneFrame()
 
                 if (acquired[0] && acquired[1]) {
                     int addonSlot = -1;
+                    uint64_t addonPose = 0;
                     bool copied = false;
                     ScopedTimer t("DirectSubmitCopy", logThisIteration);
                     StallWatch sw("copying the game frame into the headset images");
@@ -2218,18 +2222,23 @@ void XrSubmitOneFrame()
                     if (D3D12AddonBridge_CopyToEyeSlots(g_d3d11Context,
                             g_xrSwapchainImages[kEyeLeft][imageIndex[kEyeLeft]].texture,
                             g_xrSwapchainImages[kEyeRight][imageIndex[kEyeRight]].texture,
-                            g_eyeWidth, g_eyeHeight, &addonSlot, kDirectSubmitWaitMs, &copied)
+                            g_eyeWidth, g_eyeHeight, &addonSlot, kDirectSubmitWaitMs, &copied, &addonPose)
                         && addonSlot >= 0 && copied) {
                         // Pose the game rendered THIS addon frame with.
-                        const XRBridgePoseId tagged =
+                        const XRBridgePoseId tagged = (addonPose != 0) ? addonPose :
                             g_addonSlotPoseId[addonSlot].load(std::memory_order_acquire);
+                        bool tagValid = false;
                         if (tagged != 0) {
                             const RenderedPose& entry = g_poseRing[tagged % kPoseRingSize];
                             if (entry.id.load(std::memory_order_acquire) == tagged) {
+                                tagValid = true;
                                 for (int eye = 0; eye < 2; ++eye) {
                                     submitPose[eye] = entry.pose[eye];
                                     submitFov[eye] = entry.fov[eye];
+                                    s_lastGoodSubmitPose[eye] = submitPose[eye];
+                                    s_lastGoodSubmitFov[eye] = submitFov[eye];
                                 }
+                                s_haveLastGoodSubmitPose = true;
                                 const double nowMsSubmit = NowMillis();
                                 const double ageMs = nowMsSubmit - entry.publishedMs;
                                 NoteAgeSplit(entry, nowMsSubmit);
@@ -2245,11 +2254,16 @@ void XrSubmitOneFrame()
                                 // can still describe it honestly.
                                 for (int eye = 0; eye < 2; ++eye)
                                     g_imagePoseId[eye][imageIndex[eye] % kMaxSwapchainImages] = tagged;
-                            } else {
-                                ++g_poseMisses;
                             }
-                        } else {
+                        }
+                        if (!tagValid) {
                             ++g_poseMisses;
+                            if (s_haveLastGoodSubmitPose) {
+                                for (int eye = 0; eye < 2; ++eye) {
+                                    submitPose[eye] = s_lastGoodSubmitPose[eye];
+                                    submitFov[eye] = s_lastGoodSubmitFov[eye];
+                                }
+                            }
                         }
                     } else {
                         // Nothing was written into the images we acquired, so
@@ -2259,6 +2273,7 @@ void XrSubmitOneFrame()
                         // is what made this path hitch while turning. Use the
                         // pose those pixels really were rendered with, and the
                         // compositor reprojects them correctly instead.
+                        bool heldValid = false;
                         for (int eye = 0; eye < 2; ++eye) {
                             const XRBridgePoseId held = g_imagePoseId[eye][imageIndex[eye] % kMaxSwapchainImages];
                             if (held == 0)
@@ -2267,6 +2282,13 @@ void XrSubmitOneFrame()
                             if (e.id.load(std::memory_order_acquire) == held) {
                                 submitPose[eye] = e.pose[eye];
                                 submitFov[eye] = e.fov[eye];
+                                heldValid = true;
+                            }
+                        }
+                        if (!heldValid && s_haveLastGoodSubmitPose) {
+                            for (int eye = 0; eye < 2; ++eye) {
+                                submitPose[eye] = s_lastGoodSubmitPose[eye];
+                                submitFov[eye] = s_lastGoodSubmitFov[eye];
                             }
                         }
                         ++g_poseMisses;

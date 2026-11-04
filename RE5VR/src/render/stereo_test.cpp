@@ -7,6 +7,7 @@
 #include "../hooks/hud_probe.h"
 #include "hud_shaders.h"
 #include "../vr/openxr_bridge.h"
+#include "../vr/d3d12_addon_bridge.h"
 #include "../vr/xr_input.h"
 #include "../util/log.h"
 #include "../util/build_config.h"
@@ -3066,6 +3067,18 @@ void StereoTest_LimitCameraTurn(float m[16])
     std::memcpy(s_heldFwd, basis.forward, sizeof(s_heldFwd));
     std::memcpy(s_lastFixed, m, sizeof(s_lastFixed));
     s_have = true;
+}
+
+void StereoTest_PrePresent()
+{
+    // Pass the pose ID of the frame currently being presented to dgVoodoo's addon
+    // BEFORE oPresent() executes. This guarantees that when the addon copies the
+    // backbuffer into a shared texture slot, that slot is stamped with the exact
+    // pose it was rendered with.
+    XRBridgePoseId currentFramePoseId = (g_frameCameraPoseId != 0) ? g_frameCameraPoseId : g_frameViewsPoseId;
+    if (currentFramePoseId != 0) {
+        D3D12AddonBridge_SetNextFramePoseId(currentFramePoseId);
+    }
 }
 
 void StereoTest_OnPresent()

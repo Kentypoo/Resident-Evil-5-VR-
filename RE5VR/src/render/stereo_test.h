@@ -32,6 +32,10 @@ void StereoTest_Install(IDirect3DDevice9* pDevice);
 // toggle hotkey.
 void StereoTest_OnEndScene(IDirect3DDevice9* pDevice);
 
+// Call right before IDirect3DDevice9::Present: tells the D3D12 addon which
+// pose ID this frame was rendered with so it can stamp it atomically with the copy.
+void StereoTest_PrePresent();
+
 // Call right after every IDirect3DDevice9::Present: latches the head pose
 // that every draw of the next frame will use.
 void StereoTest_OnPresent();

@@ -15,6 +15,9 @@ using PFN_GetFrontSlot = int(__cdecl*)();
 using PFN_ReadSlot = void(__cdecl*)(int slot);
 using PFN_IsSlotReady = bool(__cdecl*)(int slot);
 using PFN_GetSharedGeneration = unsigned(__cdecl*)();
+using PFN_SetNextFramePoseId = void(__cdecl*)(uint64_t);
+using PFN_GetSlotPoseId = uint64_t(__cdecl*)(int);
+using PFN_GetFrontSlotAndPose = int(__cdecl*)(uint64_t*);
 
 HMODULE g_addonModule = nullptr;
 PFN_GetFrameInfo g_pGetFrameInfo = nullptr;
@@ -23,6 +26,9 @@ PFN_ReadSlot g_pBeginReadSlot = nullptr;
 PFN_ReadSlot g_pEndReadSlot = nullptr;
 PFN_IsSlotReady g_pIsSlotReady = nullptr;
 PFN_GetSharedGeneration g_pGetSharedGeneration = nullptr; // optional: older addons lack it
+PFN_SetNextFramePoseId g_pSetNextFramePoseId = nullptr;
+PFN_GetSlotPoseId g_pGetSlotPoseId = nullptr;
+PFN_GetFrontSlotAndPose g_pGetFrontSlotAndPose = nullptr;
 unsigned g_openedGeneration = 0;
 
 ID3D11Texture2D* g_fullFrameTex[2] = { nullptr, nullptr };
@@ -146,6 +152,12 @@ bool D3D12AddonBridge_TryInit(ID3D11Device* d3d11Device, D3D12AddonBridgeInfo* o
     g_pIsSlotReady = reinterpret_cast<PFN_IsSlotReady>(GetProcAddress(g_addonModule, "RE5VRAddon_IsSlotReady"));
     g_pGetSharedGeneration =
         reinterpret_cast<PFN_GetSharedGeneration>(GetProcAddress(g_addonModule, "RE5VRAddon_GetSharedGeneration"));
+    g_pSetNextFramePoseId =
+        reinterpret_cast<PFN_SetNextFramePoseId>(GetProcAddress(g_addonModule, "RE5VRAddon_SetNextFramePoseId"));
+    g_pGetSlotPoseId =
+        reinterpret_cast<PFN_GetSlotPoseId>(GetProcAddress(g_addonModule, "RE5VRAddon_GetSlotPoseId"));
+    g_pGetFrontSlotAndPose =
+        reinterpret_cast<PFN_GetFrontSlotAndPose>(GetProcAddress(g_addonModule, "RE5VRAddon_GetFrontSlotAndPose"));
     if (!g_pGetFrameInfo || !g_pGetFrontSlot || !g_pBeginReadSlot || !g_pEndReadSlot || !g_pIsSlotReady) {
         Log_Printf("D3D12AddonBridge: SampleAddon.dll is loaded but missing expected exports (GetFrameInfo=%p, GetFrontSlot=%p, BeginReadSlot=%p, EndReadSlot=%p, IsSlotReady=%p)",
             g_pGetFrameInfo, g_pGetFrontSlot, g_pBeginReadSlot, g_pEndReadSlot, g_pIsSlotReady);
@@ -263,10 +275,12 @@ bool SpinUntil(Predicate ready, double maxWaitMs)
 
 bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
     ID3D11Texture2D* leftDst, ID3D11Texture2D* rightDst, UINT eyeWidth, UINT eyeHeight,
-    int* outSlot, double maxWaitMs, bool* outCopied)
+    int* outSlot, double maxWaitMs, bool* outCopied, uint64_t* outPoseId)
 {
     if (outCopied)
         *outCopied = false;
+    if (outPoseId)
+        *outPoseId = 0;
     if (!g_active || !g_pGetFrontSlot)
         return false;
     if (!RefreshSharedTextures(d3d11Context))
@@ -285,11 +299,21 @@ bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
         return false;
     }
 
-    int frontSlot = g_pGetFrontSlot();
+    uint64_t slotPose = 0;
+    int frontSlot = -1;
+    if (g_pGetFrontSlotAndPose) {
+        frontSlot = g_pGetFrontSlotAndPose(&slotPose);
+    } else {
+        frontSlot = g_pGetFrontSlot();
+        if (frontSlot >= 0 && g_pGetSlotPoseId)
+            slotPose = g_pGetSlotPoseId(frontSlot);
+    }
     if (frontSlot < 0 || frontSlot > 1)
         return false; // addon hasn't published a frame yet
     if (outSlot)
         *outSlot = frontSlot;
+    if (outPoseId)
+        *outPoseId = slotPose;
 
     ID3D11Texture2D* src = g_fullFrameTex[frontSlot];
     if (!src)
@@ -400,6 +424,8 @@ bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
             src = g_fullFrameTex[otherSlot];
             if (outSlot)
                 *outSlot = otherSlot;
+            if (outPoseId && g_pGetSlotPoseId)
+                *outPoseId = g_pGetSlotPoseId(otherSlot);
         } else {
             // Same reasoning as the skip above: true means "keep using what
             // you have", which is correct for the staged caller and keeps its
@@ -496,6 +522,9 @@ void D3D12AddonBridge_Shutdown()
     g_pEndReadSlot = nullptr;
     g_pIsSlotReady = nullptr;
     g_pGetSharedGeneration = nullptr;
+    g_pSetNextFramePoseId = nullptr;
+    g_pGetSlotPoseId = nullptr;
+    g_pGetFrontSlotAndPose = nullptr;
     g_openedGeneration = 0;
     g_addonModule = nullptr;
 }
@@ -568,4 +597,25 @@ void D3D12AddonBridge_NotifyReset(bool resetting)
             return;
     }
     s_fn(resetting);
+}
+
+void D3D12AddonBridge_SetNextFramePoseId(uint64_t poseId)
+{
+    if (!g_pSetNextFramePoseId) {
+        if (HMODULE addon = GetModuleHandleA("SampleAddon.dll"))
+            g_pSetNextFramePoseId = reinterpret_cast<PFN_SetNextFramePoseId>(GetProcAddress(addon, "RE5VRAddon_SetNextFramePoseId"));
+    }
+    if (g_pSetNextFramePoseId)
+        g_pSetNextFramePoseId(poseId);
+}
+
+uint64_t D3D12AddonBridge_GetSlotPoseId(int slot)
+{
+    if (!g_pGetSlotPoseId) {
+        if (HMODULE addon = GetModuleHandleA("SampleAddon.dll"))
+            g_pGetSlotPoseId = reinterpret_cast<PFN_GetSlotPoseId>(GetProcAddress(addon, "RE5VRAddon_GetSlotPoseId"));
+    }
+    if (g_pGetSlotPoseId)
+        return g_pGetSlotPoseId(slot);
+    return 0;
 }
