@@ -1373,9 +1373,9 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const float headFwdX = headFwdLen > 1e-4f ? basis.forward[0] / headFwdLen : 0.0f;
             const float headFwdZ = headFwdLen > 1e-4f ? basis.forward[2] / headFwdLen : 1.0f;
             constexpr float kNeckRadius = 15.0f; // matches kEyeAheadOfPivot in camera_rig_hook
-            basis.camPos[0] += (headFwdX - baseFwdX) * kNeckRadius;
+            basis.camPos[0] -= (headFwdX - baseFwdX) * kNeckRadius;
             // Y axis is untouched: pitch tilts at ear height with zero vertical elevator float
-            basis.camPos[2] += (headFwdZ - baseFwdZ) * kNeckRadius;
+            basis.camPos[2] -= (headFwdZ - baseFwdZ) * kNeckRadius;
         }
 
 
