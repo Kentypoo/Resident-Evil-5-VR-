@@ -826,7 +826,7 @@ struct EyeOffsetScale {
 // from the skeleton eye, which frames the gun well. 1.0/1.0 is the
 // anatomically right 6-foot view, a few presses away.
 EyeOffsetScale g_flatEye = { 0.9f, -0.4f };
-EyeOffsetScale g_vrEye = { 1.0f, 0.0f };
+EyeOffsetScale g_vrEye = { 1.0f, 0.2f };
 constexpr float kEyeScaleStep = 0.1f;
 constexpr float kEyeScaleMax = 2.0f;   // forward
 constexpr float kEyeUpMax = 3.0f;      // height: the user wants to reach Chris's full 6 feet

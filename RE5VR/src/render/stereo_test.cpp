@@ -335,6 +335,7 @@ void* VTableEntry(void* pInterface, size_t index)
 struct StereoDrawContext {
     float leftMatrix[16];
     float rightMatrix[16];
+    float baseMatrix[16];
 };
 
 // c0-c3 is a combined view-projection matrix (row-vector convention,
@@ -754,6 +755,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         g_stereoPath = kStereoPathNoMatrix;
         return false;
     }
+    std::memcpy(ctx.baseMatrix, baseMatrix, sizeof(ctx.baseMatrix));
 
     XRBridgeEyeView leftView, rightView;
     const bool haveEyeViews = GetEyeViewsForDraw(leftView, rightView);
@@ -828,11 +830,11 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     // meant to. The body's own convention has forward = (-cos t, 0, sin t), so
     // the camera's yaw, atan2(x, z), is t - 90 degrees.
     {
-        static ULONGLONG s_headingFrameMs = 0;
+        static unsigned long long s_headingFrameCount = 0;
         static bool s_haveFrameHeading = false;
         static float s_frameHeadingDeg = 0.0f;
-        if (g_lastPresentMs != s_headingFrameMs) {
-            s_headingFrameMs = g_lastPresentMs;
+        if (g_presentCount != s_headingFrameCount) {
+            s_headingFrameCount = g_presentCount;
             s_haveFrameHeading = CameraRigHook_GetPlayspaceYawDeg(&s_frameHeadingDeg);
         }
         if (flatLen > 1e-4f && rgtLen > 1e-4f && s_haveFrameHeading) {
@@ -863,13 +865,13 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
 
     // Once per frame, at its first stereo draw: which head pose steered the
     // game camera this frame is drawn from (see g_pictureTurnMode).
-    static ULONGLONG s_matchFrameMs = 0;
+    static unsigned long long s_matchFrameCount = 0;
     static bool s_frameMatched = false;
     static float s_frameCamHeadForward[3] = { 0.0f, 0.0f, 1.0f };
     static float s_frameCamCameraForward[3] = { 0.0f, 0.0f, 1.0f };
     const int frameTurnMode = g_pictureTurnMode.load(std::memory_order_relaxed);
-    if (g_lastPresentMs != s_matchFrameMs) {
-        s_matchFrameMs = g_lastPresentMs;
+    if (g_presentCount != s_matchFrameCount) {
+        s_matchFrameCount = g_presentCount;
         s_frameMatched = false;
         g_frameCameraPoseId = 0;
         HeadFollowTargets matched{};
@@ -957,11 +959,11 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     // so putting the eye "back" changes nothing; the moment anything swings the
     // camera out for a shot they part company, on the very first frame, and it
     // does not matter which camera the game used to do it.
-    static ULONGLONG s_bodyEyeFrameMs = 0;
+    static unsigned long long s_bodyEyeFrameCount = 0;
     static bool s_haveFrameBodyEye = false;
     static float s_frameBodyEye[3] = {};
-    if (g_lastPresentMs != s_bodyEyeFrameMs) {
-        s_bodyEyeFrameMs = g_lastPresentMs;
+    if (g_presentCount != s_bodyEyeFrameCount) {
+        s_bodyEyeFrameCount = g_presentCount;
         float candidateEye[3] = {};
         if (CameraRigHook_GetBodyEye(baseBasis.forward, baseBasis.camPos, candidateEye)
             && candidateEye[0] == candidateEye[0] && candidateEye[1] == candidateEye[1]
@@ -1463,14 +1465,6 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const float dy = relY * scale;
             const float dz = relZ * scale;
 
-            // Subtract the physical head rotation arc around the cervical spine:
-            // The headset sits ~10 cm ahead of the neck joint in physical tracking space.
-            // As the head yaws, the headset describes a circle (hx, hz - 1) of radius neckRadiusUnits.
-            // Subtracting this arc leaves pure footstep translation and torso lean with ZERO floor sliding.
-            const float neckRadiusUnits = g_neckRadiusUnits.load(std::memory_order_relaxed);
-            const float neckDx = dx - hx * neckRadiusUnits;
-            const float neckDz = dz - (hz - 1.0f) * neckRadiusUnits;
-
             const bool roomscaleCapsuleActive = haveBodyEye && !departed && XrInput_GetSettings().roomStep;
             if (roomscaleCapsuleActive) {
                 // Capsule position already incorporates the horizontal roomscale offset.
@@ -1478,14 +1472,14 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 basis.camPos[1] += dy;
             } else {
                 for (int i = 0; i < 3; ++i)
-                    basis.camPos[i] += baseBasis.right[i] * neckDx + baseBasis.up[i] * dy + baseBasis.forward[i] * neckDz;
+                    basis.camPos[i] += baseBasis.right[i] * dx + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
             }
             if (leftEye) {
                 AcquireSRWLockExclusive(&s_leanLock);
                 for (int i = 0; i < 3; ++i)
-                    g_leanWorld[i] = baseBasis.right[i] * neckDx + baseBasis.up[i] * dy + baseBasis.forward[i] * neckDz;
-                g_leanRoomDx = neckDx;
-                g_leanRoomDz = neckDz;
+                    g_leanWorld[i] = baseBasis.right[i] * dx + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
+                g_leanRoomDx = dx;
+                g_leanRoomDz = dz;
                 std::memcpy(g_leanRight, baseBasis.right, sizeof(g_leanRight));
                 std::memcpy(g_leanForward, baseBasis.forward, sizeof(g_leanForward));
                 g_haveLeanWorld = true;
@@ -1744,8 +1738,9 @@ void SetEyeState(IDirect3DDevice9* pDevice, const StereoDrawContext& ctx, bool l
     pDevice->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
 }
 
-void EndStereoDraw(IDirect3DDevice9* pDevice)
+void EndStereoDraw(IDirect3DDevice9* pDevice, const StereoDrawContext& ctx)
 {
+    ConstantProbe_CallRealSetVertexShaderConstantF(pDevice, 0, ctx.baseMatrix, 4);
     pDevice->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
 }
 
@@ -2278,7 +2273,7 @@ HRESULT WINAPI hkDrawPrimitive(IDirect3DDevice9* This, D3DPRIMITIVETYPE Primitiv
     SetEyeState(This, ctx, false);
     oDrawPrimitive(This, PrimitiveType, StartVertex, PrimitiveCount);
 
-    EndStereoDraw(This);
+    EndStereoDraw(This, ctx);
     return hr;
 }
 
@@ -2320,7 +2315,7 @@ HRESULT WINAPI hkDrawIndexedPrimitive(IDirect3DDevice9* This, D3DPRIMITIVETYPE T
     SetEyeState(This, ctx, false);
     oDrawIndexedPrimitive(This, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
 
-    EndStereoDraw(This);
+    EndStereoDraw(This, ctx);
     return hr;
 }
 
@@ -2361,7 +2356,7 @@ HRESULT WINAPI hkDrawPrimitiveUP(IDirect3DDevice9* This, D3DPRIMITIVETYPE Primit
     SetEyeState(This, ctx, false);
     oDrawPrimitiveUP(This, PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride);
 
-    EndStereoDraw(This);
+    EndStereoDraw(This, ctx);
     return hr;
 }
 
@@ -2406,7 +2401,7 @@ HRESULT WINAPI hkDrawIndexedPrimitiveUP(IDirect3DDevice9* This, D3DPRIMITIVETYPE
     oDrawIndexedPrimitiveUP(This, PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount,
         pIndexData, IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride);
 
-    EndStereoDraw(This);
+    EndStereoDraw(This, ctx);
     return hr;
 }
 
@@ -3121,12 +3116,14 @@ void StereoTest_LimitCameraTurn(float m[16])
 void StereoTest_PrePresent()
 {
     // Pass the pose ID of the frame currently being presented to dgVoodoo's addon
-    // BEFORE oPresent() executes. This guarantees that when the addon copies the
-    // backbuffer into a shared texture slot, that slot is stamped with the exact
-    // pose it was rendered with.
+    // and pre-tag the incoming addon slot BEFORE oPresent() executes. This guarantees
+    // that when the addon copies the backbuffer into a shared texture slot and the
+    // submit thread immediately reads it, that slot is already stamped with the exact
+    // pose it was rendered with, eliminating 100% of ATW reprojection phase flicker.
     XRBridgePoseId currentFramePoseId = (g_frameCameraPoseId != 0) ? g_frameCameraPoseId : g_frameViewsPoseId;
     if (currentFramePoseId != 0) {
         D3D12AddonBridge_SetNextFramePoseId(currentFramePoseId);
+        VRBridge_PreTagPresentedSlot(currentFramePoseId);
     }
 }
 

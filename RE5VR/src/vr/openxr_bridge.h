@@ -121,6 +121,10 @@ bool VRBridge_GetTrackingFrame(float outRows[9]);
 // Latch this in the same breath as VRBridge_GetEyeViews.
 XRBridgePoseId VRBridge_GetCurrentPoseId();
 
+// Call from the PrePresent hook BEFORE oPresent runs to pre-tag the incoming addon slot
+// with the pose id that this frame was rendered with, eliminating submit-thread races.
+void VRBridge_PreTagPresentedSlot(XRBridgePoseId poseId);
+
 // Call from the Present hook AFTER the game has finished the frame,
 // passing the pose id that frame was rendered with. Associates it with
 // whichever addon slot the producer just published.

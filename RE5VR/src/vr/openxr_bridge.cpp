@@ -3034,6 +3034,19 @@ XRBridgePoseId VRBridge_GetCurrentPoseId()
     return g_currentPoseId.load(std::memory_order_acquire);
 }
 
+void VRBridge_PreTagPresentedSlot(XRBridgePoseId poseId)
+{
+    if (poseId == 0)
+        return;
+    if (g_directAddonSubmit.load(std::memory_order_relaxed)) {
+        const int front = D3D12AddonBridge_GetFrontSlot();
+        if (front >= 0 && front < 2) {
+            const int nextSlot = 1 - front;
+            g_addonSlotPoseId[nextSlot].store(poseId, std::memory_order_release);
+        }
+    }
+}
+
 void VRBridge_NoteFramePresented(XRBridgePoseId poseId)
 {
     g_framesPresented.fetch_add(1, std::memory_order_relaxed);
