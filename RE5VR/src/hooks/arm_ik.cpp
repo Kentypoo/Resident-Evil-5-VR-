@@ -45,7 +45,7 @@ constexpr float kArmMetres = 0.62f;
 // camera_rig_hook.cpp: this is the point the headset stands in for, so the
 // offset to a hand is measured from here.
 constexpr float kEyeAbovePivot = 11.0f;
-constexpr float kEyeAheadOfPivot = 15.0f;
+constexpr float kEyeAheadOfPivot = 9.0f;
 
 bool TryRead(void* dst, const void* src, size_t n)
 {

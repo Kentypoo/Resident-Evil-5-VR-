@@ -1031,7 +1031,7 @@ constexpr unsigned char kChestJointId = 3;
 // scaled by it. That puts Sheva's eye at 155.5 against Chris's 168
 // (x0.926, matching her body: head pivot 146.7 vs 157.0, x0.934).
 constexpr float kEyeAbovePivot = 11.0f;
-constexpr float kEyeAheadOfPivot = 15.0f;
+constexpr float kEyeAheadOfPivot = 9.0f;
 constexpr float kChrisFaceSize = 12.0f;
 constexpr int kMinFaceJoints = 10;
 
