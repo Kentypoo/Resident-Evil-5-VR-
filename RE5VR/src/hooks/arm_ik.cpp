@@ -45,7 +45,7 @@ constexpr float kArmMetres = 0.62f;
 // camera_rig_hook.cpp: this is the point the headset stands in for, so the
 // offset to a hand is measured from here.
 constexpr float kEyeAbovePivot = 11.0f;
-constexpr float kEyeAheadOfPivot = 14.0f;
+constexpr float kEyeAheadOfPivot = 10.0f;
 
 bool TryRead(void* dst, const void* src, size_t n)
 {
@@ -473,8 +473,10 @@ bool ArmIk_LoadCalibration()
             GetPrivateProfileStringA("Calibration", key, "0.0", val, sizeof(val), ini);
             g_shoulderFromHead[h][k] = static_cast<float>(std::atof(val));
         }
-        if (g_shoulderFromHead[h][2] < -0.01f)
-            g_shoulderFromHead[h][2] = 0.04f; // bring shoulder forward from behind the back
+        if (g_shoulderFromHead[h][2] < 0.04f)
+            g_shoulderFromHead[h][2] = 0.08f; // bring shoulder forward from behind the back
+        if (g_shoulderFromHead[h][1] < -0.25f)
+            g_shoulderFromHead[h][1] = -0.22f; // prevent shoulder from dropping into ribcage
         g_haveShoulderFromHead[h] = true;
 
         for (int r = 0; r < 9; ++r) {
@@ -716,7 +718,7 @@ constexpr float kClavicleOnset = 0.40f;
 // joint from being asked for an angle that tears the mesh.
 // How much of your hand's twist the forearm carries, the rest staying at the
 // wrist. Half is roughly how a real forearm shares pronation.
-constexpr float kForearmTwistShare = 0.5f;
+constexpr float kForearmTwistShare = 0.65f;
 
 // ---- Where a twist actually goes (2026-09-19) ---------------------------
 // Turning your hand over is not one joint's work, and modelling it as one is
@@ -730,9 +732,10 @@ constexpr float kForearmTwistShare = 0.5f;
 //     turn your palm through a full circle with your elbow pinned to your side.
 //
 // Biceps actively supinate the forearm and rotate the upper arm. Sharing twist
-// evenly (55% upper arm, 45% forearm) eliminates elbow twisting when palms point up.
+// smoothly (45% upper arm, 65% forearm, with roll bone taking distal difference)
+// eliminates elbow twisting when palms point up or down.
 constexpr float kForearmTwistLimitDeg = 80.0f;
-constexpr float kUpperArmTwistShare = 0.55f;
+constexpr float kUpperArmTwistShare = 0.45f;
 // Of the twist the forearm carries, how much goes to the bone out at the WRIST
 // rather than the one back at the elbow. A forearm winds up along its length, so
 // the far end turns most.
@@ -1816,28 +1819,10 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                             // offset. Neutral is zero because neutral is where you
                             // were standing when you set it, and both directions get
                             // the same room.
-                            float theta = 0.0f;
-                            if (g_haveCtrlRef[hand]) {
-                                float refT[9], since[9], rq[4];
-                                Transpose3(g_ctrlRef[hand], refT);
-                                Mul3(g_ctrlWorld[hand], refT, since);
-                                Mat3ToQuat(since, g_quatConvention == 1, rq);
-                                if (rq[3] < 0.0f) {
-                                    for (int i = 0; i < 4; ++i)
-                                        rq[i] = -rq[i];
-                                }
-                                // This one turns in world, so the axis is the bone's
-                                // world direction.
-                                float bone[3] = { foreDir[0] * foreSign, foreDir[1] * foreSign,
-                                    foreDir[2] * foreSign };
-                                if (Normalise3(bone)) {
-                                    const float alongBone2 = rq[0] * bone[0] + rq[1] * bone[1] + rq[2] * bone[2];
-                                    theta = 2.0f * std::atan2(alongBone2, rq[3]);
-                                }
-                            } else {
-                                const float sAx = tq[0] * ax[0] + tq[1] * ax[1] + tq[2] * ax[2];
-                                theta = 2.0f * std::atan2(sAx, tq[3]);
-                            }
+                            // Physical roll angle of your hand around the arm axis (unwrapped in rollAng above).
+                            // Driving bicep / upper-arm twist directly from rollAng guarantees the humerus actively
+                            // moves with your hand both palm-up and palm-down, completely preventing elbow pinch-twist!
+                            float theta = rollAng;
                             {
                                 static float s_lastTwist[kArmSlots] = {};
                                 static bool s_haveTwist[kArmSlots] = {};
@@ -3722,21 +3707,11 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             bool anchored = g_haveShoulderFromHead[slot]
                 && JointWorldPos(body.joints, arm.shoulder, shoulderPos);
             if (anchored) {
-                // Shift shoulder anchor forward slightly (5 cm) so it sits naturally on front deltoid/clavicle
+                // Shift shoulder anchor forward (8 cm) so it sits naturally on front deltoid/clavicle
                 // rather than deep inside/behind the shoulder blade, expanding forward reach and removing the "shoulders too far back" feeling:
                 for (int i = 0; i < 3; ++i)
-                    shoulderPos[i] += forward[i] * 5.0f;
-            }
-            if (body.aiming) {
-                // While aiming, anchor hand target directly to eye / stable body reference rather than the bladed animated shoulder.
-                // This ensures your hand and weapon stay 100% steady on your motion controller without jumping to the left,
-                // and keeping the gun mesh, the laser sight, and bullet trajectory perfectly aligned:
-                for (int i = 0; i < 3; ++i) {
-                    target[i] = eye[i]
-                        + (right[i] * local[0] + up[i] * local[1] + forward[i] * local[2]) * upm
-                        + gripBack[i];
-                }
-            } else if (anchored) {
+                    shoulderPos[i] += forward[i] * 8.0f;
+
                 const float rel[3] = { local[0] - g_shoulderFromHead[slot][0],
                     local[1] - g_shoulderFromHead[slot][1], local[2] - g_shoulderFromHead[slot][2] };
                 for (int i = 0; i < 3; ++i) {
@@ -10802,7 +10777,7 @@ void ArmIk_UntwistTorso()
 {
     const XrInputSettings settings = XrInput_GetSettings();
     if (!settings.untwistTorso || !g_haveBody || !g_body.joints || !g_body.character 
-        || !g_body.left.valid || !g_body.right.valid)
+        || !g_body.left.valid || !g_body.right.valid || g_body.aiming)
         return;
 
     const int count = g_body.jointCount < kMaxJoints ? g_body.jointCount : kMaxJoints;
@@ -10911,20 +10886,6 @@ void ArmIk_UntwistTorso()
         if (!s_turn[i])
             continue;
         LeanOneJoint(g_body.joints + i * kJointStride, M, pivotPos);
-    }
-
-    // Turn held weapons with the untwisted upper body
-    for (int s = 0; s < g_gunSkCount; ++s) {
-        const GunSkeleton& sk = g_gunSk[s];
-        if (!sk.joints || sk.count <= 0)
-            continue;
-        const int anchor = sk.anchor >= 0 && sk.anchor < sk.count ? sk.anchor : 0;
-        float grip[3];
-        if (!JointWorldPos(sk.joints, anchor, grip))
-            continue;
-        for (int i = 0; i < sk.count; ++i) {
-            LeanOneJoint(sk.joints + i * kJointStride, M, pivotPos);
-        }
     }
 
     static unsigned long long s_lastUntwistLog = 0;

@@ -1354,8 +1354,13 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     const float fx = leftView.rotationDelta[6] + rightView.rotationDelta[6];
     const float fz = leftView.rotationDelta[8] + rightView.rotationDelta[8];
     const float headLen = std::sqrt(fx * fx + fz * fz);
-    const float hx = headLen > 1e-4f ? fx / headLen : 0.0f;
-    const float hz = headLen > 1e-4f ? fz / headLen : 1.0f;
+    static float s_lastHx = 0.0f, s_lastHz = 1.0f;
+    if (headLen > 0.15f) {
+        s_lastHx = fx / headLen;
+        s_lastHz = fz / headLen;
+    }
+    const float hx = s_lastHx;
+    const float hz = s_lastHz;
 
     auto buildEyeBasis = [&](const XRBridgeEyeView& view, bool leftEye) {
         CameraBasis basis = baseBasis;

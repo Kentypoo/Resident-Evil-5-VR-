@@ -1032,7 +1032,7 @@ constexpr unsigned char kChestJointId = 3;
 // scaled by it. That puts Sheva's eye at 155.5 against Chris's 168
 // (x0.926, matching her body: head pivot 146.7 vs 157.0, x0.934).
 constexpr float kEyeAbovePivot = 11.0f;
-constexpr float kEyeAheadOfPivot = 14.0f;
+constexpr float kEyeAheadOfPivot = 10.0f;
 constexpr float kChrisFaceSize = 12.0f;
 constexpr int kMinFaceJoints = 10;
 
@@ -6277,8 +6277,13 @@ bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[
     }
 
     const float flat = std::sqrt(forward[0] * forward[0] + forward[2] * forward[2]);
-    const float aheadX = flat > 1e-4f ? forward[0] / flat : 0.0f;
-    const float aheadZ = flat > 1e-4f ? forward[2] / flat : 1.0f;
+    static float s_lastAheadX = 0.0f, s_lastAheadZ = 1.0f;
+    if (flat > 0.15f) {
+        s_lastAheadX = forward[0] / flat;
+        s_lastAheadZ = forward[2] / flat;
+    }
+    const float aheadX = s_lastAheadX;
+    const float aheadZ = s_lastAheadZ;
     // The same running lead the rig applies, so the two placements agree.
     outEye[0] = pivot[0] + aheadX * kEyeAheadOfPivot + g_leadX.load(std::memory_order_relaxed);
     outEye[1] = pivot[1] + eyeAbove;
