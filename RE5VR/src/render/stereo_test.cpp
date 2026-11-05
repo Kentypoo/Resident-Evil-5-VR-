@@ -1464,6 +1464,14 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const float dy = relY * scale;
             const float dz = relZ * scale;
 
+            // Physical neck pivot offset in room tracking space.
+            // The headset sits ~0.09m (9cm) forward along (hx, hz) from the cervical neck axis.
+            // Subtracting this forward component isolates pure physical translation of the neck,
+            // so 180 deg and 360 deg head turns produce 0 horizontal displacement on Chris's capsule.
+            constexpr float kNeckAheadMeters = 0.09f;
+            const float neckDx = dx - hx * (kNeckAheadMeters * scale);
+            const float neckDz = dz - (hz - 1.0f) * (kNeckAheadMeters * scale);
+
             const bool roomscaleCapsuleActive = haveBodyEye && !departed && XrInput_GetSettings().roomStep;
             if (roomscaleCapsuleActive) {
                 // Capsule position already incorporates the horizontal roomscale offset.
@@ -1476,9 +1484,9 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             if (leftEye) {
                 AcquireSRWLockExclusive(&s_leanLock);
                 for (int i = 0; i < 3; ++i)
-                    g_leanWorld[i] = baseBasis.right[i] * dx + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
-                g_leanRoomDx = dx;
-                g_leanRoomDz = dz;
+                    g_leanWorld[i] = baseBasis.right[i] * neckDx + baseBasis.up[i] * dy + baseBasis.forward[i] * neckDz;
+                g_leanRoomDx = neckDx;
+                g_leanRoomDz = neckDz;
                 std::memcpy(g_leanRight, baseBasis.right, sizeof(g_leanRight));
                 std::memcpy(g_leanForward, baseBasis.forward, sizeof(g_leanForward));
                 g_haveLeanWorld = true;
@@ -1517,8 +1525,10 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                     float toHr[2] = { 1.0f, 0.0f }, toHf[2] = { 0.0f, 1.0f };
                     if (CameraRigHook_BodyFollowActive())
                         RoomFrameOfHead(leftView, rightView, toHr, toHf);
-                    g_roomStep[0] = relX * toHr[0] + relZ * toHr[1];
-                    g_roomStep[1] = relX * toHf[0] + relZ * toHf[1];
+                    const float neckRelX = relX - hx * kNeckAheadMeters;
+                    const float neckRelZ = relZ - (hz - 1.0f) * kNeckAheadMeters;
+                    g_roomStep[0] = neckRelX * toHr[0] + neckRelZ * toHr[1];
+                    g_roomStep[1] = neckRelX * toHf[0] + neckRelZ * toHf[1];
                     g_haveRoomStep = true;
                 }
             }

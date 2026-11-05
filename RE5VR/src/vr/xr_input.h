@@ -256,7 +256,7 @@ struct XrInputSettings {
     // On with leaning (2026-09-24, user: "I think it should automatically make
     // your characters torso lean with you"). It costs nothing when leaning is
     // off, because it asks for the lean offset first and there is not one.
-    bool spineLean = true;
+    bool spineLean = false;
     // Step in your room and he takes a step (2026-09-23). The spine covers
     // the small offsets; past what a lean can reach, his legs have to do it,
     // and his legs are the only part of this the game itself understands -
