@@ -1474,8 +1474,13 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
 
             const bool roomscaleCapsuleActive = haveBodyEye && !departed && XrInput_GetSettings().roomStep;
             if (roomscaleCapsuleActive) {
-                // Capsule position already incorporates the horizontal roomscale offset.
-                // Only vertical crouch/height difference (dy) needs to be added to the camera.
+                // Capsule position incorporates the neck roomscale offset (neckDx, neckDz).
+                // Add the eye-to-neck delta (dx - neckDx, dz - neckDz) directly to basis.camPos
+                // so the headset visual camera and pivot point remain 100% rock-solid with zero world sliding.
+                const float eyeDiffX = dx - neckDx;
+                const float eyeDiffZ = dz - neckDz;
+                for (int i = 0; i < 3; ++i)
+                    basis.camPos[i] += baseBasis.right[i] * eyeDiffX + baseBasis.forward[i] * eyeDiffZ;
                 basis.camPos[1] += dy;
             } else {
                 for (int i = 0; i < 3; ++i)
