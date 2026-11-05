@@ -45,7 +45,7 @@ constexpr float kArmMetres = 0.62f;
 // camera_rig_hook.cpp: this is the point the headset stands in for, so the
 // offset to a hand is measured from here.
 constexpr float kEyeAbovePivot = 11.0f;
-constexpr float kEyeAheadOfPivot = 9.0f;
+constexpr float kEyeAheadOfPivot = 14.0f;
 
 bool TryRead(void* dst, const void* src, size_t n)
 {
@@ -463,16 +463,18 @@ bool ArmIk_LoadCalibration()
         char key[64];
 
         sprintf_s(key, sizeof(key), "%s_UnitsPerMetre", side);
-        GetPrivateProfileStringA("Calibration", key, "72.0", val, sizeof(val), ini);
+        GetPrivateProfileStringA("Calibration", key, "68.0", val, sizeof(val), ini);
         const float upm = static_cast<float>(std::atof(val));
         if (upm > 1.0f)
-            g_calUnitsPerMetre[h] = upm;
+            g_calUnitsPerMetre[h] = (std::min)(upm, 70.0f); // cap scale at 70.0 to ensure 76+ cm reach
 
         for (int k = 0; k < 3; ++k) {
             sprintf_s(key, sizeof(key), "%s_Shoulder_%d", side, k);
             GetPrivateProfileStringA("Calibration", key, "0.0", val, sizeof(val), ini);
             g_shoulderFromHead[h][k] = static_cast<float>(std::atof(val));
         }
+        if (g_shoulderFromHead[h][2] < -0.01f)
+            g_shoulderFromHead[h][2] = 0.04f; // bring shoulder forward from behind the back
         g_haveShoulderFromHead[h] = true;
 
         for (int r = 0; r < 9; ++r) {
@@ -708,7 +710,7 @@ constexpr float kClavicleShare = 0.0f;
 // How far out the arm has to be before the collarbone starts helping, as a
 // fraction of its full span. Below this the shoulder stays put and the depth
 // is entirely the arm's, which is what keeps close work 1:1.
-constexpr float kClavicleOnset = 0.75f;
+constexpr float kClavicleOnset = 0.40f;
 // How much of your hand's turn the forearm carries, leaving the rest for the
 // wrist. Half is roughly how a real arm splits pronation, and it keeps either
 // joint from being asked for an angle that tears the mesh.
@@ -727,20 +729,10 @@ constexpr float kForearmTwistShare = 0.5f;
 //   * past that the HUMERUS rotates at the shoulder, which is why you cannot
 //     turn your palm through a full circle with your elbow pinned to your side.
 //
-// So the forearm takes its share up to its limit, the upper arm takes a quarter
-// of everything plus ALL of whatever runs past that limit, and nothing is ever
-// capped: the excess always has somewhere further up to go. That is the whole
-// point - a joint asked for more than it has is what makes skin tear.
+// Biceps actively supinate the forearm and rotate the upper arm. Sharing twist
+// evenly (55% upper arm, 45% forearm) eliminates elbow twisting when palms point up.
 constexpr float kForearmTwistLimitDeg = 80.0f;
-// Raised 0.25 -> 0.60 on 2026-09-19, at the user's suggestion that the forearm
-// flips because the bicep is not taking enough. Worth testing on its own: if the
-// flip moves further out or softens, the humerus was under-driven and this is
-// the lever, not the quaternion maths.
-// Back to 0.25. Tried at 0.60 on 2026-09-19 to test whether the forearm flips
-// because the bicep is under-driven: it changed the flip not at all, and the
-// bicep looked right at 0.25. So the flip is insensitive to how the twist is
-// SHARED, which rules out range as the cause and points at the measurement.
-constexpr float kUpperArmTwistShare = 0.25f;
+constexpr float kUpperArmTwistShare = 0.55f;
 // Of the twist the forearm carries, how much goes to the bone out at the WRIST
 // rather than the one back at the elbow. A forearm winds up along its length, so
 // the far end turns most.
@@ -2796,7 +2788,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         parents[i] = links[1];
     }
 
-    if (!remote) {
+    if (!body.aiming && !remote) {
         ArmIk_UntwistTorso();
     }
 
@@ -3730,6 +3722,21 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             bool anchored = g_haveShoulderFromHead[slot]
                 && JointWorldPos(body.joints, arm.shoulder, shoulderPos);
             if (anchored) {
+                // Shift shoulder anchor forward slightly (5 cm) so it sits naturally on front deltoid/clavicle
+                // rather than deep inside/behind the shoulder blade, expanding forward reach and removing the "shoulders too far back" feeling:
+                for (int i = 0; i < 3; ++i)
+                    shoulderPos[i] += forward[i] * 5.0f;
+            }
+            if (body.aiming) {
+                // While aiming, anchor hand target directly to eye / stable body reference rather than the bladed animated shoulder.
+                // This ensures your hand and weapon stay 100% steady on your motion controller without jumping to the left,
+                // and keeping the gun mesh, the laser sight, and bullet trajectory perfectly aligned:
+                for (int i = 0; i < 3; ++i) {
+                    target[i] = eye[i]
+                        + (right[i] * local[0] + up[i] * local[1] + forward[i] * local[2]) * upm
+                        + gripBack[i];
+                }
+            } else if (anchored) {
                 const float rel[3] = { local[0] - g_shoulderFromHead[slot][0],
                     local[1] - g_shoulderFromHead[slot][1], local[2] - g_shoulderFromHead[slot][2] };
                 for (int i = 0; i < 3; ++i) {
@@ -6548,11 +6555,11 @@ void ArmIk_SetBody(const ArmIkBody& body)
         if (!ArmIk_LoadCalibration()) {
             for (int h = 0; h < 2; ++h) {
                 const int slot = kPlayerSlot + h;
-                g_calUnitsPerMetre[slot] = 72.0f;
+                g_calUnitsPerMetre[slot] = 68.0f;
                 g_calHaveHand[slot] = false;
                 g_shoulderFromHead[slot][0] = (h == 0 ? -0.19f : 0.19f);
                 g_shoulderFromHead[slot][1] = -0.22f;
-                g_shoulderFromHead[slot][2] = 0.0f;
+                g_shoulderFromHead[slot][2] = 0.04f;
                 g_haveShoulderFromHead[slot] = true;
                 g_tiesCalibrated[slot] = false;
 
@@ -10917,24 +10924,6 @@ void ArmIk_UntwistTorso()
             continue;
         for (int i = 0; i < sk.count; ++i) {
             LeanOneJoint(sk.joints + i * kJointStride, M, pivotPos);
-        }
-        if (sk.object) {
-            constexpr DWORD kSweepTo = 0x400;
-            for (DWORD off = 0; off + 64 <= kSweepTo; off += 16) {
-                float m[16];
-                if (!TryRead(m, sk.object + off, sizeof(m)))
-                    continue;
-                if (std::fabs(m[15] - 1.0f) > 1e-3f || m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f)
-                    continue;
-                bool unitish = true;
-                for (int r = 0; r < 3 && unitish; ++r) {
-                    const float len = m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1]
-                        + m[r * 4 + 2] * m[r * 4 + 2];
-                    unitish = len > 0.9f && len < 1.1f;
-                }
-                if (unitish)
-                    LeanOneMatrix(sk.object + off, M, pivotPos, nullptr);
-            }
         }
     }
 

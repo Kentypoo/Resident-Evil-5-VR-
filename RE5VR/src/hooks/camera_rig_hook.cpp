@@ -1032,7 +1032,7 @@ constexpr unsigned char kChestJointId = 3;
 // scaled by it. That puts Sheva's eye at 155.5 against Chris's 168
 // (x0.926, matching her body: head pivot 146.7 vs 157.0, x0.934).
 constexpr float kEyeAbovePivot = 11.0f;
-constexpr float kEyeAheadOfPivot = 9.0f;
+constexpr float kEyeAheadOfPivot = 14.0f;
 constexpr float kChrisFaceSize = 12.0f;
 constexpr int kMinFaceJoints = 10;
 
@@ -6265,6 +6265,17 @@ bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[
             }
         }
     }
+
+    // Lock standing eye/neck height while aiming so camera height does not drop when Chris crouches
+    unsigned char aimFlag = 0;
+    const bool isAiming = g_playerController && TryRead(&aimFlag, g_playerController + kOffControllerAimFlag, sizeof(aimFlag)) && aimFlag == 1;
+    static float s_lastStandingNeckY = 0.0f;
+    if (!isAiming && pivot[1] > 50.0f) {
+        s_lastStandingNeckY = pivot[1];
+    } else if (isAiming && s_lastStandingNeckY > 50.0f) {
+        pivot[1] = s_lastStandingNeckY;
+    }
+
     const float flat = std::sqrt(forward[0] * forward[0] + forward[2] * forward[2]);
     const float aheadX = flat > 1e-4f ? forward[0] / flat : 0.0f;
     const float aheadZ = flat > 1e-4f ? forward[2] / flat : 1.0f;

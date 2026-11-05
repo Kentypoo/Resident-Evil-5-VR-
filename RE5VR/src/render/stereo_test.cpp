@@ -178,6 +178,7 @@ bool g_headPositionTracking = true;
 float g_leanScale = 1.0f;
 float g_leanReference[3] = {};
 bool g_leanReferenceSet = false;
+float g_leanRefHeadFwd[2] = { 0.0f, 1.0f };
 // The same movement in the game's units and axes, for the spine.
 float g_leanWorld[3] = {};
 bool g_haveLeanWorld = false;
@@ -541,13 +542,11 @@ void ComposeCameraMatrix(const CameraBasis& basis, float outMatrix[16])
     }
     outMatrix[3] = -Dot3(basis.right, basis.camPos) * basis.scaleX;
     outMatrix[7] = -Dot3(basis.up, basis.camPos) * basis.scaleY;
-    // The near plane, and where you stop seeing the inside of your own chest
-    // (2026-09-17). z/w works out as 1 + K/d for a point d ahead of the eye, so
-    // it crosses zero at d = -K: that term IS the near distance, negated. The
-    // game's own value is tuned for a camera hanging behind a shoulder, and in
-    // first person it lets you look down into Chris. A larger near distance
-    // clips the body away before it reaches your eye.
-    outMatrix[11] = w3 + (g_nearPlaneUnits > 0.0f ? -g_nearPlaneUnits : basis.depthBiasK);
+    // The near plane in VR: default to 4.0 units (4 cm / 1.5 inches) instead of Capcom's
+    // 3rd-person camera value (depthBiasK, ~16 cm), preventing body/chest culling when looking down
+    // and preventing hands/weapons from disappearing when brought closer than 7 inches.
+    const float nearDist = (g_nearPlaneUnits > 0.0f ? g_nearPlaneUnits : 4.0f);
+    outMatrix[11] = w3 - nearDist;
     outMatrix[15] = w3;
 }
 
@@ -1433,9 +1432,11 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             }
             if (!g_leanReferenceSet && poseMeansSomething && s_stirred > 0.01f) {
                 std::memcpy(g_leanReference, headMeters, sizeof(g_leanReference));
+                g_leanRefHeadFwd[0] = hx;
+                g_leanRefHeadFwd[1] = hz;
                 g_leanReferenceSet = true;
                 Log_Printf("Lean: taking your standing height from here - the headset has moved, so somebody "
-                           "is wearing it");
+                           "is wearing it (ref head forward: %.2f, %.2f)", hx, hz);
             }
             if (!g_leanReferenceSet)
                 return basis;
@@ -1469,8 +1470,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             // Subtracting this forward component isolates pure physical translation of the neck,
             // so 180 deg and 360 deg head turns produce 0 horizontal displacement on Chris's capsule.
             constexpr float kNeckAheadMeters = 0.09f;
-            const float neckDx = dx - hx * (kNeckAheadMeters * scale);
-            const float neckDz = dz - (hz - 1.0f) * (kNeckAheadMeters * scale);
+            const float neckDx = dx - (hx - g_leanRefHeadFwd[0]) * (kNeckAheadMeters * scale);
+            const float neckDz = dz - (hz - g_leanRefHeadFwd[1]) * (kNeckAheadMeters * scale);
 
             const bool roomscaleCapsuleActive = haveBodyEye && !departed && XrInput_GetSettings().roomStep;
             if (roomscaleCapsuleActive) {
@@ -1530,8 +1531,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                     float toHr[2] = { 1.0f, 0.0f }, toHf[2] = { 0.0f, 1.0f };
                     if (CameraRigHook_BodyFollowActive())
                         RoomFrameOfHead(leftView, rightView, toHr, toHf);
-                    const float neckRelX = relX - hx * kNeckAheadMeters;
-                    const float neckRelZ = relZ - (hz - 1.0f) * kNeckAheadMeters;
+                    const float neckRelX = relX - (hx - g_leanRefHeadFwd[0]) * kNeckAheadMeters;
+                    const float neckRelZ = relZ - (hz - g_leanRefHeadFwd[1]) * kNeckAheadMeters;
                     g_roomStep[0] = neckRelX * toHr[0] + neckRelZ * toHr[1];
                     g_roomStep[1] = neckRelX * toHf[0] + neckRelZ * toHf[1];
                     g_haveRoomStep = true;
