@@ -362,18 +362,23 @@ volatile LONG g_calibratePending = 0;
 // When a costume or character last took the calibration away with it, so the
 // menu can put a prompt on screen rather than leaving it in the log.
 unsigned long long g_costumeChangedMs = 0;
-bool g_tiesCalibrated[kArmSlots] = {};
+bool g_tiesCalibrated[kArmSlots] = { true, true, true, true };
 float g_charRight[3] = { 1.0f, 0.0f, 0.0f };
 float g_charUp[3] = { 0.0f, 1.0f, 0.0f };
 float g_charForward[3] = { 0.0f, 0.0f, 1.0f };
-float g_calUnitsPerMetre[kArmSlots] = {};
+float g_calUnitsPerMetre[kArmSlots] = { 100.0f, 100.0f, 100.0f, 100.0f };
 float g_calHand[kArmSlots][3] = {};
 bool g_calHaveHand[kArmSlots] = {};
 // Where each of YOUR shoulders sits relative to your headset, in metres, taken
-// from the T-pose. The one measurement that makes shoulder-to-hand mean the
-// same thing on both bodies.
-float g_shoulderFromHead[kArmSlots][3] = {};
-bool g_haveShoulderFromHead[kArmSlots] = {};
+// from the T-pose. Permanent anatomical defaults (-0.19m / +0.19m side, -0.22m down)
+// eliminate the need to run T-pose calibration and keep virtual hands locked 1:1.
+float g_shoulderFromHead[kArmSlots][3] = {
+    { -0.19f, -0.22f, 0.0f },
+    {  0.19f, -0.22f, 0.0f },
+    { -0.19f, -0.22f, 0.0f },
+    {  0.19f, -0.22f, 0.0f }
+};
+bool g_haveShoulderFromHead[kArmSlots] = { true, true, true, true };
 // Which way the hand bone runs, published by the solve so the target can be
 // pulled back off the controller onto the actual wrist.
 int g_foreAxis[kArmSlots] = { -1, -1, -1, -1 };
@@ -2691,6 +2696,10 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         parents[i] = links[1];
     }
 
+    if (!remote) {
+        ArmIk_UntwistTorso();
+    }
+
     // The character's own axes. Row 0 of the transform at +0x60 is across the
     // body, not along it - the correction the head lock already needed - and it
     // points LEFT, not right (2026-09-17). Nothing before this had a reason to
@@ -3328,6 +3337,10 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         float upm = unitsPerMetre;
         if (g_calUnitsPerMetre[slot] > 1.0f) {
             upm = g_calUnitsPerMetre[slot];
+            if (settings.armIkScale > 0.05f)
+                upm /= settings.armIkScale;
+        } else {
+            upm = 100.0f;
             if (settings.armIkScale > 0.05f)
                 upm /= settings.armIkScale;
         }
@@ -6411,9 +6424,13 @@ void ArmIk_SetBody(const ArmIkBody& body)
         for (int h = 0; h < 2; ++h) {
             const int slot = kPlayerSlot + h;
             if (!keepScale) {
-                g_calUnitsPerMetre[slot] = 0.0f;
+                g_calUnitsPerMetre[slot] = 100.0f;
                 g_calHaveHand[slot] = false;
-                g_haveShoulderFromHead[slot] = false;
+                g_shoulderFromHead[slot][0] = (h == 0 ? -0.19f : 0.19f);
+                g_shoulderFromHead[slot][1] = -0.22f;
+                g_shoulderFromHead[slot][2] = 0.0f;
+                g_haveShoulderFromHead[slot] = true;
+                g_tiesCalibrated[slot] = true;
             }
             g_tiesCalibrated[slot] = false;
             g_haveWristOffset[slot] = false;
@@ -10643,6 +10660,122 @@ bool LeanOneJoint(unsigned char* jp, const float M[9], const float pivotPos[3])
         return false;
     TryWrite(jp + kOffJointWorldPos, pos, sizeof(pos));
     return true;
+}
+
+void ArmIk_UntwistTorso()
+{
+    const XrInputSettings settings = XrInput_GetSettings();
+    if (!settings.untwistTorso || !g_haveBody || !g_body.joints || !g_body.character 
+        || !g_body.left.valid || !g_body.right.valid)
+        return;
+
+    const int count = g_body.jointCount < kMaxJoints ? g_body.jointCount : kMaxJoints;
+    if (count < 8)
+        return;
+
+    static unsigned char s_parent[kMaxJoints];
+    for (int i = 0; i < count; ++i) {
+        unsigned char links[4] = {};
+        s_parent[i] = 0xFF;
+        if (TryRead(links, g_body.joints + i * kJointStride + kOffJointLinks, sizeof(links)))
+            s_parent[i] = links[1];
+    }
+
+    bool isLeftAncestor[kMaxJoints] = {};
+    for (int j = g_body.left.shoulder; j >= 0 && j < count; ) {
+        isLeftAncestor[j] = true;
+        const int up = s_parent[j];
+        if (up == 0xFF || up == j || up >= count)
+            break;
+        j = up;
+    }
+
+    int chestPivot = -1;
+    for (int j = g_body.right.shoulder; j >= 0 && j < count; ) {
+        if (isLeftAncestor[j]) {
+            chestPivot = j;
+            break;
+        }
+        const int up = s_parent[j];
+        if (up == 0xFF || up == j || up >= count)
+            break;
+        j = up;
+    }
+
+    if (chestPivot < 0) {
+        for (int j = g_body.head; j >= 0 && j < count; ) {
+            const int up = s_parent[j];
+            if (up == 0xFF || up == j || up >= count)
+                break;
+            chestPivot = up;
+            break;
+        }
+    }
+    if (chestPivot < 0)
+        return;
+
+    float sLeft[3], sRight[3];
+    if (!JointWorldPos(g_body.joints, g_body.left.shoulder, sLeft) ||
+        !JointWorldPos(g_body.joints, g_body.right.shoulder, sRight))
+        return;
+
+    const float sX = sRight[0] - sLeft[0];
+    const float sZ = sRight[2] - sLeft[2];
+    const float sLen = std::sqrt(sX * sX + sZ * sZ);
+    if (sLen < 1.0f)
+        return;
+    const float sDirX = sX / sLen;
+    const float sDirZ = sZ / sLen;
+
+    float row0[4] = {};
+    if (!TryRead(row0, g_body.character + kOffBodyTransform, sizeof(row0)))
+        return;
+    const float rightX = -row0[0], rightZ = -row0[2];
+    const float rLen = std::sqrt(rightX * rightX + rightZ * rightZ);
+    if (rLen < 1e-4f)
+        return;
+    const float rDirX = rightX / rLen;
+    const float rDirZ = rightZ / rLen;
+
+    const float dot = sDirX * rDirX + sDirZ * rDirZ;
+    const float crossY = sDirX * rDirZ - sDirZ * rDirX;
+
+    if (dot > 0.9999f || dot < -0.5f)
+        return;
+
+    float pivotPos[3];
+    if (!JointWorldPos(g_body.joints, chestPivot, pivotPos))
+        return;
+
+    const float cosT = dot;
+    const float sinT = crossY;
+    const float M[9] = {
+        cosT,  0.0f,  sinT,
+        0.0f,  1.0f,  0.0f,
+       -sinT,  0.0f,  cosT
+    };
+
+    static bool s_turn[kMaxJoints];
+    for (int i = 0; i < count; ++i) {
+        s_turn[i] = false;
+        int j = i, guard = 0;
+        while (j >= 0 && j < count && guard++ < count) {
+            if (j == chestPivot) {
+                s_turn[i] = true;
+                break;
+            }
+            const int up = s_parent[j];
+            if (up == 0xFF || up == j || up >= count)
+                break;
+            j = up;
+        }
+    }
+
+    for (int i = 0; i < count; ++i) {
+        if (!s_turn[i])
+            continue;
+        LeanOneJoint(g_body.joints + i * kJointStride, M, pivotPos);
+    }
 }
 
 void ArmIk_LeanSpine()

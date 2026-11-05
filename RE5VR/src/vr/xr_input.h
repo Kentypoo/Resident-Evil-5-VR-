@@ -151,7 +151,7 @@ struct XrInputSettings {
     // constant once before and taken back out, because it was changed at the same
     // time as the arm-length measurement and the two corrections fought. One at a
     // time this time.
-    float armIkWristPivotM = 0.0f;
+    float armIkWristPivotM = 0.08f;
     // Developer: pick one joint and turn it a long way, so it is obvious what
     // that joint actually drives. -1 is off. Everything else about the solve
     // carries on as normal; this lands on top.
@@ -257,6 +257,10 @@ struct XrInputSettings {
     // your characters torso lean with you"). It costs nothing when leaning is
     // off, because it asks for the lean offset first and there is not one.
     bool spineLean = false;
+    // Untwist upper torso and square shoulders (2026-11-05). Removes Capcom\'s
+    // 3rd-person combat stance twist where left shoulder is thrust forward
+    // and right shoulder tucked back, keeping Chris\'s chest naturally square in VR.
+    bool untwistTorso = true;
     // Step in your room and he takes a step (2026-09-23). The spine covers
     // the small offsets; past what a lean can reach, his legs have to do it,
     // and his legs are the only part of this the game itself understands -

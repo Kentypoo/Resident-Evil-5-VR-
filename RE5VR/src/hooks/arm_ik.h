@@ -216,6 +216,9 @@ void ArmIk_WatchTheReload();
 
 // Lean the upper body by however far your head has moved in the room. Called
 // from the camera rig hook, before the gun is dealt with.
+// Untwist the upper torso/chest so Chris's shoulders are square with his body in VR.
+void ArmIk_UntwistTorso();
+
 void ArmIk_LeanSpine();
 
 // Why the partner's arms are or are not moving. "Nothing arrived" and "it

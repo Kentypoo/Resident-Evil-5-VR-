@@ -3538,21 +3538,16 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         s_wasFollow = true;
     } else {
         if (s_wasFollow) {
-            // The gun came up, or the headset went quiet. The aim code works
-            // from the body, so it gets the body back facing the heading and
-            // not the head: the view does not move, because the view never
-            // read the body.
-            if (std::fabs(WrapDeg180(theta - s_lastTarget)) < 20.0f)
-                TurnBodyBy(character, WrapDeg180(s_heading - theta));
-            else
-                s_heading = WrapDeg180(theta - s_overlay);
-            s_overlay = 0.0f;
+            // Gun raised / aiming started: Chris's body stays facing where the
+            // player is looking (theta). Do NOT snap the body back to s_heading!
+            // The aiming camera / rigs already rotated to this heading while free-looking,
+            // so Chris's torso, shoulders, and weapon are naturally aligned.
             s_wasFollow = false;
         } else {
-            // Not ours: the heading is simply wherever the body points.
-            s_heading = theta;
+            // While aiming or not following, keep s_heading aligned with character facing
+            s_heading = WrapDeg180(theta - s_overlay);
         }
-        s_lastTarget = s_heading;
+        s_lastTarget = theta;
     }
 
     g_playspaceThetaDeg.store(s_heading, std::memory_order_relaxed);
@@ -5592,6 +5587,7 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                 ikBody.aiming = TryRead(&aimNow, controller + kOffControllerAimFlag, sizeof(aimNow))
                     && aimNow == 1;
                 ArmIk_SetBody(ikBody);
+                ArmIk_UntwistTorso();
                 ArmIk_LeanSpine(); // does nothing unless the body is set to lean with you
                 ArmIk_SteadyGun(); // does nothing unless 'Steady the gun when firing' is ticked
             }
@@ -5801,10 +5797,9 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
     // NOT follow the head: the whole point is a single rotation source, so the
     // runtime's reprojection has nothing to disagree with. See g_pictureTurnMode.
     const bool headWanted = vrActive && isPlayer && g_headFollow.load(std::memory_order_relaxed) &&
-        !CameraRigHook_BodyFollowActive() &&
         StereoTest_GetPictureTurnMode() != kPictureTurnModeCompositorOnly;
-    const bool aimViewTest = headWanted && g_aimViewTest.load(std::memory_order_relaxed);
-    const bool headFollow = headWanted && !aiming && !aimViewTest;
+    const bool aimViewTest = false; // Aim rigs rotate with the headset while free-looking so aim direction logic matches player view
+    const bool headFollow = headWanted && !aiming;
     if (isPlayer)
         g_headFollowDriving.store(headFollow, std::memory_order_release);
     const int hfBack = 1 - (g_hfTargetsFront.load(std::memory_order_relaxed) == 1 ? 1 : 0);

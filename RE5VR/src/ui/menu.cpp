@@ -328,6 +328,7 @@ void ApplySettings(const AllSettings& in)
     X("VR", "HeadTurnDead", xrInput.headTurnDeadDeg)                 \
     X("VR", "HeadTurnFull", xrInput.headTurnFullDeg)                 \
     X("VR", "SpineLean", xrInput.spineLean)                          \
+    X("VR", "UntwistTorso", xrInput.untwistTorso)                      \
     X("VR", "RoomStep", xrInput.roomStep)                            \
     X("VR", "RoomStepDead", xrInput.roomStepDeadM)                   \
     X("VR", "RoomStepFull", xrInput.roomStepFullM)                   \
@@ -1343,6 +1344,8 @@ void DrawVrTab(AllSettings& s, bool& changed)
         HelpMarker("How thick a body is. Raise it if you can push into somebody before you feel them; lower it "
                    "if you cannot reach past an arm to what is behind it.");
         ImGui::EndDisabled();
+        changed |= ImGui::Checkbox("Untwist torso and square shoulders", &s.xrInput.untwistTorso);
+        HelpMarker("Squares Chris\'s chest and shoulders with your physical torso in VR, untwisting the 3rd-person bladed stance.");
         changed |= ImGui::Checkbox("Your body leans with you", &s.xrInput.spineLean);
         HelpMarker("Lean out from cover and your character leans too, from the base of his spine, instead of "
                    "only the camera moving. Needs leaning and peeking turned on, since it follows the same "
