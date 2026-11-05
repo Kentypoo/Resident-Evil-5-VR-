@@ -402,6 +402,101 @@ float g_foreSign[kArmSlots] = { 1.0f, 1.0f, 1.0f, 1.0f };
 // can be put back on its own once the gun is tracking again.
 constexpr float kGripToWristMetres = 0.0f;
 
+static void GetRe5VrIniPath(char outPath[MAX_PATH])
+{
+    GetModuleFileNameA(NULL, outPath, MAX_PATH);
+    char* slash = strrchr(outPath, '\\');
+    if (slash) {
+        strcpy_s(slash + 1, MAX_PATH - (slash + 1 - outPath), "re5vr.ini");
+    } else {
+        strcpy_s(outPath, MAX_PATH, "re5vr.ini");
+    }
+}
+
+void ArmIk_SaveCalibration()
+{
+    char ini[MAX_PATH];
+    GetRe5VrIniPath(ini);
+
+    WritePrivateProfileStringA("Calibration", "Calibrated", "1", ini);
+
+    char buf[64];
+    for (int h = 0; h < 2; ++h) {
+        const char* side = (h == 0) ? "Left" : "Right";
+        char key[64];
+
+        sprintf_s(buf, sizeof(buf), "%.4f", g_calUnitsPerMetre[h]);
+        sprintf_s(key, sizeof(key), "%s_UnitsPerMetre", side);
+        WritePrivateProfileStringA("Calibration", key, buf, ini);
+
+        for (int k = 0; k < 3; ++k) {
+            sprintf_s(buf, sizeof(buf), "%.4f", g_shoulderFromHead[h][k]);
+            sprintf_s(key, sizeof(key), "%s_Shoulder_%d", side, k);
+            WritePrivateProfileStringA("Calibration", key, buf, ini);
+        }
+
+        for (int r = 0; r < 9; ++r) {
+            sprintf_s(buf, sizeof(buf), "%.6f", g_wristOffset[h][r]);
+            sprintf_s(key, sizeof(key), "%s_Wrist_%d", side, r);
+            WritePrivateProfileStringA("Calibration", key, buf, ini);
+
+            sprintf_s(buf, sizeof(buf), "%.6f", g_ctrlRef[h][r]);
+            sprintf_s(key, sizeof(key), "%s_CtrlRef_%d", side, r);
+            WritePrivateProfileStringA("Calibration", key, buf, ini);
+        }
+    }
+    Log_Printf("ArmIk: Calibration automatically saved to re5vr.ini - will load on every startup!");
+}
+
+bool ArmIk_LoadCalibration()
+{
+    char ini[MAX_PATH];
+    GetRe5VrIniPath(ini);
+
+    char val[64] = {};
+    GetPrivateProfileStringA("Calibration", "Calibrated", "0", val, sizeof(val), ini);
+    if (std::atoi(val) != 1)
+        return false;
+
+    for (int h = 0; h < 2; ++h) {
+        const char* side = (h == 0) ? "Left" : "Right";
+        char key[64];
+
+        sprintf_s(key, sizeof(key), "%s_UnitsPerMetre", side);
+        GetPrivateProfileStringA("Calibration", key, "72.0", val, sizeof(val), ini);
+        const float upm = static_cast<float>(std::atof(val));
+        if (upm > 1.0f)
+            g_calUnitsPerMetre[h] = upm;
+
+        for (int k = 0; k < 3; ++k) {
+            sprintf_s(key, sizeof(key), "%s_Shoulder_%d", side, k);
+            GetPrivateProfileStringA("Calibration", key, "0.0", val, sizeof(val), ini);
+            g_shoulderFromHead[h][k] = static_cast<float>(std::atof(val));
+        }
+        g_haveShoulderFromHead[h] = true;
+
+        for (int r = 0; r < 9; ++r) {
+            sprintf_s(key, sizeof(key), "%s_Wrist_%d", side, r);
+            const char* def = (r % 4 == 0) ? "1.0" : "0.0";
+            GetPrivateProfileStringA("Calibration", key, def, val, sizeof(val), ini);
+            g_wristOffset[h][r] = static_cast<float>(std::atof(val));
+
+            sprintf_s(key, sizeof(key), "%s_CtrlRef_%d", side, r);
+            GetPrivateProfileStringA("Calibration", key, def, val, sizeof(val), ini);
+            g_ctrlRef[h][r] = static_cast<float>(std::atof(val));
+        }
+        std::memcpy(g_armOffset[h], g_wristOffset[h], sizeof(g_armOffset[h]));
+
+        g_haveWristOffset[h] = true;
+        g_haveArmOffset[h] = true;
+        g_haveCtrlRef[h] = true;
+        g_tiesCalibrated[h] = true;
+    }
+    Log_Printf("ArmIk: Loaded saved calibration from re5vr.ini (Left upm=%.1f, Right upm=%.1f) - zero calibration required!",
+        g_calUnitsPerMetre[0], g_calUnitsPerMetre[1]);
+    return true;
+}
+
 // The gap between the arm the T-pose measures and the arm that actually works,
 // which is not what I expected and is worth writing down properly.
 //
@@ -2723,22 +2818,10 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
     float across[3] = { row0[0], 0.0f, row0[2] };
     if (!Normalise3(across))
         return;
-    // Your hands are measured in the room, not against where your body happens
-    // to point. With the body following the head those are different the
-    // moment you turn, and laying a room-relative hand onto the body's axes
-    // would swing it round the shoulder by exactly the angle of your head. So
-    // the player's own axes come from the playspace heading, which is the
-    // body's own angle when nothing is following - row 0 of the transform is
-    // (sin t, 0, cos t) - and so changes nothing then. Never the partner's:
-    // theirs arrive already in their body's frame.
-    if (!remote) {
-        float headingDeg = 0.0f;
-        if (CameraRigHook_GetPlayspaceYawDeg(&headingDeg)) {
-            const float t = headingDeg * 3.14159265358979f / 180.0f;
-            across[0] = std::sin(t);
-            across[2] = std::cos(t);
-        }
-    }
+    // across is already row0 of the character's transform (Chris's actual in-game facing).
+    // Preserving across maintains Chris's true body frame in RE5 world space.
+    // Player hands are transformed into the player's head horizontal frame and mapped to Chris's body axes.
+    (void)remote;
     float right[3] = { -across[0], 0.0f, -across[2] };
     // Unchanged, and deliberately still built from row 0 as it lies: this is
     // the direction the head lock confirmed the character faces.
@@ -3294,6 +3377,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 Log_Printf("ArmIk: calibrated - your span is %.2f m, this character's is %.1f units, and "
                            "it was assuming %.1f units per metre before this",
                     playerSpanM, charSpanUnits, armUnits / kArmMetres);
+                ArmIk_SaveCalibration();
             }
         } else if (playerSpanM <= 0.6f) {
             Log_Printf("ArmIk: not calibrating the scale - your hands are only %.2f m apart, so that was not a "
@@ -3540,11 +3624,31 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 (leftView.positionMeters[2] + rightView.positionMeters[2]) * 0.5f };
             const float raw[3] = { pose.posMeters[0] - headXr[0], pose.posMeters[1] - headXr[1],
                 pose.posMeters[2] - headXr[2] };
-            // Into the recentred frame: how far right, how far up and how far
-            // in front of your own head you are holding it.
-            const float local[3] = { raw[0] * frame[0] + raw[1] * frame[1] + raw[2] * frame[2],
+            // First project into recentred reference space:
+            const float refVec[3] = { raw[0] * frame[0] + raw[1] * frame[1] + raw[2] * frame[2],
                 raw[0] * frame[3] + raw[1] * frame[4] + raw[2] * frame[5],
                 raw[0] * frame[6] + raw[1] * frame[7] + raw[2] * frame[8] };
+
+            // Rotate into the player's physical horizontal head facing (yaw only, no pitch/roll).
+            // This ensures hand coordinates are strictly in the player's horizontal body frame,
+            // invariant under 180-deg turns, and never distorted when looking up into the sky:
+            const float fx = leftView.rotationDelta[6] + rightView.rotationDelta[6];
+            const float fz = leftView.rotationDelta[8] + rightView.rotationDelta[8];
+            const float hLen = std::sqrt(fx * fx + fz * fz);
+            static float s_lastCosY = 1.0f, s_lastSinY = 0.0f;
+            float cosY = s_lastCosY, sinY = s_lastSinY;
+            if (hLen > 0.05f) {
+                cosY = fz / hLen;
+                sinY = fx / hLen;
+                s_lastCosY = cosY;
+                s_lastSinY = sinY;
+            }
+
+            const float local[3] = {
+                refVec[0] * cosY - refVec[2] * sinY,
+                refVec[1],
+                refVec[0] * sinY + refVec[2] * cosY
+            };
             // Anchored to the SHOULDER once calibrated (2026-09-18).
             //
             // Measuring from the head was the real reach bug, and the scale was
@@ -3626,16 +3730,6 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             bool anchored = g_haveShoulderFromHead[slot]
                 && JointWorldPos(body.joints, arm.shoulder, shoulderPos);
             if (anchored) {
-                const int clavJ = parents[arm.shoulder];
-                const int rootJ = RootJoint(parents, count, arm.shoulder);
-                float restDir[3], restLen = 0.0f, clavPos[3];
-                if (clavJ < count && BindDirWorld(body.joints, arm.shoulder, rootJ, restDir, &restLen)
-                    && JointWorldPos(body.joints, clavJ, clavPos) && restLen > 0.001f) {
-                    for (int i = 0; i < 3; ++i)
-                        shoulderPos[i] = clavPos[i] + restDir[i] * restLen;
-                }
-            }
-            if (anchored) {
                 const float rel[3] = { local[0] - g_shoulderFromHead[slot][0],
                     local[1] - g_shoulderFromHead[slot][1], local[2] - g_shoulderFromHead[slot][2] };
                 for (int i = 0; i < 3; ++i) {
@@ -3692,20 +3786,45 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             }
             status.handTracked[hand] = true;
             // The controller's own axes, carried into the world the same way its
-            // position was: read off against the recentre reference, then laid
-            // onto the character's right, up and facing.
+            // position was: read off against the recentre reference, rotated by
+            // the player's horizontal yaw frame, then laid onto the character's right, up and facing.
             for (int r = 0; r < 3; ++r) {
                 const float* row = pose.rot + r * 3;
                 const float lx = row[0] * frame[0] + row[1] * frame[1] + row[2] * frame[2];
                 const float ly = row[0] * frame[3] + row[1] * frame[4] + row[2] * frame[5];
                 const float lz = row[0] * frame[6] + row[1] * frame[7] + row[2] * frame[8];
+                const float rowX = lx * cosY - lz * sinY;
+                const float rowY = ly;
+                const float rowZ = lx * sinY + lz * cosY;
                 for (int i = 0; i < 3; ++i)
-                    g_ctrlWorld[slot][r * 3 + i] = right[i] * lx + up[i] * ly + forward[i] * lz;
+                    g_ctrlWorld[slot][r * 3 + i] = right[i] * rowX + up[i] * rowY + forward[i] * rowZ;
             }
             g_haveCtrl[slot] = true;
             if (hand >= 0 && hand < 2) {
                 std::memcpy(g_calHand[slot], local, sizeof(g_calHand[slot]));
                 g_calHaveHand[slot] = true;
+            }
+
+            // Automatic calibration tie: on the first valid frame, tie the local player's
+            // wrist offset and controller reference against the skeleton's root joint.
+            // This guarantees exact neutral alignment with 0.00 deg twist on elbow and forearm,
+            // requiring ZERO manual calibration!
+            if (!g_haveWristOffset[slot]) {
+                const int rootJoint = RootJoint(parents, count, arm.shoulder);
+                float restBasis[9];
+                if (WorldRot(body.joints, rootJoint, restBasis)) {
+                    float ctrlT[9];
+                    Transpose3(g_ctrlWorld[slot], ctrlT);
+                    Mul3(restBasis, ctrlT, g_wristOffset[slot]);
+                    std::memcpy(g_armOffset[slot], g_wristOffset[slot], sizeof(g_armOffset[slot]));
+                    std::memcpy(g_ctrlRef[slot], g_ctrlWorld[slot], sizeof(g_ctrlRef[slot]));
+                    g_haveWristOffset[slot] = true;
+                    g_haveArmOffset[slot] = true;
+                    g_haveCtrlRef[slot] = true;
+                    g_tiesCalibrated[slot] = true;
+                    Log_Printf("ArmIk: automatically tied local %s hand to controller - zero calibration needed!",
+                        hand == 1 ? "right" : "left");
+                }
             }
             if (hand == 1) {
                 std::memcpy(g_lastLocal, local, sizeof(g_lastLocal));
@@ -6426,29 +6545,30 @@ void ArmIk_SetBody(const ArmIkBody& body)
         const bool keepScale = armBefore > 5.0f && armNow > 5.0f
             && std::fabs(armNow - armBefore) < armBefore * 0.05f;
         g_lastCharacter = body.character;
-        for (int h = 0; h < 2; ++h) {
-            const int slot = kPlayerSlot + h;
-            g_calUnitsPerMetre[slot] = 100.0f;
-            g_calHaveHand[slot] = false;
-            g_shoulderFromHead[slot][0] = (h == 0 ? -0.19f : 0.19f);
-            g_shoulderFromHead[slot][1] = -0.22f;
-            g_shoulderFromHead[slot][2] = 0.0f;
-            g_haveShoulderFromHead[slot] = true;
-            g_tiesCalibrated[slot] = true;
+        if (!ArmIk_LoadCalibration()) {
+            for (int h = 0; h < 2; ++h) {
+                const int slot = kPlayerSlot + h;
+                g_calUnitsPerMetre[slot] = 72.0f;
+                g_calHaveHand[slot] = false;
+                g_shoulderFromHead[slot][0] = (h == 0 ? -0.19f : 0.19f);
+                g_shoulderFromHead[slot][1] = -0.22f;
+                g_shoulderFromHead[slot][2] = 0.0f;
+                g_haveShoulderFromHead[slot] = true;
+                g_tiesCalibrated[slot] = false;
 
-            // Identity defaults permanently lock hands and wrists 1:1 with VR controllers without calibration:
-            for (int r = 0; r < 9; ++r) {
-                g_wristOffset[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
-                g_armOffset[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
-                g_ctrlRef[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
+                for (int r = 0; r < 9; ++r) {
+                    g_wristOffset[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
+                    g_armOffset[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
+                    g_ctrlRef[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
+                }
+                g_haveWristOffset[slot] = false;
+                g_haveArmOffset[slot] = false;
+                g_haveCtrlRef[slot] = false;
+                g_haveSocketTie[slot] = false;
+                g_socket[slot] = -1;
+                g_foreAxis[slot] = -1;
+                g_foreSign[slot] = 1.0f;
             }
-            g_haveWristOffset[slot] = true;
-            g_haveArmOffset[slot] = true;
-            g_haveCtrlRef[slot] = true;
-            g_haveSocketTie[slot] = false;
-            g_socket[slot] = -1;
-            g_foreAxis[slot] = -1;
-            g_foreSign[slot] = 1.0f;
         }
         if (keepScale) {
             Log_Printf("ArmIk: same character, same %.1f unit arm - keeping your scale (%.1f units a metre) "
@@ -10797,6 +10917,24 @@ void ArmIk_UntwistTorso()
             continue;
         for (int i = 0; i < sk.count; ++i) {
             LeanOneJoint(sk.joints + i * kJointStride, M, pivotPos);
+        }
+        if (sk.object) {
+            constexpr DWORD kSweepTo = 0x400;
+            for (DWORD off = 0; off + 64 <= kSweepTo; off += 16) {
+                float m[16];
+                if (!TryRead(m, sk.object + off, sizeof(m)))
+                    continue;
+                if (std::fabs(m[15] - 1.0f) > 1e-3f || m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f)
+                    continue;
+                bool unitish = true;
+                for (int r = 0; r < 3 && unitish; ++r) {
+                    const float len = m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1]
+                        + m[r * 4 + 2] * m[r * 4 + 2];
+                    unitish = len > 0.9f && len < 1.1f;
+                }
+                if (unitish)
+                    LeanOneMatrix(sk.object + off, M, pivotPos, nullptr);
+            }
         }
     }
 

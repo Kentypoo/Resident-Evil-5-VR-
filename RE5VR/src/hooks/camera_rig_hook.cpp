@@ -999,6 +999,7 @@ void PlaceRigAtEye(unsigned char* rig, const float eye[3], float dx, float dy, f
 // Only YOUR character's head is collapsed: the one nearest last frame's
 // rendered camera, so Sheva walking into you keeps hers.
 constexpr DWORD kOffControllerCharacter = 0x140;
+constexpr DWORD kOffControllerAimFlag = 0x1B1;
 constexpr DWORD kOffNormalTransform = 0x230; // rig space -> world, normal mode
 constexpr DWORD kOffAimTransform = 0x1E0;    // rig space -> world, aim mode
 // The body's facing: a quaternion at +0x40, with two matrices built from it
@@ -2183,6 +2184,18 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
         }
     }
 
+    // Lock VR eye height while aiming so the view does not drop when Chris crouches into his stance
+    unsigned char aimFlag = 0;
+    const bool isAiming = TryRead(&aimFlag, controller + kOffControllerAimFlag, sizeof(aimFlag)) && aimFlag == 1;
+    static float s_lastNonAimEyeY = 0.0f;
+    if (vrActive && (!g_playerController || controller == g_playerController)) {
+        if (!isAiming && pivotWorld[1] > 50.0f) {
+            s_lastNonAimEyeY = pivotWorld[1];
+        } else if (isAiming && s_lastNonAimEyeY > 50.0f) {
+            pivotWorld[1] = s_lastNonAimEyeY;
+        }
+    }
+
     // Eye in rig space. VR gets its own forward offset (g_vrEyeAheadScale).
     float pivotNormal[3], pivotAim[3];
     WorldToRig(controller, kOffNormalTransform, pivotWorld, pivotNormal);
@@ -2579,7 +2592,6 @@ bool IsPlayerController(const unsigned char* controller)
 // player character only, aim flag at controller+0x1B1 (the camera
 // function's aim-group switch).
 constexpr bool kMoveWhileAiming = true;
-constexpr DWORD kOffControllerAimFlag = 0x1B1;
 
 // THE ACTION CAMERA FLAG (2026-09-28, found by elimination on End).
 //
