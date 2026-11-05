@@ -3516,7 +3516,7 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
             haveHead = false;
     }
 
-    const bool follow = haveHead && !aiming;
+    const bool follow = haveHead; // In standing VR, Chris's body always follows the headset turn (both free-look and aiming)
     if (follow) {
         if (!s_wasFollow)
             s_heading = WrapDeg180(theta - s_overlay);
@@ -3531,21 +3531,18 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         if (nowMs - s_toldMs >= 1000) {
             s_toldMs = nowMs;
             Log_Printf("BodyFollow: head %.1f deg right of the room, body overlay %.1f, heading %.1f, "
-                       "body was %.1f and is now %.1f (the game had moved it %.2f off where it was put)",
-                headRightDeg, s_overlay, s_heading, theta, target, WrapDeg180(theta - s_lastTarget));
+                       "body was %.1f and is now %.1f (the game had moved it %.2f off where it was put)%s",
+                headRightDeg, s_overlay, s_heading, theta, target, WrapDeg180(theta - s_lastTarget),
+                aiming ? " [AIMING]" : "");
         }
         s_lastTarget = target;
         s_wasFollow = true;
     } else {
         if (s_wasFollow) {
-            // Gun raised / aiming started: Chris's body stays facing where the
-            // player is looking (theta). Do NOT snap the body back to s_heading!
-            // The aiming camera / rigs already rotated to this heading while free-looking,
-            // so Chris's torso, shoulders, and weapon are naturally aligned.
             s_wasFollow = false;
         } else {
-            // While aiming or not following, keep s_heading aligned with character facing
-            s_heading = WrapDeg180(theta - s_overlay);
+            // While not following, keep s_heading aligned with character facing
+            s_heading = theta;
         }
         s_lastTarget = theta;
     }
@@ -3618,8 +3615,19 @@ void UpdateRoomscaleCapsule(unsigned char* character)
             s_anchorZ = pos[2];
             s_prevLeanValid = false;
         } else {
-            s_anchorX += gameMovedX;
-            s_anchorZ += gameMovedZ;
+            // In RE5, Chris is rooted during aiming unless thumbstick locomotion is used.
+            // Do NOT let the aim stance animation root motion displace the roomscale anchor!
+            unsigned char aimVal = 0;
+            const bool isAiming = g_playerController 
+                && TryRead(&aimVal, g_playerController + kOffControllerAimFlag, sizeof(aimVal)) 
+                && aimVal == 1;
+            float stickFwd = 0.0f, stickStrafe = 0.0f;
+            const bool stickActive = ReadLeftStick(&stickFwd, &stickStrafe) 
+                && (stickFwd * stickFwd + stickStrafe * stickStrafe > 0.05f * 0.05f);
+            if (!isAiming || stickActive) {
+                s_anchorX += gameMovedX;
+                s_anchorZ += gameMovedZ;
+            }
         }
     }
 
@@ -5797,8 +5805,9 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
     // NOT follow the head: the whole point is a single rotation source, so the
     // runtime's reprojection has nothing to disagree with. See g_pictureTurnMode.
     const bool headWanted = vrActive && isPlayer && g_headFollow.load(std::memory_order_relaxed) &&
+        !CameraRigHook_BodyFollowActive() &&
         StereoTest_GetPictureTurnMode() != kPictureTurnModeCompositorOnly;
-    const bool aimViewTest = false; // Aim rigs rotate with the headset while free-looking so aim direction logic matches player view
+    const bool aimViewTest = false;
     const bool headFollow = headWanted && !aiming;
     if (isPlayer)
         g_headFollowDriving.store(headFollow, std::memory_order_release);
