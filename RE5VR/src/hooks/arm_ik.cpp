@@ -311,16 +311,21 @@ bool AimSettled()
 {
     return g_aimingNow; // rolled back: no settle delay
 }
-float g_wristOffset[kArmSlots][9] = {};
-bool g_haveWristOffset[kArmSlots] = {};
-// The turn between your controller and the FOREARM, taken once with the gun up.
-// Tying the forearm rather than the hand is what gets 1:1 out of this skeleton:
-// the weapon socket hangs below the elbow, so the forearm is what carries the
-// gun, and a tie learned from the game's own aiming pose absorbs every constant
-// offset at once - the ninety degrees of roll the user had to hold by hand, and
-// whatever angle the grip makes with the bone.
-float g_armOffset[kArmSlots][9] = {};
-bool g_haveArmOffset[kArmSlots] = {};
+// 1:1 Identity ties: wrists and arms follow VR controllers directly without needing calibration.
+float g_wristOffset[kArmSlots][9] = {
+    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
+    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
+    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
+    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f }
+};
+bool g_haveWristOffset[kArmSlots] = { true, true, true, true };
+float g_armOffset[kArmSlots][9] = {
+    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
+    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
+    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
+    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f }
+};
+bool g_haveArmOffset[kArmSlots] = { true, true, true, true };
 // The weapon socket: a joint sitting exactly where the wrist is but hanging off
 // the ELBOW rather than the hand (joint 51, id 75, on this skeleton). It is what
 // a held item is actually attached to, which is why the gun travelled with the
@@ -6423,19 +6428,23 @@ void ArmIk_SetBody(const ArmIkBody& body)
         g_lastCharacter = body.character;
         for (int h = 0; h < 2; ++h) {
             const int slot = kPlayerSlot + h;
-            if (!keepScale) {
-                g_calUnitsPerMetre[slot] = 100.0f;
-                g_calHaveHand[slot] = false;
-                g_shoulderFromHead[slot][0] = (h == 0 ? -0.19f : 0.19f);
-                g_shoulderFromHead[slot][1] = -0.22f;
-                g_shoulderFromHead[slot][2] = 0.0f;
-                g_haveShoulderFromHead[slot] = true;
-                g_tiesCalibrated[slot] = true;
+            g_calUnitsPerMetre[slot] = 100.0f;
+            g_calHaveHand[slot] = false;
+            g_shoulderFromHead[slot][0] = (h == 0 ? -0.19f : 0.19f);
+            g_shoulderFromHead[slot][1] = -0.22f;
+            g_shoulderFromHead[slot][2] = 0.0f;
+            g_haveShoulderFromHead[slot] = true;
+            g_tiesCalibrated[slot] = true;
+
+            // Identity defaults permanently lock hands and wrists 1:1 with VR controllers without calibration:
+            for (int r = 0; r < 9; ++r) {
+                g_wristOffset[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
+                g_armOffset[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
+                g_ctrlRef[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
             }
-            g_tiesCalibrated[slot] = false;
-            g_haveWristOffset[slot] = false;
-            g_haveArmOffset[slot] = false;
-            g_haveCtrlRef[slot] = false;
+            g_haveWristOffset[slot] = true;
+            g_haveArmOffset[slot] = true;
+            g_haveCtrlRef[slot] = true;
             g_haveSocketTie[slot] = false;
             g_socket[slot] = -1;
             g_foreAxis[slot] = -1;
@@ -10775,6 +10784,29 @@ void ArmIk_UntwistTorso()
         if (!s_turn[i])
             continue;
         LeanOneJoint(g_body.joints + i * kJointStride, M, pivotPos);
+    }
+
+    // Turn held weapons with the untwisted upper body
+    for (int s = 0; s < g_gunSkCount; ++s) {
+        const GunSkeleton& sk = g_gunSk[s];
+        if (!sk.joints || sk.count <= 0)
+            continue;
+        const int anchor = sk.anchor >= 0 && sk.anchor < sk.count ? sk.anchor : 0;
+        float grip[3];
+        if (!JointWorldPos(sk.joints, anchor, grip))
+            continue;
+        for (int i = 0; i < sk.count; ++i) {
+            LeanOneJoint(sk.joints + i * kJointStride, M, pivotPos);
+        }
+    }
+
+    static unsigned long long s_lastUntwistLog = 0;
+    const unsigned long long nowUntwist = GetTickCount64();
+    if (nowUntwist - s_lastUntwistLog >= 2500) {
+        s_lastUntwistLog = nowUntwist;
+        const float angleDeg = std::atan2(sinT, cosT) * 180.0f / 3.1415926535f;
+        Log_Printf("UntwistTorso: chestPivot joint %d, turned %.1f deg to square shoulders with body right",
+            chestPivot, angleDeg);
     }
 }
 
