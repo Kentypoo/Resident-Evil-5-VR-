@@ -2771,7 +2771,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         parents[i] = links[1];
     }
 
-    if (!body.aiming && !remote) {
+    if (!remote) {
         ArmIk_UntwistTorso();
     }
 
@@ -10736,7 +10736,7 @@ void ArmIk_UntwistTorso()
 {
     const XrInputSettings settings = XrInput_GetSettings();
     if (!settings.untwistTorso || !g_haveBody || !g_body.joints || !g_body.character 
-        || !g_body.left.valid || !g_body.right.valid || g_body.aiming)
+        || !g_body.left.valid || !g_body.right.valid)
         return;
 
     const int count = g_body.jointCount < kMaxJoints ? g_body.jointCount : kMaxJoints;
@@ -10810,7 +10810,7 @@ void ArmIk_UntwistTorso()
     const float dot = sDirX * rDirX + sDirZ * rDirZ;
     const float crossY = sDirX * rDirZ - sDirZ * rDirX;
 
-    if (dot > 0.9999f || dot < -0.5f)
+    if (dot > 0.9999f || dot < -0.95f)
         return;
 
     float pivotPos[3];
