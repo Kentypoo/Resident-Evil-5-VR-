@@ -190,6 +190,7 @@ AllSettings CaptureSettings()
     s.vr = VRBridge_GetSettings();
     s.res = RenderSize_GetSettings();
     s.xrInput = XrInput_GetSettings();
+    s.xrInput.disableGameMouse = InputBlock_GetDisableGameMouse();
     s.ikSync = IkSync_GetSettings();
     s.filterRemoved = FilterPatch_IsFilterRemoved();
     s.laserSight = LaserPatch_IsForcedOn();
@@ -209,6 +210,7 @@ void ApplySettings(const AllSettings& in)
     VRBridge_ApplySettings(in.vr);
     RenderSize_ApplySettings(in.res);
     XrInput_SetSettings(in.xrInput);
+    InputBlock_SetDisableGameMouse(in.xrInput.disableGameMouse);
     ArmIk_SetReachAllowance(in.xrInput.armIkReachAllowanceM);
     IkSync_SetSettings(in.ikSync);
     IkSync_Update();
@@ -310,6 +312,7 @@ void ApplySettings(const AllSettings& in)
     X("VR", "LeanAndPeek", stereo.headPositionTracking)              \
     X("VR", "LeanScale", stereo.leanScale)                           \
     X("VR", "NearClip", stereo.nearPlaneUnits)                       \
+    X("VR", "DisableGameMouse", xrInput.disableGameMouse)            \
     X("VR", "MotionControllers", xrInput.enabled)                    \
     X("VR", "MotionDpadMethod", xrInput.dpadMethod)                  \
     X("VR", "MotionDeadzone", xrInput.deadzone)                      \
@@ -463,6 +466,86 @@ void SaveSettings(const AllSettings& s)
     text += std::string(key) + "=" + FormatValue(s.member) + "\r\n";
     RE5VR_SETTINGS(X)
 #undef X
+
+    // Preserve any existing [Calibration] section from the current ini file,
+    // or append the permanent calibration defaults so calibration is never lost.
+    FILE* curIni = nullptr;
+    bool preservedCal = false;
+    if (fopen_s(&curIni, g_iniPath, "rb") == 0 && curIni) {
+        fseek(curIni, 0, SEEK_END);
+        long curSize = ftell(curIni);
+        fseek(curIni, 0, SEEK_SET);
+        if (curSize > 0) {
+            std::string curContent(curSize, '\0');
+            fread(&curContent[0], 1, curSize, curIni);
+            size_t calPos = curContent.find("[Calibration]");
+            if (calPos != std::string::npos) {
+                size_t nextSec = curContent.find("\r\n[", calPos + 13);
+                if (nextSec == std::string::npos)
+                    nextSec = curContent.find("\n[", calPos + 13);
+                std::string calSection;
+                if (nextSec != std::string::npos) {
+                    calSection = curContent.substr(calPos, nextSec - calPos);
+                } else {
+                    calSection = curContent.substr(calPos);
+                }
+                text += "\r\n" + calSection;
+                if (text.empty() || text.back() != '\n')
+                    text += "\r\n";
+                preservedCal = true;
+            }
+        }
+        fclose(curIni);
+    }
+    if (!preservedCal) {
+        text += "\r\n[Calibration]\r\n"
+                "Calibrated=1\r\n"
+                "Left_UnitsPerMetre=80.2122\r\n"
+                "Left_Shoulder_0=-0.2141\r\n"
+                "Left_Shoulder_1=-0.2719\r\n"
+                "Left_Shoulder_2=-0.1487\r\n"
+                "Left_Wrist_0=-0.957203\r\n"
+                "Left_CtrlRef_0=-0.213569\r\n"
+                "Left_Wrist_1=0.289414\r\n"
+                "Left_CtrlRef_1=0.289157\r\n"
+                "Left_Wrist_2=-0.001249\r\n"
+                "Left_CtrlRef_2=-0.933154\r\n"
+                "Left_Wrist_3=0.289157\r\n"
+                "Left_CtrlRef_3=0.103349\r\n"
+                "Left_Wrist_4=0.956519\r\n"
+                "Left_CtrlRef_4=0.956519\r\n"
+                "Left_Wrist_5=0.038191\r\n"
+                "Left_CtrlRef_5=0.272744\r\n"
+                "Left_Wrist_6=-0.012248\r\n"
+                "Left_CtrlRef_6=-0.971446\r\n"
+                "Left_Wrist_7=-0.036195\r\n"
+                "Left_CtrlRef_7=0.038191\r\n"
+                "Left_Wrist_8=0.999270\r\n"
+                "Left_CtrlRef_8=0.234167\r\n"
+                "Right_UnitsPerMetre=80.4341\r\n"
+                "Right_Shoulder_0=0.2141\r\n"
+                "Right_Shoulder_1=-0.2719\r\n"
+                "Right_Shoulder_2=-0.1487\r\n"
+                "Right_Wrist_0=-0.977836\r\n"
+                "Right_CtrlRef_0=-0.085071\r\n"
+                "Right_Wrist_1=-0.101939\r\n"
+                "Right_CtrlRef_1=-0.146618\r\n"
+                "Right_Wrist_2=-0.182881\r\n"
+                "Right_CtrlRef_2=-0.985528\r\n"
+                "Right_Wrist_3=-0.146618\r\n"
+                "Right_CtrlRef_3=0.240138\r\n"
+                "Right_Wrist_4=0.956940\r\n"
+                "Right_CtrlRef_4=0.956940\r\n"
+                "Right_Wrist_5=0.250537\r\n"
+                "Right_CtrlRef_5=-0.163094\r\n"
+                "Right_Wrist_6=-0.149467\r\n"
+                "Right_CtrlRef_6=-0.967004\r\n"
+                "Right_Wrist_7=-0.271798\r\n"
+                "Right_CtrlRef_7=0.250537\r\n"
+                "Right_Wrist_8=0.950676\r\n"
+                "Right_CtrlRef_8=0.046200\r\n";
+    }
+
     // The list keeps each section's keys together, so one pass is enough.
     // Write beside the file and swap it in, so a crash mid-write can't leave
     // half a settings file behind.
@@ -1321,6 +1404,8 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "instead of painting over the result. Held items follow the hand with it on, and stay "
                    "behind with it off. On is the intended setting; it is here so it can be taken away.");
 #endif
+        changed |= ImGui::Checkbox("Disable mouse in game", &s.xrInput.disableGameMouse);
+        HelpMarker("Blocks physical mouse input from moving the camera or firing weapons in the game during VR.");
         changed |= ImGui::Checkbox("Turn the gun with your hand", &s.xrInput.armIkWrist);
         DrawArmCalibration();
         changed |= ImGui::SliderFloat("Arm reach", &s.xrInput.armIkScale, 0.5f, 2.0f, "%.2fx");

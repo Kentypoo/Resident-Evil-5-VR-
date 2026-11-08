@@ -132,6 +132,7 @@ struct XrInputSettings {
     // 6DOF: each of your hands drives the matching arm, so where you hold a
     // controller is where the character's hand goes. See hooks/arm_ik.cpp.
     bool armIk = true;
+    bool disableGameMouse = true;
     // How much of the way from the animation's hand to yours the arm is moved.
     // 1 is all the way; lower leaves some of the game's own pose showing.
     float armIkWeight = 1.0f;
