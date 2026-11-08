@@ -1474,9 +1474,12 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             // The headset sits ~0.09m (9cm) forward along (hx, hz) from the cervical neck axis.
             // Subtracting this forward component isolates pure physical translation of the neck,
             // so 180 deg and 360 deg head turns produce 0 horizontal displacement on Chris's capsule.
-            constexpr float kNeckAheadMeters = 0.09f;
-            const float neckDx = dx - (hx - g_leanRefHeadFwd[0]) * (kNeckAheadMeters * scale);
-            const float neckDz = dz - (hz - g_leanRefHeadFwd[1]) * (kNeckAheadMeters * scale);
+            // 1:1 HMD tracking center: No artificial neck arm on the camera.
+            // Eliminates any translation when rotating the head, keeping the Quest Guardian / floor 100% rock solid
+            // and preventing seeing Chris's neck on 180s.
+            constexpr float kNeckAheadMeters = 0.0f;
+            const float neckDx = dx;
+            const float neckDz = dz;
 
             const bool roomscaleCapsuleActive = haveBodyEye && !departed && XrInput_GetSettings().roomStep;
             if (roomscaleCapsuleActive) {
@@ -1536,8 +1539,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                     float toHr[2] = { 1.0f, 0.0f }, toHf[2] = { 0.0f, 1.0f };
                     if (CameraRigHook_BodyFollowActive())
                         RoomFrameOfHead(leftView, rightView, toHr, toHf);
-                    const float neckRelX = relX - (hx - g_leanRefHeadFwd[0]) * kNeckAheadMeters;
-                    const float neckRelZ = relZ - (hz - g_leanRefHeadFwd[1]) * kNeckAheadMeters;
+                    const float neckRelX = relX;
+                    const float neckRelZ = relZ;
                     g_roomStep[0] = neckRelX * toHr[0] + neckRelZ * toHr[1];
                     g_roomStep[1] = neckRelX * toHf[0] + neckRelZ * toHf[1];
                     g_haveRoomStep = true;

@@ -2752,10 +2752,8 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         return;
     }
 
-    // Not while the game is running its own camera: a cutscene poses the arms
-    // deliberately, and a vault or a stomp is an animation nobody wants a
-    // controller interrupting.
-    if (CameraRigHook_InScriptedCamera()) {
+    // Only yield arm IK to the game during genuine cutscenes when arm IK is not active
+    if (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera() && !settings.armIk) {
         if (remote)
             g_partnerWhy = "the game has taken the camera";
         return;
@@ -8710,7 +8708,7 @@ void SteadyGunNow()
     s_wasScripted = scripted;
 
     if ((!settings.armIk && !settings.findGunWriter) || !g_haveBody || !g_body.joints || !g_body.character
-        || !g_body.left.valid || !g_body.right.valid || scripted)
+        || !g_body.left.valid || !g_body.right.valid || (scripted && CameraRigHook_GameIsDrivingCamera() && !settings.armIk))
         return;
     const ArmIkArm& gun = settings.characterLeftHanded ? g_body.left : g_body.right;
     float hp[3], hr[9];
@@ -8924,7 +8922,7 @@ void SteadyGunNow()
                 a.wroteValid = false; // kept while it holds, or the source hook would steady its own result twice
         }
         const float d[3] = { m[12] - hp[0], m[13] - hp[1], m[14] - hp[2] };
-        a.onHand = Length3(d) * 100.0f / upm <= 25.0f;
+        a.onHand = Length3(d) * 100.0f / upm <= 85.0f;
         if (!a.onHand)
             continue; // not on the gun hand
 
@@ -9092,7 +9090,8 @@ void SteadyGunNow()
             // Something on your back is not something in your hand. This is
             // what caught "the minigun backpack on my back ... being connected
             // to my hand": the search accepts anything within about a metre.
-            if (nearestIdx < 0 || nearest > 25.0f) {
+            // Allow up to 85 cm (arm reach), and if the weapon was already held/learned, keep it held!
+            if (nearestIdx < 0 || (!sk.hold && !sk.haveLearned && nearest > 85.0f)) {
                 sk.hold = false;
                 continue;
             }
@@ -9139,7 +9138,7 @@ void SteadyGunNow()
                 // holding it there is exactly a gun that floats and follows.
                 // A grip is AT the hand: twelve units, about an inch and a
                 // half, or it waits.
-                if (!handSteady || kicking || nearest > 12.0f) {
+                if (!handSteady || kicking || (!sk.haveLearned && nearest > 80.0f)) {
                     sk.settleFrames = 0;
                     continue;
                 }
@@ -9198,7 +9197,7 @@ void SteadyGunNow()
             // A held place that is not in the hand is a floating gun, whatever
             // it was when it was read. Once it is held the gun sits exactly
             // where it is put, so nothing else would ever notice.
-            if (anchor < 0 || Length3(sk.holdPos[0]) > 15.0f) {
+            if (anchor < 0 || (!sk.hold && Length3(sk.holdPos[0]) > 80.0f)) {
                 sk.hold = false;
                 continue;
             }
@@ -10886,6 +10885,20 @@ void ArmIk_UntwistTorso()
         if (!s_turn[i])
             continue;
         LeanOneJoint(g_body.joints + i * kJointStride, M, pivotPos);
+    }
+
+    // Turn held weapons with the untwisted upper body so weapons stay in the hand
+    for (int s = 0; s < g_gunSkCount; ++s) {
+        const GunSkeleton& sk = g_gunSk[s];
+        if (!sk.joints || sk.count <= 0)
+            continue;
+        const int anchor = sk.anchor >= 0 && sk.anchor < sk.count ? sk.anchor : 0;
+        float grip[3];
+        if (!JointWorldPos(sk.joints, anchor, grip))
+            continue;
+        for (int i = 0; i < sk.count; ++i) {
+            LeanOneJoint(sk.joints + i * kJointStride, M, pivotPos);
+        }
     }
 
     static unsigned long long s_lastUntwistLog = 0;

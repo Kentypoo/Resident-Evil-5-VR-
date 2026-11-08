@@ -1733,6 +1733,55 @@ void RigToWorld(const unsigned char* controller, DWORD transformOff, const float
 // camera (kPlayerKeepDistance) for kPlayerSwitchDelayMs - what a real change
 // of character looks like, and what Sheva standing close never does.
 const unsigned char* g_playerController = nullptr;
+
+// Standing neck pose in rig space (relative to kOffNormalTransform)
+// Shared across UpdateHead, ComputeBodyEye, PinCameraToBody, and BuildHeadLockedView
+static float g_standingRigNeck[3] = { 0.0f, 160.0f, 0.0f };
+static bool g_haveStandingRig = false;
+static bool g_wasAimingShared = false;
+static unsigned long long g_aimReleaseMsShared = 0;
+
+bool CameraRigHook_IsVrAimHeld() {
+    XINPUT_GAMEPAD pad = {};
+    return XrInput_GetPad(&pad) && pad.bLeftTrigger > 128;
+}
+
+inline bool CameraRigHook_IsPlayerAiming(const void* controller_in) {
+    const unsigned char* controller = static_cast<const unsigned char*>(controller_in);
+    if (!controller) controller = g_playerController;
+    if (!controller) return CameraRigHook_IsVrAimHeld();
+    unsigned char aimFlag = 0;
+    const bool inEngineAim = TryRead(&aimFlag, controller + kOffControllerAimFlag, sizeof(aimFlag)) && aimFlag == 1;
+    return inEngineAim || CameraRigHook_IsVrAimHeld();
+}
+
+inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld[3], unsigned long long now) {
+    const unsigned char* controller = static_cast<const unsigned char*>(controller_in);
+    if (!controller) controller = g_playerController;
+    if (!controller) return;
+
+    const bool isAiming = CameraRigHook_IsPlayerAiming(controller);
+    if (g_wasAimingShared && !isAiming) {
+        g_aimReleaseMsShared = now;
+    }
+    g_wasAimingShared = isAiming;
+
+    float rigNow[3] = {};
+    WorldToRig(controller, kOffNormalTransform, pivotWorld, rigNow);
+    const bool inRecovery = !isAiming && (now - g_aimReleaseMsShared < 350);
+    const bool holdStanding = g_haveStandingRig && (isAiming || (inRecovery && rigNow[1] < g_standingRigNeck[1] - 1.0f));
+
+    if (!holdStanding) {
+        if (rigNow[1] >= 80.0f && rigNow[1] <= 250.0f) {
+            std::memcpy(g_standingRigNeck, rigNow, sizeof(g_standingRigNeck));
+            g_haveStandingRig = true;
+        }
+    } else {
+        RigToWorld(controller, kOffNormalTransform, g_standingRigNeck, pivotWorld);
+    }
+}
+
+
 // Both numbers were guesses made before anything was measured, and one of
 // them is why Sheva keeps losing her head in co-op (user, recurring). The
 // steal is gated on the CURRENT player looking "clearly away" from the camera
@@ -2184,22 +2233,13 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
         }
     }
 
-    // Lock VR eye height while aiming so the view does not drop when Chris crouches into his stance
-    unsigned char aimFlag = 0;
-    const bool isAiming = TryRead(&aimFlag, controller + kOffControllerAimFlag, sizeof(aimFlag)) && aimFlag == 1;
-    static float s_lastNonAimEyeY = 0.0f;
     if (vrActive && (!g_playerController || controller == g_playerController)) {
-        if (!isAiming && pivotWorld[1] > 50.0f) {
-            s_lastNonAimEyeY = pivotWorld[1];
-        } else if (isAiming && s_lastNonAimEyeY > 50.0f) {
-            pivotWorld[1] = s_lastNonAimEyeY;
-        }
+        ApplyStandingRigNeckLock(controller, pivotWorld, now);
     }
 
     // Eye in rig space. VR gets its own forward offset (g_vrEyeAheadScale).
-    float pivotNormal[3], pivotAim[3];
+    float pivotNormal[3];
     WorldToRig(controller, kOffNormalTransform, pivotWorld, pivotNormal);
-    WorldToRig(controller, kOffAimTransform, pivotWorld, pivotAim);
     // Plausibility: a head pivot is roughly above the root, at head height.
     const bool plausible = pivotNormal[1] >= 80.0f && pivotNormal[1] <= 250.0f &&
         std::fabs(pivotNormal[0]) <= 100.0f && std::fabs(pivotNormal[2]) <= 100.0f;
@@ -2207,6 +2247,13 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     const float ahead = track->eyeAhead * eyeScale.ahead;
     const float up = eyeUpUnits >= 0.0f ? eyeUpUnits : track->eyeUp * eyeScale.up;
     const float eyeRigNormal[3] = { pivotNormal[0], pivotNormal[1] + up, pivotNormal[2] + ahead };
+
+    // Match eyeRigAim to eyeRigNormal in world space so normal rigs and aim rigs agree 100% across all weapons
+    float eyeWorldMatch[3];
+    RigToWorld(controller, kOffNormalTransform, eyeRigNormal, eyeWorldMatch);
+    float eyeRigAim[3];
+    WorldToRig(controller, kOffAimTransform, eyeWorldMatch, eyeRigAim);
+
 #if RE5VR_DIAGNOSTICS
     if (vrActive && track->isPlayer) {
         static unsigned long long s_toldMs = 0;
@@ -2218,7 +2265,6 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
         }
     }
 #endif
-    const float eyeRigAim[3] = { pivotAim[0], pivotAim[1] + up, pivotAim[2] + ahead };
 
     // Which character is YOU: the one whose EYE is where last frame's camera
     // was. The first version compared head PIVOTS to the camera - but your
@@ -3538,7 +3584,7 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         s_overlay = WrapDeg180(-headRightDeg);
         const float target = WrapDeg180(s_heading + s_overlay);
         const float delta = WrapDeg180(target - theta);
-        if (std::fabs(delta) > 1.0f)
+        if (std::fabs(delta) > 0.05f)
             TurnBodyBy(character, delta);
         if (nowMs - s_toldMs >= 1000) {
             s_toldMs = nowMs;
@@ -6266,15 +6312,7 @@ bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[
         }
     }
 
-    // Lock standing eye/neck height while aiming so camera height does not drop when Chris crouches
-    unsigned char aimFlag = 0;
-    const bool isAiming = g_playerController && TryRead(&aimFlag, g_playerController + kOffControllerAimFlag, sizeof(aimFlag)) && aimFlag == 1;
-    static float s_lastStandingNeckY = 0.0f;
-    if (!isAiming && pivot[1] > 50.0f) {
-        s_lastStandingNeckY = pivot[1];
-    } else if (isAiming && s_lastStandingNeckY > 50.0f) {
-        pivot[1] = s_lastStandingNeckY;
-    }
+    ApplyStandingRigNeckLock(g_playerController, pivot, GetTickCount64());
 
     const float flat = std::sqrt(forward[0] * forward[0] + forward[2] * forward[2]);
     static float s_lastAheadX = 0.0f, s_lastAheadZ = 1.0f;
@@ -6430,6 +6468,8 @@ bool BuildHeadLockedView(void* self, float* out)
                     + rootRot[6 + k] * s_held[2];
         }
     }
+
+    ApplyStandingRigNeckLock(CameraRigHook_GetPlayerController(), pivot, GetTickCount64());
 
     // Running lead (2026-09-22, user: "keeping the head with the body at all
     // times, no breakouts"). At a run the view lands in Chris's neck: the head
@@ -10710,6 +10750,9 @@ void PinCameraToBody()
             }
         }
     }
+
+    ApplyStandingRigNeckLock(CameraRigHook_GetPlayerController(), head, GetTickCount64());
+
     head[0] += g_leadX.load(std::memory_order_relaxed);
     head[1] += eyeAbove;
     head[2] += g_leadZ.load(std::memory_order_relaxed);
@@ -10935,6 +10978,11 @@ bool CameraRigHook_InScriptedCamera()
         return false;
     const unsigned long long last = g_lastPlayerHeadMs;
     return last != 0 && GetTickCount64() - last >= kScriptedQuietMs;
+}
+
+bool CameraRigHook_GameIsDrivingCamera()
+{
+    return GameIsDrivingTheCamera();
 }
 
 bool CameraRigHook_GetAimServoStatus(AimServoStatus& out)

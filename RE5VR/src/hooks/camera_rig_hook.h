@@ -48,6 +48,8 @@ void CameraRigHook_OnEndScene();
 // third-person play.
 bool CameraRigHook_IsEnabled();
 
+bool CameraRigHook_IsVrAimHeld();
+
 // Copies out the struct bases a live hook hit recorded within the last
 // 250ms (see the lifetime notes in camera_rig_hook.cpp). Returns the count.
 // Only valid right now - never keep these across frames.
@@ -107,6 +109,7 @@ void CameraRigHook_SetLookTurn(float x);
 // game's own cameras, and a cutscene has to be skippable by a controller that
 // has no Start button of its own.
 bool CameraRigHook_InScriptedCamera();
+bool CameraRigHook_GameIsDrivingCamera();
 
 // Throw away which joints the arms are and find them again. For when the
 // numbers coming off them stop making sense, which means they are not the
