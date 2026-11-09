@@ -712,7 +712,7 @@ constexpr float kClavicleShare = 0.0f;
 // How far out the arm has to be before the collarbone starts helping, as a
 // fraction of its full span. Below this the shoulder stays put and the depth
 // is entirely the arm's, which is what keeps close work 1:1.
-constexpr float kClavicleOnset = 0.40f;
+constexpr float kClavicleOnset = 0.20f;
 // How much of your hand's turn the forearm carries, leaving the rest for the
 // wrist. Half is roughly how a real arm splits pronation, and it keeps either
 // joint from being asked for an angle that tears the mesh.
@@ -1270,12 +1270,13 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     float upperV[3], foreV[3];
     Sub3(elbow, shoulder, upperV);
     Sub3(wrist, elbow, foreV);
-    const float l1 = Length3(upperV);
-    const float l2 = Length3(foreV);
+    float l1 = Length3(upperV);
+    float l2 = Length3(foreV);
     if (!(l1 > 1.0f) || !(l2 > 1.0f))
         return false;
+    const float baseSpan = l1 + l2;
     if (outReach)
-        *outReach = l1 + l2;
+        *outReach = baseSpan;
 
     float toTarget[3];
     Sub3(target, shoulder, toTarget);
@@ -1283,8 +1284,17 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     if (!Normalise3(dir))
         return false;
     const float wanted = Length3(toTarget);
-    const float minD = std::fabs(l1 - l2) + 0.5f;
-    const float maxD = l1 + l2 - 0.5f;
+
+    // Dynamic reach allowance: allow smooth stretching up to 15% when extending past arm length
+    // so reaching out never abruptly halts the virtual hand in mid-air
+    if (wanted > baseSpan) {
+        const float stretch = std::fmin(wanted / baseSpan, 1.15f);
+        l1 *= stretch;
+        l2 *= stretch;
+    }
+
+    const float minD = std::fabs(l1 - l2) + 0.2f;
+    const float maxD = l1 + l2 - 0.1f;
     float d = wanted;
     if (d < minD)
         d = minD;
@@ -10890,7 +10900,7 @@ void ArmIk_UntwistTorso()
     // Turn held weapons with the untwisted upper body so weapons stay in the hand
     for (int s = 0; s < g_gunSkCount; ++s) {
         const GunSkeleton& sk = g_gunSk[s];
-        if (!sk.joints || sk.count <= 0)
+        if (!sk.joints || sk.count <= 0 || !sk.hold)
             continue;
         const int anchor = sk.anchor >= 0 && sk.anchor < sk.count ? sk.anchor : 0;
         float grip[3];

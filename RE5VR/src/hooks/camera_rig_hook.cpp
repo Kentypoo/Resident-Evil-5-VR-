@@ -3568,10 +3568,16 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
     if (haveHead) {
         const float fx = hl.rotationDelta[6] + hr.rotationDelta[6];
         const float fz = hl.rotationDelta[8] + hr.rotationDelta[8];
-        if (fx * fx + fz * fz > 1e-4f)
+        const float rx = hl.rotationDelta[0] + hr.rotationDelta[0];
+        const float rz = hl.rotationDelta[2] + hr.rotationDelta[2];
+        const float flatF = std::sqrt(fx * fx + fz * fz);
+        if (flatF >= 0.15f) {
             headRightDeg = std::atan2(fx, fz) * 180.0f / kPi;
-        else
+        } else if (rx * rx + rz * rz > 1e-4f) {
+            headRightDeg = std::atan2(-rz, rx) * 180.0f / kPi;
+        } else {
             haveHead = false;
+        }
     }
 
     const bool follow = haveHead; // In standing VR, Chris's body always follows the headset turn (both free-look and aiming)
@@ -3771,6 +3777,17 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     // Position Chris's root so his neck joint stays exactly at playerX, playerZ:
     pos[0] = playerX - neckOffsetX;
     pos[2] = playerZ - neckOffsetZ;
+
+    // Shift Chris's body back 3 inches (7.62 cm) along his facing direction
+    // so looking down looks at his chest rather than inside his hollow neck:
+    float row0[4] = {};
+    if (TryRead(row0, character + kOffBodyTransform[0], sizeof(row0))) {
+        const float flat = std::sqrt(row0[0] * row0[0] + row0[2] * row0[2]);
+        if (flat > 1e-3f) {
+            pos[0] += (row0[2] / flat) * 7.62f;
+            pos[2] += (-row0[0] / flat) * 7.62f;
+        }
+    }
 
     s_lastWrittenX = pos[0];
     s_lastWrittenZ = pos[2];
