@@ -3212,39 +3212,28 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
     }
 #endif
 
-    // Thin-wise arm scaling for long, lean arms (73-inch reach):
-    // Local X is the bone length axis; local Y and Z are the cross-sectional girth/thickness.
+    // Lengthen arm bones by 5 inches (12.7 cm total, ~20.5% per segment) for 73-inch wingspan:
     if (body.joints) {
-        static float s_armThinScale = 0.80f; // 20% thinner arms (lean athletic profile)
-        static bool s_thinLoaded = false;
-        if (!s_thinLoaded) {
-            char val[32] = {};
-            GetPrivateProfileStringA("VR", "ArmThinScale", "0.80", val, sizeof(val), ".\\re5vr.ini");
-            const float v = static_cast<float>(std::atof(val));
-            if (v >= 0.50f && v <= 1.50f)
-                s_armThinScale = v;
-            s_thinLoaded = true;
-        }
-
-        const float wantShoulderSc[3] = { 1.0f, s_armThinScale, s_armThinScale };
-        const float wantWristSc[3] = { 1.0f, 1.0f / s_armThinScale, 1.0f / s_armThinScale };
-
+        const float kArmStretchScale = 1.205f; // +5 inches (12.7 cm) total reach
         for (int h = 0; h < 2; ++h) {
             const ArmIkArm& a = (h == 0) ? body.left : body.right;
             if (!a.valid) continue;
             if (a.shoulder >= 0 && a.shoulder < count) {
                 float sc[3];
                 if (TryRead(sc, body.joints + a.shoulder * kJointStride + kOffJointScale, sizeof(sc))) {
-                    if (std::fabs(sc[1] - s_armThinScale) > 0.005f || std::fabs(sc[0] - 1.0f) > 0.005f) {
-                        TryWrite(body.joints + a.shoulder * kJointStride + kOffJointScale, wantShoulderSc, sizeof(wantShoulderSc));
+                    if (std::fabs(sc[0] - kArmStretchScale) > 0.005f) {
+                        const float wantSc[3] = { kArmStretchScale, kArmStretchScale, kArmStretchScale };
+                        TryWrite(body.joints + a.shoulder * kJointStride + kOffJointScale, wantSc, sizeof(wantSc));
                     }
                 }
             }
             if (a.wrist >= 0 && a.wrist < count) {
                 float sc[3];
+                const float kHandScale = 1.0f / kArmStretchScale;
                 if (TryRead(sc, body.joints + a.wrist * kJointStride + kOffJointScale, sizeof(sc))) {
-                    if (std::fabs(sc[1] - wantWristSc[1]) > 0.005f || std::fabs(sc[0] - 1.0f) > 0.005f) {
-                        TryWrite(body.joints + a.wrist * kJointStride + kOffJointScale, wantWristSc, sizeof(wantWristSc));
+                    if (std::fabs(sc[0] - kHandScale) > 0.005f) {
+                        const float wantSc[3] = { kHandScale, kHandScale, kHandScale };
+                        TryWrite(body.joints + a.wrist * kJointStride + kOffJointScale, wantSc, sizeof(wantSc));
                     }
                 }
             }
@@ -3658,8 +3647,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 raw[0] * frame[6] + raw[1] * frame[7] + raw[2] * frame[8] };
 
             // Rotate into the player's physical horizontal head facing (yaw only, no pitch/roll).
-            // This ensures hand coordinates are strictly in the player's horizontal body frame,
-            // invariant under 180-deg turns, and never distorted when looking up into the sky:
+            // When pitch is steep or looking down past vertical, use Right vector so yaw never inverts:
             const float fx = leftView.rotationDelta[6] + rightView.rotationDelta[6];
             const float fz = leftView.rotationDelta[8] + rightView.rotationDelta[8];
             const float rx = leftView.rotationDelta[0] + rightView.rotationDelta[0];
