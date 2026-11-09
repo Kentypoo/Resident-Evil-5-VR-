@@ -1285,10 +1285,10 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
         return false;
     const float wanted = Length3(toTarget);
 
-    // Dynamic reach allowance: allow smooth stretching up to 15% when extending past arm length
-    // so reaching out never abruptly halts the virtual hand in mid-air
+    // Dynamic reach allowance: allow smooth stretching up to 30% (+5-6 inches) when extending past arm length
+    // so reaching out for 73-inch wingspan extends all the way to the player's physical hand
     if (wanted > baseSpan) {
-        const float stretch = std::fmin(wanted / baseSpan, 1.15f);
+        const float stretch = std::fmin(wanted / baseSpan, 1.30f);
         l1 *= stretch;
         l2 *= stretch;
     }
@@ -1315,10 +1315,14 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     if (!Normalise3(perp)) {
         // The pole lies along the arm: take any perpendicular rather than
         // giving up, since the elbow only has to end up somewhere sensible.
-        const float alt[3] = { 0.0f, 1.0f, 0.0f };
+        float alt[3] = { 0.0f, 1.0f, 0.0f };
+        if (std::fabs(dir[1]) > 0.85f) {
+            alt[0] = 0.0f; alt[1] = 0.0f; alt[2] = -1.0f;
+        }
         Cross3(dir, alt, perp);
-        if (!Normalise3(perp))
-            return false;
+        if (!Normalise3(perp)) {
+            perp[0] = 1.0f; perp[1] = 0.0f; perp[2] = 0.0f;
+        }
     }
     float newElbow[3] = { shoulder[0] + dir[0] * a + perp[0] * h, shoulder[1] + dir[1] * a + perp[1] * h,
         shoulder[2] + dir[2] * a + perp[2] * h };
@@ -1976,8 +1980,8 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                         const float span = l1 + l2;
                         const float frac = span > 0.001f ? wanted / span : 0.0f;
                         float tt = (frac - kClavicleOnset) / (1.0f - kClavicleOnset);
-                        tt = tt < 0.0f ? 0.0f : (tt > 1.0f ? 1.0f : tt);
-                        clavShare = XrInput_GetSettings().armIkShoulder * tt;
+                        tt = tt < 0.0f ? 0.0f : (tt > 1.50f ? 1.50f : tt);
+                        clavShare = (std::min)(1.0f, XrInput_GetSettings().armIkShoulder * tt * 1.4f);
                         if (hand >= 0 && hand < 2) {
                             g_lastReachFrac[hand] = frac;
                             g_lastClavShare[hand] = clavShare;
@@ -3208,6 +3212,45 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
     }
 #endif
 
+    // Thin-wise arm scaling for long, lean arms (73-inch reach):
+    // Local X is the bone length axis; local Y and Z are the cross-sectional girth/thickness.
+    if (body.joints) {
+        static float s_armThinScale = 0.80f; // 20% thinner arms (lean athletic profile)
+        static bool s_thinLoaded = false;
+        if (!s_thinLoaded) {
+            char val[32] = {};
+            GetPrivateProfileStringA("VR", "ArmThinScale", "0.80", val, sizeof(val), ".\\re5vr.ini");
+            const float v = static_cast<float>(std::atof(val));
+            if (v >= 0.50f && v <= 1.50f)
+                s_armThinScale = v;
+            s_thinLoaded = true;
+        }
+
+        const float wantShoulderSc[3] = { 1.0f, s_armThinScale, s_armThinScale };
+        const float wantWristSc[3] = { 1.0f, 1.0f / s_armThinScale, 1.0f / s_armThinScale };
+
+        for (int h = 0; h < 2; ++h) {
+            const ArmIkArm& a = (h == 0) ? body.left : body.right;
+            if (!a.valid) continue;
+            if (a.shoulder >= 0 && a.shoulder < count) {
+                float sc[3];
+                if (TryRead(sc, body.joints + a.shoulder * kJointStride + kOffJointScale, sizeof(sc))) {
+                    if (std::fabs(sc[1] - s_armThinScale) > 0.005f || std::fabs(sc[0] - 1.0f) > 0.005f) {
+                        TryWrite(body.joints + a.shoulder * kJointStride + kOffJointScale, wantShoulderSc, sizeof(wantShoulderSc));
+                    }
+                }
+            }
+            if (a.wrist >= 0 && a.wrist < count) {
+                float sc[3];
+                if (TryRead(sc, body.joints + a.wrist * kJointStride + kOffJointScale, sizeof(sc))) {
+                    if (std::fabs(sc[1] - wantWristSc[1]) > 0.005f || std::fabs(sc[0] - 1.0f) > 0.005f) {
+                        TryWrite(body.joints + a.wrist * kJointStride + kOffJointScale, wantWristSc, sizeof(wantWristSc));
+                    }
+                }
+            }
+        }
+    }
+
     // The scale, once, when a calibration is asked for (2026-09-18). The
     // character's own bind span - wrist to wrist, through both arms and the
     // shoulders between them - against the player's real one. Both are measured,
@@ -3619,12 +3662,20 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             // invariant under 180-deg turns, and never distorted when looking up into the sky:
             const float fx = leftView.rotationDelta[6] + rightView.rotationDelta[6];
             const float fz = leftView.rotationDelta[8] + rightView.rotationDelta[8];
-            const float hLen = std::sqrt(fx * fx + fz * fz);
+            const float rx = leftView.rotationDelta[0] + rightView.rotationDelta[0];
+            const float rz = leftView.rotationDelta[2] + rightView.rotationDelta[2];
+            const float flatF = std::sqrt(fx * fx + fz * fz);
+            const float flatR = std::sqrt(rx * rx + rz * rz);
             static float s_lastCosY = 1.0f, s_lastSinY = 0.0f;
             float cosY = s_lastCosY, sinY = s_lastSinY;
-            if (hLen > 0.05f) {
-                cosY = fz / hLen;
-                sinY = fx / hLen;
+            if (flatF >= 1.20f && fz > 0.1f) {
+                cosY = fz / flatF;
+                sinY = fx / flatF;
+                s_lastCosY = cosY;
+                s_lastSinY = sinY;
+            } else if (flatR > 0.05f) {
+                cosY = rx / flatR;
+                sinY = -rz / flatR;
                 s_lastCosY = cosY;
                 s_lastSinY = sinY;
             }
@@ -3720,11 +3771,12 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 for (int i = 0; i < 3; ++i)
                     shoulderPos[i] += forward[i] * 8.0f;
 
+                const float reachMultiplier = 1.24f; // +5 inches reach for 73-inch wingspan
                 const float rel[3] = { local[0] - g_shoulderFromHead[slot][0],
                     local[1] - g_shoulderFromHead[slot][1], local[2] - g_shoulderFromHead[slot][2] };
                 for (int i = 0; i < 3; ++i) {
                     target[i] = shoulderPos[i]
-                        + (right[i] * rel[0] + up[i] * rel[1] + forward[i] * rel[2]) * upm
+                        + (right[i] * rel[0] + up[i] * rel[1] + forward[i] * rel[2]) * (upm * reachMultiplier)
                         + gripBack[i];
                 }
 #if RE5VR_DIAGNOSTICS
@@ -3769,9 +3821,10 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 }
 #endif
             } else {
+                const float reachMultiplier = 1.24f;
                 for (int i = 0; i < 3; ++i) {
                     target[i] = eye[i]
-                        + (right[i] * local[0] + up[i] * local[1] + forward[i] * local[2]) * upm;
+                        + (right[i] * local[0] + up[i] * local[1] + forward[i] * local[2]) * (upm * reachMultiplier);
                 }
             }
             status.handTracked[hand] = true;
