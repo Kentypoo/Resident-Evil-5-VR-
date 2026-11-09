@@ -3817,8 +3817,8 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     if (TryRead(row0, character + kOffBodyTransform[0], sizeof(row0))) {
         const float flat = std::sqrt(row0[0] * row0[0] + row0[2] * row0[2]);
         if (flat > 1e-3f) {
-            pos[0] -= (row0[2] / flat) * 7.62f;
-            pos[2] -= (-row0[0] / flat) * 7.62f;
+            pos[0] += (row0[2] / flat) * 7.62f;
+            pos[2] += (-row0[0] / flat) * 7.62f;
         }
     }
 

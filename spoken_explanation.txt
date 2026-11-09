@@ -1,0 +1,11 @@
+Here is the explanation out loud.
+
+The reason we were going in circles is because Chris's root transform in RE5 sits at the back of his heels, but in his standing combat stance, his neck leans about 8 inches forward of his feet.
+
+Whenever you turned your head, the game was rotating Chris around his heels, which swung his neck in a wide arc. That's where that 9-inch camera arm swing and world sway came from.
+
+When we previously locked the camera to the room origin, an inverted sign in the character forward vector accidentally pushed Chris's body 12 inches forward into the room instead of backward.
+
+To solve it cleanly, the mod now dynamically measures the live distance between Chris's feet and his neck joint, and anchors his body directly to that offset. This forces Chris to rotate around his neck rather than his heels. When you turn your head, his neck stays completely stationary, eliminating all camera sway while keeping your view locked directly above his chest.
+
+Finally, we rotated the default hand matrices 90 degrees inward on the yaw axis, so when you point your controllers forward to aim down sights, Chris's hands point straight ahead instead of flaring out to the sides before calibration.
