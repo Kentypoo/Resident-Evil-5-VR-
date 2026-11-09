@@ -3571,7 +3571,9 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         const float rx = hl.rotationDelta[0] + hr.rotationDelta[0];
         const float rz = hl.rotationDelta[2] + hr.rotationDelta[2];
         const float flatF = std::sqrt(fx * fx + fz * fz);
-        if (flatF >= 0.15f) {
+        // Forward vector inverts sign when head pitch exceeds 90 deg (looking down at feet/chest).
+        // The Right vector (rx, rz) is the pitch axis itself and never flips under pitch.
+        if (flatF >= 1.20f && fz > 0.1f) {
             headRightDeg = std::atan2(fx, fz) * 180.0f / kPi;
         } else if (rx * rx + rz * rz > 1e-4f) {
             headRightDeg = std::atan2(-rz, rx) * 180.0f / kPi;
@@ -3620,6 +3622,7 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
 static float g_playerWorldX = 0.0f;
 static float g_playerWorldZ = 0.0f;
 static bool g_havePlayerWorld = false;
+extern std::atomic<bool> g_keepCameraOnHead;
 
 void UpdateRoomscaleCapsule(unsigned char* character)
 {
@@ -3705,12 +3708,30 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         Log_Printf("CameraRigHook: roomscale recentered at neck (%.1f, %.1f) - anchor updated", s_anchorX, s_anchorZ);
     }
 
-    // Detect game locomotion (thumbstick walk, running, animations, ladder):
+    // Detect cutscene / scripted sequence / loading screen:
+    // When the game takes the camera for a cutscene, vault, stomp, or level transition,
+    // the character is scripted by the game engine and must NOT be moved by roomscale capsule:
+    const unsigned long long nowHook = GetTickCount64();
+    const bool inCutscene = (nowHook - g_lastPlayerHeadMs >= kHookQuietMs)
+        || !g_keepCameraOnHead.load(std::memory_order_relaxed);
+    if (inCutscene) {
+        s_anchorX = pos[0] + neckOffsetX;
+        s_anchorZ = pos[2] + neckOffsetZ;
+        s_lastWrittenX = pos[0];
+        s_lastWrittenZ = pos[2];
+        s_prevLeanValid = false;
+        g_playerWorldX = s_anchorX;
+        g_playerWorldZ = s_anchorZ;
+        g_havePlayerWorld = true;
+        return;
+    }
+
+    // Detect game locomotion / level load / teleport:
     const float gameMovedX = pos[0] - s_lastWrittenX;
     const float gameMovedZ = pos[2] - s_lastWrittenZ;
     if (std::fabs(gameMovedX) > 1e-4f || std::fabs(gameMovedZ) > 1e-4f) {
-        if (gameMovedX * gameMovedX + gameMovedZ * gameMovedZ > 500.0f * 500.0f) {
-            // Discontinuity or teleport (> 5m): re-anchor directly at neck
+        if (gameMovedX * gameMovedX + gameMovedZ * gameMovedZ > 120.0f * 120.0f) {
+            // Discontinuity, spawn, or level load (> 1.2m in one frame): re-anchor cleanly at new position!
             s_anchorX = pos[0] + neckOffsetX;
             s_anchorZ = pos[2] + neckOffsetZ;
             s_prevLeanValid = false;
@@ -3744,6 +3765,18 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         // Physical walk delta in room tracking space:
         const float dWalkX = roomDx - s_prevRoomDx;
         const float dWalkZ = roomDz - s_prevRoomDz;
+        if (dWalkX * dWalkX + dWalkZ * dWalkZ > 45.0f * 45.0f) {
+            // OVRAS space turn or manual redirected walking snap (> 45cm in 1 frame)!
+            // Re-anchor to current position so the space turn does NOT teleport Chris through walls or map floor:
+            s_anchorX = pos[0] + neckOffsetX;
+            s_anchorZ = pos[2] + neckOffsetZ;
+            s_prevLeanX = lean[0];
+            s_prevLeanZ = lean[2];
+            s_prevRoomDx = roomDx;
+            s_prevRoomDz = roomDz;
+            s_prevLeanValid = true;
+            return;
+        }
         // Physical walk delta projected into world space using current heading:
         const float walkWorldX = bRight[0] * dWalkX + bFwd[0] * dWalkZ;
         const float walkWorldZ = bRight[2] * dWalkX + bFwd[2] * dWalkZ;
@@ -3784,8 +3817,8 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     if (TryRead(row0, character + kOffBodyTransform[0], sizeof(row0))) {
         const float flat = std::sqrt(row0[0] * row0[0] + row0[2] * row0[2]);
         if (flat > 1e-3f) {
-            pos[0] += (row0[2] / flat) * 7.62f;
-            pos[2] += (-row0[0] / flat) * 7.62f;
+            pos[0] -= (row0[2] / flat) * 7.62f;
+            pos[2] -= (-row0[0] / flat) * 7.62f;
         }
     }
 

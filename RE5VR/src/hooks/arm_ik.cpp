@@ -1285,10 +1285,10 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
         return false;
     const float wanted = Length3(toTarget);
 
-    // Dynamic reach allowance: allow smooth stretching up to 15% when extending past arm length
+    // Dynamic reach allowance: allow smooth stretching up to 25% when extending past arm length
     // so reaching out never abruptly halts the virtual hand in mid-air
     if (wanted > baseSpan) {
-        const float stretch = std::fmin(wanted / baseSpan, 1.15f);
+        const float stretch = std::fmin(wanted / baseSpan, 1.25f);
         l1 *= stretch;
         l2 *= stretch;
     }
@@ -1315,10 +1315,14 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     if (!Normalise3(perp)) {
         // The pole lies along the arm: take any perpendicular rather than
         // giving up, since the elbow only has to end up somewhere sensible.
-        const float alt[3] = { 0.0f, 1.0f, 0.0f };
+        float alt[3] = { 0.0f, 1.0f, 0.0f };
+        if (std::fabs(dir[1]) > 0.85f) {
+            alt[0] = 0.0f; alt[1] = 0.0f; alt[2] = -1.0f;
+        }
         Cross3(dir, alt, perp);
-        if (!Normalise3(perp))
-            return false;
+        if (!Normalise3(perp)) {
+            perp[0] = 1.0f; perp[1] = 0.0f; perp[2] = 0.0f;
+        }
     }
     float newElbow[3] = { shoulder[0] + dir[0] * a + perp[0] * h, shoulder[1] + dir[1] * a + perp[1] * h,
         shoulder[2] + dir[2] * a + perp[2] * h };
@@ -1976,8 +1980,8 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                         const float span = l1 + l2;
                         const float frac = span > 0.001f ? wanted / span : 0.0f;
                         float tt = (frac - kClavicleOnset) / (1.0f - kClavicleOnset);
-                        tt = tt < 0.0f ? 0.0f : (tt > 1.0f ? 1.0f : tt);
-                        clavShare = XrInput_GetSettings().armIkShoulder * tt;
+                        tt = tt < 0.0f ? 0.0f : (tt > 1.35f ? 1.35f : tt);
+                        clavShare = (std::min)(1.0f, XrInput_GetSettings().armIkShoulder * tt * 1.3f);
                         if (hand >= 0 && hand < 2) {
                             g_lastReachFrac[hand] = frac;
                             g_lastClavShare[hand] = clavShare;
@@ -3208,6 +3212,30 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
     }
 #endif
 
+    // Lengthen arm bones by 5 inches (12.7 cm total, ~20.5% per segment) for 73-inch wingspan:
+    static unsigned char* s_stretchedJoints = nullptr;
+    if (body.joints && s_stretchedJoints != body.joints) {
+        s_stretchedJoints = body.joints;
+        const float kArmStretchScale = 1.205f; // +5 inches (12.7 cm) total reach
+        for (int h = 0; h < 2; ++h) {
+            const ArmIkArm& a = (h == 0) ? body.left : body.right;
+            if (!a.valid) continue;
+            int j = a.wrist;
+            for (int guard = 0; guard < 16 && j >= 0 && j < count && j != a.shoulder; ++guard) {
+                float off[4];
+                if (TryRead(off, body.joints + j * kJointStride + kOffJointBindOffset, sizeof(off))) {
+                    for (int k = 0; k < 4; ++k)
+                        off[k] *= kArmStretchScale;
+                    TryWrite(body.joints + j * kJointStride + kOffJointBindOffset, off, sizeof(off));
+                }
+                const int p = parents[j];
+                if (p >= count || p == j) break;
+                j = p;
+            }
+        }
+        Log_Printf("ArmIk: arm bones lengthened by 5 inches (x%.3f) to match 73-inch wingspan", kArmStretchScale);
+    }
+
     // The scale, once, when a calibration is asked for (2026-09-18). The
     // character's own bind span - wrist to wrist, through both arms and the
     // shoulders between them - against the player's real one. Both are measured,
@@ -3615,16 +3643,23 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 raw[0] * frame[6] + raw[1] * frame[7] + raw[2] * frame[8] };
 
             // Rotate into the player's physical horizontal head facing (yaw only, no pitch/roll).
-            // This ensures hand coordinates are strictly in the player's horizontal body frame,
-            // invariant under 180-deg turns, and never distorted when looking up into the sky:
+            // When pitch is steep or looking down past vertical, use Right vector so yaw never inverts:
             const float fx = leftView.rotationDelta[6] + rightView.rotationDelta[6];
             const float fz = leftView.rotationDelta[8] + rightView.rotationDelta[8];
-            const float hLen = std::sqrt(fx * fx + fz * fz);
+            const float rx = leftView.rotationDelta[0] + rightView.rotationDelta[0];
+            const float rz = leftView.rotationDelta[2] + rightView.rotationDelta[2];
+            const float flatF = std::sqrt(fx * fx + fz * fz);
+            const float flatR = std::sqrt(rx * rx + rz * rz);
             static float s_lastCosY = 1.0f, s_lastSinY = 0.0f;
             float cosY = s_lastCosY, sinY = s_lastSinY;
-            if (hLen > 0.05f) {
-                cosY = fz / hLen;
-                sinY = fx / hLen;
+            if (flatF >= 1.20f && fz > 0.1f) {
+                cosY = fz / flatF;
+                sinY = fx / flatF;
+                s_lastCosY = cosY;
+                s_lastSinY = sinY;
+            } else if (flatR > 0.05f) {
+                cosY = rx / flatR;
+                sinY = -rz / flatR;
                 s_lastCosY = cosY;
                 s_lastSinY = sinY;
             }

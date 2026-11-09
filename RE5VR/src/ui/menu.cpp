@@ -642,6 +642,18 @@ LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         QueueMessage(msg, w, l);
         return 0; // the menu has them; the game does not
     }
+    // Allow RE5 to run continuously in background without pausing or throttling when another window is focused:
+    if (msg == WM_ACTIVATE) {
+        w = MAKEWPARAM(WA_ACTIVE, HIWORD(w));
+        return CallWindowProcA(g_gameWndProc, hwnd, msg, w, l);
+    }
+    if (msg == WM_ACTIVATEAPP || msg == WM_NCACTIVATE) {
+        w = TRUE;
+        return CallWindowProcA(g_gameWndProc, hwnd, msg, w, l);
+    }
+    if (msg == WM_KILLFOCUS) {
+        return 0;
+    }
     return CallWindowProcA(g_gameWndProc, hwnd, msg, w, l);
 }
 
