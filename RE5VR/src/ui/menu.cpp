@@ -158,7 +158,7 @@ struct MenuPrefs {
     float vrMenuDistance = 1.5f;
     bool padChord = true;        // a quick click of both sticks opens the menu
     bool startupHint = true;
-    bool autoStartVr = false;
+    bool autoStartVr = true;
     bool desktopRightEye = true; // VR: which eye the game window shows (never both side by side)
     bool checkForUpdates = true; // ask Nexus for the latest version at startup
 };
@@ -643,16 +643,12 @@ LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         return 0; // the menu has them; the game does not
     }
     // Allow RE5 to run continuously in background without pausing or throttling when another window is focused:
-    if (msg == WM_ACTIVATE) {
-        w = MAKEWPARAM(WA_ACTIVE, HIWORD(w));
-        return CallWindowProcA(g_gameWndProc, hwnd, msg, w, l);
-    }
-    if (msg == WM_ACTIVATEAPP || msg == WM_NCACTIVATE) {
-        w = TRUE;
-        return CallWindowProcA(g_gameWndProc, hwnd, msg, w, l);
-    }
-    if (msg == WM_KILLFOCUS) {
-        return 0;
+    if (CameraRigHook_IsVrActive()) {
+        if (msg == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE) {
+            // Keep game ticking even when desktop loses focus, but NEVER steal focus or trap window
+            w = MAKEWPARAM(WA_ACTIVE, HIWORD(w));
+            return CallWindowProcA(g_gameWndProc, hwnd, msg, w, l);
+        }
     }
     return CallWindowProcA(g_gameWndProc, hwnd, msg, w, l);
 }
