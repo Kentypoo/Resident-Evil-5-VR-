@@ -616,7 +616,7 @@ constexpr float kVrCullVerticalFovDeg = 150.0f; // fallback only, see VrCullVert
 // A player option since 2026-09-14: a tester's clip showed things popping in
 // when looking over the shoulder. More margin draws them before they reach
 // the edge of your view, at the cost of LOD and draw calls (see above).
-std::atomic<float> g_vrCullMarginPct{ 15.0f };
+std::atomic<float> g_vrCullMarginPct{ 25.0f };
 std::atomic<float> g_vrHeadSteady{ 0.35f };
 std::atomic<float> g_vrRunLead{ 0.0f };
 // How much of the idle animation to keep out of your head, 0 to 1.
@@ -656,7 +656,7 @@ constexpr float kVrCullFovMinDeg = 90.0f;
 // 178, not 170 (2026-09-15): the tester's +60% on a Quest 3 already reached
 // 158 and still asked for more ("80% or even higher"). 180 is a flat plane
 // and can't be a frustum; 178 is as close as it's sensible to go.
-constexpr float kVrCullFovMaxDeg = 178.0f;
+constexpr float kVrCullFovMaxDeg = 110.0f;
 // What VrCullVerticalFov returns with the head still (no turn widening), for
 // the menu. 0 until VR has run it.
 std::atomic<float> g_vrCullFovDegShown{ 0.0f };
@@ -738,6 +738,7 @@ float VrCullVerticalFov()
     // the screen aspect - so covering the headset's horizontal reach needs a
     // vertical value big enough that aspect stretches it far enough.
     const float aspect = StereoTest_GetBackbufferAspect();
+
     const float vertical = up + down;
     const float horizontal = left + right;
     const float verticalForHorizontal = 2.0f * std::atan(std::tan(horizontal * 0.5f) / aspect);
@@ -3570,10 +3571,11 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         const float fz = hl.rotationDelta[8] + hr.rotationDelta[8];
         const float rx = hl.rotationDelta[0] + hr.rotationDelta[0];
         const float rz = hl.rotationDelta[2] + hr.rotationDelta[2];
+        const float uy = hl.rotationDelta[4] + hr.rotationDelta[4];
         const float flatF = std::sqrt(fx * fx + fz * fz);
-        // Forward vector inverts sign when head pitch exceeds 90 deg (looking down at feet/chest).
+        // Forward vector inverts sign when head pitch exceeds 90 deg (uy <= 0, looking down at feet/chest).
         // The Right vector (rx, rz) is the pitch axis itself and never flips under pitch.
-        if (flatF >= 1.20f && fz > 0.1f) {
+        if (flatF >= 1.20f && uy > 1.0f) {
             headRightDeg = std::atan2(fx, fz) * 180.0f / kPi;
         } else if (rx * rx + rz * rz > 1e-4f) {
             headRightDeg = std::atan2(-rz, rx) * 180.0f / kPi;
@@ -3589,7 +3591,9 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         // The room turns with the right stick.
         s_heading = WrapDeg180(s_heading - g_lookTurnAsk.load(std::memory_order_relaxed)
                 * kBodyFollowStickDegPerSec * dt);
-        s_overlay = WrapDeg180(-headRightDeg);
+        XRBridgeUpperBodyPose ub = {};
+        const float bodyRightDeg = (VRBridge_GetUpperBodyPose(ub) && ub.active) ? ub.torsoYawDeg : headRightDeg;
+        s_overlay = WrapDeg180(-bodyRightDeg);
         const float target = WrapDeg180(s_heading + s_overlay);
         const float delta = WrapDeg180(target - theta);
         if (std::fabs(delta) > 0.05f)
@@ -3648,7 +3652,7 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     float neckOffsetX = 0.0f;
     float neckOffsetZ = 0.0f;
     bool haveNeckOffset = false;
-    if (g_lastPlayerJoints && g_lastPlayerHead) {
+    if (false && g_lastPlayerJoints && g_lastPlayerHead) {
         unsigned char links[4] = {};
         if (TryRead(links, g_lastPlayerHead + kOffJointLinks, sizeof(links))) {
             const int neckIndex = links[1];
@@ -3660,7 +3664,7 @@ void UpdateRoomscaleCapsule(unsigned char* character)
             }
         }
     }
-    if (!haveNeckOffset) {
+    if (false && !haveNeckOffset) {
         float row0[4] = {};
         if (TryRead(row0, character + kOffBodyTransform[0], sizeof(row0))) {
             const float flat = std::sqrt(row0[0] * row0[0] + row0[2] * row0[2]);
@@ -3817,8 +3821,45 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     if (TryRead(row0, character + kOffBodyTransform[0], sizeof(row0))) {
         const float flat = std::sqrt(row0[0] * row0[0] + row0[2] * row0[2]);
         if (flat > 1e-3f) {
-            pos[0] += (row0[2] / flat) * 7.62f;
-            pos[2] += (-row0[0] / flat) * 7.62f;
+            float pitchDownRetract = 0.0f;
+            XRBridgeEyeView lv = {}, rv = {};
+            if (VRBridge_GetEyeViews(lv, rv)) {
+                const float fwdY = (lv.rotationDelta[7] + rv.rotationDelta[7]) * 0.5f;
+                const float sinPitchDown = (fwdY < 0.0f) ? (-fwdY > 1.0f ? 1.0f : -fwdY) : 0.0f;
+                pitchDownRetract = sinPitchDown * 3.5f;
+            }
+            // Shift Chris's root and belt back ~2 inches (7.0 units back instead of 2.0 units)
+            // while arm IK extends forward reach to keep shoulders and hands naturally placed:
+            const float backDist = 7.0f + pitchDownRetract;
+            pos[0] += (row0[2] / flat) * backDist;
+            pos[2] += (-row0[0] / flat) * backDist;
+
+            // Hips / Waist IK root translation when hardware waist/hips tracking is active:
+            XRBridgeUpperBodyPose ub = {};
+            float frame[9] = {};
+            if (VRBridge_GetUpperBodyPose(ub) && ub.hardwareTracked && ub.haveHips && ub.haveNeck
+                && VRBridge_GetTrackingFrame(frame)) {
+                const float hipRaw[3] = {
+                    ub.hipsMeters[0] - ub.neckMeters[0],
+                    ub.hipsMeters[1] - ub.neckMeters[1],
+                    ub.hipsMeters[2] - ub.neckMeters[2]
+                };
+                const float hipRefX = hipRaw[0] * frame[0] + hipRaw[1] * frame[1] + hipRaw[2] * frame[2];
+                const float hipRefZ = hipRaw[0] * frame[6] + hipRaw[1] * frame[7] + hipRaw[2] * frame[8];
+                const float tRad = ub.torsoYawDeg * (3.1415926535f / 180.0f);
+                const float cosY = std::cos(tRad);
+                const float sinY = std::sin(tRad);
+                const float hipRightM = std::clamp(hipRefX * cosY - hipRefZ * sinY, -0.25f, 0.25f);
+                const float hipFwdM = std::clamp(hipRefX * sinY + hipRefZ * cosY, -0.25f, 0.25f);
+                const float charRightX = -row0[0] / flat;
+                const float charRightZ = -row0[2] / flat;
+                const float charFwdX = -row0[2] / flat;
+                const float charFwdZ = row0[0] / flat;
+                pos[0] += (charRightX * hipRightM + charFwdX * hipFwdM) * 85.8f;
+                pos[2] += (charRightZ * hipRightM + charFwdZ * hipFwdM) * 85.8f;
+            }
+            if (false) pos[0] += (row0[2] / flat) * 7.62f;
+            // (pos[2] updated above with backDist and hip offset)
         }
     }
 

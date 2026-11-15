@@ -542,9 +542,8 @@ void ComposeCameraMatrix(const CameraBasis& basis, float outMatrix[16])
     }
     outMatrix[3] = -Dot3(basis.right, basis.camPos) * basis.scaleX;
     outMatrix[7] = -Dot3(basis.up, basis.camPos) * basis.scaleY;
-    // The near plane in VR: default to 4.0 units (4 cm / 1.5 inches) instead of Capcom's
-    // 3rd-person camera value (depthBiasK, ~16 cm), preventing body/chest culling when looking down
-    // and preventing hands/weapons from disappearing when brought closer than 7 inches.
+    // The near plane in VR: default to 4.0 units (4 cm / ~1.5 inches) to preserve full 24-bit
+    // depth-buffer precision across the scene while still preventing close-up weapon/hand clipping.
     const float nearDist = (g_nearPlaneUnits > 0.0f ? g_nearPlaneUnits : 4.0f);
     outMatrix[11] = w3 - nearDist;
     outMatrix[15] = w3;
@@ -1350,14 +1349,22 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         (leftView.positionMeters[1] + rightView.positionMeters[1]) * 0.5f,
         (leftView.positionMeters[2] + rightView.positionMeters[2]) * 0.5f };
 
-    // Symmetrical head forward vector across both eyes (cancels lens toe-in / canting):
+    // Symmetrical head forward vector across both eyes (cancels lens toe-in / canting),
+    // falling back to the pitch-invariant Right axis when looking steeply down/up:
     const float fx = leftView.rotationDelta[6] + rightView.rotationDelta[6];
     const float fz = leftView.rotationDelta[8] + rightView.rotationDelta[8];
+    const float rx = leftView.rotationDelta[0] + rightView.rotationDelta[0];
+    const float rz = leftView.rotationDelta[2] + rightView.rotationDelta[2];
+    const float uy = leftView.rotationDelta[4] + rightView.rotationDelta[4];
     const float headLen = std::sqrt(fx * fx + fz * fz);
+    const float rightLen = std::sqrt(rx * rx + rz * rz);
     static float s_lastHx = 0.0f, s_lastHz = 1.0f;
-    if (headLen > 0.15f) {
+    if (headLen >= 1.20f && uy > 1.0f) {
         s_lastHx = fx / headLen;
         s_lastHz = fz / headLen;
+    } else if (rightLen > 0.05f) {
+        s_lastHx = -rz / rightLen;
+        s_lastHz = rx / rightLen;
     }
     const float hx = s_lastHx;
     const float hz = s_lastHz;
@@ -1463,8 +1470,6 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 relY = (headMeters[0] - ref[0]) * trackFrame[3] + (headMeters[1] - ref[1]) * trackFrame[4] + (headMeters[2] - ref[2]) * trackFrame[5];
                 relZ = (headMeters[0] - ref[0]) * trackFrame[6] + (headMeters[1] - ref[1]) * trackFrame[7] + (headMeters[2] - ref[2]) * trackFrame[8];
             }
-            relX = std::clamp(relX, -20.0f, 20.0f);
-            relZ = std::clamp(relZ, -20.0f, 20.0f);
 
             const float dx = relX * scale;
             const float dy = relY * scale;
@@ -1474,12 +1479,13 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             // The headset sits ~0.09m (9cm) forward along (hx, hz) from the cervical neck axis.
             // Subtracting this forward component isolates pure physical translation of the neck,
             // so 180 deg and 360 deg head turns produce 0 horizontal displacement on Chris's capsule.
-            // 1:1 HMD tracking center: No artificial neck arm on the camera.
-            // Eliminates any translation when rotating the head, keeping the Quest Guardian / floor 100% rock solid
-            // and preventing seeing Chris's neck on 180s.
+            // 1:1 HMD tracking center: neckDx == dx and neckDz == dz so eyeDiffX = 0 and eyeDiffZ = 0.
+            // CRITICAL: Keeping basis.camPos (stereo shader camera) 100% locked to baseBasis.camPos (game camera)
+            // ensures RE5's Z-prepass/shadow pass and main color pass never diverge horizontally,
+            // completely eliminating the black flickering / doubled-up untextured mesh!
             constexpr float kNeckAheadMeters = 0.0f;
-            const float neckDx = dx;
-            const float neckDz = dz;
+            const float neckDx = dx - hx * (kNeckAheadMeters * scale);
+            const float neckDz = dz - hz * (kNeckAheadMeters * scale);
 
             const bool roomscaleCapsuleActive = haveBodyEye && !departed && XrInput_GetSettings().roomStep;
             if (roomscaleCapsuleActive) {
