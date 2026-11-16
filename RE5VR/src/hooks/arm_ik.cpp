@@ -7546,6 +7546,7 @@ void ArmIk_OnEndScene()
     }
 
     const unsigned long long nowMs = GetTickCount64();
+    const bool inAim = g_body.aiming || (g_aimEdgeMs != 0 && (nowMs - g_aimEdgeMs <= 400));
     const unsigned long long shot = XrInput_LastShotMs();
     const int k = shot && nowMs - shot < 300 ? 1 : 0;
 
@@ -8973,6 +8974,7 @@ void SteadyGunNow()
         s_lagHaveWrote = false;
     }
     const unsigned long long nowMs = GetTickCount64();
+    const bool inAim = g_body.aiming || (g_aimEdgeMs != 0 && (nowMs - g_aimEdgeMs <= 400));
     const unsigned long long shot = XrInput_LastShotMs();
     // A second, not a third of one (2026-09-23, user: "it's still not quite a
     // real 0 recoil possibility when set that way"). A shotgun's kick and its
@@ -9169,7 +9171,7 @@ void SteadyGunNow()
                 a.wroteValid = false; // kept while it holds, or the source hook would steady its own result twice
         }
         const float d[3] = { m[12] - hp[0], m[13] - hp[1], m[14] - hp[2] };
-        a.onHand = Length3(d) * 100.0f / upm <= 85.0f;
+        a.onHand = Length3(d) * 100.0f / upm <= 20.0f;
         if (!a.onHand)
             continue; // not on the gun hand
 
@@ -9334,11 +9336,9 @@ void SteadyGunNow()
                 std::memcpy(s_mat[i], w, sizeof(w));
                 s_good[i] = true;
             }
-            // Something on your back is not something in your hand. This is
-            // what caught "the minigun backpack on my back ... being connected
-            // to my hand": the search accepts anything within about a metre.
-            // Allow up to 85 cm (arm reach), and if the weapon was already held/learned, keep it held!
-            if (nearestIdx < 0 || (!sk.hold && !sk.haveLearned && nearest > 85.0f)) {
+            // Something on your back or hip is not something in your hand.
+            // Allow only weapons physically held in the hand (< 20 cm from wrist):
+            if (nearestIdx < 0 || nearest > 20.0f) {
                 sk.hold = false;
                 continue;
             }
@@ -9377,15 +9377,8 @@ void SteadyGunNow()
             if (!sk.hold) {
                 // Never read mid-swing: the game draws the gun from where your
                 // hand was, so a reading taken then is the lag, not the grip.
-                // And never read a gun that is not in your hand yet
-                // (2026-09-23, user: "occasionally while aiming, the gun
-                // didn't grab the right hand position, so I was left with a
-                // floating gun that trailed me"). Caught halfway out of a
-                // holster, the nearest bone can be a hand's breadth away, and
-                // holding it there is exactly a gun that floats and follows.
-                // A grip is AT the hand: twelve units, about an inch and a
-                // half, or it waits.
-                if (!handSteady || kicking || (!sk.haveLearned && nearest > 80.0f)) {
+                // And never read a gun that is not in your hand yet (< 20 cm).
+                if (!handSteady || kicking || nearest > 20.0f) {
                     sk.settleFrames = 0;
                     continue;
                 }
@@ -9444,7 +9437,7 @@ void SteadyGunNow()
             // A held place that is not in the hand is a floating gun, whatever
             // it was when it was read. Once it is held the gun sits exactly
             // where it is put, so nothing else would ever notice.
-            if (anchor < 0 || (!sk.hold && Length3(sk.holdPos[0]) > 80.0f)) {
+            if (anchor < 0 || Length3(sk.holdPos[0]) > 25.0f) {
                 sk.hold = false;
                 continue;
             }
@@ -9480,52 +9473,24 @@ void SteadyGunNow()
             // holding a place it no longer has. But not while it is being
             // readied, for the same reason as below: that is a move we know
             // about and do not want to adopt.
-            if (offCm > 50.0f && !(g_aimEdgeMs && nowMs - g_aimEdgeMs < 800)) {
+            // Never drop hold or overwrite holdPos while aiming:
+            if (!inAim && offCm > 35.0f && !(g_aimEdgeMs && nowMs - g_aimEdgeMs < 800)) {
                 std::memcpy(sk.holdRot[0], s_rel[anchor], sizeof(s_rel[0]));
                 std::memcpy(sk.holdPos[0], s_relPos[anchor], sizeof(s_relPos[0]));
                 continue; // a draw or a holster: it IS where it is held
             }
-            // NOT WHILE IT IS BEING READIED (2026-09-25, user: "the weapon is in
-            // my hand prior to pressing aim... it shouldn't move, or play an
-            // animation, it should stay in the exact same spot").
-            //
-            // This is the drift, and it was never the hold engaging. The held
-            // grip is LEARNED, easing three per cent a frame toward wherever the
-            // game is drawing the gun - which is right for correcting a reading
-            // taken with lag in it, and wrong for the second after you press aim,
-            // when the game is deliberately moving the weapon and every frame of
-            // that gets averaged in. Three per cent a frame at a hundred frames a
-            // second is about a third of a second to follow it across. That is
-            // the drift, to the tenth.
-            //
-            // It is also, exactly, why catching it with the support hand freezes
-            // it: twoHandNow is already on this line. Grabbing the gun stops the
-            // learning, so the grip stops moving, and letting go starts it again.
-            // A better description of the bug than I would have written.
-            //
-            // The weapon is in your hand before you press aim. There is nothing
-            // to learn from the animation that readies it, so nothing is learned
-            // until it has finished.
+            // FREEZE THE GRIP ON AIM (2026-11-16):
+            // Learn and refine the calm standing grip ONLY when NOT aiming.
+            // When inAim is true, Capcom's aim animation hunches the upper body and sways/lerps the weapon.
+            // Freezing holdRot and holdPos eliminates all readying drift and idle breathing sway!
             const bool readying = g_aimEdgeMs && nowMs - g_aimEdgeMs < 800;
-            if (handSteady && !kicking && !twoHandNow && !readying) {
+            if (handSteady && !kicking && !twoHandNow && !readying && !inAim) {
                 float eased[9];
-                BlendRot(sk.holdRot[0], s_rel[anchor], 0.03f, eased);
+                BlendRot(sk.holdRot[0], s_rel[anchor], 0.05f, eased);
                 std::memcpy(sk.holdRot[0], eased, sizeof(eased));
                 for (int k = 0; k < 3; ++k)
-                    sk.holdPos[0][k] += (s_relPos[anchor][k] - sk.holdPos[0][k]) * 0.03f;
-                // AND WHAT IS LEARNED HAS TO KEEP LEARNING (2026-09-25, user:
-                // "sometimes the laser doesn't line up or gets skewed after
-                // aiming one time, then you're kind of screwed").
-                //
-                // Mine, from two builds ago. Remembering the grip so the gun
-                // goes straight into the hand was right, but the remembered copy
-                // was written once and never again: the ease below refined
-                // holdRot and holdPos while the learned copy kept the very first
-                // reading, and every re-engage went back to it. One bad first
-                // measurement and that was the grip for the rest of the session,
-                // which is exactly "screwed".
-                //
-                // The refinement is the point of the ease. It belongs in both.
+                    sk.holdPos[0][k] += (s_relPos[anchor][k] - sk.holdPos[0][k]) * 0.05f;
+                // Refine learned reference:
                 std::memcpy(sk.learnedRot, sk.holdRot[0], sizeof(sk.learnedRot));
                 std::memcpy(sk.learnedPos, sk.holdPos[0], sizeof(sk.learnedPos));
                 sk.learnedAnchor = anchor;
@@ -9689,6 +9654,71 @@ void SteadyGunNow()
                         s_lagWrote[1] = out[13];
                         s_lagWrote[2] = out[14];
                         s_lagHaveWrote = true;
+                    }
+
+                    // LASER SIGHT FREEZE ON AIM (2026-11-16):
+                    // When aiming, lock the laser beam directly to the weapon muzzle,
+                    // eliminating all aim lerp, breathing sway, and aim lag:
+                    if (off == kMuzzleOff && inAim && g_body.character) {
+                        const float muzPos[3] = { out[12], out[13], out[14] };
+                        float muzRows[9];
+                        bool muzOk = true;
+                        for (int r = 0; r < 3 && muzOk; ++r) {
+                            float v[3] = { out[r * 4], out[r * 4 + 1], out[r * 4 + 2] };
+                            muzOk = Normalise3(v);
+                            std::memcpy(muzRows + r * 3, v, sizeof(v));
+                        }
+                        if (muzOk) {
+                            float curOrig[3] = {}, curTarg[3] = {};
+                            const bool haveCur = TryRead(curOrig, g_body.character + 0x26f0, sizeof(curOrig))
+                                && TryRead(curTarg, g_body.character + 0x2720, sizeof(curTarg));
+
+                            static float s_standLaserDirMuz[3] = { 0.0f, 0.0f, 1.0f };
+                            static bool s_haveStandLaserDir = false;
+                            static unsigned char* s_lastLaserObj = nullptr;
+                            if (at.object != s_lastLaserObj) {
+                                s_lastLaserObj = at.object;
+                                s_haveStandLaserDir = false;
+                            }
+
+                            // Capture native laser direction relative to muzzle if we haven't yet:
+                            if (!s_haveStandLaserDir && haveCur) {
+                                float dRay[3] = { curTarg[0] - curOrig[0], curTarg[1] - curOrig[1], curTarg[2] - curOrig[2] };
+                                if (Normalise3(dRay)) {
+                                    for (int r = 0; r < 3; ++r)
+                                        s_standLaserDirMuz[r] = Dot3(muzRows + r * 3, dRay);
+                                    s_haveStandLaserDir = true;
+                                }
+                            }
+
+                            float laserDir[3];
+                            if (s_haveStandLaserDir) {
+                                for (int k = 0; k < 3; ++k) {
+                                    laserDir[k] = muzRows[k] * s_standLaserDirMuz[0]
+                                        + muzRows[3 + k] * s_standLaserDirMuz[1]
+                                        + muzRows[6 + k] * s_standLaserDirMuz[2];
+                                }
+                            } else {
+                                laserDir[0] = muzRows[6];
+                                laserDir[1] = muzRows[7];
+                                laserDir[2] = muzRows[8];
+                            }
+                            Normalise3(laserDir);
+
+                            float laserTarget[3];
+                            for (int k = 0; k < 3; ++k)
+                                laserTarget[k] = muzPos[k] + laserDir[k] * 10000.0f;
+
+                            // Write stabilized laser origin & target directly to character:
+                            TryWrite(g_body.character + 0x26f0, muzPos, sizeof(muzPos));
+                            TryWrite(g_body.character + 0x2720, laserTarget, sizeof(laserTarget));
+
+                            // Clear aim transition flags so the game's lerp doesn't lag the beam:
+                            unsigned char zeroB = 0;
+                            TryWrite(g_body.character + 0x2764, &zeroB, sizeof(zeroB));
+                            float zeroF = 0.0f;
+                            TryWrite(g_body.character + 0x276c, &zeroF, sizeof(zeroF));
+                        }
                     }
                 }
             }
