@@ -1295,31 +1295,11 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     const float wanted = Length3(toTarget);
 
     // Dynamic reach allowance: allow smooth stretching up to 35% when extending past arm length
-    // so reaching out extends all the way to the player's physical hand, and geometry scales dynamically
-    float stretch = 1.0f;
+    // so reaching out extends all the way to the player's physical hand
     if (wanted > baseSpan) {
-        stretch = std::fmin(wanted / baseSpan, 1.35f);
+        const float stretch = std::fmin(wanted / baseSpan, 1.35f);
         l1 *= stretch;
         l2 *= stretch;
-    }
-    if (arm.shoulder >= 0 && arm.shoulder < count) {
-        float sc[3];
-        if (TryRead(sc, joints + arm.shoulder * kJointStride + kOffJointScale, sizeof(sc))) {
-            if (std::fabs(sc[0] - stretch) > 0.01f) {
-                const float wantSc[3] = { stretch, stretch, stretch };
-                TryWrite(joints + arm.shoulder * kJointStride + kOffJointScale, wantSc, sizeof(wantSc));
-            }
-        }
-    }
-    if (arm.wrist >= 0 && arm.wrist < count) {
-        float sc[3];
-        const float invStretch = 1.0f / stretch;
-        if (TryRead(sc, joints + arm.wrist * kJointStride + kOffJointScale, sizeof(sc))) {
-            if (std::fabs(sc[0] - invStretch) > 0.01f) {
-                const float wantSc[3] = { invStretch, invStretch, invStretch };
-                TryWrite(joints + arm.wrist * kJointStride + kOffJointScale, wantSc, sizeof(wantSc));
-            }
-        }
     }
 
     const float minD = std::fabs(l1 - l2) + 0.2f;
@@ -3892,14 +3872,14 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                         Dot3(relSh, up),
                         Dot3(relSh, forward)
                     };
-                    if (!s_haveStandingShoulder[hand] && curLocal[1] > 50.0f && curLocal[1] < 220.0f) {
+                    const unsigned long long nowMs = GetTickCount64();
+                    const bool inAim = body.aiming || (g_aimEdgeMs != 0 && (nowMs - g_aimEdgeMs <= 400));
+                    if (!inAim && curLocal[1] > 50.0f && curLocal[1] < 220.0f) {
                         s_standingShoulderLocal[hand][0] = curLocal[0];
                         s_standingShoulderLocal[hand][1] = curLocal[1];
                         s_standingShoulderLocal[hand][2] = curLocal[2];
                         s_haveStandingShoulder[hand] = true;
-                    } else if (s_haveStandingShoulder[hand]) {
-                        // ALWAYS hold shoulderPos to standing shoulder anchor every frame
-                        // so random idle stretches, breathing heaves, and aim drops never move the shoulders:
+                    } else if (inAim && s_haveStandingShoulder[hand]) {
                         const float dR = std::clamp(s_standingShoulderLocal[hand][0] - curLocal[0], -25.0f, 25.0f);
                         const float dU = std::clamp(s_standingShoulderLocal[hand][1] - curLocal[1], -25.0f, 25.0f);
                         const float dF = std::clamp(s_standingShoulderLocal[hand][2] - curLocal[2], -25.0f, 25.0f);
@@ -6557,7 +6537,8 @@ void ArmIk_SetBody(const ArmIkBody& body)
             add(g_partnerBody.joints, g_partnerBody.left.elbow, g_partnerBody.right.elbow);
         } else if (driveMine) {
             add(body.joints, body.left.elbow, body.right.elbow);
-            add(body.joints, body.left.shoulder, body.right.shoulder);
+            add(body.joints, g_socket[0] >= 0 ? g_socket[0] : body.left.wrist,
+                g_socket[1] >= 0 ? g_socket[1] : body.right.wrist);
         } else if (driveTheirs) {
             add(g_partnerBody.joints, g_partnerBody.left.elbow, g_partnerBody.right.elbow);
             add(g_partnerBody.joints, g_partnerBody.left.wrist, g_partnerBody.right.wrist);
@@ -10967,7 +10948,7 @@ void ArmIk_NoteHandReader(void* source, void* object)
 // exactly the same arithmetic instead of a second copy of it.
 // One 4x4, turned about the lean pivot. Anything whose bottom right is not 1.0
 // is not a transform and is left alone.
-bool LeanOneMatrix(unsigned char* at, const float M[9], const float pivotPos[3], float outPos[3], float deltaY = 0.0f)
+bool LeanOneMatrix(unsigned char* at, const float M[9], const float pivotPos[3], float outPos[3], const float targetPivotPos[3] = nullptr)
 {
     float w[16];
     if (!TryRead(w, at, sizeof(w)) || std::fabs(w[15] - 1.0f) > 1e-3f)
@@ -10985,10 +10966,10 @@ bool LeanOneMatrix(unsigned char* at, const float M[9], const float pivotPos[3],
     float turned[9];
     Mul3(rows, M, turned);
     const float d[3] = { w[12] - pivotPos[0], w[13] - pivotPos[1], w[14] - pivotPos[2] };
+    const float* targetPiv = targetPivotPos ? targetPivotPos : pivotPos;
     float pos[3];
     for (int k = 0; k < 3; ++k)
-        pos[k] = pivotPos[k] + d[0] * M[k] + d[1] * M[3 + k] + d[2] * M[6 + k];
-    pos[1] += deltaY;
+        pos[k] = targetPiv[k] + d[0] * M[k] + d[1] * M[3 + k] + d[2] * M[6 + k];
     for (int r = 0; r < 3; ++r) {
         w[r * 4] = turned[r * 3] * len[r];
         w[r * 4 + 1] = turned[r * 3 + 1] * len[r];
@@ -11004,10 +10985,10 @@ bool LeanOneMatrix(unsigned char* at, const float M[9], const float pivotPos[3],
     return true;
 }
 
-bool LeanOneJoint(unsigned char* jp, const float M[9], const float pivotPos[3], float deltaY = 0.0f)
+bool LeanOneJoint(unsigned char* jp, const float M[9], const float pivotPos[3], const float targetPivotPos[3] = nullptr)
 {
     float pos[3];
-    if (!LeanOneMatrix(jp + kOffJointWorldMatrix, M, pivotPos, pos, deltaY))
+    if (!LeanOneMatrix(jp + kOffJointWorldMatrix, M, pivotPos, pos, targetPivotPos))
         return false;
     TryWrite(jp + kOffJointWorldPos, pos, sizeof(pos));
     return true;
@@ -11092,29 +11073,120 @@ void ArmIk_UntwistTorso()
        -rDirZ,  0.0f,  rDirX
     };
 
+    const unsigned long long nowMs = GetTickCount64();
+    const bool inAim = g_body.aiming || (g_aimEdgeMs != 0 && (nowMs - g_aimEdgeMs <= 400));
+
     float pivotPos[3];
     if (JointWorldPos(g_body.joints, chestPivot, pivotPos)) {
-        static float s_standingChestRelY = 0.0f;
-        static bool s_haveStandingChestRelY = false;
+        const float charRight[3] = { rDirX, 0.0f, rDirZ };
+        const float charUp[3] = { 0.0f, 1.0f, 0.0f };
+        const float charForward[3] = { -rDirZ, 0.0f, rDirX };
+
+        static float s_standingChestRel[3] = { 0.0f, 0.0f, 0.0f };
+        static bool s_haveStandingChestRel = false;
         static unsigned char* s_lastChestChar = nullptr;
+        static float s_prevCharPos[3] = {};
+        static bool s_havePrevCharPos = false;
+
         if (g_body.character != s_lastChestChar) {
             s_lastChestChar = g_body.character;
-            s_haveStandingChestRelY = false;
+            s_haveStandingChestRel = false;
+            s_havePrevCharPos = false;
         }
-        float chestDeltaY = 0.0f;
+
+        float moveDist = 0.0f;
         float charPos[4] = {};
         if (TryRead(charPos, g_body.character + kOffBodyTransform + 0x30, sizeof(charPos))) {
-            const float curRelY = pivotPos[1] - charPos[1];
-            if (!s_haveStandingChestRelY && curRelY > 50.0f && curRelY < 200.0f) {
-                s_standingChestRelY = curRelY;
-                s_haveStandingChestRelY = true;
-            } else if (s_haveStandingChestRelY) {
-                const float diffY = s_standingChestRelY - curRelY;
-                if (std::fabs(diffY) > 0.05f && std::fabs(diffY) < 25.0f) {
-                    chestDeltaY = diffY;
+            if (s_havePrevCharPos) {
+                const float dx = charPos[0] - s_prevCharPos[0];
+                const float dz = charPos[2] - s_prevCharPos[2];
+                moveDist = std::sqrt(dx * dx + dz * dz);
+            }
+            s_prevCharPos[0] = charPos[0];
+            s_prevCharPos[1] = charPos[1];
+            s_prevCharPos[2] = charPos[2];
+            s_havePrevCharPos = true;
+        }
+
+        const bool isWalking = moveDist > 0.05f;
+
+        // Stabilize waist (Joint 1 / pelvis) height and horizontal centering:
+        // When Chris aims, his pelvis drops into a crouch stance.
+        // When Chris is idle, the random stretch/shake-out animation sways the pelvis left/right and lifts it.
+        // Holding Joint 1 while stationary or aiming eliminates both the gun aim drop and the idle stretch sway!
+        static float s_standingWaistLocal[3] = {};
+        static bool s_haveStandingWaist = false;
+        static unsigned char* s_lastWaistChar = nullptr;
+        if (g_body.character != s_lastWaistChar) {
+            s_lastWaistChar = g_body.character;
+            s_haveStandingWaist = false;
+        }
+
+        float waistPos[3];
+        if (JointWorldPos(g_body.joints, 1, waistPos)) {
+            const float relW[3] = {
+                waistPos[0] - charPos[0],
+                waistPos[1] - charPos[1],
+                waistPos[2] - charPos[2]
+            };
+            const float curWaistLocal[3] = {
+                Dot3(relW, charRight),
+                Dot3(relW, charUp),
+                Dot3(relW, charForward)
+            };
+            if ((!s_haveStandingWaist || isWalking) && curWaistLocal[1] > 40.0f && curWaistLocal[1] < 160.0f) {
+                s_standingWaistLocal[0] = curWaistLocal[0];
+                s_standingWaistLocal[1] = curWaistLocal[1];
+                s_standingWaistLocal[2] = curWaistLocal[2];
+                s_haveStandingWaist = true;
+            } else if (s_haveStandingWaist && (inAim || !isWalking)) {
+                float targetWaistPos[3];
+                for (int k = 0; k < 3; ++k) {
+                    targetWaistPos[k] = charPos[k]
+                        + charRight[k] * s_standingWaistLocal[0]
+                        + charUp[k] * s_standingWaistLocal[1]
+                        + charForward[k] * s_standingWaistLocal[2];
+                }
+                TryWrite(g_body.joints + 1 * kJointStride + kOffJointWorldPos, targetWaistPos, sizeof(targetWaistPos));
+                float wM[16];
+                if (TryRead(wM, g_body.joints + 1 * kJointStride + kOffJointWorldMatrix, sizeof(wM))) {
+                    wM[12] = targetWaistPos[0];
+                    wM[13] = targetWaistPos[1];
+                    wM[14] = targetWaistPos[2];
+                    TryWrite(g_body.joints + 1 * kJointStride + kOffJointWorldMatrix, wM, sizeof(wM));
                 }
             }
         }
+
+        const float relPiv[3] = {
+            pivotPos[0] - charPos[0],
+            pivotPos[1] - charPos[1],
+            pivotPos[2] - charPos[2]
+        };
+        const float curLocal[3] = {
+            Dot3(relPiv, charRight),
+            Dot3(relPiv, charUp),
+            Dot3(relPiv, charForward)
+        };
+
+        if ((!s_haveStandingChestRel || isWalking) && curLocal[1] > 50.0f && curLocal[1] < 200.0f) {
+            s_standingChestRel[0] = curLocal[0];
+            s_standingChestRel[1] = curLocal[1];
+            s_standingChestRel[2] = curLocal[2];
+            s_haveStandingChestRel = true;
+        }
+
+        float targetPivotPos[3];
+        std::memcpy(targetPivotPos, pivotPos, sizeof(targetPivotPos));
+        if (s_haveStandingChestRel && (inAim || !isWalking)) {
+            for (int k = 0; k < 3; ++k) {
+                targetPivotPos[k] = charPos[k]
+                    + charRight[k] * s_standingChestRel[0]
+                    + charUp[k] * s_standingChestRel[1]
+                    + charForward[k] * s_standingChestRel[2];
+            }
+        }
+
         float curChestT[9];
         Transpose3(curChestWorld, curChestT);
         float M[9];
@@ -11139,7 +11211,7 @@ void ArmIk_UntwistTorso()
         for (int i = 0; i < count; ++i) {
             if (!s_turn[i])
                 continue;
-            LeanOneJoint(g_body.joints + i * kJointStride, M, pivotPos, chestDeltaY);
+            LeanOneJoint(g_body.joints + i * kJointStride, M, pivotPos, targetPivotPos);
         }
     }
 
@@ -11181,13 +11253,13 @@ void ArmIk_UntwistTorso()
     if (leftClav >= 0 && rightClav >= 0) {
         float lClavW[9], rClavW[9];
         if (WorldRot(g_body.joints, leftClav, lClavW) && WorldRot(g_body.joints, rightClav, rClavW)) {
-            if (!s_haveStandClav) {
-                // Capture the calm standing clavicle orientation relative to chestPivot once on spawn:
+            if (!inAim || !s_haveStandClav) {
+                // Capture the calm standing clavicle orientation relative to chestPivot when not aiming:
                 Mul3(lClavW, charBasisT, s_standClavRel[0]);
                 Mul3(rClavW, charBasisT, s_standClavRel[1]);
                 s_haveStandClav = true;
             }
-            if (s_haveStandClav) {
+            if (inAim && s_haveStandClav) {
                 const int clavJoints[2] = { leftClav, rightClav };
                 for (int h = 0; h < 2; ++h) {
                     const int cJoint = clavJoints[h];
@@ -11200,23 +11272,8 @@ void ArmIk_UntwistTorso()
                     Transpose3(curCW, curCWT);
                     Mul3(curCWT, wantCW, Mc);
 
-                    // Rigidly rotate the arm subtree around cPos to un-blade the shoulder:
-                    for (int i = 0; i < count; ++i) {
-                        bool inSubtree = false;
-                        int j = i, guard = 0;
-                        while (j >= 0 && j < count && guard++ < count) {
-                            if (j == cJoint) {
-                                inSubtree = true;
-                                break;
-                            }
-                            const int up = s_parent[j];
-                            if (up == 0xFF || up == j || up >= count)
-                                break;
-                            j = up;
-                        }
-                        if (inSubtree)
-                            LeanOneJoint(g_body.joints + i * kJointStride, Mc, cPos);
-                    }
+                    // Un-blade clavicle bone itself (do NOT rotate the whole arm subtree down to fingers):
+                    LeanOneJoint(g_body.joints + cJoint * kJointStride, Mc, cPos);
 
                     if (settings.armIkWriteLocal) {
                         const int prevSolvingBody = g_solvingBody;
