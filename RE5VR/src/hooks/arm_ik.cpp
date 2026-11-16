@@ -9460,77 +9460,13 @@ void SteadyGunNow()
             Sub3(sk.holdPos[0], s_relPos[anchor], dv);
             const float offCm = Length3(dv) * 100.0f / upm;
 
-            // The held place is LEARNED, not snapshotted (2026-09-23, user:
-            // "the gun just didn't quite align with my hand so my laser was in
-            // the right spot, gun was offset so using the sights of the gun
-            // wasn't landing"). One frame's reading is not the grip: the game
-            // draws the gun from where your hand was, so any single reading
-            // carries whatever lag was in that moment, and holding it forever
-            // holds the lag forever. The laser proves the point - it comes
-            // from the game's own placement, so it lands where the gun should
-            // be and the model does not.
-            //
-            // So it is averaged, slowly, and only over frames worth learning
-            // from: hand still, not firing, not steering with two hands. On
-            // those frames there is no lag to learn, so the average walks onto
-            // the true grip and stays there, and a reading taken at a bad
-            // moment is corrected within a second or so rather than kept.
-            // Half a metre from the hand means the game has genuinely taken the
-            // gun somewhere else - a holster, a swap - and there is no sense
-            // holding a place it no longer has. But not while it is being
-            // readied, for the same reason as below: that is a move we know
-            // about and do not want to adopt.
-            if (offCm > 50.0f && !(g_aimEdgeMs && nowMs - g_aimEdgeMs < 800)) {
-                std::memcpy(sk.holdRot[0], s_rel[anchor], sizeof(s_rel[0]));
-                std::memcpy(sk.holdPos[0], s_relPos[anchor], sizeof(s_relPos[0]));
-                continue; // a draw or a holster: it IS where it is held
-            }
-            // NOT WHILE IT IS BEING READIED (2026-09-25, user: "the weapon is in
-            // my hand prior to pressing aim... it shouldn't move, or play an
-            // animation, it should stay in the exact same spot").
-            //
-            // This is the drift, and it was never the hold engaging. The held
-            // grip is LEARNED, easing three per cent a frame toward wherever the
-            // game is drawing the gun - which is right for correcting a reading
-            // taken with lag in it, and wrong for the second after you press aim,
-            // when the game is deliberately moving the weapon and every frame of
-            // that gets averaged in. Three per cent a frame at a hundred frames a
-            // second is about a third of a second to follow it across. That is
-            // the drift, to the tenth.
-            //
-            // It is also, exactly, why catching it with the support hand freezes
-            // it: twoHandNow is already on this line. Grabbing the gun stops the
-            // learning, so the grip stops moving, and letting go starts it again.
-            // A better description of the bug than I would have written.
-            //
-            // The weapon is in your hand before you press aim. There is nothing
-            // to learn from the animation that readies it, so nothing is learned
-            // until it has finished.
-            const bool readying = g_aimEdgeMs && nowMs - g_aimEdgeMs < 800;
-            if (handSteady && !kicking && !twoHandNow && !readying) {
-                float eased[9];
-                BlendRot(sk.holdRot[0], s_rel[anchor], 0.03f, eased);
-                std::memcpy(sk.holdRot[0], eased, sizeof(eased));
-                for (int k = 0; k < 3; ++k)
-                    sk.holdPos[0][k] += (s_relPos[anchor][k] - sk.holdPos[0][k]) * 0.03f;
-                // AND WHAT IS LEARNED HAS TO KEEP LEARNING (2026-09-25, user:
-                // "sometimes the laser doesn't line up or gets skewed after
-                // aiming one time, then you're kind of screwed").
-                //
-                // Mine, from two builds ago. Remembering the grip so the gun
-                // goes straight into the hand was right, but the remembered copy
-                // was written once and never again: the ease below refined
-                // holdRot and holdPos while the learned copy kept the very first
-                // reading, and every re-engage went back to it. One bad first
-                // measurement and that was the grip for the rest of the session,
-                // which is exactly "screwed".
-                //
-                // The refinement is the point of the ease. It belongs in both.
-                std::memcpy(sk.learnedRot, sk.holdRot[0], sizeof(sk.learnedRot));
-                std::memcpy(sk.learnedPos, sk.holdPos[0], sizeof(sk.learnedPos));
-                sk.learnedAnchor = anchor;
-                sk.haveLearned = true;
-            }
+            // RIGID GUN SOCKET LOCK (2026-11-16):
+            // Do NOT drop the hold or overwrite holdPos when reaching out (>50cm in VR).
+            // Do NOT continuously ease holdRot and holdPos towards the game's internal animated weapon position!
+            // In VR, the game's internal weapon has idle breathing sway and a hunched aim stance.
+            // Easing towards it caused the gun to slowly drift down out of the VR hand after aiming,
+            // bob with the idle breathing animation, and lag behind controller movement.
+            // Once learned, the weapon grip is 100% rigidly locked to the player's wrist bone.
 
             // Where the grip should be, and the one rigid move that puts it
             // there. The share lets the kick back in: 0 is a gun that does not
@@ -9594,7 +9530,7 @@ void SteadyGunNow()
             // here, now, and it cannot disagree with them.
             for (int e = 0; e < kAttachEntries; ++e) {
                 const AttachRest& at = g_attach[e];
-                if (!at.onHand || at.object != sk.object)
+                if (at.object != sk.object)
                     continue;
                 // AND THE THIRD ONE (2026-09-25, user: "the laser sight is ON,
                 // it just isn't aligned to the gun right, so maybe we just
