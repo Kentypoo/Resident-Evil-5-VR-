@@ -2659,9 +2659,17 @@ void HoldBodyWhileFiring(const ArmIkBody& body, int count, bool firing)
 
     if (!s_holding) {
         s_count = count < kMaxJoints ? count : kMaxJoints;
+        const auto isArm = [&](int j) {
+            if (j == body.left.shoulder || j == body.left.elbow || j == body.left.wrist) return true;
+            if (j == body.right.shoulder || j == body.right.elbow || j == body.right.wrist) return true;
+            if (j == g_socket[0] || j == g_socket[1]) return true;
+            return false;
+        };
         int taken = 0;
         for (int i = 0; i < s_count; ++i) {
             s_frozen[i] = false;
+            if (isArm(i))
+                continue; // Do not freeze arm joints: arms must track VR controllers continuously
             float rot[9], pos[3];
             if (!WorldRot(body.joints, i, rot) || !JointWorldPos(body.joints, i, pos))
                 continue;
@@ -3408,15 +3416,6 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         const unsigned long long shotT = XrInput_LastShotMs();
         const bool firingNow = shotT && GetTickCount64() - shotT < 300;
         HoldBodyWhileFiring(body, count, firingNow);
-        // The arms too (2026-09-23, user: "the arms shake while shooting
-        // too"). Leaving the solve running made them the one live part of a
-        // frozen body, so the shake could still arrive through them. While the
-        // burst lasts, the arms keep the pose they had when it started and
-        // your hands stop driving them - a test worth its cost: if the gun is
-        // steady now, the shake came through the arm chain; if it still moves,
-        // nothing on this skeleton is moving it.
-        if (firingNow)
-            return;
     }
     // The gun arm goes first for the player (2026-09-22): a hand holding the
     // gun is placed on the gun, and the gun is wherever this frame's solve put
@@ -9549,10 +9548,11 @@ void SteadyGunNow()
 
             float useRot[9], usePos[3];
             float kickedRot[9];
-            BlendRot(kIdent3, recoilRotDiff, share, kickedRot);
+            BlendRot(kIdent3, recoilRotDiff, share * 0.35f, kickedRot);
             Mul3(sk.holdRot[0], kickedRot, useRot);
+            // The gun handle must NEVER translate out of the palm during recoil kick:
             for (int k = 0; k < 3; ++k)
-                usePos[k] = sk.holdPos[0][k] + recoilDelta[k] * share;
+                usePos[k] = sk.holdPos[0][k];
 
             float want[9], wantPos[3];
             Mul3(useRot, hr, want);
