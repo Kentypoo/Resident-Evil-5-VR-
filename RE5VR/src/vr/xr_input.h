@@ -340,7 +340,7 @@ struct XrInputSettings {
     // This is done inside the game's own writer instead, straight after it
     // lays the transform down - the same place the gun size is changed, which
     // is the one change that reached the screen.
-    bool gunLock = true;
+    bool gunLock = false;
     // Experimental, never saved (2026-09-22): the hands are laid onto the
     // character's facing, so if the game turns the body a little on every
     // shot, the whole gun swings round the wrist by that much - a degree is a
