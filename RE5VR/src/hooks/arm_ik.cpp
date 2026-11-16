@@ -8985,10 +8985,14 @@ void SteadyGunNow()
     if (g_attachCharacter != g_body.character) {
         g_attachCharacter = g_body.character;
         std::memset(g_attach, 0, sizeof(g_attach));
+        std::memset(g_gunSk, 0, sizeof(g_gunSk));
+        g_gunSkCount = 0;
     }
     if (s_forgetGrip) {
         s_forgetGrip = false;
         std::memset(g_attach, 0, sizeof(g_attach));
+        std::memset(g_gunSk, 0, sizeof(g_gunSk));
+        g_gunSkCount = 0;
         s_lagWatchAt = nullptr;
         s_lagHaveWrote = false;
     }
@@ -9237,8 +9241,8 @@ void SteadyGunNow()
                 float dp[3];
                 Sub3(a.pos, relPos, dp);
                 const float devCm = Length3(dp) * 100.0f / upm;
-                if (!handSteady || inAim) {
-                    a.offSince = 0; // nothing read while you are moving or aiming counts
+                if (!handSteady || inAim || a.object == activeWeapon || a.onHand) {
+                    a.offSince = 0; // grip on hand is rigid and must never ease towards Capcom's un-aim animations
                 } else if (std::acos(cs) * 57.2957795f > 3.0f || devCm > 1.5f) {
                     if (!a.offSince)
                         a.offSince = nowMs;
@@ -9519,23 +9523,10 @@ void SteadyGunNow()
                 continue; // a draw or a holster: it IS where it is held
             }
 
-            // Learn and maintain the true non-aiming held position in hand:
-            // When not aiming and hand is held up in natural holding stance (< 18 cm from wrist),
-            // ease holdRot and holdPos toward Capcom's non-aiming hand placement.
-            // Never ease while aiming (eliminating breathing sway), never ease on aim release
-            // when arms drop to hip (> 25 cm from wrist), and never ease during firing:
-            const bool readying = g_aimEdgeMs && nowMs - g_aimEdgeMs < 800;
-            if (handSteady && !kicking && !twoHandNow && !readying && !inAim && Length3(s_relPos[anchor]) < 18.0f) {
-                float eased[9];
-                BlendRot(sk.holdRot[0], s_rel[anchor], 0.05f, eased);
-                std::memcpy(sk.holdRot[0], eased, sizeof(eased));
-                for (int k = 0; k < 3; ++k)
-                    sk.holdPos[0][k] += (s_relPos[anchor][k] - sk.holdPos[0][k]) * 0.05f;
-                std::memcpy(sk.learnedRot, sk.holdRot[0], sizeof(sk.learnedRot));
-                std::memcpy(sk.learnedPos, sk.holdPos[0], sizeof(sk.learnedPos));
-                sk.learnedAnchor = anchor;
-                sk.haveLearned = true;
-            }
+            // The held position in hand is 100% rigid: once a weapon is held in hand,
+            // holdRot and holdPos are locked and must NEVER ease towards Capcom's
+            // background un-aim / lower weapon / idle animations, eliminating any drift
+            // or disconnection after releasing aim or firing.
 
             // Track calm aiming baseline for recoil kick delta:
             if (inAim && !kicking) {
