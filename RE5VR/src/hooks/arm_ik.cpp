@@ -311,12 +311,14 @@ bool AimSettled()
 {
     return g_aimingNow; // rolled back: no settle delay
 }
-// 1:1 Identity ties: wrists and arms follow VR controllers directly without needing calibration.
+// Clean Change of Basis: maps controller forward aim and natural grip to MT Framework skeleton hands.
+// Left hand: Yaw 90 deg inward, Roll 90 deg inward -> Row 0: [0, 0, 1], Row 1: [-1, 0, 0], Row 2: [0, 1, 0]
+// Right hand: Yaw 90 deg inward, Roll 90 deg inward -> Row 0: [0, 0, -1], Row 1: [1, 0, 0], Row 2: [0, 1, 0]
 float g_wristOffset[kArmSlots][9] = {
-    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
-    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
-    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
-    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f }
+    { 0.0f, 0.0f,  1.0f,  -1.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f },
+    { 0.0f, 0.0f, -1.0f,   1.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f },
+    { 0.0f, 0.0f,  1.0f,  -1.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f },
+    { 0.0f, 0.0f, -1.0f,   1.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f }
 };
 bool g_haveWristOffset[kArmSlots] = {};
 float g_armOffset[kArmSlots][9] = {
@@ -488,14 +490,20 @@ bool ArmIk_LoadCalibration()
             g_shoulderFromHead[h][1] = -0.22f; // prevent shoulder from dropping into ribcage
         g_haveShoulderFromHead[h] = true;
 
+        const float defaultWrist[2][9] = {
+            { 0.0f, 0.0f,  1.0f,  -1.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f },
+            { 0.0f, 0.0f, -1.0f,   1.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f }
+        };
         for (int r = 0; r < 9; ++r) {
             sprintf_s(key, sizeof(key), "%s_Wrist_%d", side, r);
-            const char* def = (r % 4 == 0) ? "1.0" : "0.0";
-            GetPrivateProfileStringA("Calibration", key, def, val, sizeof(val), ini);
+            char defBuf[32];
+            sprintf_s(defBuf, sizeof(defBuf), "%.6f", defaultWrist[h][r]);
+            GetPrivateProfileStringA("Calibration", key, defBuf, val, sizeof(val), ini);
             g_wristOffset[h][r] = static_cast<float>(std::atof(val));
 
             sprintf_s(key, sizeof(key), "%s_CtrlRef_%d", side, r);
-            GetPrivateProfileStringA("Calibration", key, def, val, sizeof(val), ini);
+            const char* defCtrl = (r % 4 == 0) ? "1.0" : "0.0";
+            GetPrivateProfileStringA("Calibration", key, defCtrl, val, sizeof(val), ini);
             g_ctrlRef[h][r] = static_cast<float>(std::atof(val));
         }
         std::memcpy(g_armOffset[h], g_wristOffset[h], sizeof(g_armOffset[h]));
@@ -2142,8 +2150,25 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                             }
                         }
                         if (g_haveWristOffset[hand]) {
+                            float ctrlLocal[9];
+                            std::memcpy(ctrlLocal, g_ctrlWorld[hand], sizeof(ctrlLocal));
+                            const auto& settings = XrInput_GetSettings();
+                            if (std::fabs(settings.handPitchDeg) > 0.01f || std::fabs(settings.handYawDeg) > 0.01f || std::fabs(settings.handRollDeg) > 0.01f) {
+                                const float deg2rad = 3.1415926535f / 180.0f;
+                                const float cp = std::cos(settings.handPitchDeg * deg2rad), sp = std::sin(settings.handPitchDeg * deg2rad);
+                                const float cy = std::cos(settings.handYawDeg * deg2rad), sy = std::sin(settings.handYawDeg * deg2rad);
+                                const float cr = std::cos(settings.handRollDeg * deg2rad), sr = std::sin(settings.handRollDeg * deg2rad);
+                                const float Ruser[9] = {
+                                    cy * cr,  -cy * sr,  sy,
+                                    sp * sy * cr + cp * sr,  -sp * sy * sr + cp * cr,  -sp * cy,
+                                    -cp * sy * cr + sp * sr,   cp * sy * sr + sp * cr,   cp * cy
+                                };
+                                float rotCtrl[9];
+                                Mul3(Ruser, g_ctrlWorld[hand], rotCtrl);
+                                std::memcpy(ctrlLocal, rotCtrl, sizeof(ctrlLocal));
+                            }
                             float wantWrist[9];
-                            Mul3(g_wristOffset[hand], g_ctrlWorld[hand], wantWrist);
+                            Mul3(g_wristOffset[hand], ctrlLocal, wantWrist);
 
                             // Share the turn with the roll bone (2026-09-18).
                             // Turning the hand while the joint between it and the
@@ -6715,9 +6740,13 @@ void ArmIk_SetBody(const ArmIkBody& body)
                 g_haveShoulderFromHead[slot] = true;
                 g_tiesCalibrated[slot] = false;
 
+                const float defaultWrist[2][9] = {
+                    { 0.0f, 0.0f,  1.0f,  -1.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f },
+                    { 0.0f, 0.0f, -1.0f,   1.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f }
+                };
                 for (int r = 0; r < 9; ++r) {
-                    g_wristOffset[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
-                    g_armOffset[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
+                    g_wristOffset[slot][r] = defaultWrist[h][r];
+                    g_armOffset[slot][r] = defaultWrist[h][r];
                     g_ctrlRef[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
                 }
                 g_haveWristOffset[slot] = false;
@@ -7200,9 +7229,13 @@ void ArmIk_ResetCalibration()
         g_haveShoulderFromHead[slot] = true;
         g_tiesCalibrated[slot] = false;
 
+        const float defaultWrist[2][9] = {
+            { 0.0f, 0.0f,  1.0f,  -1.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f },
+            { 0.0f, 0.0f, -1.0f,   1.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f }
+        };
         for (int r = 0; r < 9; ++r) {
-            g_wristOffset[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
-            g_armOffset[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
+            g_wristOffset[slot][r] = defaultWrist[h][r];
+            g_armOffset[slot][r] = defaultWrist[h][r];
             g_ctrlRef[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
         }
 
