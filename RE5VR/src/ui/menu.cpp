@@ -2287,16 +2287,20 @@ void DrawMenuTab(AllSettings& s, bool& changed, bool& resetAll)
 // countdown, and the menu gets out of the way so the figure is visible.
 void DrawArmCalibration()
 {
-    if (ImGui::Button("Calibrate arms (T-pose)")) {
+    ImGui::TextDisabled("Hands are auto-aligned 1:1 to VR controllers by default (zero calibration needed).");
+    if (ImGui::Button("Calibrate Full Body Trackers (T-pose)")) {
         StartTPoseCalibration();
         OpenMenu(false);
     }
     ImGui::SameLine();
-    ImGui::TextDisabled(ArmIk_IsCalibrated() ? "calibrated" : "not calibrated");
-    HelpMarker("Also on a hold of both sticks, which recentres at the same time. Stand with your arms "
-               "straight out to the sides and your palms down. It measures where your shoulders are and "
-               "how long each of your arms is, sizes the character to match, and takes the angle your "
-               "controllers are at as level - so aiming does not need a trigger pull to find it.");
+    if (ImGui::Button("Reset to Default 1:1 Hands")) {
+        ArmIk_ResetCalibration();
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled(ArmIk_IsCalibrated() ? "(custom calibrated)" : "(1:1 auto-aligned)");
+    HelpMarker("Default mode automatically aligns wrists 1:1 to VR controllers without calibration. "
+               "Calibration is ONLY intended for full-body tracking setups. If you ever calibrated accidentally, "
+               "click 'Reset to Default 1:1 Hands' to return to neutral.");
 }
 
 #if RE5VR_DIAGNOSTICS
@@ -3129,15 +3133,11 @@ void Menu_OnPresent(IDirect3DDevice9* device)
             if (!gripped && !s_theatred && !s_recentered && nowMs - s_chordSinceMs >= kRecenterHoldMs
                 && CameraRigHook_IsVrActive()) {
                 s_recentered = true;
-                // Merged with the recentre (2026-09-19): one gesture, and the
-                // recentre happens when the countdown fires rather than now, so
-                // both are taken from the same pose. Holding again cancels.
                 if (g_calFiresAtMs) {
                     g_calFiresAtMs = 0;
                     Log_Printf("Menu: T-pose calibration cancelled");
-                } else {
-                    StartTPoseCalibration();
                 }
+                VRBridge_RequestRecenter("two-stick hold");
             }
         } else if (s_chordSinceMs) {
             const ULONGLONG heldMs = nowMs - s_chordSinceMs;

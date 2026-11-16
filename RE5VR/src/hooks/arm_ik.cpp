@@ -3239,7 +3239,33 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
     }
 #endif
 
-    // Arm bone scaling is handled dynamically in SolveArm when reaching past base span
+    // Lengthen arm bones by 5 inches (12.7 cm total, ~20.5% per segment) for 73-inch wingspan:
+    if (body.joints) {
+        const float kArmStretchScale = 1.205f; // +5 inches (12.7 cm) total reach
+        for (int h = 0; h < 2; ++h) {
+            const ArmIkArm& a = (h == 0) ? body.left : body.right;
+            if (!a.valid) continue;
+            if (a.shoulder >= 0 && a.shoulder < count) {
+                float sc[3];
+                if (TryRead(sc, body.joints + a.shoulder * kJointStride + kOffJointScale, sizeof(sc))) {
+                    if (std::fabs(sc[0] - kArmStretchScale) > 0.005f) {
+                        const float wantSc[3] = { kArmStretchScale, kArmStretchScale, kArmStretchScale };
+                        TryWrite(body.joints + a.shoulder * kJointStride + kOffJointScale, wantSc, sizeof(wantSc));
+                    }
+                }
+            }
+            if (a.wrist >= 0 && a.wrist < count) {
+                float sc[3];
+                const float kHandScale = 1.0f / kArmStretchScale;
+                if (TryRead(sc, body.joints + a.wrist * kJointStride + kOffJointScale, sizeof(sc))) {
+                    if (std::fabs(sc[0] - kHandScale) > 0.005f) {
+                        const float wantSc[3] = { kHandScale, kHandScale, kHandScale };
+                        TryWrite(body.joints + a.wrist * kJointStride + kOffJointScale, wantSc, sizeof(wantSc));
+                    }
+                }
+            }
+        }
+    }
 
     // The scale, once, when a calibration is asked for (2026-09-18). The
     // character's own bind span - wrist to wrist, through both arms and the
@@ -3875,10 +3901,12 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     const unsigned long long nowMs = GetTickCount64();
                     const bool inAim = body.aiming || (g_aimEdgeMs != 0 && (nowMs - g_aimEdgeMs <= 400));
                     if (!inAim && curLocal[1] > 50.0f && curLocal[1] < 220.0f) {
-                        s_standingShoulderLocal[hand][0] = curLocal[0];
-                        s_standingShoulderLocal[hand][1] = curLocal[1];
-                        s_standingShoulderLocal[hand][2] = curLocal[2];
-                        s_haveStandingShoulder[hand] = true;
+                        if (!s_haveStandingShoulder[hand] || curLocal[1] >= s_standingShoulderLocal[hand][1] - 0.5f) {
+                            s_standingShoulderLocal[hand][0] = curLocal[0];
+                            s_standingShoulderLocal[hand][1] = curLocal[1];
+                            s_standingShoulderLocal[hand][2] = curLocal[2];
+                            s_haveStandingShoulder[hand] = true;
+                        }
                     } else if (inAim && s_haveStandingShoulder[hand]) {
                         const float dR = std::clamp(s_standingShoulderLocal[hand][0] - curLocal[0], -25.0f, 25.0f);
                         const float dU = std::clamp(s_standingShoulderLocal[hand][1] - curLocal[1], -25.0f, 25.0f);
@@ -3925,7 +3953,8 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                         shoulderPos[i] += (right[i] * shDelta[0] + up[i] * shDelta[1] + forward[i] * shDelta[2]) * upm;
                 }
 
-                const float reachMultiplier = (settings.armReachMult > 0.1f && settings.armReachMult < 3.0f) ? settings.armReachMult : 1.0f;
+                const float rawReach = (settings.armReachMult > 0.05f) ? settings.armReachMult : 1.20f;
+                const float reachMultiplier = (std::max)(1.0f, (std::min)(rawReach, 2.5f));
                 const float hOffRight = settings.handOffsetXCm * outward;
                 const float hOffUp = settings.handOffsetYCm;
                 const float hOffFwd = settings.handOffsetZCm;
@@ -3977,7 +4006,8 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 }
 #endif
             } else {
-                const float reachMultiplier = 1.24f;
+                const float rawReach = (settings.armReachMult > 0.05f) ? settings.armReachMult : 1.24f;
+                const float reachMultiplier = (std::max)(1.0f, (std::min)(rawReach, 2.5f));
                 for (int i = 0; i < 3; ++i) {
                     target[i] = eye[i]
                         + (right[i] * local[0] + up[i] * local[1] + forward[i] * local[2]) * (upm * reachMultiplier);
@@ -7223,6 +7253,40 @@ void ArmIk_Calibrate()
     g_haveShoulderFromHead[1] = false;
     InterlockedExchange(&g_calibratePending, 1);
     Log_Printf("ArmIk: calibrating - your arms against this character's");
+}
+
+void ArmIk_ResetCalibration()
+{
+    char ini[MAX_PATH];
+    GetRe5VrIniPath(ini);
+    // Erase the [Calibration] section from re5vr.ini
+    WritePrivateProfileStringA("Calibration", nullptr, nullptr, ini);
+
+    for (int h = 0; h < 2; ++h) {
+        const int slot = kPlayerSlot + h;
+        g_calUnitsPerMetre[slot] = 68.0f;
+        g_calHaveHand[slot] = false;
+        g_shoulderFromHead[slot][0] = (h == 0 ? -0.19f : 0.19f);
+        g_shoulderFromHead[slot][1] = -0.22f;
+        g_shoulderFromHead[slot][2] = 0.04f;
+        g_haveShoulderFromHead[slot] = true;
+        g_tiesCalibrated[slot] = false;
+
+        for (int r = 0; r < 9; ++r) {
+            g_wristOffset[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
+            g_armOffset[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
+            g_ctrlRef[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
+        }
+        g_haveWristOffset[slot] = true;
+        g_haveArmOffset[slot] = true;
+        g_haveCtrlRef[slot] = true;
+        g_haveSocketTie[slot] = false;
+        g_socket[slot] = -1;
+        g_foreAxis[slot] = -1;
+        g_foreSign[slot] = 1.0f;
+    }
+    InterlockedExchange(&g_calibratePending, 0);
+    Log_Printf("ArmIk: Calibration reset to default 1:1 auto-aligned state and erased from re5vr.ini");
 }
 
 void ArmIk_SetReachAllowance(float metres)
@@ -11108,7 +11172,36 @@ void ArmIk_UntwistTorso()
             s_havePrevCharPos = true;
         }
 
-        const bool isWalking = moveDist > 0.05f;
+        // Hysteresis locomotion detection:
+        // Real walking in RE5 moves > 1.5 units/frame (at 60fps).
+        // Fidgets and idle stretches only shift root 0.01 - 0.20 units.
+        static int s_movingFrames = 0;
+        static int s_stillFrames = 0;
+        static bool s_isLocomoting = false;
+        if (moveDist > 0.8f) {
+            s_movingFrames++;
+            s_stillFrames = 0;
+            if (s_movingFrames >= 3)
+                s_isLocomoting = true;
+        } else {
+            s_stillFrames++;
+            s_movingFrames = 0;
+            if (s_stillFrames >= 5)
+                s_isLocomoting = false;
+        }
+
+        // Smooth lock weight: 0.0 = completely free walking, 1.0 = fully locked standing posture.
+        static float s_lockWeight = 0.0f;
+        const bool wantLock = inAim || !s_isLocomoting;
+        if (wantLock) {
+            s_lockWeight = (std::min)(1.0f, s_lockWeight + 0.1f); // smooth blend in over ~150ms
+        } else {
+            s_lockWeight = (std::max)(0.0f, s_lockWeight - 0.1f); // smooth blend out over ~150ms
+        }
+
+        // Only capture standing reference when fully stationary, NOT aiming,
+        // and only if waist is actually at standing height (never capture a crouch or dip!):
+        const bool canCapture = !inAim && !s_isLocomoting && (s_stillFrames > 10);
 
         // Stabilize waist (Joint 1 / pelvis) height and horizontal centering:
         // When Chris aims, his pelvis drops into a crouch stance.
@@ -11134,18 +11227,31 @@ void ArmIk_UntwistTorso()
                 Dot3(relW, charUp),
                 Dot3(relW, charForward)
             };
-            if ((!s_haveStandingWaist || isWalking) && curWaistLocal[1] > 40.0f && curWaistLocal[1] < 160.0f) {
+            if (!s_haveStandingWaist) {
+                if (curWaistLocal[1] > 40.0f && curWaistLocal[1] < 160.0f) {
+                    s_standingWaistLocal[0] = curWaistLocal[0];
+                    s_standingWaistLocal[1] = curWaistLocal[1];
+                    s_standingWaistLocal[2] = curWaistLocal[2];
+                    s_haveStandingWaist = true;
+                }
+            } else if (canCapture && curWaistLocal[1] >= s_standingWaistLocal[1] - 0.5f) {
+                // Upright update: never capture a dip or knee-bend downwards!
                 s_standingWaistLocal[0] = curWaistLocal[0];
                 s_standingWaistLocal[1] = curWaistLocal[1];
                 s_standingWaistLocal[2] = curWaistLocal[2];
-                s_haveStandingWaist = true;
-            } else if (s_haveStandingWaist && (inAim || !isWalking)) {
-                float targetWaistPos[3];
+            }
+
+            if (s_haveStandingWaist && s_lockWeight > 0.001f) {
+                float lockedWaistPos[3];
                 for (int k = 0; k < 3; ++k) {
-                    targetWaistPos[k] = charPos[k]
+                    lockedWaistPos[k] = charPos[k]
                         + charRight[k] * s_standingWaistLocal[0]
                         + charUp[k] * s_standingWaistLocal[1]
                         + charForward[k] * s_standingWaistLocal[2];
+                }
+                float targetWaistPos[3];
+                for (int k = 0; k < 3; ++k) {
+                    targetWaistPos[k] = waistPos[k] * (1.0f - s_lockWeight) + lockedWaistPos[k] * s_lockWeight;
                 }
                 TryWrite(g_body.joints + 1 * kJointStride + kOffJointWorldPos, targetWaistPos, sizeof(targetWaistPos));
                 float wM[16];
@@ -11169,21 +11275,31 @@ void ArmIk_UntwistTorso()
             Dot3(relPiv, charForward)
         };
 
-        if ((!s_haveStandingChestRel || isWalking) && curLocal[1] > 50.0f && curLocal[1] < 200.0f) {
+        if (!s_haveStandingChestRel) {
+            if (curLocal[1] > 50.0f && curLocal[1] < 200.0f) {
+                s_standingChestRel[0] = curLocal[0];
+                s_standingChestRel[1] = curLocal[1];
+                s_standingChestRel[2] = curLocal[2];
+                s_haveStandingChestRel = true;
+            }
+        } else if (canCapture && curLocal[1] >= s_standingChestRel[1] - 0.5f) {
             s_standingChestRel[0] = curLocal[0];
             s_standingChestRel[1] = curLocal[1];
             s_standingChestRel[2] = curLocal[2];
-            s_haveStandingChestRel = true;
         }
 
         float targetPivotPos[3];
         std::memcpy(targetPivotPos, pivotPos, sizeof(targetPivotPos));
-        if (s_haveStandingChestRel && (inAim || !isWalking)) {
+        if (s_haveStandingChestRel && s_lockWeight > 0.001f) {
+            float lockedPivot[3];
             for (int k = 0; k < 3; ++k) {
-                targetPivotPos[k] = charPos[k]
+                lockedPivot[k] = charPos[k]
                     + charRight[k] * s_standingChestRel[0]
                     + charUp[k] * s_standingChestRel[1]
                     + charForward[k] * s_standingChestRel[2];
+            }
+            for (int k = 0; k < 3; ++k) {
+                targetPivotPos[k] = pivotPos[k] * (1.0f - s_lockWeight) + lockedPivot[k] * s_lockWeight;
             }
         }
 

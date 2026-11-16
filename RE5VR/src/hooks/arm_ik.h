@@ -106,6 +106,7 @@ void ArmIk_SolvePartnerNow();
 // how long each arm is - and ties each controller's angle to the skeleton's own
 // rest rotation, so pointing does not need an aim to find level first.
 void ArmIk_Calibrate();
+void ArmIk_ResetCalibration();
 
 // When a costume or character change last cleared the T-pose calibration, or 0.
 // The menu turns this into a prompt; clearing it dismisses that prompt.
