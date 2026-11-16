@@ -31,6 +31,7 @@ LaserTraceFn g_origLaserTrace = nullptr;
 int __fastcall LaserTrace_Hook(void* thisPtr, void* dummyEdx)
 {
     float orig[3], dir[3];
+    bool overridden = false;
     if (ArmIk_GetGunLaserRay(thisPtr, orig, dir)) {
         float targ[3] = {
             orig[0] + dir[0] * 10000.0f,
@@ -38,14 +39,28 @@ int __fastcall LaserTrace_Hook(void* thisPtr, void* dummyEdx)
             orig[2] + dir[2] * 10000.0f
         };
         unsigned char* c = static_cast<unsigned char*>(thisPtr);
+
+        // Raycast origin AND visual laser renderer origin:
         std::memcpy(c + 0x26f0, orig, sizeof(orig));
+        std::memcpy(c + 0x2710, orig, sizeof(orig));
+
+        // Raycast target AND previous/interpolated target coordinates:
         std::memcpy(c + 0x2720, targ, sizeof(targ));
+        std::memcpy(c + 0x2730, targ, sizeof(targ));
+        std::memcpy(c + 0x2740, targ, sizeof(targ));
 
         // Clear Capcom's lerp and aim transition flags so the beam stays 100% rigid with the weapon:
         c[0x2764] = 0;
         *reinterpret_cast<float*>(c + 0x276c) = 0.0f;
+        overridden = true;
     }
-    return g_origLaserTrace ? g_origLaserTrace(thisPtr) : 0;
+    int res = g_origLaserTrace ? g_origLaserTrace(thisPtr) : 0;
+    if (overridden && thisPtr) {
+        unsigned char* c = static_cast<unsigned char*>(thisPtr);
+        // Ensure visual hit point reflects the collision trace result without lag:
+        std::memcpy(c + 0x2740, c + 0x2720, 12);
+    }
+    return res;
 }
 
 struct Patch {

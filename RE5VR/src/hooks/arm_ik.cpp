@@ -9310,8 +9310,22 @@ void SteadyGunNow()
         static float s_mat[kMaxGunJoints][16];
         static bool s_good[kMaxGunJoints];
         const bool twoHandNow = XrInput_GetTwoHand(nullptr);
+
+        // Identify the player's active equipped weapon in hand (character + 0x2634):
+        unsigned char* activeWeapon = nullptr;
+        if (g_body.character)
+            TryRead(&activeWeapon, g_body.character + 0x2634, sizeof(activeWeapon));
+
         for (int s = 0; s < g_gunSkCount; ++s) {
             GunSkeleton& sk = g_gunSk[s];
+
+            // Only steady and track the active equipped weapon in the hand.
+            // Holstered weapons (e.g. shotgun slung on back, knife in sheath) must remain in their holsters:
+            if (activeWeapon && sk.object != activeWeapon) {
+                sk.hold = false;
+                continue;
+            }
+
             const int n = sk.count < kMaxGunJoints ? sk.count : kMaxGunJoints;
             if (n < 2)
                 continue;
@@ -9556,17 +9570,28 @@ void SteadyGunNow()
             Transpose3(isRows, isT);
             Mul3(isT, want, move); // rows * move takes any bone from where it is to where it belongs
 
-            // Identify muzzle joint from weapon's bone remap table (0x64 is universal muzzle ID):
+            // Identify muzzle joint from weapon's bone remap table:
+            // Bone ID 0x65 is front sight/tip, 0x64 is muzzle slot.
+            // Pick candidate with greatest distance from grip (anchor) to find the true barrel tip:
             int muzzleJoint = -1;
             unsigned char* remap = nullptr;
             if (TryRead(&remap, sk.object + 0x31c, sizeof(remap)) && remap) {
-                unsigned char mIdx = 0xFF;
-                if (TryRead(&mIdx, remap + 0x64, sizeof(mIdx)) && mIdx != 0xFF && mIdx < n) {
-                    muzzleJoint = mIdx;
-                } else if (TryRead(&mIdx, remap + 0x11, sizeof(mIdx)) && mIdx != 0xFF && mIdx < n) {
-                    muzzleJoint = mIdx;
-                } else if (TryRead(&mIdx, remap + 0x67, sizeof(mIdx)) && mIdx != 0xFF && mIdx < n) {
-                    muzzleJoint = mIdx;
+                float bestDist = 0.0f;
+                const unsigned char kMuzzleIds[] = { 0x65, 0x64, 0x11, 0x67 };
+                for (unsigned char mid : kMuzzleIds) {
+                    unsigned char mIdx = 0xFF;
+                    if (TryRead(&mIdx, remap + mid, sizeof(mIdx)) && mIdx != 0xFF && mIdx < n && s_good[mIdx]) {
+                        const float* mMat = s_mat[mIdx];
+                        const float* aMat = s_mat[anchor];
+                        const float dx = mMat[12] - aMat[12];
+                        const float dy = mMat[13] - aMat[13];
+                        const float dz = mMat[14] - aMat[14];
+                        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        if (dist > bestDist) {
+                            bestDist = dist;
+                            muzzleJoint = mIdx;
+                        }
+                    }
                 }
             }
             float realMuzPos[3] = {};
