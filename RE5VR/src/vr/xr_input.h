@@ -262,6 +262,16 @@ struct XrInputSettings {
     // 3rd-person combat stance twist where left shoulder is thrust forward
     // and right shoulder tucked back, keeping Chris\'s chest naturally square in VR.
     bool untwistTorso = true;
+
+    // Hand & Controller Alignment Tuning:
+    float handOffsetXCm = 0.0f; // Left/Right offset in cm
+    float handOffsetYCm = 0.0f; // Up/Down offset in cm
+    float handOffsetZCm = 0.0f; // Forward/Back offset in cm
+    float handPitchDeg = 0.0f;  // Hand pitch in deg
+    float handYawDeg = 0.0f;    // Hand yaw in deg
+    float handRollDeg = 0.0f;   // Hand roll in deg
+    float armReachMult = 1.0f;  // Reach multiplier (default 1.0 for true 1:1 motion and natural elbow bending)
+    float shoulderForwardPull = 0.6f; // Pull shoulder forward dynamically as hands extend
     // Step in your room and he takes a step (2026-09-23). The spine covers
     // the small offsets; past what a lean can reach, his legs have to do it,
     // and his legs are the only part of this the game itself understands -
@@ -605,12 +615,23 @@ struct XrHandPose {
 };
 bool XrInput_GetHandPose(int hand /* 0 left, 1 right */, XrHandPose& out);
 
+enum XrTrackerRole {
+    kTrackerChest = 0,
+    kTrackerWaist = 1,
+    kTrackerLeftShoulder = 2,
+    kTrackerRightShoulder = 3,
+    kTrackerLeftElbow = 4,
+    kTrackerRightElbow = 5,
+    kTrackerRoleCount = 6
+};
+bool XrInput_GetTrackerPose(int role /* XrTrackerRole */, XrHandPose& out);
+
 // OpenXR-facing half. Only visible to code that has already included
 // openxr.h, so the menu and the input block don't have to.
 #if defined(XR_VERSION_1_0)
 // Actions must exist before the session does, so this is called as soon as
 // the instance is up.
-void XrInput_OnInstanceCreated(XrInstance instance);
+void XrInput_OnInstanceCreated(XrInstance instance, bool viveTrackersSupported = false);
 // Once per session, before the first frame. Attaching is final: no action can
 // be created or changed afterwards.
 void XrInput_AttachToSession(XrSession session);

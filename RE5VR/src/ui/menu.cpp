@@ -299,6 +299,7 @@ void ApplySettings(const AllSettings& in)
     X("VR", "HeadTurnsCamera", cam.headFollow)                       \
     X("VR", "Stabilise", cam.vrStabilise)                            \
     X("VR", "MatchCullingToHeadset", cam.vrMatchCullFov)             \
+    X("VR", "CullingMarginPct", cam.vrCullMarginPct)                 \
     X("VR", "EyeHeight", cam.vrEyeUp)                                \
     X("VR", "EyeForward", cam.vrEyeAhead)                            \
     X("VR", "EyeSeparation", stereo.halfSeparation)                  \
@@ -332,6 +333,14 @@ void ApplySettings(const AllSettings& in)
     X("VR", "HeadTurnFull", xrInput.headTurnFullDeg)                 \
     X("VR", "SpineLean", xrInput.spineLean)                          \
     X("VR", "UntwistTorso", xrInput.untwistTorso)                      \
+    X("VR", "ArmReachMult", xrInput.armReachMult)                    \
+    X("VR", "ShoulderForwardPull", xrInput.shoulderForwardPull)      \
+    X("VR", "HandOffsetX", xrInput.handOffsetXCm)                    \
+    X("VR", "HandOffsetY", xrInput.handOffsetYCm)                    \
+    X("VR", "HandOffsetZ", xrInput.handOffsetZCm)                    \
+    X("VR", "HandPitch", xrInput.handPitchDeg)                       \
+    X("VR", "HandYaw", xrInput.handYawDeg)                           \
+    X("VR", "HandRoll", xrInput.handRollDeg)                         \
     X("VR", "RoomStep", xrInput.roomStep)                            \
     X("VR", "RoomStepDead", xrInput.roomStepDeadM)                   \
     X("VR", "RoomStepFull", xrInput.roomStepFullM)                   \
@@ -1238,10 +1247,9 @@ void DrawCameraTab(AllSettings& s, bool& changed)
                "While the game is driving, the view faces the way your character faces and your own head turning is "
                "added on top, so a revive or a vault stops spinning you.");
     ImGui::EndDisabled();
-    changed |= ImGui::SliderFloat("Near clip", &s.stereo.nearPlaneUnits, 0.0f, 40.0f, "%.0f units");
-    HelpMarker("How close something can get before it is clipped away. 0 keeps the game's own, which is tuned for "
-               "a camera behind your shoulder and lets you look down into your own chest. Raise it until your body "
-               "stops showing; too high and things you lean close to start disappearing.");
+    changed |= ImGui::SliderFloat("Near clip", &s.stereo.nearPlaneUnits, 0.0f, 40.0f, s.stereo.nearPlaneUnits <= 0.0f ? "Default (1 cm)" : "%.1f cm");
+    HelpMarker("How close something can get before it is clipped away. Default is 1 cm, allowing hands and weapons "
+               "to be brought right up to your eyes without clipping. Set higher if your chest shows when looking down.");
 
     ImGui::SeparatorText("Flat screen view");
     changed |= ImGui::SliderFloat("Field of view", &s.cam.flatFovDeg, 50.0f, 120.0f, "%.0f deg");
@@ -1439,6 +1447,22 @@ void DrawVrTab(AllSettings& s, bool& changed)
         ImGui::EndDisabled();
         changed |= ImGui::Checkbox("Untwist torso and square shoulders", &s.xrInput.untwistTorso);
         HelpMarker("Squares Chris\'s chest and shoulders with your physical torso in VR, untwisting the 3rd-person bladed stance.");
+        if (ImGui::TreeNode("Hand & Controller Alignment")) {
+            changed |= ImGui::SliderFloat("Reach multiplier", &s.xrInput.armReachMult, 0.70f, 1.40f, "%.2fx");
+            HelpMarker("1.00x gives true 1:1 hand tracking and allows elbows to bend immediately when hands are pulled toward the chest.");
+            changed |= ImGui::SliderFloat("Shoulder pull on reach", &s.xrInput.shoulderForwardPull, 0.0f, 1.5f, "%.2f");
+            HelpMarker("How much your shoulder bone slides forward as you reach your hands forward, giving extra natural reach.");
+            changed |= ImGui::SliderFloat("Hand forward/back", &s.xrInput.handOffsetZCm, -20.0f, 20.0f, "%.1f cm");
+            HelpMarker("Shifts Chris\'s hands forward or backward along the controller.");
+            changed |= ImGui::SliderFloat("Hand up/down", &s.xrInput.handOffsetYCm, -20.0f, 20.0f, "%.1f cm");
+            HelpMarker("Shifts Chris\'s hands up or down relative to the controller.");
+            changed |= ImGui::SliderFloat("Hand left/right", &s.xrInput.handOffsetXCm, -20.0f, 20.0f, "%.1f cm");
+            HelpMarker("Shifts Chris\'s hands left or right relative to the controller.");
+            changed |= ImGui::SliderFloat("Hand pitch", &s.xrInput.handPitchDeg, -90.0f, 90.0f, "%.0f deg");
+            changed |= ImGui::SliderFloat("Hand yaw", &s.xrInput.handYawDeg, -90.0f, 90.0f, "%.0f deg");
+            changed |= ImGui::SliderFloat("Hand roll", &s.xrInput.handRollDeg, -90.0f, 90.0f, "%.0f deg");
+            ImGui::TreePop();
+        }
         changed |= ImGui::Checkbox("Your body leans with you", &s.xrInput.spineLean);
         HelpMarker("Lean out from cover and your character leans too, from the base of his spine, instead of "
                    "only the camera moving. Needs leaning and peeking turned on, since it follows the same "
@@ -2011,12 +2035,15 @@ void DrawVrTab(AllSettings& s, bool& changed)
         changed |= ImGui::Checkbox("Match culling to the headset's FOV", &s.cam.vrMatchCullFov);
         HelpMarker("Tells the game to draw everything the headset can see. Off falls back to the game's 90 "
                    "degrees, and things at the edge of your view vanish.");
+        changed |= ImGui::SliderFloat("Culling FOV margin", &s.cam.vrCullMarginPct, 0.0f, 100.0f, "%.0f%%");
+        HelpMarker("Extra margin added on top of the headset's FOV to prevent any edge/vertical culling popping.");
         changed |= ImGui::Checkbox("Mono post-processing (light-leak fix)", &s.stereo.monoSmallTargets);
         if (ResetButton("advanced")) {
             s.vr.headPredictMs = g_defaults.vr.headPredictMs;
             s.vr.headRotationGain = g_defaults.vr.headRotationGain;
             s.stereo.fovWiden = g_defaults.stereo.fovWiden;
             s.cam.vrMatchCullFov = g_defaults.cam.vrMatchCullFov;
+            s.cam.vrCullMarginPct = g_defaults.cam.vrCullMarginPct;
             s.stereo.monoSmallTargets = g_defaults.stereo.monoSmallTargets;
             changed = true;
         }

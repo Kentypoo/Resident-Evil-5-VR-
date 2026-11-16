@@ -53,6 +53,12 @@ XrAction g_aimPose = XR_NULL_HANDLE;    // pose: where the controller points
 XrAction g_haptic = XR_NULL_HANDLE;     // output: the only thing we send BACK
 XrSpace g_aimSpace[2] = { XR_NULL_HANDLE, XR_NULL_HANDLE };
 
+bool g_viveTrackersEnabled = false;
+XrPath g_trackerPath[kTrackerRoleCount] = {};
+XrAction g_trackerPose = XR_NULL_HANDLE;
+XrSpace g_trackerSpace[kTrackerRoleCount] = {};
+XrHandPose g_trackerPoseState[kTrackerRoleCount] = {};
+
 SRWLOCK g_lock = SRWLOCK_INIT;
 XrInputSettings g_settings;
 XINPUT_GAMEPAD g_pad = {};
@@ -287,6 +293,17 @@ void SuggestEveryProfile()
             { g_haptic, "/user/hand/right/output/haptic" },
         };
         Suggest("/interaction_profiles/khr/simple_controller", b, _countof(b));
+    }
+    if (g_viveTrackersEnabled && g_trackerPose != XR_NULL_HANDLE) {
+        const Binding b[] = {
+            { g_trackerPose, "/user/vive_tracker_htcx/role/chest/input/grip/pose" },
+            { g_trackerPose, "/user/vive_tracker_htcx/role/waist/input/grip/pose" },
+            { g_trackerPose, "/user/vive_tracker_htcx/role/left_shoulder/input/grip/pose" },
+            { g_trackerPose, "/user/vive_tracker_htcx/role/right_shoulder/input/grip/pose" },
+            { g_trackerPose, "/user/vive_tracker_htcx/role/left_elbow/input/grip/pose" },
+            { g_trackerPose, "/user/vive_tracker_htcx/role/right_elbow/input/grip/pose" },
+        };
+        Suggest("/interaction_profiles/htc/vive_tracker_htcx", b, _countof(b));
     }
 }
 
@@ -685,6 +702,16 @@ bool XrInput_GetHandPose(int hand, XrHandPose& out)
     return out.tracked && out.ms && GetTickCount64() - out.ms < 500;
 }
 
+bool XrInput_GetTrackerPose(int role, XrHandPose& out)
+{
+    if (role < 0 || role >= kTrackerRoleCount)
+        return false;
+    AcquireSRWLockShared(&g_lock);
+    out = g_trackerPoseState[role];
+    ReleaseSRWLockShared(&g_lock);
+    return out.tracked && out.ms && GetTickCount64() - out.ms < 500;
+}
+
 bool XrInput_GetGunAim(float* yawDeg, float* pitchDeg)
 {
     AcquireSRWLockShared(&g_lock);
@@ -708,11 +735,12 @@ void XrInput_DescribeStatus(char* out, size_t size)
     ReleaseSRWLockShared(&g_lock);
 }
 
-void XrInput_OnInstanceCreated(XrInstance instance)
+void XrInput_OnInstanceCreated(XrInstance instance, bool viveTrackersSupported)
 {
     if (g_actionSet != XR_NULL_HANDLE)
         return;
     g_instance = instance;
+    g_viveTrackersEnabled = viveTrackersSupported;
 
     XrActionSetCreateInfo setInfo = { XR_TYPE_ACTION_SET_CREATE_INFO };
     strcpy_s(setInfo.actionSetName, "gameplay");
@@ -738,6 +766,27 @@ void XrInput_OnInstanceCreated(XrInstance instance)
     g_thumbrest = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "thumbrest", "Thumbrest touch");
     g_aimPose = CreateAction(XR_ACTION_TYPE_POSE_INPUT, "aim_pose", "Where the controller points");
     g_haptic = CreateAction(XR_ACTION_TYPE_VIBRATION_OUTPUT, "haptic", "Vibration");
+
+    if (g_viveTrackersEnabled) {
+        g_trackerPath[kTrackerChest] = Path("/user/vive_tracker_htcx/role/chest");
+        g_trackerPath[kTrackerWaist] = Path("/user/vive_tracker_htcx/role/waist");
+        g_trackerPath[kTrackerLeftShoulder] = Path("/user/vive_tracker_htcx/role/left_shoulder");
+        g_trackerPath[kTrackerRightShoulder] = Path("/user/vive_tracker_htcx/role/right_shoulder");
+        g_trackerPath[kTrackerLeftElbow] = Path("/user/vive_tracker_htcx/role/left_elbow");
+        g_trackerPath[kTrackerRightElbow] = Path("/user/vive_tracker_htcx/role/right_elbow");
+
+        XrActionCreateInfo trInfo = { XR_TYPE_ACTION_CREATE_INFO };
+        trInfo.actionType = XR_ACTION_TYPE_POSE_INPUT;
+        strcpy_s(trInfo.actionName, "vive_tracker_pose");
+        strcpy_s(trInfo.localizedActionName, "Vive Tracker Pose");
+        trInfo.countSubactionPaths = kTrackerRoleCount;
+        trInfo.subactionPaths = g_trackerPath;
+        const XrResult trRes = xrCreateAction(g_actionSet, &trInfo, &g_trackerPose);
+        if (XR_FAILED(trRes)) {
+            Log_Printf("XrInput: xrCreateAction(vive_tracker_pose) failed -> %s", XrName(trRes));
+            g_trackerPose = XR_NULL_HANDLE;
+        }
+    }
 
     SuggestEveryProfile();
     Log_Printf("XrInput: action set ready");
@@ -768,6 +817,18 @@ void XrInput_AttachToSession(XrSession session)
         if (XR_FAILED(sr)) {
             g_aimSpace[i] = XR_NULL_HANDLE;
             Log_Printf("XrInput: xrCreateActionSpace(%s) -> %s", i == kLeft ? "left" : "right", XrName(sr));
+        }
+    }
+
+    if (g_viveTrackersEnabled && g_trackerPose != XR_NULL_HANDLE) {
+        for (int i = 0; i < kTrackerRoleCount; ++i) {
+            XrActionSpaceCreateInfo spaceInfo = { XR_TYPE_ACTION_SPACE_CREATE_INFO };
+            spaceInfo.action = g_trackerPose;
+            spaceInfo.subactionPath = g_trackerPath[i];
+            spaceInfo.poseInActionSpace.orientation = { 0, 0, 0, 1 };
+            const XrResult sr = xrCreateActionSpace(session, &spaceInfo, &g_trackerSpace[i]);
+            if (XR_FAILED(sr))
+                g_trackerSpace[i] = XR_NULL_HANDLE;
         }
     }
 }
@@ -1047,6 +1108,29 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         for (int k = 0; k < 9; ++k)
             handPose[i].rot[k] = m.m[k];
         handPose[i].ms = GetTickCount64();
+    }
+
+    XrHandPose trackerPose[kTrackerRoleCount] = {};
+    for (int i = 0; i < kTrackerRoleCount && baseSpace != XR_NULL_HANDLE; ++i) {
+        if (g_trackerSpace[i] == XR_NULL_HANDLE)
+            continue;
+        XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
+        if (!XR_SUCCEEDED(xrLocateSpace(g_trackerSpace[i], baseSpace, displayTime, &loc)))
+            continue;
+        const bool havePos = (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
+        if (!havePos)
+            continue;
+        trackerPose[i].tracked = true;
+        trackerPose[i].posMeters[0] = loc.pose.position.x;
+        trackerPose[i].posMeters[1] = loc.pose.position.y;
+        trackerPose[i].posMeters[2] = loc.pose.position.z;
+        if ((loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
+            const XrQuaternionf& q = loc.pose.orientation;
+            const Mat3 m = QuaternionToMat3(q.x, q.y, q.z, q.w);
+            for (int k = 0; k < 9; ++k)
+                trackerPose[i].rot[k] = m.m[k];
+        }
+        trackerPose[i].ms = GetTickCount64();
     }
 
     // ---- Two hands on the gun (2026-09-22) ----------------------------------
@@ -2253,6 +2337,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     g_gunAimMs = gunAimed ? GetTickCount64() : 0;
     g_handPose[kLeft] = handPose[kLeft];
     g_handPose[kRight] = handPose[kRight];
+    for (int i = 0; i < kTrackerRoleCount; ++i)
+        g_trackerPoseState[i] = trackerPose[i];
     strcpy_s(g_status, status);
     ReleaseSRWLockExclusive(&g_lock);
 
@@ -2307,6 +2393,12 @@ void XrInput_OnSessionEnding()
             space = XR_NULL_HANDLE;
         }
     }
+    for (XrSpace& space : g_trackerSpace) {
+        if (space != XR_NULL_HANDLE) {
+            xrDestroySpace(space);
+            space = XR_NULL_HANDLE;
+        }
+    }
     g_session = XR_NULL_HANDLE;
     g_attached = false;
     AcquireSRWLockExclusive(&g_lock);
@@ -2322,6 +2414,7 @@ void XrInput_OnInstanceDestroyed()
     g_actionSet = XR_NULL_HANDLE;
     g_trigger = g_squeeze = g_stick = g_stickClick = XR_NULL_HANDLE;
     g_primary = g_secondary = g_menu = g_thumbrest = XR_NULL_HANDLE;
+    g_trackerPose = XR_NULL_HANDLE;
     g_instance = XR_NULL_HANDLE;
     g_session = XR_NULL_HANDLE;
     g_attached = false;
