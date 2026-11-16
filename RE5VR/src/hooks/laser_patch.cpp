@@ -1,9 +1,10 @@
 #include "laser_patch.h"
+#include "arm_ik.h"
 #include "../util/log.h"
 
 #include <windows.h>
-
 #include <cstring>
+#include <MinHook.h>
 
 // ---- Why (2026-09-11) --------------------------------------------------
 // RE5 draws a laser sight when you aim with a gamepad and a crosshair when you
@@ -22,6 +23,30 @@
 // bytes from an outside process blue-screened the PC - see project memory.)
 
 namespace {
+
+constexpr DWORD kLaserTraceRva = 0x768E10;
+typedef int (__thiscall *LaserTraceFn)(void* thisPtr);
+LaserTraceFn g_origLaserTrace = nullptr;
+
+int __fastcall LaserTrace_Hook(void* thisPtr, void* dummyEdx)
+{
+    float orig[3], dir[3];
+    if (ArmIk_GetGunLaserRay(thisPtr, orig, dir)) {
+        float targ[3] = {
+            orig[0] + dir[0] * 10000.0f,
+            orig[1] + dir[1] * 10000.0f,
+            orig[2] + dir[2] * 10000.0f
+        };
+        unsigned char* c = static_cast<unsigned char*>(thisPtr);
+        std::memcpy(c + 0x26f0, orig, sizeof(orig));
+        std::memcpy(c + 0x2720, targ, sizeof(targ));
+
+        // Clear Capcom's lerp and aim transition flags so the beam stays 100% rigid with the weapon:
+        c[0x2764] = 0;
+        *reinterpret_cast<float*>(c + 0x276c) = 0.0f;
+    }
+    return g_origLaserTrace ? g_origLaserTrace(thisPtr) : 0;
+}
 
 struct Patch {
     DWORD rva;          // "test r8,r8 / je rel8"; the je opcode is at +2
@@ -91,6 +116,16 @@ void LaserPatch_Install()
     SetJumps(g_wanted);
     Log_Printf("LaserPatch: laser sight %s (exe+769A91, +776DC1, +777151: je -> jmp, same as the trainer's toggle)",
         g_wanted ? "forced on" : "left to the game and to any other mod");
+
+    // Hook laser collision raycast to lock laser to the VR weapon muzzle:
+    void* traceTarget = exe + kLaserTraceRva;
+    MH_STATUS st = MH_CreateHook(traceTarget, reinterpret_cast<void*>(&LaserTrace_Hook), reinterpret_cast<void**>(&g_origLaserTrace));
+    if (st == MH_OK) {
+        MH_EnableHook(traceTarget);
+        Log_Printf("LaserPatch: hooked laser collision trace at re5dx9.exe+%lX", kLaserTraceRva);
+    } else {
+        Log_Printf("LaserPatch: failed to hook laser trace (%d)", static_cast<int>(st));
+    }
 }
 
 bool LaserPatch_IsAvailable()

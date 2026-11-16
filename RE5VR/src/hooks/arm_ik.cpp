@@ -5986,9 +5986,17 @@ struct GunSkeleton {
     float learnedRot[9], learnedPos[3];
     int learnedAnchor;
     bool haveLearned;
+    // Resting baseline transform of weapon relative to wrist before shot:
+    float baseRelRot[9], baseRelPos[3];
+    bool haveBaseRel;
 };
 GunSkeleton g_gunSk[kMaxGunSkeletons];
 int g_gunSkCount = 0;
+
+static float g_activeLaserOrig[3] = {};
+static float g_activeLaserDir[3] = {};
+static const void* g_activeLaserChar = nullptr;
+static unsigned long long g_activeLaserMs = 0;
 
 // How many joints from the start of `joints` look like real ones: a unit
 // rotation, a parent that comes earlier (or is itself / 0xFF for a root), and a
@@ -6163,6 +6171,9 @@ void DiscoverGunSkeletons(const ArmIkBody& body, const XrInputSettings& settings
                 std::memcpy(sk.learnedPos, s_was[w].learnedPos, sizeof(sk.learnedPos));
                 sk.learnedAnchor = s_was[w].learnedAnchor;
                 sk.haveLearned = s_was[w].haveLearned;
+                std::memcpy(sk.baseRelRot, s_was[w].baseRelRot, sizeof(sk.baseRelRot));
+                std::memcpy(sk.baseRelPos, s_was[w].baseRelPos, sizeof(sk.baseRelPos));
+                sk.haveBaseRel = s_was[w].haveBaseRel;
                 break;
             }
             if (k < 0x3000 / 4)
@@ -8981,7 +8992,7 @@ void SteadyGunNow()
     // pump run for the best part of a second, so a 300 ms window let the tail
     // of every shot through and, worse, let the held placement take the
     // animation up as if it were a new grip.
-    const bool kicking = shot && nowMs - shot < 1000;
+    const bool kicking = shot && nowMs - shot < 250;
     // How much of what the game is doing to the gun gets through. While firing
     // that is the kick sliders; the rest of the time it is nothing at all, and
     // the gun is rigid in your hand. Settling by degrees was tried and thrown
@@ -9497,13 +9508,40 @@ void SteadyGunNow()
                 sk.haveLearned = true;
             }
 
-            // Where the grip should be, and the one rigid move that puts it
-            // there. The share lets the kick back in: 0 is a gun that does not
-            // move in your hand at all.
+            // Track resting baseline when not kicking:
+            if (!kicking) {
+                if (!sk.haveBaseRel) {
+                    std::memcpy(sk.baseRelRot, s_rel[anchor], sizeof(sk.baseRelRot));
+                    std::memcpy(sk.baseRelPos, s_relPos[anchor], sizeof(sk.baseRelPos));
+                    sk.haveBaseRel = true;
+                } else {
+                    BlendRot(sk.baseRelRot, s_rel[anchor], 0.1f, sk.baseRelRot);
+                    for (int k = 0; k < 3; ++k)
+                        sk.baseRelPos[k] += (s_relPos[anchor][k] - sk.baseRelPos[k]) * 0.1f;
+                }
+            }
+
+            // Pure recoil kick delta (prevents gun dropping into aim stance on trigger pull):
+            float recoilDelta[3] = {};
+            float recoilRotDiff[9];
+            static const float kIdent3[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+            if (kicking && sk.haveBaseRel) {
+                for (int k = 0; k < 3; ++k)
+                    recoilDelta[k] = s_relPos[anchor][k] - sk.baseRelPos[k];
+                float baseT[9];
+                Transpose3(sk.baseRelRot, baseT);
+                Mul3(baseT, s_rel[anchor], recoilRotDiff);
+            } else {
+                std::memcpy(recoilRotDiff, kIdent3, sizeof(recoilRotDiff));
+            }
+
             float useRot[9], usePos[3];
-            BlendRot(sk.holdRot[0], s_rel[anchor], share, useRot);
+            float kickedRot[9];
+            BlendRot(kIdent3, recoilRotDiff, share, kickedRot);
+            Mul3(sk.holdRot[0], kickedRot, useRot);
             for (int k = 0; k < 3; ++k)
-                usePos[k] = sk.holdPos[0][k] + (s_relPos[anchor][k] - sk.holdPos[0][k]) * share;
+                usePos[k] = sk.holdPos[0][k] + recoilDelta[k] * share;
+
             float want[9], wantPos[3];
             Mul3(useRot, hr, want);
             for (int k = 0; k < 3; ++k)
@@ -9517,6 +9555,23 @@ void SteadyGunNow()
             float isT[9], move[9];
             Transpose3(isRows, isT);
             Mul3(isT, want, move); // rows * move takes any bone from where it is to where it belongs
+
+            // Identify muzzle joint from weapon's bone remap table (0x64 is universal muzzle ID):
+            int muzzleJoint = -1;
+            unsigned char* remap = nullptr;
+            if (TryRead(&remap, sk.object + 0x31c, sizeof(remap)) && remap) {
+                unsigned char mIdx = 0xFF;
+                if (TryRead(&mIdx, remap + 0x64, sizeof(mIdx)) && mIdx != 0xFF && mIdx < n) {
+                    muzzleJoint = mIdx;
+                } else if (TryRead(&mIdx, remap + 0x11, sizeof(mIdx)) && mIdx != 0xFF && mIdx < n) {
+                    muzzleJoint = mIdx;
+                } else if (TryRead(&mIdx, remap + 0x67, sizeof(mIdx)) && mIdx != 0xFF && mIdx < n) {
+                    muzzleJoint = mIdx;
+                }
+            }
+            float realMuzPos[3] = {};
+            float realGripPos[3] = {};
+            bool haveMuz = false, haveGrip = false;
 
             for (int i = 0; i < n; ++i) {
                 if (!s_good[i])
@@ -9546,6 +9601,34 @@ void SteadyGunNow()
                 if (TryWrite(sk.joints + i * kJointStride + kOffJointWorldMatrix, w, sizeof(w))) {
                     TryWrite(sk.joints + i * kJointStride + kOffJointWorldPos, pos, sizeof(pos));
                     ++s_boneWrites;
+                }
+                if (i == anchor) {
+                    std::memcpy(realGripPos, pos, sizeof(realGripPos));
+                    haveGrip = true;
+                }
+                if (i == muzzleJoint) {
+                    std::memcpy(realMuzPos, pos, sizeof(realMuzPos));
+                    haveMuz = true;
+                }
+            }
+
+            // Capture exact muzzle position and barrel ray for laser sight:
+            if (haveMuz && haveGrip) {
+                float bray[3] = { realMuzPos[0] - realGripPos[0], realMuzPos[1] - realGripPos[1], realMuzPos[2] - realGripPos[2] };
+                if (Normalise3(bray)) {
+                    std::memcpy(g_activeLaserOrig, realMuzPos, sizeof(realMuzPos));
+                    std::memcpy(g_activeLaserDir, bray, sizeof(bray));
+                    g_activeLaserChar = g_body.character;
+                    g_activeLaserMs = nowMs;
+                }
+            } else if (haveGrip) {
+                float fwd[3] = { -want[0], -want[1], -want[2] };
+                if (Normalise3(fwd)) {
+                    float mPos[3] = { realGripPos[0] + fwd[0] * 20.0f, realGripPos[1] + fwd[1] * 20.0f, realGripPos[2] + fwd[2] * 20.0f };
+                    std::memcpy(g_activeLaserOrig, mPos, sizeof(mPos));
+                    std::memcpy(g_activeLaserDir, fwd, sizeof(fwd));
+                    g_activeLaserChar = g_body.character;
+                    g_activeLaserMs = nowMs;
                 }
             }
             // And whatever hangs off the weapon's transform rather than off
@@ -9654,71 +9737,6 @@ void SteadyGunNow()
                         s_lagWrote[1] = out[13];
                         s_lagWrote[2] = out[14];
                         s_lagHaveWrote = true;
-                    }
-
-                    // LASER SIGHT FREEZE ON AIM (2026-11-16):
-                    // When aiming, lock the laser beam directly to the weapon muzzle,
-                    // eliminating all aim lerp, breathing sway, and aim lag:
-                    if (off == kMuzzleOff && inAim && g_body.character) {
-                        const float muzPos[3] = { out[12], out[13], out[14] };
-                        float muzRows[9];
-                        bool muzOk = true;
-                        for (int r = 0; r < 3 && muzOk; ++r) {
-                            float v[3] = { out[r * 4], out[r * 4 + 1], out[r * 4 + 2] };
-                            muzOk = Normalise3(v);
-                            std::memcpy(muzRows + r * 3, v, sizeof(v));
-                        }
-                        if (muzOk) {
-                            float curOrig[3] = {}, curTarg[3] = {};
-                            const bool haveCur = TryRead(curOrig, g_body.character + 0x26f0, sizeof(curOrig))
-                                && TryRead(curTarg, g_body.character + 0x2720, sizeof(curTarg));
-
-                            static float s_standLaserDirMuz[3] = { 0.0f, 0.0f, 1.0f };
-                            static bool s_haveStandLaserDir = false;
-                            static unsigned char* s_lastLaserObj = nullptr;
-                            if (at.object != s_lastLaserObj) {
-                                s_lastLaserObj = at.object;
-                                s_haveStandLaserDir = false;
-                            }
-
-                            // Capture native laser direction relative to muzzle if we haven't yet:
-                            if (!s_haveStandLaserDir && haveCur) {
-                                float dRay[3] = { curTarg[0] - curOrig[0], curTarg[1] - curOrig[1], curTarg[2] - curOrig[2] };
-                                if (Normalise3(dRay)) {
-                                    for (int r = 0; r < 3; ++r)
-                                        s_standLaserDirMuz[r] = Dot3(muzRows + r * 3, dRay);
-                                    s_haveStandLaserDir = true;
-                                }
-                            }
-
-                            float laserDir[3];
-                            if (s_haveStandLaserDir) {
-                                for (int k = 0; k < 3; ++k) {
-                                    laserDir[k] = muzRows[k] * s_standLaserDirMuz[0]
-                                        + muzRows[3 + k] * s_standLaserDirMuz[1]
-                                        + muzRows[6 + k] * s_standLaserDirMuz[2];
-                                }
-                            } else {
-                                laserDir[0] = muzRows[6];
-                                laserDir[1] = muzRows[7];
-                                laserDir[2] = muzRows[8];
-                            }
-                            Normalise3(laserDir);
-
-                            float laserTarget[3];
-                            for (int k = 0; k < 3; ++k)
-                                laserTarget[k] = muzPos[k] + laserDir[k] * 10000.0f;
-
-                            // Write stabilized laser origin & target directly to character:
-                            TryWrite(g_body.character + 0x26f0, muzPos, sizeof(muzPos));
-                            TryWrite(g_body.character + 0x2720, laserTarget, sizeof(laserTarget));
-
-                            // Clear aim transition flags so the game's lerp doesn't lag the beam:
-                            unsigned char zeroB = 0;
-                            TryWrite(g_body.character + 0x2764, &zeroB, sizeof(zeroB));
-                            float zeroF = 0.0f;
-                            TryWrite(g_body.character + 0x276c, &zeroF, sizeof(zeroF));
-                        }
                     }
                 }
             }
@@ -11744,4 +11762,15 @@ bool ArmIk_GetStatus(ArmIkStatus& out)
         out = g_status;
     ReleaseSRWLockShared(&g_statusLock);
     return fresh;
+}
+
+bool ArmIk_GetGunLaserRay(const void* character, float outOrig[3], float outDir[3])
+{
+    if (!character || character != g_activeLaserChar)
+        return false;
+    if (GetTickCount64() - g_activeLaserMs > 500)
+        return false;
+    std::memcpy(outOrig, g_activeLaserOrig, sizeof(g_activeLaserOrig));
+    std::memcpy(outDir, g_activeLaserDir, sizeof(g_activeLaserDir));
+    return true;
 }
