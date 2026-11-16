@@ -5993,6 +5993,7 @@ static float g_activeLaserWantPos[3] = {};
 static float g_activeLaserMove[9] = {};
 static float g_activeLaserWantRot[9] = {};
 static float g_activeLaserMuzPos[3] = {};
+static float g_activeLaserMuzDir[3] = {};
 static bool g_activeLaserHaveMuz = false;
 static const void* g_activeLaserChar = nullptr;
 static unsigned long long g_activeLaserMs = 0;
@@ -6324,6 +6325,10 @@ void ApplyGunScale(const ArmIkBody& body, float scale)
         s_toldMs = GetTickCount64();
     int seen = 0, withBones = 0, inHand = 0;
 #endif
+    unsigned char* activeWeapon = nullptr;
+    if (body.character)
+        TryRead(&activeWeapon, body.character + 0x2634, sizeof(activeWeapon));
+
     for (int e = 0; e < 12; ++e) {
         unsigned char* object = nullptr;
         if (!TryRead(&object, body.character + 0x21D0 + e * 0x30, sizeof(object))
@@ -6340,12 +6345,13 @@ void ApplyGunScale(const ArmIkBody& body, float scale)
 #endif
         // Only what is in the gun hand: the root bone within arm's reach of the
         // wrist. A strap or anything else hanging off the body is left alone.
+        // Active equipped weapon in hand scales regardless of distance threshold.
         float w[16];
         if (!TryRead(w, joints + kOffJointWorldMatrix, sizeof(w)) || std::fabs(w[15] - 1.0f) > 1e-3f)
             continue;
         const float d[3] = { w[12] - hp[0], w[13] - hp[1], w[14] - hp[2] };
         const float away = Length3(d) * 100.0f / upm;
-        if (away > 25.0f)
+        if (object != activeWeapon && away > 25.0f)
             continue;
 #if RE5VR_DIAGNOSTICS
         ++inHand;
@@ -7831,13 +7837,17 @@ void __cdecl GunWriteAfter(unsigned char* object)
 {
     if (g_gunSourceState != 1 || !object)
         return;
+    unsigned char* activeWeapon = nullptr;
+    if (g_body.character)
+        TryRead(&activeWeapon, g_body.character + 0x2634, sizeof(activeWeapon));
+
     // Size first, and whether or not a shot just went off: the game has just
     // finished writing this weapon's transform, so its rows are scaled here
     // and the translation - the grip, which sits in the hand - is left alone.
     if (std::fabs(g_gunScaleWanted - 1.0f) > 0.005f) {
         for (int e = 0; e < kAttachEntries; ++e) {
             const AttachRest& a = g_attach[e];
-            if (a.object != object || !a.onHand)
+            if (a.object != object || (!a.onHand && a.object != activeWeapon))
                 continue;
             float m[16];
             if (!TryRead(m, object + kOffAttachCurrent, sizeof(m)) || std::fabs(m[15] - 1.0f) > 1e-3f)
@@ -9137,6 +9147,10 @@ void SteadyGunNow()
     }
     const bool atSource = g_gunSourceState == 1;
 
+    unsigned char* activeWeapon = nullptr;
+    if (g_body.character)
+        TryRead(&activeWeapon, g_body.character + 0x2634, sizeof(activeWeapon));
+
     float hrT[9];
     Transpose3(hr, hrT);
     for (int e = 0; e < kAttachEntries; ++e) {
@@ -9181,7 +9195,7 @@ void SteadyGunNow()
                 a.wroteValid = false; // kept while it holds, or the source hook would steady its own result twice
         }
         const float d[3] = { m[12] - hp[0], m[13] - hp[1], m[14] - hp[2] };
-        a.onHand = Length3(d) * 100.0f / upm <= 20.0f;
+        a.onHand = (a.object == activeWeapon) || (Length3(d) * 100.0f / upm <= 20.0f);
         if (!a.onHand)
             continue; // not on the gun hand
 
@@ -9361,8 +9375,9 @@ void SteadyGunNow()
                 s_good[i] = true;
             }
             // Something on your back or hip is not something in your hand.
-            // Allow only weapons physically held in the hand (< 20 cm from wrist):
-            if (nearestIdx < 0 || nearest > 20.0f) {
+            // Allow only weapons physically held in the hand (< 20 cm from wrist),
+            // but the active equipped weapon is always held in the hand:
+            if (nearestIdx < 0 || (sk.object != activeWeapon && nearest > 20.0f)) {
                 sk.hold = false;
                 continue;
             }
@@ -9401,8 +9416,9 @@ void SteadyGunNow()
             if (!sk.hold) {
                 // Never read mid-swing: the game draws the gun from where your
                 // hand was, so a reading taken then is the lag, not the grip.
-                // And never read a gun that is not in your hand yet (< 20 cm).
-                if (!handSteady || kicking || nearest > 20.0f) {
+                // And never read a gun that is not in your hand yet (< 20 cm),
+                // unless it is the active equipped weapon:
+                if (!handSteady || kicking || (sk.object != activeWeapon && nearest > 20.0f)) {
                     sk.settleFrames = 0;
                     continue;
                 }
@@ -9461,7 +9477,7 @@ void SteadyGunNow()
             // A held place that is not in the hand is a floating gun, whatever
             // it was when it was read. Once it is held the gun sits exactly
             // where it is put, so nothing else would ever notice.
-            if (!inAim && (anchor < 0 || Length3(sk.holdPos[0]) > 25.0f)) {
+            if (!inAim && sk.object != activeWeapon && (anchor < 0 || Length3(sk.holdPos[0]) > 25.0f)) {
                 sk.hold = false;
                 continue;
             }
@@ -9498,7 +9514,7 @@ void SteadyGunNow()
             // readied, for the same reason as below: that is a move we know
             // about and do not want to adopt.
             // Never drop hold or overwrite holdPos while aiming:
-            if (!inAim && offCm > 35.0f && !(g_aimEdgeMs && nowMs - g_aimEdgeMs < 800)) {
+            if (!inAim && sk.object != activeWeapon && offCm > 35.0f && !(g_aimEdgeMs && nowMs - g_aimEdgeMs < 800)) {
                 std::memcpy(sk.holdRot[0], s_rel[anchor], sizeof(s_rel[0]));
                 std::memcpy(sk.holdPos[0], s_relPos[anchor], sizeof(s_relPos[0]));
                 continue; // a draw or a holster: it IS where it is held
@@ -9593,6 +9609,22 @@ void SteadyGunNow()
                     }
                 }
             }
+            if (muzzleJoint < 0) {
+                float bestDist = 0.0f;
+                for (int i = 0; i < n; ++i) {
+                    if (!s_good[i] || i == anchor) continue;
+                    const float* mMat = s_mat[i];
+                    const float* aMat = s_mat[anchor];
+                    const float dx = mMat[12] - aMat[12];
+                    const float dy = mMat[13] - aMat[13];
+                    const float dz = mMat[14] - aMat[14];
+                    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    if (dist > bestDist) {
+                        bestDist = dist;
+                        muzzleJoint = i;
+                    }
+                }
+            }
             float realMuzPos[3] = {};
             float realGripPos[3] = {};
             bool haveMuz = false, haveGrip = false;
@@ -9614,10 +9646,11 @@ void SteadyGunNow()
                     pos[k] = wantPos[k] + d[0] * move[k] + d[1] * move[3 + k] + d[2] * move[6 + k];
                 float w[16];
                 std::memcpy(w, s_mat[i], sizeof(w));
+                const float gsc = (settings.gunScale >= 0.5f && settings.gunScale <= 1.5f) ? settings.gunScale : 1.0f;
                 for (int r = 0; r < 3; ++r) {
-                    w[r * 4] = newRows[r * 3] * s_rowLen[i][r];
-                    w[r * 4 + 1] = newRows[r * 3 + 1] * s_rowLen[i][r];
-                    w[r * 4 + 2] = newRows[r * 3 + 2] * s_rowLen[i][r];
+                    w[r * 4] = newRows[r * 3] * s_rowLen[i][r] * gsc;
+                    w[r * 4 + 1] = newRows[r * 3 + 1] * s_rowLen[i][r] * gsc;
+                    w[r * 4 + 2] = newRows[r * 3 + 2] * s_rowLen[i][r] * gsc;
                 }
                 w[12] = pos[0];
                 w[13] = pos[1];
@@ -9633,6 +9666,11 @@ void SteadyGunNow()
                 if (i == muzzleJoint) {
                     std::memcpy(realMuzPos, pos, sizeof(realMuzPos));
                     haveMuz = true;
+                    // Row 0 of muzzle bone is the longitudinal bore axis of the weapon:
+                    g_activeLaserMuzDir[0] = newRows[0];
+                    g_activeLaserMuzDir[1] = newRows[1];
+                    g_activeLaserMuzDir[2] = newRows[2];
+                    Normalise3(g_activeLaserMuzDir);
                 }
             }
 
@@ -9645,14 +9683,29 @@ void SteadyGunNow()
                 std::memcpy(g_activeLaserMuzPos, realMuzPos, sizeof(realMuzPos));
                 g_activeLaserHaveMuz = true;
                 std::memcpy(g_activeLaserOrig, realMuzPos, sizeof(realMuzPos));
+
+                // Muzzle bone Row 0 is the weapon's barrel bore axis (dot product = +1.000):
+                float fwdDir[3] = { g_activeLaserMuzDir[0], g_activeLaserMuzDir[1], g_activeLaserMuzDir[2] };
+                if (haveGrip) {
+                    // Ensure direction points forward away from grip (towards muzzle):
+                    const float fromGrip[3] = { realMuzPos[0] - realGripPos[0], realMuzPos[1] - realGripPos[1], realMuzPos[2] - realGripPos[2] };
+                    if (Dot3(fwdDir, fromGrip) < 0.0f) {
+                        fwdDir[0] = -fwdDir[0];
+                        fwdDir[1] = -fwdDir[1];
+                        fwdDir[2] = -fwdDir[2];
+                    }
+                }
+                Normalise3(fwdDir);
+                std::memcpy(g_activeLaserDir, fwdDir, sizeof(fwdDir));
             } else {
                 g_activeLaserHaveMuz = false;
-                float mPos[3] = { wantPos[0] - want[0] * 15.0f, wantPos[1] - want[1] * 15.0f, wantPos[2] - want[2] * 15.0f };
+                // Fallback to grip anchor Row 0:
+                float fwdDir[3] = { want[0], want[1], want[2] };
+                Normalise3(fwdDir);
+                std::memcpy(g_activeLaserDir, fwdDir, sizeof(fwdDir));
+                float mPos[3] = { wantPos[0] + fwdDir[0] * 15.0f, wantPos[1] + fwdDir[1] * 15.0f, wantPos[2] + fwdDir[2] * 15.0f };
                 std::memcpy(g_activeLaserOrig, mPos, sizeof(mPos));
             }
-            float fwdDir[3] = { -want[0], -want[1], -want[2] };
-            Normalise3(fwdDir);
-            std::memcpy(g_activeLaserDir, fwdDir, sizeof(fwdDir));
             g_activeLaserChar = g_body.character;
             g_activeLaserMs = nowMs;
             // And whatever hangs off the weapon's transform rather than off
@@ -11828,27 +11881,11 @@ bool ArmIk_TransformLaserRay(const void* character, const float inOrig[3], const
     } else if (g_activeLaserHaveMuz) {
         std::memcpy(outOrig, g_activeLaserMuzPos, sizeof(g_activeLaserMuzPos));
     } else {
-        const float* fwd = g_activeLaserWantRot;
-        for (int k = 0; k < 3; ++k)
-            outOrig[k] = g_activeLaserWantPos[k] - fwd[k] * 15.0f;
+        std::memcpy(outOrig, g_activeLaserOrig, sizeof(g_activeLaserOrig));
     }
 
-    // Check if Capcom provided a valid direction:
-    float dir[3] = { inDir[0], inDir[1], inDir[2] };
-    if (Normalise3(dir)) {
-        // Transform direction rigidly by the exact weapon move to VR hand:
-        for (int k = 0; k < 3; ++k) {
-            outDir[k] = dir[0] * g_activeLaserMove[k]
-                      + dir[1] * g_activeLaserMove[3 + k]
-                      + dir[2] * g_activeLaserMove[6 + k];
-        }
-        Normalise3(outDir);
-    } else {
-        // Barrel forward axis is -want[0..2] (hand wrist -X):
-        outDir[0] = -g_activeLaserWantRot[0];
-        outDir[1] = -g_activeLaserWantRot[1];
-        outDir[2] = -g_activeLaserWantRot[2];
-        Normalise3(outDir);
-    }
+    // Direction is rigidly locked to the weapon barrel bore axis in VR hand:
+    // (Never read or recurse on Capcom's inDir, eliminating 45-deg reticle tilt and circular clock spin):
+    std::memcpy(outDir, g_activeLaserDir, sizeof(g_activeLaserDir));
     return true;
 }

@@ -34,18 +34,14 @@ int __fastcall LaserTrace_Hook(void* thisPtr, void* dummyEdx)
     bool overridden = false;
     if (c) {
         float capcomOrig[3] = {};
-        float capcomDir[3] = {};
-        float capcomTarg[3] = {};
+        float dummyDir[3] = {};
 
         std::memcpy(capcomOrig, c + 0x2710, sizeof(capcomOrig));
         if (capcomOrig[0] == 0.0f && capcomOrig[1] == 0.0f && capcomOrig[2] == 0.0f)
             std::memcpy(capcomOrig, c + 0x26f0, sizeof(capcomOrig));
 
-        std::memcpy(capcomTarg, c + 0x2720, sizeof(capcomTarg));
-        std::memcpy(capcomDir, c + 0x2750, sizeof(capcomDir));
-
         float finalOrig[3], finalDir[3];
-        if (ArmIk_TransformLaserRay(thisPtr, capcomOrig, capcomDir, finalOrig, finalDir)) {
+        if (ArmIk_TransformLaserRay(thisPtr, capcomOrig, dummyDir, finalOrig, finalDir)) {
             float targ[3] = {
                 finalOrig[0] + finalDir[0] * 10000.0f,
                 finalOrig[1] + finalDir[1] * 10000.0f,
