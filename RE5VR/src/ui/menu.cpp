@@ -339,6 +339,8 @@ void ApplySettings(const AllSettings& in)
     X("VR", "HandOffsetY", xrInput.handOffsetYCm)                    \
     X("VR", "HandOffsetZ", xrInput.handOffsetZCm)                    \
     X("VR", "HandPitch", xrInput.handPitchDeg)                       \
+    X("VR", "HandPitchLeft", xrInput.handPitchLeftDeg)               \
+    X("VR", "HandPitchRight", xrInput.handPitchRightDeg)             \
     X("VR", "HandYaw", xrInput.handYawDeg)                           \
     X("VR", "HandRoll", xrInput.handRollDeg)                         \
     X("VR", "RoomStep", xrInput.roomStep)                            \
@@ -1459,6 +1461,11 @@ void DrawVrTab(AllSettings& s, bool& changed)
             changed |= ImGui::SliderFloat("Hand left/right", &s.xrInput.handOffsetXCm, -20.0f, 20.0f, "%.1f cm");
             HelpMarker("Shifts Chris\'s hands left or right relative to the controller.");
             changed |= ImGui::SliderFloat("Hand pitch", &s.xrInput.handPitchDeg, -90.0f, 90.0f, "%.0f deg");
+            HelpMarker("Pitch offset for both hands up or down.");
+            changed |= ImGui::SliderFloat("Left hand pitch trim", &s.xrInput.handPitchLeftDeg, -45.0f, 45.0f, "%.0f deg");
+            HelpMarker("Fine pitch trim for the left hand.");
+            changed |= ImGui::SliderFloat("Right hand pitch trim", &s.xrInput.handPitchRightDeg, -45.0f, 45.0f, "%.0f deg");
+            HelpMarker("Fine pitch trim for the right hand.");
             changed |= ImGui::SliderFloat("Hand yaw", &s.xrInput.handYawDeg, -90.0f, 90.0f, "%.0f deg");
             changed |= ImGui::SliderFloat("Hand roll", &s.xrInput.handRollDeg, -90.0f, 90.0f, "%.0f deg");
             ImGui::TreePop();

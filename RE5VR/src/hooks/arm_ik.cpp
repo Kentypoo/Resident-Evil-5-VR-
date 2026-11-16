@@ -1518,11 +1518,15 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                         Log_Printf("ArmIk: tied the %s hand to your controller against the skeleton's rest "
                                    "rotation (root joint %d)",
                             hand == 1 ? "right" : "left", rootJoint);
-                        if (g_tiesCalibrated[0] && g_tiesCalibrated[1])
+                        if (g_tiesCalibrated[0] && g_tiesCalibrated[1]) {
                             InterlockedExchange(&g_calibratePending, 0);
+                            ArmIk_SaveCalibration();
+                        }
                     }
-                    if (g_tiesCalibrated[0] && g_tiesCalibrated[1])
+                    if (g_tiesCalibrated[0] && g_tiesCalibrated[1]) {
                         InterlockedExchange(&g_calibratePending, 0);
+                        ArmIk_SaveCalibration();
+                    }
                 }
 
                 bool aimedByHand = false;
@@ -2194,8 +2198,31 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                             }
                         }
                         if (g_haveWristOffset[hand]) {
+                            float rawWrist[9];
+                            Mul3(g_wristOffset[hand], g_ctrlWorld[hand], rawWrist);
+
+                            const auto& ikSettings = XrInput_GetSettings();
+                            const float basePitch = (hand == 1) ? -45.0f : 45.0f;
+                            const float trimPitch = (hand == 1) ? ikSettings.handPitchRightDeg : ikSettings.handPitchLeftDeg;
+                            const float totalPitch = basePitch + trimPitch + ikSettings.handPitchDeg;
+                            const float totalYaw = ikSettings.handYawDeg;
+                            const float totalRoll = ikSettings.handRollDeg;
+
                             float wantWrist[9];
-                            Mul3(g_wristOffset[hand], g_ctrlWorld[hand], wantWrist);
+                            if (std::fabs(totalPitch) > 0.01f || std::fabs(totalYaw) > 0.01f || std::fabs(totalRoll) > 0.01f) {
+                                const float deg2rad = 3.1415926535f / 180.0f;
+                                const float cp = std::cos(totalPitch * deg2rad), sp = std::sin(totalPitch * deg2rad);
+                                const float cy = std::cos(totalYaw * deg2rad), sy = std::sin(totalYaw * deg2rad);
+                                const float cr = std::cos(totalRoll * deg2rad), sr = std::sin(totalRoll * deg2rad);
+                                const float Ruser[9] = {
+                                    cy * cr,  -cy * sr,  sy,
+                                    sp * sy * cr + cp * sr,  -sp * sy * sr + cp * cr,  -sp * cy,
+                                    -cp * sy * cr + sp * sr,   cp * sy * sr + sp * cr,   cp * cy
+                                };
+                                Mul3(rawWrist, Ruser, wantWrist);
+                            } else {
+                                std::memcpy(wantWrist, rawWrist, sizeof(wantWrist));
+                            }
 
                             // Share the turn with the roll bone (2026-09-18).
                             // Turning the hand while the joint between it and the
@@ -3741,21 +3768,29 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             // while this point stays where your wrist really is.
             float gripBack[3] = { 0.0f, 0.0f, 0.0f };
             if (g_foreAxis[slot] >= 0 && g_haveWristOffset[slot] && g_boneInRow >= 0) {
+                float rawBasis[9];
+                Mul3(g_wristOffset[slot], g_ctrlWorld[slot], rawBasis);
+
+                const float basePitch = (slot == 1) ? -45.0f : 45.0f;
+                const float trimPitch = (slot == 1) ? settings.handPitchRightDeg : settings.handPitchLeftDeg;
+                const float totalPitch = basePitch + trimPitch + settings.handPitchDeg;
+                const float totalYaw = settings.handYawDeg;
+                const float totalRoll = settings.handRollDeg;
+
                 float handBasis[9];
-                Mul3(g_wristOffset[slot], g_ctrlWorld[slot], handBasis);
-                if (std::fabs(settings.handPitchDeg) > 0.01f || std::fabs(settings.handYawDeg) > 0.01f || std::fabs(settings.handRollDeg) > 0.01f) {
+                if (std::fabs(totalPitch) > 0.01f || std::fabs(totalYaw) > 0.01f || std::fabs(totalRoll) > 0.01f) {
                     const float deg2rad = 3.1415926535f / 180.0f;
-                    const float cp = std::cos(settings.handPitchDeg * deg2rad), sp = std::sin(settings.handPitchDeg * deg2rad);
-                    const float cy = std::cos(settings.handYawDeg * deg2rad), sy = std::sin(settings.handYawDeg * deg2rad);
-                    const float cr = std::cos(settings.handRollDeg * deg2rad), sr = std::sin(settings.handRollDeg * deg2rad);
+                    const float cp = std::cos(totalPitch * deg2rad), sp = std::sin(totalPitch * deg2rad);
+                    const float cy = std::cos(totalYaw * deg2rad), sy = std::sin(totalYaw * deg2rad);
+                    const float cr = std::cos(totalRoll * deg2rad), sr = std::sin(totalRoll * deg2rad);
                     const float Ruser[9] = {
                         cy * cr,  -cy * sr,  sy,
                         sp * sy * cr + cp * sr,  -sp * sy * sr + cp * cr,  -sp * cy,
                         -cp * sy * cr + sp * sr,   cp * sy * sr + sp * cr,   cp * cy
                     };
-                    float rotHand[9];
-                    Mul3(handBasis, Ruser, rotHand);
-                    std::memcpy(handBasis, rotHand, sizeof(handBasis));
+                    Mul3(rawBasis, Ruser, handBasis);
+                } else {
+                    std::memcpy(handBasis, rawBasis, sizeof(handBasis));
                 }
                 const int fa = g_foreAxis[slot];
                 float axis[3];
