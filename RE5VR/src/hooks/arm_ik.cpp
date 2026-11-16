@@ -2202,9 +2202,9 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                             Mul3(g_wristOffset[hand], g_ctrlWorld[hand], rawWrist);
 
                             const auto& ikSettings = XrInput_GetSettings();
-                            const float basePitch = (hand == 1) ? -45.0f : 45.0f;
+                            const float basePitch = (hand == 1) ? 45.0f : -45.0f;
                             const float trimPitch = (hand == 1) ? ikSettings.handPitchRightDeg : ikSettings.handPitchLeftDeg;
-                            const float totalPitch = basePitch + trimPitch + ikSettings.handPitchDeg;
+                            const float totalPitch = basePitch - (trimPitch + ikSettings.handPitchDeg);
                             const float totalYaw = ikSettings.handYawDeg;
                             const float totalRoll = ikSettings.handRollDeg;
 
@@ -3771,9 +3771,9 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 float rawBasis[9];
                 Mul3(g_wristOffset[slot], g_ctrlWorld[slot], rawBasis);
 
-                const float basePitch = (slot == 1) ? -45.0f : 45.0f;
+                const float basePitch = (slot == 1) ? 45.0f : -45.0f;
                 const float trimPitch = (slot == 1) ? settings.handPitchRightDeg : settings.handPitchLeftDeg;
-                const float totalPitch = basePitch + trimPitch + settings.handPitchDeg;
+                const float totalPitch = basePitch - (trimPitch + settings.handPitchDeg);
                 const float totalYaw = settings.handYawDeg;
                 const float totalRoll = settings.handRollDeg;
 
