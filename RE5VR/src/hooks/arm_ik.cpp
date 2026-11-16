@@ -9519,6 +9519,24 @@ void SteadyGunNow()
                 continue; // a draw or a holster: it IS where it is held
             }
 
+            // Learn and maintain the true non-aiming held position in hand:
+            // When not aiming and hand is held up in natural holding stance (< 18 cm from wrist),
+            // ease holdRot and holdPos toward Capcom's non-aiming hand placement.
+            // Never ease while aiming (eliminating breathing sway), never ease on aim release
+            // when arms drop to hip (> 25 cm from wrist), and never ease during firing:
+            const bool readying = g_aimEdgeMs && nowMs - g_aimEdgeMs < 800;
+            if (handSteady && !kicking && !twoHandNow && !readying && !inAim && Length3(s_relPos[anchor]) < 18.0f) {
+                float eased[9];
+                BlendRot(sk.holdRot[0], s_rel[anchor], 0.05f, eased);
+                std::memcpy(sk.holdRot[0], eased, sizeof(eased));
+                for (int k = 0; k < 3; ++k)
+                    sk.holdPos[0][k] += (s_relPos[anchor][k] - sk.holdPos[0][k]) * 0.05f;
+                std::memcpy(sk.learnedRot, sk.holdRot[0], sizeof(sk.learnedRot));
+                std::memcpy(sk.learnedPos, sk.holdPos[0], sizeof(sk.learnedPos));
+                sk.learnedAnchor = anchor;
+                sk.haveLearned = true;
+            }
+
             // Track calm aiming baseline for recoil kick delta:
             if (inAim && !kicking) {
                 if (!sk.haveBaseRel) {
@@ -9613,7 +9631,6 @@ void SteadyGunNow()
             float realGripPos[3] = {};
             bool haveMuz = false, haveGrip = false;
 
-            const float targetScale = (settings.gunScale >= 0.5f && settings.gunScale <= 1.5f) ? settings.gunScale : 1.0f;
             for (int i = 0; i < n; ++i) {
                 if (!s_good[i])
                     continue;
@@ -9628,13 +9645,13 @@ void SteadyGunNow()
                 const float d[3] = { s_mat[i][12] - isPos[0], s_mat[i][13] - isPos[1], s_mat[i][14] - isPos[2] };
                 float pos[3];
                 for (int k = 0; k < 3; ++k)
-                    pos[k] = wantPos[k] + (d[0] * move[k] + d[1] * move[3 + k] + d[2] * move[6 + k]) * targetScale;
+                    pos[k] = wantPos[k] + d[0] * move[k] + d[1] * move[3 + k] + d[2] * move[6 + k];
                 float w[16];
                 std::memcpy(w, s_mat[i], sizeof(w));
                 for (int r = 0; r < 3; ++r) {
-                    w[r * 4]     = newRows[r * 3]     * targetScale;
-                    w[r * 4 + 1] = newRows[r * 3 + 1] * targetScale;
-                    w[r * 4 + 2] = newRows[r * 3 + 2] * targetScale;
+                    w[r * 4]     = newRows[r * 3]     * s_rowLen[i][r];
+                    w[r * 4 + 1] = newRows[r * 3 + 1] * s_rowLen[i][r];
+                    w[r * 4 + 2] = newRows[r * 3 + 2] * s_rowLen[i][r];
                 }
                 w[12] = pos[0];
                 w[13] = pos[1];
@@ -9760,13 +9777,13 @@ void SteadyGunNow()
                     std::memcpy(out, t, sizeof(t));
                     for (int r = 0; r < 3; ++r) {
                         for (int k = 0; k < 3; ++k) {
-                            out[r * 4 + k] = (t[r * 4] * move[k] + t[r * 4 + 1] * move[3 + k]
-                                + t[r * 4 + 2] * move[6 + k]) * targetScale;
+                            out[r * 4 + k] = t[r * 4] * move[k] + t[r * 4 + 1] * move[3 + k]
+                                + t[r * 4 + 2] * move[6 + k];
                         }
                     }
                     const float td[3] = { t[12] - isPos[0], t[13] - isPos[1], t[14] - isPos[2] };
                     for (int k = 0; k < 3; ++k)
-                        out[12 + k] = wantPos[k] + (td[0] * move[k] + td[1] * move[3 + k] + td[2] * move[6 + k]) * targetScale;
+                        out[12 + k] = wantPos[k] + td[0] * move[k] + td[1] * move[3 + k] + td[2] * move[6 + k];
                     // t was read a few lines up, before this write: that is
                     // what the address held when we came back to it.
                     if (s_lagHaveWrote && s_lagWatchAt == at.object + off) {
@@ -11857,13 +11874,12 @@ bool ArmIk_TransformLaserRay(const void* character, const float inOrig[3], const
             inOrig[1] - g_activeLaserIsPos[1],
             inOrig[2] - g_activeLaserIsPos[2]
         };
-        const float sc = (g_gunScaleWanted >= 0.5f && g_gunScaleWanted <= 1.5f) ? g_gunScaleWanted : 1.0f;
         // Transform origin rigidly by the exact weapon move to VR hand:
         for (int k = 0; k < 3; ++k) {
             outOrig[k] = g_activeLaserWantPos[k]
-                + (dOrig[0] * g_activeLaserMove[k]
+                + dOrig[0] * g_activeLaserMove[k]
                 + dOrig[1] * g_activeLaserMove[3 + k]
-                + dOrig[2] * g_activeLaserMove[6 + k]) * sc;
+                + dOrig[2] * g_activeLaserMove[6 + k];
         }
     } else if (g_activeLaserHaveMuz) {
         std::memcpy(outOrig, g_activeLaserMuzPos, sizeof(g_activeLaserMuzPos));
