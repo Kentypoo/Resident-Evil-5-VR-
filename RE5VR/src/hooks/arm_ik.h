@@ -276,4 +276,6 @@ bool ArmIk_GetStatus(ArmIkStatus& out);
 
 // Gun laser ray from the active held weapon in the player's hand (2026-11-16):
 bool ArmIk_GetGunLaserRay(const void* character, float outOrig[3], float outDir[3]);
+bool ArmIk_TransformLaserRay(const void* character, const float inOrig[3], const float inDir[3],
+    float outOrig[3], float outDir[3]);
 

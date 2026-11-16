@@ -2972,18 +2972,16 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
     // "huge and going crazy": not a stretched arm, an arm being handed back and
     // forth between two poses a hundred times a second.
     //
-    // So for a partner the remembered rest length simply stands in. It is a
-    // property of the character, the same character on both machines, and it
-    // was measured with nothing posing it. A slightly stale length costs a
-    // little reach; not solving at all costs the whole feature.
-    if (remote && g_restReach[reachSlot] > 1.0f
+    // Rest reach stands in whenever an arm read deviates by >10% (prevents frame drops and 2-second timeout heals):
+    if (g_restReach[reachSlot] > 1.0f
         && std::fabs(armUnits - g_restReach[reachSlot]) > g_restReach[reachSlot] * 0.10f) {
-        static unsigned long long s_toldStand = 0;
+        static unsigned long long s_toldStand[2] = {};
         const unsigned long long nowStand = GetTickCount64();
-        if (nowStand - s_toldStand >= 3000) {
-            s_toldStand = nowStand;
-            Log_Printf("ArmIk: the partner's arm read %.1f units this frame against a resting %.1f - using the "
+        if (nowStand - s_toldStand[reachSlot] >= 3000) {
+            s_toldStand[reachSlot] = nowStand;
+            Log_Printf("ArmIk: the %s arm read %.1f units this frame against a resting %.1f - using the "
                        "resting one and carrying on rather than dropping the frame",
+                remote ? "partner's" : "player's",
                 armUnits, g_restReach[reachSlot]);
         }
         armUnits = g_restReach[reachSlot];
@@ -3212,29 +3210,24 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
     }
 #endif
 
-    // Lengthen arm bones by 5 inches (12.7 cm total, ~20.5% per segment) for 73-inch wingspan:
+    // Ensure bone scales are clean 1.0 (prevents local scale propagation down bone hierarchy):
     if (body.joints) {
-        const float kArmStretchScale = 1.205f; // +5 inches (12.7 cm) total reach
         for (int h = 0; h < 2; ++h) {
             const ArmIkArm& a = (h == 0) ? body.left : body.right;
             if (!a.valid) continue;
+            const float kOne[3] = { 1.0f, 1.0f, 1.0f };
             if (a.shoulder >= 0 && a.shoulder < count) {
                 float sc[3];
                 if (TryRead(sc, body.joints + a.shoulder * kJointStride + kOffJointScale, sizeof(sc))) {
-                    if (std::fabs(sc[0] - kArmStretchScale) > 0.005f) {
-                        const float wantSc[3] = { kArmStretchScale, kArmStretchScale, kArmStretchScale };
-                        TryWrite(body.joints + a.shoulder * kJointStride + kOffJointScale, wantSc, sizeof(wantSc));
-                    }
+                    if (std::fabs(sc[0] - 1.0f) > 0.005f)
+                        TryWrite(body.joints + a.shoulder * kJointStride + kOffJointScale, kOne, sizeof(kOne));
                 }
             }
             if (a.wrist >= 0 && a.wrist < count) {
                 float sc[3];
-                const float kHandScale = 1.0f / kArmStretchScale;
                 if (TryRead(sc, body.joints + a.wrist * kJointStride + kOffJointScale, sizeof(sc))) {
-                    if (std::fabs(sc[0] - kHandScale) > 0.005f) {
-                        const float wantSc[3] = { kHandScale, kHandScale, kHandScale };
-                        TryWrite(body.joints + a.wrist * kJointStride + kOffJointScale, wantSc, sizeof(wantSc));
-                    }
+                    if (std::fabs(sc[0] - 1.0f) > 0.005f)
+                        TryWrite(body.joints + a.wrist * kJointStride + kOffJointScale, kOne, sizeof(kOne));
                 }
             }
         }
@@ -5995,6 +5988,12 @@ int g_gunSkCount = 0;
 
 static float g_activeLaserOrig[3] = {};
 static float g_activeLaserDir[3] = {};
+static float g_activeLaserIsPos[3] = {};
+static float g_activeLaserWantPos[3] = {};
+static float g_activeLaserMove[9] = {};
+static float g_activeLaserWantRot[9] = {};
+static float g_activeLaserMuzPos[3] = {};
+static bool g_activeLaserHaveMuz = false;
 static const void* g_activeLaserChar = nullptr;
 static unsigned long long g_activeLaserMs = 0;
 
@@ -8992,7 +8991,7 @@ void SteadyGunNow()
     // pump run for the best part of a second, so a 300 ms window let the tail
     // of every shot through and, worse, let the held placement take the
     // animation up as if it were a new grip.
-    const bool kicking = shot && nowMs - shot < 250;
+    const bool kicking = shot && nowMs - shot < 750;
     // How much of what the game is doing to the gun gets through. While firing
     // that is the kick sliders; the rest of the time it is nothing at all, and
     // the gun is rigid in your hand. Settling by degrees was tried and thrown
@@ -9225,8 +9224,8 @@ void SteadyGunNow()
                 float dp[3];
                 Sub3(a.pos, relPos, dp);
                 const float devCm = Length3(dp) * 100.0f / upm;
-                if (!handSteady) {
-                    a.offSince = 0; // nothing read while you are moving counts
+                if (!handSteady || inAim) {
+                    a.offSince = 0; // nothing read while you are moving or aiming counts
                 } else if (std::acos(cs) * 57.2957795f > 3.0f || devCm > 1.5f) {
                     if (!a.offSince)
                         a.offSince = nowMs;
@@ -9462,7 +9461,7 @@ void SteadyGunNow()
             // A held place that is not in the hand is a floating gun, whatever
             // it was when it was read. Once it is held the gun sits exactly
             // where it is put, so nothing else would ever notice.
-            if (anchor < 0 || Length3(sk.holdPos[0]) > 25.0f) {
+            if (!inAim && (anchor < 0 || Length3(sk.holdPos[0]) > 25.0f)) {
                 sk.hold = false;
                 continue;
             }
@@ -9522,16 +9521,16 @@ void SteadyGunNow()
                 sk.haveLearned = true;
             }
 
-            // Track resting baseline when not kicking:
-            if (!kicking) {
+            // Track resting baseline when not kicking and not aiming:
+            if (!kicking && !inAim && (!shot || nowMs - shot > 900)) {
                 if (!sk.haveBaseRel) {
                     std::memcpy(sk.baseRelRot, s_rel[anchor], sizeof(sk.baseRelRot));
                     std::memcpy(sk.baseRelPos, s_relPos[anchor], sizeof(sk.baseRelPos));
                     sk.haveBaseRel = true;
                 } else {
-                    BlendRot(sk.baseRelRot, s_rel[anchor], 0.1f, sk.baseRelRot);
+                    BlendRot(sk.baseRelRot, s_rel[anchor], 0.05f, sk.baseRelRot);
                     for (int k = 0; k < 3; ++k)
-                        sk.baseRelPos[k] += (s_relPos[anchor][k] - sk.baseRelPos[k]) * 0.1f;
+                        sk.baseRelPos[k] += (s_relPos[anchor][k] - sk.baseRelPos[k]) * 0.05f;
                 }
             }
 
@@ -9637,25 +9636,25 @@ void SteadyGunNow()
                 }
             }
 
-            // Capture exact muzzle position and barrel ray for laser sight:
-            if (haveMuz && haveGrip) {
-                float bray[3] = { realMuzPos[0] - realGripPos[0], realMuzPos[1] - realGripPos[1], realMuzPos[2] - realGripPos[2] };
-                if (Normalise3(bray)) {
-                    std::memcpy(g_activeLaserOrig, realMuzPos, sizeof(realMuzPos));
-                    std::memcpy(g_activeLaserDir, bray, sizeof(bray));
-                    g_activeLaserChar = g_body.character;
-                    g_activeLaserMs = nowMs;
-                }
-            } else if (haveGrip) {
-                float fwd[3] = { -want[0], -want[1], -want[2] };
-                if (Normalise3(fwd)) {
-                    float mPos[3] = { realGripPos[0] + fwd[0] * 20.0f, realGripPos[1] + fwd[1] * 20.0f, realGripPos[2] + fwd[2] * 20.0f };
-                    std::memcpy(g_activeLaserOrig, mPos, sizeof(mPos));
-                    std::memcpy(g_activeLaserDir, fwd, sizeof(fwd));
-                    g_activeLaserChar = g_body.character;
-                    g_activeLaserMs = nowMs;
-                }
+            // Capture exact delta transform and weapon muzzle for laser sight alignment:
+            std::memcpy(g_activeLaserIsPos, isPos, sizeof(isPos));
+            std::memcpy(g_activeLaserWantPos, wantPos, sizeof(wantPos));
+            std::memcpy(g_activeLaserMove, move, sizeof(move));
+            std::memcpy(g_activeLaserWantRot, want, sizeof(want));
+            if (haveMuz) {
+                std::memcpy(g_activeLaserMuzPos, realMuzPos, sizeof(realMuzPos));
+                g_activeLaserHaveMuz = true;
+                std::memcpy(g_activeLaserOrig, realMuzPos, sizeof(realMuzPos));
+            } else {
+                g_activeLaserHaveMuz = false;
+                float mPos[3] = { wantPos[0] - want[0] * 15.0f, wantPos[1] - want[1] * 15.0f, wantPos[2] - want[2] * 15.0f };
+                std::memcpy(g_activeLaserOrig, mPos, sizeof(mPos));
             }
+            float fwdDir[3] = { -want[0], -want[1], -want[2] };
+            Normalise3(fwdDir);
+            std::memcpy(g_activeLaserDir, fwdDir, sizeof(fwdDir));
+            g_activeLaserChar = g_body.character;
+            g_activeLaserMs = nowMs;
             // And whatever hangs off the weapon's transform rather than off
             // its bones (2026-09-23, user: "the laser doesn't quite make it
             // back to where it should on the weapon.. so it may be being
@@ -11797,5 +11796,59 @@ bool ArmIk_GetGunLaserRay(const void* character, float outOrig[3], float outDir[
         return false;
     std::memcpy(outOrig, g_activeLaserOrig, sizeof(g_activeLaserOrig));
     std::memcpy(outDir, g_activeLaserDir, sizeof(g_activeLaserDir));
+    return true;
+}
+
+bool ArmIk_TransformLaserRay(const void* character, const float inOrig[3], const float inDir[3],
+    float outOrig[3], float outDir[3])
+{
+    if (!character || character != g_activeLaserChar)
+        return false;
+    if (GetTickCount64() - g_activeLaserMs > 500)
+        return false;
+
+    // Check if Capcom provided a valid origin:
+    const float origLen2 = inOrig[0] * inOrig[0] + inOrig[1] * inOrig[1] + inOrig[2] * inOrig[2];
+    const bool haveCapcomOrig = origLen2 > 1.0f;
+
+    if (haveCapcomOrig) {
+        // Delta from Capcom's vanilla aim stance grip anchor to Capcom's computed laser origin:
+        const float dOrig[3] = {
+            inOrig[0] - g_activeLaserIsPos[0],
+            inOrig[1] - g_activeLaserIsPos[1],
+            inOrig[2] - g_activeLaserIsPos[2]
+        };
+        // Transform origin rigidly by the exact weapon move to VR hand:
+        for (int k = 0; k < 3; ++k) {
+            outOrig[k] = g_activeLaserWantPos[k]
+                + dOrig[0] * g_activeLaserMove[k]
+                + dOrig[1] * g_activeLaserMove[3 + k]
+                + dOrig[2] * g_activeLaserMove[6 + k];
+        }
+    } else if (g_activeLaserHaveMuz) {
+        std::memcpy(outOrig, g_activeLaserMuzPos, sizeof(g_activeLaserMuzPos));
+    } else {
+        const float* fwd = g_activeLaserWantRot;
+        for (int k = 0; k < 3; ++k)
+            outOrig[k] = g_activeLaserWantPos[k] - fwd[k] * 15.0f;
+    }
+
+    // Check if Capcom provided a valid direction:
+    float dir[3] = { inDir[0], inDir[1], inDir[2] };
+    if (Normalise3(dir)) {
+        // Transform direction rigidly by the exact weapon move to VR hand:
+        for (int k = 0; k < 3; ++k) {
+            outDir[k] = dir[0] * g_activeLaserMove[k]
+                      + dir[1] * g_activeLaserMove[3 + k]
+                      + dir[2] * g_activeLaserMove[6 + k];
+        }
+        Normalise3(outDir);
+    } else {
+        // Barrel forward axis is -want[0..2] (hand wrist -X):
+        outDir[0] = -g_activeLaserWantRot[0];
+        outDir[1] = -g_activeLaserWantRot[1];
+        outDir[2] = -g_activeLaserWantRot[2];
+        Normalise3(outDir);
+    }
     return true;
 }

@@ -30,29 +30,45 @@ LaserTraceFn g_origLaserTrace = nullptr;
 
 int __fastcall LaserTrace_Hook(void* thisPtr, void* dummyEdx)
 {
-    float orig[3], dir[3];
+    unsigned char* c = static_cast<unsigned char*>(thisPtr);
     bool overridden = false;
-    if (ArmIk_GetGunLaserRay(thisPtr, orig, dir)) {
-        float targ[3] = {
-            orig[0] + dir[0] * 10000.0f,
-            orig[1] + dir[1] * 10000.0f,
-            orig[2] + dir[2] * 10000.0f
-        };
-        unsigned char* c = static_cast<unsigned char*>(thisPtr);
+    if (c) {
+        float capcomOrig[3] = {};
+        float capcomDir[3] = {};
+        float capcomTarg[3] = {};
 
-        // Raycast origin AND visual laser renderer origin:
-        std::memcpy(c + 0x26f0, orig, sizeof(orig));
-        std::memcpy(c + 0x2710, orig, sizeof(orig));
+        std::memcpy(capcomOrig, c + 0x2710, sizeof(capcomOrig));
+        if (capcomOrig[0] == 0.0f && capcomOrig[1] == 0.0f && capcomOrig[2] == 0.0f)
+            std::memcpy(capcomOrig, c + 0x26f0, sizeof(capcomOrig));
 
-        // Raycast target AND previous/interpolated target coordinates:
-        std::memcpy(c + 0x2720, targ, sizeof(targ));
-        std::memcpy(c + 0x2730, targ, sizeof(targ));
-        std::memcpy(c + 0x2740, targ, sizeof(targ));
+        std::memcpy(capcomTarg, c + 0x2720, sizeof(capcomTarg));
+        std::memcpy(capcomDir, c + 0x2750, sizeof(capcomDir));
 
-        // Clear Capcom's lerp and aim transition flags so the beam stays 100% rigid with the weapon:
-        c[0x2764] = 0;
-        *reinterpret_cast<float*>(c + 0x276c) = 0.0f;
-        overridden = true;
+        float finalOrig[3], finalDir[3];
+        if (ArmIk_TransformLaserRay(thisPtr, capcomOrig, capcomDir, finalOrig, finalDir)) {
+            float targ[3] = {
+                finalOrig[0] + finalDir[0] * 10000.0f,
+                finalOrig[1] + finalDir[1] * 10000.0f,
+                finalOrig[2] + finalDir[2] * 10000.0f
+            };
+
+            // Raycast origin AND visual laser renderer origin:
+            std::memcpy(c + 0x26f0, finalOrig, sizeof(finalOrig));
+            std::memcpy(c + 0x2710, finalOrig, sizeof(finalOrig));
+
+            // Raycast target AND previous/interpolated target coordinates:
+            std::memcpy(c + 0x2720, targ, sizeof(targ));
+            std::memcpy(c + 0x2730, targ, sizeof(targ));
+            std::memcpy(c + 0x2740, targ, sizeof(targ));
+
+            // Normalized direction:
+            std::memcpy(c + 0x2750, finalDir, sizeof(finalDir));
+
+            // Clear Capcom's lerp and aim transition flags so the beam stays 100% rigid with the weapon:
+            c[0x2764] = 0;
+            *reinterpret_cast<float*>(c + 0x276c) = 0.0f;
+            overridden = true;
+        }
     }
     int res = g_origLaserTrace ? g_origLaserTrace(thisPtr) : 0;
     if (overridden && thisPtr) {
