@@ -82,6 +82,14 @@ PFN_xrRequestDisplayRefreshRateFB g_xrRequestDisplayRefreshRateFB = nullptr;
 bool g_perfSettingsExtSupported = false;
 PFN_xrPerfSettingsSetPerformanceLevelEXT g_xrPerfSettingsSetPerformanceLevelEXT = nullptr;
 
+// XR_FB_body_tracking: Quest 3 inside-out upper body tracking extension.
+bool g_bodyTrackingExtSupported = false;
+bool g_systemSupportsBodyTracking = false;
+PFN_xrCreateBodyTrackerFB g_xrCreateBodyTrackerFB = nullptr;
+PFN_xrDestroyBodyTrackerFB g_xrDestroyBodyTrackerFB = nullptr;
+PFN_xrLocateBodyJointsFB g_xrLocateBodyJointsFB = nullptr;
+XrBodyTrackerFB g_xrBodyTracker = XR_NULL_HANDLE;
+
 // What VDXR itself recommends per eye (queried via
 // xrEnumerateViewConfigurationViews) - suspected 2026-07-29 to matter for
 // the runtime's frame-pacing decision independent of measured performance.
@@ -383,6 +391,7 @@ XRBridgePoseId g_eyeViewsPoseId = 0;
 // own tracking space. Same lock, same reason. See VRBridge_GetTrackingFrame.
 float g_trackingFrame[9] = {};
 bool g_haveTrackingFrame = false;
+XRBridgeUpperBodyPose g_upperBodyPose = {};
 
 // Per-eye orientation reference, captured once per eye the first time a
 // valid view is located after XR mode is (re-)enabled - same recenter-on-
@@ -423,9 +432,10 @@ Mat3 YawOnlyReference(const Mat3& head)
 {
     float f[3] = { head.m[6], 0.0f, head.m[8] };
     float len = std::sqrt(f[0] * f[0] + f[2] * f[2]);
-    if (len < 0.15f) {
-        // Looking almost straight up or down: forward has no usable heading,
-        // so take it from the right axis instead (Forward = Up x Right).
+    const float upY = head.m[4];
+    if (len < 0.50f || upY < 0.50f) {
+        // Looking steeply up/down or past 90 degrees (where upY <= 0 and forward inverts):
+        // take horizontal forward from the pitch-invariant Right axis (Forward = Up x Right).
         const float r[3] = { head.m[0], 0.0f, head.m[2] };
         const float rl = std::sqrt(r[0] * r[0] + r[2] * r[2]);
         if (rl < 1e-4f)
@@ -1164,11 +1174,17 @@ bool InitOpenXRInstanceAndSystem()
     xrEnumerateInstanceExtensionProperties(nullptr, extPropCount, &extPropCount, extProps.data());
     bool haveDisplayRefreshRateExt = false;
     bool havePerfSettingsExt = false;
+    bool haveBodyTrackingExt = false;
+    bool haveViveTrackerExt = false;
     for (const auto& ext : extProps) {
         if (std::strcmp(ext.extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME) == 0) {
             haveDisplayRefreshRateExt = true;
         } else if (std::strcmp(ext.extensionName, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) == 0) {
             havePerfSettingsExt = true;
+        } else if (std::strcmp(ext.extensionName, XR_FB_BODY_TRACKING_EXTENSION_NAME) == 0) {
+            haveBodyTrackingExt = true;
+        } else if (std::strcmp(ext.extensionName, XR_HTCX_VIVE_TRACKER_INTERACTION_EXTENSION_NAME) == 0) {
+            haveViveTrackerExt = true;
         }
     }
     Log_Printf("XRBridge: %s supported by runtime",
@@ -1194,6 +1210,19 @@ bool InitOpenXRInstanceAndSystem()
         extensions.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     if (havePerfSettingsExt)
         extensions.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+    if (haveBodyTrackingExt) {
+        Log_Printf("XRBridge: %s supported by runtime", XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME ? XR_FB_BODY_TRACKING_EXTENSION_NAME : XR_FB_BODY_TRACKING_EXTENSION_NAME);
+        extensions.push_back(XR_FB_BODY_TRACKING_EXTENSION_NAME);
+    } else {
+        Log_Printf("XRBridge: %s NOT supported by runtime (using Vive Trackers / Quest 3 inside-out estimator)", XR_FB_BODY_TRACKING_EXTENSION_NAME);
+    }
+    if (haveViveTrackerExt) {
+        Log_Printf("XRBridge: %s supported by runtime (Vive Trackers enabled for SteamLink / SteamVR / Virtual Desktop)",
+            XR_HTCX_VIVE_TRACKER_INTERACTION_EXTENSION_NAME);
+        extensions.push_back(XR_HTCX_VIVE_TRACKER_INTERACTION_EXTENSION_NAME);
+    } else {
+        Log_Printf("XRBridge: %s NOT supported by runtime", XR_HTCX_VIVE_TRACKER_INTERACTION_EXTENSION_NAME);
+    }
 
     XrInstanceCreateInfo instanceInfo{ XR_TYPE_INSTANCE_CREATE_INFO };
     instanceInfo.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
@@ -1243,6 +1272,21 @@ bool InitOpenXRInstanceAndSystem()
         Log_Printf("XRBridge: perf settings function pointer resolved -> %s",
             g_perfSettingsExtSupported ? "OK" : "FAILED");
     }
+    if (haveBodyTrackingExt) {
+        xrGetInstanceProcAddr(g_xrInstance, "xrCreateBodyTrackerFB",
+            reinterpret_cast<PFN_xrVoidFunction*>(&g_xrCreateBodyTrackerFB));
+        xrGetInstanceProcAddr(g_xrInstance, "xrDestroyBodyTrackerFB",
+            reinterpret_cast<PFN_xrVoidFunction*>(&g_xrDestroyBodyTrackerFB));
+        xrGetInstanceProcAddr(g_xrInstance, "xrLocateBodyJointsFB",
+            reinterpret_cast<PFN_xrVoidFunction*>(&g_xrLocateBodyJointsFB));
+        g_bodyTrackingExtSupported = g_xrCreateBodyTrackerFB && g_xrDestroyBodyTrackerFB && g_xrLocateBodyJointsFB;
+        Log_Printf("XRBridge: XR_FB_body_tracking function pointers resolved -> %s",
+            g_bodyTrackingExtSupported ? "OK" : "FAILED");
+    }
+    if (false) {
+        Log_Printf("XRBridge: perf settings function pointer resolved -> %s",
+            g_perfSettingsExtSupported ? "OK" : "FAILED");
+    }
 
     XrInstanceProperties instanceProps{ XR_TYPE_INSTANCE_PROPERTIES };
     if (XR_SUCCEEDED(xrGetInstanceProperties(g_xrInstance, &instanceProps))) {
@@ -1274,9 +1318,15 @@ bool InitOpenXRInstanceAndSystem()
         return false;
     }
 
+    XrSystemBodyTrackingPropertiesFB bodyTrackingProps{ XR_TYPE_SYSTEM_BODY_TRACKING_PROPERTIES_FB };
     XrSystemProperties systemProps{ XR_TYPE_SYSTEM_PROPERTIES };
+    if (g_bodyTrackingExtSupported)
+        systemProps.next = &bodyTrackingProps;
     if (XR_SUCCEEDED(xrGetSystemProperties(g_xrInstance, g_xrSystemId, &systemProps))) {
-        Log_Printf("XRBridge: xrGetSystem OK - system \"%s\" (vendorId=%u)", systemProps.systemName, systemProps.vendorId);
+        g_systemSupportsBodyTracking = g_bodyTrackingExtSupported && (bodyTrackingProps.supportsBodyTracking == XR_TRUE);
+        Log_Printf("XRBridge: xrGetSystem OK - system \"%s\" (vendorId=%u, bodyTracking=%s)",
+            systemProps.systemName, systemProps.vendorId,
+            g_systemSupportsBodyTracking ? "YES (XR_FB_body_tracking)" : "inside-out estimator");
         strncpy_s(g_statusSystemName, systemProps.systemName, _TRUNCATE);
     }
 
@@ -1296,8 +1346,8 @@ bool InitOpenXRInstanceAndSystem()
         Log_Printf("XRBridge: xrEnumerateViewConfigurationViews failed -> %s", XrResultName(r));
     }
 
-    // Motion controllers: actions must exist before any session does.
-    XrInput_OnInstanceCreated(g_xrInstance);
+    // Motion controllers & optional Vive Trackers: actions must exist before any session does.
+    XrInput_OnInstanceCreated(g_xrInstance, haveViveTrackerExt);
 
     return true;
 }
@@ -1497,6 +1547,15 @@ bool CreateXrSessionAndSwapchains(UINT eyeWidth, UINT eyeHeight, D3DFORMAT d3d9F
     if (XR_FAILED(r)) {
         Log_Printf("XRBridge: xrCreateReferenceSpace failed -> %s", XrResultName(r));
         return false;
+    }
+
+    if (g_bodyTrackingExtSupported && g_systemSupportsBodyTracking && g_xrCreateBodyTrackerFB) {
+        XrBodyTrackerCreateInfoFB btCreateInfo{ XR_TYPE_BODY_TRACKER_CREATE_INFO_FB };
+        btCreateInfo.bodyJointSet = XR_BODY_JOINT_SET_DEFAULT_FB;
+        XrResult btRes = g_xrCreateBodyTrackerFB(g_xrSession, &btCreateInfo, &g_xrBodyTracker);
+        Log_Printf("XRBridge: xrCreateBodyTrackerFB -> %s", XR_SUCCEEDED(btRes) ? "OK" : XrResultName(btRes));
+        if (XR_FAILED(btRes))
+            g_xrBodyTracker = XR_NULL_HANDLE;
     }
 
     // Now that the runtime has the device, open the dgVoodoo2 addon's shared
@@ -2100,8 +2159,396 @@ void XrSubmitOneFrame()
                 // once per game frame, by an amount that grows with head
                 // speed: jitter when you turn your head, nothing when you sit
                 // still, and nothing when the stick does the turning.
+                // Quest 3 Inside-Out Upper Body Tracking (XR_FB_body_tracking + 3-point biomechanical estimator):
+                XRBridgeUpperBodyPose nextUb = {};
+                if (g_xrBodyTracker != XR_NULL_HANDLE && g_xrLocateBodyJointsFB != nullptr) {
+                    XrBodyJointLocationFB btJoints[XR_BODY_JOINT_COUNT_FB] = {};
+                    XrBodyJointLocationsFB btLocations{ XR_TYPE_BODY_JOINT_LOCATIONS_FB };
+                    btLocations.jointCount = XR_BODY_JOINT_COUNT_FB;
+                    btLocations.jointLocations = btJoints;
+                    XrBodyJointsLocateInfoFB btLocateInfo{ XR_TYPE_BODY_JOINTS_LOCATE_INFO_FB };
+                    btLocateInfo.baseSpace = g_xrLocalSpace;
+                    btLocateInfo.time = frameState.predictedDisplayTime;
+                    if (XR_SUCCEEDED(g_xrLocateBodyJointsFB(g_xrBodyTracker, &btLocateInfo, &btLocations)) && btLocations.isActive) {
+                        nextUb.active = true;
+                        nextUb.hardwareTracked = true;
+                        nextUb.confidence = btLocations.confidence;
+                        const auto readJoint = [&](XrBodyJointFB j, bool& haveOut, float outPos[3]) {
+                            if ((btJoints[j].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0) {
+                                outPos[0] = btJoints[j].pose.position.x;
+                                outPos[1] = btJoints[j].pose.position.y;
+                                outPos[2] = btJoints[j].pose.position.z;
+                                haveOut = true;
+                            }
+                        };
+                        readJoint(XR_BODY_JOINT_NECK_FB, nextUb.haveNeck, nextUb.neckMeters);
+                        readJoint(XR_BODY_JOINT_CHEST_FB, nextUb.haveChest, nextUb.chestMeters);
+                        readJoint(XR_BODY_JOINT_HIPS_FB, nextUb.haveHips, nextUb.hipsMeters);
+                        readJoint(XR_BODY_JOINT_LEFT_SHOULDER_FB, nextUb.haveClav[0], nextUb.clavMeters[0]);
+                        readJoint(XR_BODY_JOINT_RIGHT_SHOULDER_FB, nextUb.haveClav[1], nextUb.clavMeters[1]);
+                        readJoint(XR_BODY_JOINT_LEFT_ARM_UPPER_FB, nextUb.haveShoulder[0], nextUb.shoulderMeters[0]);
+                        readJoint(XR_BODY_JOINT_RIGHT_ARM_UPPER_FB, nextUb.haveShoulder[1], nextUb.shoulderMeters[1]);
+                        readJoint(XR_BODY_JOINT_LEFT_ARM_LOWER_FB, nextUb.haveElbow[0], nextUb.elbowMeters[0]);
+                        readJoint(XR_BODY_JOINT_RIGHT_ARM_LOWER_FB, nextUb.haveElbow[1], nextUb.elbowMeters[1]);
+                        readJoint(XR_BODY_JOINT_LEFT_HAND_WRIST_FB, nextUb.haveWrist[0], nextUb.wristMeters[0]);
+                        readJoint(XR_BODY_JOINT_RIGHT_HAND_WRIST_FB, nextUb.haveWrist[1], nextUb.wristMeters[1]);
+                    }
+                }
+
+                // OpenXR Vive Trackers (XR_HTCX_vive_tracker_interaction):
+                // Works seamlessly across SteamLink, SteamVR (physical Vive Trackers), and Virtual Desktop ("Emulate Vive Trackers").
+                {
+                    auto readViveTracker = [&](XrTrackerRole role, bool& haveOut, float outPos[3]) {
+                        XrHandPose tp = {};
+                        if (XrInput_GetTrackerPose(role, tp)) {
+                            outPos[0] = tp.posMeters[0];
+                            outPos[1] = tp.posMeters[1];
+                            outPos[2] = tp.posMeters[2];
+                            haveOut = true;
+                            nextUb.active = true;
+                            nextUb.hardwareTracked = true;
+                            if (nextUb.confidence < 1.0f)
+                                nextUb.confidence = 1.0f;
+                        }
+                    };
+                    readViveTracker(kTrackerChest, nextUb.haveChest, nextUb.chestMeters);
+                    readViveTracker(kTrackerWaist, nextUb.haveHips, nextUb.hipsMeters);
+                    readViveTracker(kTrackerLeftShoulder, nextUb.haveShoulder[0], nextUb.shoulderMeters[0]);
+                    readViveTracker(kTrackerRightShoulder, nextUb.haveShoulder[1], nextUb.shoulderMeters[1]);
+                    readViveTracker(kTrackerLeftElbow, nextUb.haveElbow[0], nextUb.elbowMeters[0]);
+                    readViveTracker(kTrackerRightElbow, nextUb.haveElbow[1], nextUb.elbowMeters[1]);
+                }
+
+                // Synthesize / complete upper-body joints with Quest 3 inside-out biomechanical estimator:
+                {
+                    const int rightEyeIdx = (viewCount >= 2) ? 1 : 0;
+                    const float headPos[3] = {
+                        (views[0].pose.position.x + views[rightEyeIdx].pose.position.x) * 0.5f,
+                        (views[0].pose.position.y + views[rightEyeIdx].pose.position.y) * 0.5f,
+                        (views[0].pose.position.z + views[rightEyeIdx].pose.position.z) * 0.5f
+                    };
+                    const XrQuaternionf& hq = views[0].pose.orientation;
+                    const Mat3 headMat = QuaternionToMat3(hq.x, hq.y, hq.z, hq.w);
+                    const float headRight[3] = { headMat.m[0], headMat.m[1], headMat.m[2] };
+                    const float headUp[3] = { headMat.m[3], headMat.m[4], headMat.m[5] };
+                    const float headFwd[3] = { headMat.m[6], headMat.m[7], headMat.m[8] };
+
+                    const Mat3 yawRef = YawOnlyReference(headMat);
+                    const float flatRight[3] = { yawRef.m[0], 0.0f, yawRef.m[2] };
+                    const float flatUp[3] = { 0.0f, 1.0f, 0.0f };
+                    const float flatFwd[3] = { yawRef.m[6], 0.0f, yawRef.m[8] };
+
+                    nextUb.active = true;
+                    if (!nextUb.haveNeck) {
+                        // Cervical neck pivot (C7/T1): 12cm down headUp and 9cm back along headFwd from HMD eyes,
+                        // plus pitch-down retraction along -flatFwd so looking straight down at the floor does not
+                        // push neckMeters forward ahead of the chest and controllers:
+                        const float pitchDown = (headFwd[1] < 0.0f) ? (-headFwd[1] > 1.0f ? 1.0f : -headFwd[1]) : 0.0f;
+                        for (int i = 0; i < 3; ++i)
+                            nextUb.neckMeters[i] = headPos[i] - headUp[i] * 0.12f - headFwd[i] * 0.09f - flatFwd[i] * (pitchDown * 0.10f);
+                        nextUb.haveNeck = true;
+                    }
+                    // Upright-equivalent head anchor directly above the stationary cervical neck pivot:
+                    // Zero horizontal offset from neckMeters so 360-deg head turns produce 0.0 cm horizontal shift!
+                    for (int i = 0; i < 3; ++i)
+                        nextUb.uprightHeadMeters[i] = nextUb.neckMeters[i] + flatUp[i] * 0.12f;
+
+                    // Estimate horizontal chest & waist orientation by fusing:
+                    // 1) Hardware trackers (XR_FB_body_tracking or Vive Chest/Waist/Shoulder/Elbow trackers)
+                    // 2) Quest 3 inside-out biomechanical estimator (shoulder-to-hand bearings + controller forward axes),
+                    //    DECOUPLED from pure head turns within a +/-50 deg anatomical neck rotation zone!
+                    static bool s_haveTorsoState = false;
+                    static float s_torsoFwd[2] = { 0.0f, -1.0f };
+                    static float s_waistFwd[2] = { 0.0f, -1.0f };
+                    if (!s_haveTorsoState || !g_haveEyeReference[0]) {
+                        s_torsoFwd[0] = flatFwd[0];
+                        s_torsoFwd[1] = flatFwd[2];
+                        s_waistFwd[0] = flatFwd[0];
+                        s_waistFwd[1] = flatFwd[2];
+                        s_haveTorsoState = true;
+                    }
+                    const float curRight[2] = { -s_torsoFwd[1], s_torsoFwd[0] };
+
+                    XrHandPose hp[2] = {};
+                    const bool haveHand[2] = { XrInput_GetHandPose(0, hp[0]), XrInput_GetHandPose(1, hp[1]) };
+                    float wantFwdX = 0.0f, wantFwdZ = 0.0f;
+                    bool haveTorsoCue = false;
+
+                    // 1) Hardware shoulder / elbow / chest / waist trackers:
+                    if (nextUb.hardwareTracked && nextUb.haveShoulder[0] && nextUb.haveShoulder[1]) {
+                        const float sx = nextUb.shoulderMeters[1][0] - nextUb.shoulderMeters[0][0];
+                        const float sz = nextUb.shoulderMeters[1][2] - nextUb.shoulderMeters[0][2];
+                        const float sLen = std::sqrt(sx * sx + sz * sz);
+                        if (sLen > 0.10f) {
+                            const float tfx = sz / sLen, tfz = -sx / sLen;
+                            wantFwdX += tfx * 2.5f;
+                            wantFwdZ += tfz * 2.5f;
+                            haveTorsoCue = true;
+                        }
+                    } else if (nextUb.hardwareTracked && nextUb.haveElbow[0] && nextUb.haveElbow[1]) {
+                        const float ex = nextUb.elbowMeters[1][0] - nextUb.elbowMeters[0][0];
+                        const float ez = nextUb.elbowMeters[1][2] - nextUb.elbowMeters[0][2];
+                        const float eLen = std::sqrt(ex * ex + ez * ez);
+                        if (eLen > 0.12f) {
+                            const float tfx = ez / eLen, tfz = -ex / eLen;
+                            if (tfx * s_torsoFwd[0] + tfz * s_torsoFwd[1] > 0.0f) {
+                                wantFwdX += tfx * 1.5f;
+                                wantFwdZ += tfz * 1.5f;
+                                haveTorsoCue = true;
+                            }
+                        }
+                    }
+                    XrHandPose chestTp = {}, waistTp = {};
+                    const bool haveChestTracker = XrInput_GetTrackerPose(kTrackerChest, chestTp);
+                    const bool haveWaistTracker = XrInput_GetTrackerPose(kTrackerWaist, waistTp);
+                    if (haveChestTracker) {
+                        float tx = chestTp.rot[6], tz = chestTp.rot[8];
+                        const float tLen = std::sqrt(tx * tx + tz * tz);
+                        if (tLen > 0.1f) {
+                            tx /= tLen; tz /= tLen;
+                            if (tx * s_torsoFwd[0] + tz * s_torsoFwd[1] < 0.0f) { tx = -tx; tz = -tz; }
+                            wantFwdX += tx * 3.0f;
+                            wantFwdZ += tz * 3.0f;
+                            haveTorsoCue = true;
+                        }
+                    }
+
+                    // 2) Quest 3 Inside-Out Upper-Body Estimator (shoulder-to-hand vectors + controller headings):
+                    // Guard against steep pitch-down (headFwd[1] < -0.50f) where the head leans forward past the
+                    // hanging hands, and require hand vectors to remain in the front hemisphere of both flatFwd
+                    // and s_torsoFwd so hands at the sides/hips can never walk s_torsoFwd into a 180-deg flip!
+                    const bool steepLookDown = (headFwd[1] < -0.50f || headUp[1] < 0.50f);
+                    for (int h = 0; h < 2; ++h) {
+                        if (!haveHand[h] || steepLookDown)
+                            continue;
+                        const float sideSign = (h == 0) ? -1.0f : 1.0f;
+                        const float shEstX = nextUb.neckMeters[0] + curRight[0] * (sideSign * 0.18f);
+                        const float shEstZ = nextUb.neckMeters[2] + curRight[1] * (sideSign * 0.18f);
+                        const float ax = hp[h].posMeters[0] - shEstX;
+                        const float az = hp[h].posMeters[2] - shEstZ;
+                        const float aLen = std::sqrt(ax * ax + az * az);
+                        if (aLen > 0.18f) {
+                            const float dirX = ax / aLen, dirZ = az / aLen;
+                            if (dirX * s_torsoFwd[0] + dirZ * s_torsoFwd[1] > 0.25f
+                                && dirX * flatFwd[0] + dirZ * flatFwd[2] > 0.25f) {
+                                wantFwdX += dirX * 1.0f;
+                                wantFwdZ += dirZ * 1.0f;
+                                haveTorsoCue = true;
+                            }
+                        }
+                        const float cfx = hp[h].rot[6], cfz = hp[h].rot[8];
+                        const float cfLen = std::sqrt(cfx * cfx + cfz * cfz);
+                        if (cfLen > 0.25f) {
+                            const float nfx = cfx / cfLen, nfz = cfz / cfLen;
+                            if (nfx * s_torsoFwd[0] + nfz * s_torsoFwd[1] > 0.25f
+                                && nfx * flatFwd[0] + nfz * flatFwd[2] > 0.25f) {
+                                wantFwdX += nfx * 0.45f;
+                                wantFwdZ += nfz * 0.45f;
+                                haveTorsoCue = true;
+                            }
+                        }
+                    }
+
+                    if (haveTorsoCue) {
+                        const float wLen = std::sqrt(wantFwdX * wantFwdX + wantFwdZ * wantFwdZ);
+                        if (wLen > 1e-4f) {
+                            wantFwdX /= wLen;
+                            wantFwdZ /= wLen;
+                            // Smoothly blend torso forward toward hand/tracker cue:
+                            s_torsoFwd[0] += (wantFwdX - s_torsoFwd[0]) * 0.22f;
+                            s_torsoFwd[1] += (wantFwdZ - s_torsoFwd[1]) * 0.22f;
+                            const float sLen = std::sqrt(s_torsoFwd[0] * s_torsoFwd[0] + s_torsoFwd[1] * s_torsoFwd[1]);
+                            if (sLen > 1e-4f) {
+                                s_torsoFwd[0] /= sLen;
+                                s_torsoFwd[1] /= sLen;
+                            }
+                        }
+                    }
+
+                    // 3) Anatomical neck-turn limit (+/- 50 deg):
+                    // Turning your head within +/- 50 deg does NOT twist the shoulders/chest at all!
+                    // Only if the head turns past 50 deg relative to the chest does the chest follow the excess.
+                    if (!haveChestTracker) {
+                        const float dotHT = std::clamp(flatFwd[0] * s_torsoFwd[0] + flatFwd[2] * s_torsoFwd[1], -1.0f, 1.0f);
+                        const float crossHT = flatFwd[0] * s_torsoFwd[1] - flatFwd[2] * s_torsoFwd[0];
+                        const float neckAngleRad = std::atan2(crossHT, dotHT);
+                        constexpr float kMaxNeckRad = 50.0f * 3.1415926535f / 180.0f;
+                        if (std::fabs(neckAngleRad) > kMaxNeckRad) {
+                            const float excess = (neckAngleRad > 0.0f) ? (neckAngleRad - kMaxNeckRad) : (neckAngleRad + kMaxNeckRad);
+                            const float ce = std::cos(excess), se = std::sin(excess);
+                            const float nx = s_torsoFwd[0] * ce + s_torsoFwd[1] * se;
+                            const float nz = -s_torsoFwd[0] * se + s_torsoFwd[1] * ce;
+                            s_torsoFwd[0] = nx;
+                            s_torsoFwd[1] = nz;
+                        }
+                    }
+
+                    // 4) Waist / Hips forward:
+                    if (haveWaistTracker) {
+                        float wx = waistTp.rot[6], wz = waistTp.rot[8];
+                        const float wLen = std::sqrt(wx * wx + wz * wz);
+                        if (wLen > 0.1f) {
+                            wx /= wLen; wz /= wLen;
+                            if (wx * s_torsoFwd[0] + wz * s_torsoFwd[1] < 0.0f) { wx = -wx; wz = -wz; }
+                            s_waistFwd[0] = wx;
+                            s_waistFwd[1] = wz;
+                        }
+                    } else {
+                        // Smoothly follow chest with a natural 15-deg waist-to-chest twist allowance:
+                        s_waistFwd[0] += (s_torsoFwd[0] - s_waistFwd[0]) * 0.15f;
+                        s_waistFwd[1] += (s_torsoFwd[1] - s_waistFwd[1]) * 0.15f;
+                        const float wLen = std::sqrt(s_waistFwd[0] * s_waistFwd[0] + s_waistFwd[1] * s_waistFwd[1]);
+                        if (wLen > 1e-4f) {
+                            s_waistFwd[0] /= wLen;
+                            s_waistFwd[1] /= wLen;
+                        }
+                        const float dotWT = std::clamp(s_torsoFwd[0] * s_waistFwd[0] + s_torsoFwd[1] * s_waistFwd[1], -1.0f, 1.0f);
+                        const float crossWT = s_torsoFwd[0] * s_waistFwd[1] - s_torsoFwd[1] * s_waistFwd[0];
+                        const float twistRad = std::atan2(crossWT, dotWT);
+                        constexpr float kMaxTwistRad = 18.0f * 3.1415926535f / 180.0f;
+                        if (std::fabs(twistRad) > kMaxTwistRad) {
+                            const float ex = (twistRad > 0.0f) ? (twistRad - kMaxTwistRad) : (twistRad + kMaxTwistRad);
+                            const float ce = std::cos(ex), se = std::sin(ex);
+                            const float nx = s_waistFwd[0] * ce + s_waistFwd[1] * se;
+                            const float nz = -s_waistFwd[0] * se + s_waistFwd[1] * ce;
+                            s_waistFwd[0] = nx;
+                            s_waistFwd[1] = nz;
+                        }
+                    }
+
+                    nextUb.chestForward[0] = s_torsoFwd[0];
+                    nextUb.chestForward[1] = 0.0f;
+                    nextUb.chestForward[2] = s_torsoFwd[1];
+                    nextUb.chestRight[0] = -nextUb.chestForward[2];
+                    nextUb.chestRight[1] = 0.0f;
+                    nextUb.chestRight[2] = nextUb.chestForward[0];
+
+                    if (g_haveEyeReference[0]) {
+                        const Mat3& ref = g_eyeReference[0];
+                        const float tRight = nextUb.chestForward[0] * ref.m[0] + nextUb.chestForward[2] * ref.m[2];
+                        const float tFwd = nextUb.chestForward[0] * ref.m[6] + nextUb.chestForward[2] * ref.m[8];
+                        nextUb.torsoYawDeg = std::atan2(tRight, tFwd) * (180.0f / 3.1415926535f);
+
+                        const float wRight = s_waistFwd[0] * ref.m[0] + s_waistFwd[1] * ref.m[2];
+                        const float wFwd = s_waistFwd[0] * ref.m[6] + s_waistFwd[1] * ref.m[8];
+                        nextUb.waistYawDeg = std::atan2(wRight, wFwd) * (180.0f / 3.1415926535f);
+                    }
+
+                    if (!nextUb.haveChest) {
+                        for (int i = 0; i < 3; ++i)
+                            nextUb.chestMeters[i] = nextUb.neckMeters[i] - flatUp[i] * 0.16f - nextUb.chestForward[i] * 0.02f;
+                        nextUb.haveChest = true;
+                    }
+                    if (!nextUb.haveHips) {
+                        // Inside-out pelvis/waist estimation: slightly behind chest along chestForward so leaning
+                        // the head/chest hinges from a stable anatomical waist below the chest:
+                        for (int i = 0; i < 3; ++i)
+                            nextUb.hipsMeters[i] = nextUb.chestMeters[i] - flatUp[i] * 0.36f - nextUb.chestForward[i] * 0.02f;
+                        nextUb.haveHips = true;
+                    }
+
+                    for (int h = 0; h < 2; ++h) {
+                        const float sideSign = (h == 0) ? -1.0f : 1.0f;
+                        if (!nextUb.haveClav[h]) {
+                            for (int i = 0; i < 3; ++i) {
+                                nextUb.clavMeters[h][i] = nextUb.neckMeters[i]
+                                    + nextUb.chestRight[i] * (sideSign * 0.045f)
+                                    - flatUp[i] * 0.05f
+                                    + nextUb.chestForward[i] * 0.02f;
+                            }
+                            nextUb.haveClav[h] = true;
+                        }
+                        if (!nextUb.haveShoulder[h]) {
+                            float baseShoulder[3];
+                            for (int i = 0; i < 3; ++i) {
+                                baseShoulder[i] = nextUb.neckMeters[i]
+                                    + nextUb.chestRight[i] * (sideSign * 0.185f)
+                                    - flatUp[i] * 0.07f
+                                    + nextUb.chestForward[i] * 0.01f;
+                            }
+                            if (nextUb.haveElbow[h]) {
+                                // When an Elbow Vive Tracker is active without a dedicated Shoulder Tracker,
+                                // drive scapular protraction & shrug directly from the tracked upper-arm vector:
+                                float toElbow[3] = {
+                                    nextUb.elbowMeters[h][0] - baseShoulder[0],
+                                    nextUb.elbowMeters[h][1] - baseShoulder[1],
+                                    nextUb.elbowMeters[h][2] - baseShoulder[2]
+                                };
+                                const float dist = std::sqrt(toElbow[0] * toElbow[0] + toElbow[1] * toElbow[1] + toElbow[2] * toElbow[2]);
+                                if (dist > 0.15f) {
+                                    const float protract = (std::min)((dist - 0.15f) * 0.18f, 0.045f) / dist;
+                                    baseShoulder[0] += toElbow[0] * protract;
+                                    baseShoulder[1] += toElbow[1] * protract * 0.70f;
+                                    baseShoulder[2] += toElbow[2] * protract;
+                                }
+                            } else if (haveHand[h]) {
+                                // Scapular protraction & elevation when reaching:
+                                float toHand[3] = {
+                                    hp[h].posMeters[0] - baseShoulder[0],
+                                    hp[h].posMeters[1] - baseShoulder[1],
+                                    hp[h].posMeters[2] - baseShoulder[2]
+                                };
+                                const float dist = std::sqrt(toHand[0] * toHand[0] + toHand[1] * toHand[1] + toHand[2] * toHand[2]);
+                                if (dist > 0.25f) {
+                                    const float protract = (std::min)((dist - 0.25f) * 0.10f, 0.045f) / dist;
+                                    baseShoulder[0] += toHand[0] * protract;
+                                    baseShoulder[1] += toHand[1] * protract * 0.65f;
+                                    baseShoulder[2] += toHand[2] * protract;
+                                }
+                            }
+                            std::memcpy(nextUb.shoulderMeters[h], baseShoulder, sizeof(baseShoulder));
+                            nextUb.haveShoulder[h] = true;
+                        }
+                        if (!nextUb.haveWrist[h] && haveHand[h]) {
+                            std::memcpy(nextUb.wristMeters[h], hp[h].posMeters, sizeof(hp[h].posMeters));
+                            nextUb.haveWrist[h] = true;
+                        }
+                        if (!nextUb.haveElbow[h] && haveHand[h] && nextUb.haveShoulder[h]) {
+                            const float* S = nextUb.shoulderMeters[h];
+                            const float* W = hp[h].posMeters;
+                            float sw[3] = { W[0] - S[0], W[1] - S[1], W[2] - S[2] };
+                            const float swLen = std::sqrt(sw[0] * sw[0] + sw[1] * sw[1] + sw[2] * sw[2]);
+                            if (swLen > 0.04f) {
+                                const float dir[3] = { sw[0] / swLen, sw[1] / swLen, sw[2] / swLen };
+                                constexpr float kL1 = 0.30f;
+                                constexpr float kL2 = 0.28f;
+                                const float d = (std::min)((std::max)(swLen, 0.06f), kL1 + kL2 - 0.005f);
+                                const float a = (kL1 * kL1 - kL2 * kL2 + d * d) / (2.0f * d);
+                                const float hSq = (std::max)(0.0f, kL1 * kL1 - a * a);
+                                const float hHeight = std::sqrt(hSq);
+
+                                // Controller orientation cues for natural inside-out elbow flare:
+                                const float ctrlRight[3] = { hp[h].rot[0], hp[h].rot[1], hp[h].rot[2] };
+                                const float ctrlUp[3] = { hp[h].rot[3], hp[h].rot[4], hp[h].rot[5] };
+                                float pole[3] = {
+                                    -flatUp[0] + nextUb.chestRight[0] * (sideSign * 0.42f) - nextUb.chestForward[0] * 0.25f
+                                        - ctrlUp[0] * 0.30f + ctrlRight[0] * (sideSign * 0.20f),
+                                    -flatUp[1] + nextUb.chestRight[1] * (sideSign * 0.42f) - nextUb.chestForward[1] * 0.25f
+                                        - ctrlUp[1] * 0.30f + ctrlRight[1] * (sideSign * 0.20f),
+                                    -flatUp[2] + nextUb.chestRight[2] * (sideSign * 0.42f) - nextUb.chestForward[2] * 0.25f
+                                        - ctrlUp[2] * 0.30f + ctrlRight[2] * (sideSign * 0.20f)
+                                };
+                                const float along = pole[0] * dir[0] + pole[1] * dir[1] + pole[2] * dir[2];
+                                float perp[3] = { pole[0] - dir[0] * along, pole[1] - dir[1] * along, pole[2] - dir[2] * along };
+                                const float pLen = std::sqrt(perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2]);
+                                if (pLen > 1e-4f) {
+                                    perp[0] /= pLen; perp[1] /= pLen; perp[2] /= pLen;
+                                } else {
+                                    perp[0] = nextUb.chestRight[0] * sideSign;
+                                    perp[1] = -0.7f;
+                                    perp[2] = nextUb.chestRight[2] * sideSign;
+                                }
+                                for (int i = 0; i < 3; ++i)
+                                    nextUb.elbowMeters[h][i] = S[i] + dir[i] * a + perp[i] * hHeight;
+                                nextUb.haveElbow[h] = true;
+                            }
+                        }
+                    }
+                }
+
                 AcquireSRWLockExclusive(&g_eyeViewsLock);
                 std::memcpy(g_eyeViews, next, sizeof(g_eyeViews));
+                g_upperBodyPose = nextUb;
                 g_eyeViewsPoseId = poseId;
                 g_haveEyeViews = true;
                 // The frame the deltas are measured against, published with
@@ -2645,6 +3092,10 @@ void DestroySession()
             g_d3d11RightTex[slot] = nullptr;
         }
     }
+    if (g_xrBodyTracker != XR_NULL_HANDLE && g_xrDestroyBodyTrackerFB) {
+        g_xrDestroyBodyTrackerFB(g_xrBodyTracker);
+        g_xrBodyTracker = XR_NULL_HANDLE;
+    }
     if (g_xrLocalSpace != XR_NULL_HANDLE) {
         xrDestroySpace(g_xrLocalSpace);
         g_xrLocalSpace = XR_NULL_HANDLE;
@@ -3075,6 +3526,18 @@ bool VRBridge_GetTrackingFrame(float outRows[9])
     const bool have = g_haveTrackingFrame;
     if (have)
         std::memcpy(outRows, g_trackingFrame, sizeof(g_trackingFrame));
+    ReleaseSRWLockShared(&g_eyeViewsLock);
+    return have;
+}
+
+bool VRBridge_GetUpperBodyPose(XRBridgeUpperBodyPose& out)
+{
+    if (!g_xrOutputOn.load(std::memory_order_acquire))
+        return false;
+    AcquireSRWLockShared(&g_eyeViewsLock);
+    const bool have = g_upperBodyPose.active;
+    if (have)
+        out = g_upperBodyPose;
     ReleaseSRWLockShared(&g_eyeViewsLock);
     return have;
 }

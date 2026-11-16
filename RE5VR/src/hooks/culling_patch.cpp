@@ -41,9 +41,19 @@
 namespace {
 
 constexpr uintptr_t kOffSphereVisible = 0x435A90;
+constexpr uintptr_t kOffSCameraSphereVisible = 0x042190;
+constexpr uintptr_t kOffSCameraAABBVisible = 0x042300;
+constexpr uintptr_t kOffSCameraUpdateViewportsTail = 0x041F8C;
+constexpr uintptr_t kOffSRenderSetCameraMatricesTail = 0x1F2C72;
 
 typedef bool(__fastcall* SphereVisible_t)(void* camera, void* edxUnused, const float* sphere);
 SphereVisible_t g_origSphereVisible = nullptr;
+
+typedef bool(__fastcall* SCameraSphereVisible_t)(void* sCam, void* edxUnused, int viewportIdx, const float* pos, float radius);
+SCameraSphereVisible_t g_origSCameraSphereVisible = nullptr;
+
+typedef bool(__fastcall* SCameraAABBVisible_t)(void* sCam, void* edxUnused, int viewportIdx, const void* aabb);
+SCameraAABBVisible_t g_origSCameraAABBVisible = nullptr;
 
 volatile LONG g_calls = 0;
 volatile LONG g_wouldCull = 0;
@@ -67,7 +77,7 @@ std::atomic<void*> g_lastCamera{ nullptr };
 // reach changes. Cutscenes only: in normal play this would hand the renderer
 // far more to draw for nothing, and the frame budget is not free.
 constexpr uintptr_t kOffFrustumPlanes[6] = { 0xE0, 0xF0, 0x100, 0x110, 0x120, 0x130 };
-constexpr float kPlanePushOut = 50000.0f;
+constexpr float kPlanePushOut = 100000.0f;
 
 // MOVE IT TO THE EYE, THEN WIDEN IT (2026-09-26, user: "so do proper culling
 // then", after "the culling not rendering 360 degrees basically").
@@ -105,21 +115,16 @@ constexpr float kPlanePushOut = 50000.0f;
 // on every plane: the new frustum CONTAINS the old one, whatever the hook was
 // called for and however far the eye has wandered. Eye-centred where that
 // helps, and never less than the game asked for anywhere else.
-void MoveAndWidenFrustum(void* camera, const float delta[3], float by)
+void MoveAndWidenPlanes(float (*planes)[4], const float delta[3], float by)
 {
-    auto* bytes = static_cast<unsigned char*>(camera);
-    for (uintptr_t off : kOffFrustumPlanes) {
-        float* plane = reinterpret_cast<float*>(bytes + off);
-        const float nx = plane[0], ny = plane[1], nz = plane[2];
-        // Only touch something that really looks like a unit normal: this runs
-        // on whatever pointer the game passed in.
+    if (!planes)
+        return;
+    for (int i = 0; i < 6; ++i) {
+        const float nx = planes[i][0], ny = planes[i][1], nz = planes[i][2];
         const float len2 = nx * nx + ny * ny + nz * nz;
-        if (len2 < 0.9f || len2 > 1.1f)
+        if (len2 < 0.5f || len2 > 2.0f)
             return;
     }
-    // And never carry a NaN into the planes. One of these reaching a plane
-    // distance makes every comparison against it false, which culls the entire
-    // world and turns the screen black - which is precisely what happened.
     float move[3] = {};
     float reach = 0.0f;
     if (delta) {
@@ -132,11 +137,30 @@ void MoveAndWidenFrustum(void* camera, const float delta[3], float by)
     }
     if (!(by >= 0.0f && by < 1e6f))
         return;
-    for (uintptr_t off : kOffFrustumPlanes) {
-        float* plane = reinterpret_cast<float*>(bytes + off);
+    for (int i = 0; i < 6; ++i) {
+        float* plane = planes[i];
+        const float len2 = plane[0] * plane[0] + plane[1] * plane[1] + plane[2] * plane[2];
+        if (len2 > 1e-6f) {
+            const float invLen = 1.0f / std::sqrt(len2);
+            plane[0] *= invLen;
+            plane[1] *= invLen;
+            plane[2] *= invLen;
+            plane[3] *= invLen;
+        }
         plane[3] -= plane[0] * move[0] + plane[1] * move[1] + plane[2] * move[2];
-        plane[3] += by + reach;
+        // Push all 6 frustum planes outward by 200,000 units (2 km) in addition to `by + reach`
+        // so skyboxes, high crates/roofs, low ground, and peripheral geometry never get culled
+        // and always pass the "completely inside frustum" bitmask test in sRender::CullSubmesh.
+        plane[3] += by + reach + 200000.0f;
     }
+}
+
+void MoveAndWidenFrustum(void* camera, const float delta[3], float by)
+{
+    if (!camera)
+        return;
+    auto* bytes = static_cast<unsigned char*>(camera);
+    MoveAndWidenPlanes(reinterpret_cast<float(*)[4]>(bytes + kOffFrustumPlanes[0]), delta, by);
 }
 
 void WidenFrustum(void* camera, float by)
@@ -336,6 +360,28 @@ bool __fastcall hkSphereVisible(void* camera, void* edxUnused, const float* sphe
     return true;
 }
 
+bool __fastcall hkSCameraSphereVisible(void* sCam, void* edxUnused, int viewportIdx, const float* pos, float radius)
+{
+    const bool visible = g_origSCameraSphereVisible(sCam, edxUnused, viewportIdx, pos, radius);
+    if (!CameraRigHook_IsVrActive())
+        return visible;
+    InterlockedIncrement(&g_calls);
+    if (!visible)
+        InterlockedIncrement(&g_wouldCull);
+    return true;
+}
+
+bool __fastcall hkSCameraAABBVisible(void* sCam, void* edxUnused, int viewportIdx, const void* aabb)
+{
+    const bool visible = g_origSCameraAABBVisible(sCam, edxUnused, viewportIdx, aabb);
+    if (!CameraRigHook_IsVrActive())
+        return visible;
+    InterlockedIncrement(&g_calls);
+    if (!visible)
+        InterlockedIncrement(&g_wouldCull);
+    return true;
+}
+
 // ---- Widening the planes where they are built (2026-09-17) --------------
 // The F7 watchpoint caught exe+437793 writing the planes, inside a routine that
 // builds all six from the camera's corners:
@@ -349,82 +395,40 @@ bool __fastcall hkSphereVisible(void* camera, void* edxUnused, const float* sphe
 //
 // This runs every frame for every camera, which is what the sphere test does
 // not, so widening here reaches every culling test in the game rather than the
-// one rare consumer. Scripted cameras only: in normal play the camera rig hook
-// already widens the game's own culling FOV, and doing both would hand the
-// renderer far more to draw for nothing.
+// one rare consumer.
 void* g_frustumTrampoline = nullptr;
 bool g_frustumHooked = false;
+
+void* g_sCameraViewportsTrampoline = nullptr;
+bool g_sCameraViewportsHooked = false;
+
+void* g_sRenderMatricesTrampoline = nullptr;
+bool g_sRenderMatricesHooked = false;
 
 volatile LONG g_widened = 0;
 volatile LONG g_frustumBuilds = 0;
 
-void FrustumBuilt(void* camera)
+extern "C" void __cdecl FrustumBuilt(void* camera)
 {
     if (!camera || !CameraRigHook_IsVrActive())
         return;
-    InterlockedIncrement(&g_frustumBuilds);
-    // "Always" is the diagnostic that settles it (2026-09-17). Gating on our
-    // guess at what a cutscene is means a failure to widen and a wrong guess
-    // look exactly alike from the outside, and the log only said it had
-    // widened ONCE PER SESSION, so there was no way to tell whether it ran
-    // during the cutscene at all.
-    // Pushed out by however far the eye has actually been moved (2026-09-23,
-    // user: "there is also a slight graphics flicker" ... "it's the level
-    // geometry that flickers"). The game builds this frustum around the camera
-    // IT thinks it is drawing from, and the eye is now somewhere else in three
-    // different ways: leaning, roomscale, and the hold that keeps you in your
-    // body during an action. Anything past the edge of the game's frustum has
-    // been thrown away before we ever see it, and at the edge of vision that
-    // reads as scenery blinking.
-    //
-    // So the amount is measured rather than assumed. Standing still and not
-    // leaning it is nothing and this costs nothing; lean a foot out from a
-    // wall and the frustum reaches a foot further, plus a margin. Far cheaper
-    // than the flat four thousand units the cutscene path uses, which is why
-    // that one was only ever allowed to run during cutscenes.
-    // AN ACTION CAMERA IS NOT A SCRIPTED ONE (2026-09-25, user: "I think the
-    // solution is to fix culling during a cutscene camera for the in game
-    // stuff", and the checkerboarding during actions before it).
-    //
-    // The full four thousand units of push-out was reserved for
-    // InScriptedCamera, which means the rig has gone QUIET. A kick, a stomp, a
-    // vault and a chest reveal never make it go quiet - the rig keeps being
-    // called throughout - so all of those got `moved + 25` instead, twenty-five
-    // units of margin against a camera that has just walked several metres away
-    // from where the eye is being held. Everything outside the game camera's own
-    // frustum is thrown away before it is drawn, and what is left has holes in
-    // it.
-    //
-    // Worse, `moved` is measured while the eyes are built and read here on the
-    // next frame's draws, so during the fastest part of a camera pulling away it
-    // is always behind.
-    //
-    // So the eye being a long way from the camera is enough on its own, whatever
-    // the rig is doing. Thirty units to start, ten to stop, so it cannot chatter
-    // on the boundary, and the stale reading has four thousand units of slack to
-    // be wrong inside instead of twenty-five.
-    // The frustum goes WHERE THE EYE IS, every frame, however small the
-    // difference - that part is exact and costs a dot product. What is left
-    // for the widening is only the angle the headset sees beyond the game's
-    // own FOV, which does not grow with how far the camera has wandered.
     void* mainCam = camerafind::g_mainCamera.load(std::memory_order_relaxed);
     if (mainCam && camera != mainCam)
-        return; // Protect shadow maps, reflection cameras, and secondary passes
-
+        return;
+    InterlockedIncrement(&g_frustumBuilds);
     float delta[3] = {};
     StereoTest_EyeOffset(delta);
-    const float moved = StereoTest_EyeOffsetUnits();
     const float by = kPlanePushOut;
     __try {
         MoveAndWidenFrustum(camera, delta, by);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
-    // PutTheCameraOnTheEye disabled: writing into camera struct candidate offsets
-    // corrupted render pipelines and caused black geometry/shadow map triangle flashing.
-    (void)moved;
     InterlockedIncrement(&g_widened);
 }
+
+typedef void(__cdecl* CallFrustumBuilt_t)(void*);
+CallFrustumBuilt_t g_callFrustumBuilt = &FrustumBuilt;
 
 __declspec(naked) void FrustumBuiltHook_Stub()
 {
@@ -432,11 +436,119 @@ __declspec(naked) void FrustumBuiltHook_Stub()
         pushad
         pushfd
         push esi
-        call FrustumBuilt
+        call g_callFrustumBuilt
         add esp, 4
         popfd
         popad
         jmp g_frustumTrampoline
+    }
+}
+
+// ---- System 2: sCamera Viewport Frustum (sCamera::UpdateViewports tail at exe+0x041F8C) ----
+// sCamera (*(uintptr_t*)(base + 0xE3457C)) stores up to 8 viewports of stride 0x5E0.
+// Each viewport has its uCamera* at +0x34 and 6 frustum planes at +0x60 .. +0xBC.
+extern "C" void __cdecl SCameraViewportsBuilt()
+{
+    if (!CameraRigHook_IsVrActive())
+        return;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (!base)
+        return;
+    void* mainCam = camerafind::g_mainCamera.load(std::memory_order_relaxed);
+    float delta[3] = {};
+    StereoTest_EyeOffset(delta);
+    __try {
+        unsigned char* sCam = *reinterpret_cast<unsigned char**>(base + 0xE3457C);
+        if (!sCam)
+            return;
+        for (int i = 0; i < 8; ++i) {
+            unsigned char* vp = sCam + i * 0x5E0;
+            void* vpCam = *reinterpret_cast<void**>(vp + 0x34);
+            if (vpCam != nullptr && (i == 0 || !mainCam || vpCam == mainCam)) {
+                MoveAndWidenPlanes(reinterpret_cast<float(*)[4]>(vp + 0x60), delta, kPlanePushOut);
+                InterlockedIncrement(&g_widened);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+typedef void(__cdecl* CallSCameraViewportsBuilt_t)();
+CallSCameraViewportsBuilt_t g_callSCameraViewportsBuilt = &SCameraViewportsBuilt;
+
+__declspec(naked) void SCameraViewportsBuiltHook_Stub()
+{
+    __asm {
+        pushad
+        pushfd
+        call g_callSCameraViewportsBuilt
+        popfd
+        popad
+        jmp g_sCameraViewportsTrampoline
+    }
+}
+
+// ---- System 3: sRender Submesh/Skybox Frustum & LOD Scale (sRender::SetCameraMatrices tail at exe+0x1F2C72) ----
+// At 0x005F2C72 (exe+0x1F2C72), `ebx` holds the render context (`this`), and `*(void**)(ebx + 8)` is `renderView`.
+//   1. `renderView + 0x180 .. +0x1DC` holds the 6 submesh/skybox frustum planes tested by `sRender::CullSubmesh` (0x00591FA0).
+//   2. `renderView + 0x1F0` holds `mLodScale = 1.0f / (sRender->mBaseLodDist * Proj._22)`.
+//      In all 12 model draw passes, `quantizedDepth = -(int)(z_view * mLodScale)` is compared against
+//      `[mesh + 0xF0]` (LOD0 -> LOD1) and `[mesh + 0xF4]` (LOD1 -> LOD2).
+//      Because VR's wider FOV shrinks `Proj._22 = cot(fovY / 2)`, `mLodScale` was inflated ~3x-6.7x,
+//      causing models to drop to low-poly LODs too close!
+//      Overriding `mLodScale` with an effective `Proj._22` of 10.0f keeps `quantizedDepth` monotonic for draw sorting
+//      while pushing high-poly LOD0 ~4x further out than flat-screen vanilla RE5.
+extern "C" void __cdecl RenderViewBuilt(void* renderCtx)
+{
+    if (!renderCtx || !CameraRigHook_IsVrActive())
+        return;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    float delta[3] = {};
+    StereoTest_EyeOffset(delta);
+    __try {
+        unsigned char* renderView = *reinterpret_cast<unsigned char**>(static_cast<unsigned char*>(renderCtx) + 8);
+        if (!renderView)
+            return;
+
+        // Skip shadow-map and Z-prepass auxiliary views (viewType == 2 or 0x10) so shadow frustums stay tight
+        const unsigned char viewType = *reinterpret_cast<unsigned char*>(renderView + 0x1FC);
+        if (viewType == 2 || viewType == 0x10)
+            return;
+
+        // 1. Widen all 6 sRender submesh/skybox frustum planes at renderView + 0x180
+        MoveAndWidenPlanes(reinterpret_cast<float(*)[4]>(renderView + 0x180), delta, kPlanePushOut);
+        InterlockedIncrement(&g_widened);
+
+        // 2. Fix premature low-poly LODs in VR
+        unsigned char* sRender = base ? *reinterpret_cast<unsigned char**>(base + 0xE345D4) : nullptr;
+        if (sRender) {
+            *reinterpret_cast<int*>(sRender + 0x17550) = 0; // force mLodOffset = 0 (highest quality LOD table)
+            const float baseLodDist = *reinterpret_cast<float*>(sRender + 0x28);
+            float* pLodScale = reinterpret_cast<float*>(renderView + 0x1F0);
+            if (baseLodDist > 1.0f && baseLodDist < 1e7f) {
+                *pLodScale = 1.0f / (baseLodDist * 10.0f);
+            } else if (*pLodScale > 0.0f && *pLodScale < 1e6f) {
+                *pLodScale *= 0.08f;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+typedef void(__cdecl* CallRenderViewBuilt_t)(void*);
+CallRenderViewBuilt_t g_callRenderViewBuilt = &RenderViewBuilt;
+
+__declspec(naked) void RenderViewBuiltHook_Stub()
+{
+    __asm {
+        pushad
+        pushfd
+        push ebx
+        call g_callRenderViewBuilt
+        add esp, 4
+        popfd
+        popad
+        jmp g_sRenderMatricesTrampoline
     }
 }
 
@@ -483,6 +595,57 @@ void CullingPatch_Install()
     g_frustumHooked = fst == MH_OK;
     Log_Printf("CullingPatch_Install: frustum builder hook at exe+437C10 -> %s (%d)",
         g_frustumHooked ? "OK" : "FAILED", static_cast<int>(fst));
+
+    // sCamera::IsSphereVisible (exe+0x042190) & sCamera::IsAABBVisible (exe+0x042300)
+    void* sCamSphere = reinterpret_cast<void*>(base + kOffSCameraSphereVisible);
+    static const unsigned char kSCamSpherePrologue[] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x08 };
+    if (std::memcmp(sCamSphere, kSCamSpherePrologue, sizeof(kSCamSpherePrologue)) == 0) {
+        MH_STATUS sst = MH_CreateHook(sCamSphere, reinterpret_cast<void*>(&hkSCameraSphereVisible),
+            reinterpret_cast<void**>(&g_origSCameraSphereVisible));
+        if (sst == MH_OK || sst == MH_ERROR_ALREADY_CREATED)
+            sst = MH_EnableHook(sCamSphere);
+        Log_Printf("CullingPatch_Install: sCamera::IsSphereVisible hook at exe+42190 -> %d", static_cast<int>(sst));
+    }
+
+    void* sCamAABB = reinterpret_cast<void*>(base + kOffSCameraAABBVisible);
+    static const unsigned char kSCamAABBPrologue[] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x28 };
+    if (std::memcmp(sCamAABB, kSCamAABBPrologue, sizeof(kSCamAABBPrologue)) == 0) {
+        MH_STATUS ast = MH_CreateHook(sCamAABB, reinterpret_cast<void*>(&hkSCameraAABBVisible),
+            reinterpret_cast<void**>(&g_origSCameraAABBVisible));
+        if (ast == MH_OK || ast == MH_ERROR_ALREADY_CREATED)
+            ast = MH_EnableHook(sCamAABB);
+        Log_Printf("CullingPatch_Install: sCamera::IsAABBVisible hook at exe+42300 -> %d", static_cast<int>(ast));
+    }
+
+    // sCamera::UpdateViewports tail at exe+0x041F8C: pop edi / pop esi / pop ebx / mov esp,ebp / pop ebp / ret
+    void* sCamVpEnd = reinterpret_cast<void*>(base + kOffSCameraUpdateViewportsTail);
+    static const unsigned char kSCamVpTail[] = { 0x5F, 0x5E, 0x5B, 0x8B, 0xE5, 0x5D, 0xC3 };
+    if (std::memcmp(sCamVpEnd, kSCamVpTail, sizeof(kSCamVpTail)) == 0) {
+        MH_STATUS vst = MH_CreateHook(sCamVpEnd, reinterpret_cast<void*>(&SCameraViewportsBuiltHook_Stub),
+            &g_sCameraViewportsTrampoline);
+        if (vst == MH_OK || vst == MH_ERROR_ALREADY_CREATED)
+            vst = MH_EnableHook(sCamVpEnd);
+        g_sCameraViewportsHooked = vst == MH_OK;
+        Log_Printf("CullingPatch_Install: sCamera::UpdateViewports hook at exe+41F8C -> %s (%d)",
+            g_sCameraViewportsHooked ? "OK" : "FAILED", static_cast<int>(vst));
+    } else {
+        Log_Printf("CullingPatch_Install: sCamera::UpdateViewports tail at exe+41F8C doesn't match");
+    }
+
+    // sRender::SetCameraMatrices tail at exe+0x1F2C72: pop edi / pop esi / pop ebx / mov esp,ebp / pop ebp / ret 0Ch
+    void* sRenderEnd = reinterpret_cast<void*>(base + kOffSRenderSetCameraMatricesTail);
+    static const unsigned char kSRenderTail[] = { 0x5F, 0x5E, 0x5B, 0x8B, 0xE5, 0x5D, 0xC2, 0x0C, 0x00 };
+    if (std::memcmp(sRenderEnd, kSRenderTail, sizeof(kSRenderTail)) == 0) {
+        MH_STATUS rst = MH_CreateHook(sRenderEnd, reinterpret_cast<void*>(&RenderViewBuiltHook_Stub),
+            &g_sRenderMatricesTrampoline);
+        if (rst == MH_OK || rst == MH_ERROR_ALREADY_CREATED)
+            rst = MH_EnableHook(sRenderEnd);
+        g_sRenderMatricesHooked = rst == MH_OK;
+        Log_Printf("CullingPatch_Install: sRender::SetCameraMatrices hook at exe+1F2C72 (submesh/sky frustum + LOD fix) -> %s (%d)",
+            g_sRenderMatricesHooked ? "OK" : "FAILED", static_cast<int>(rst));
+    } else {
+        Log_Printf("CullingPatch_Install: sRender::SetCameraMatrices tail at exe+1F2C72 doesn't match");
+    }
 }
 
 void CullingPatch_FindPlaneWriter()
@@ -532,39 +695,12 @@ void CullingPatch_FindCameraWriter()
                    "first, the log says when it settles");
         return;
     }
-    // Round robin, so every candidate can be tried without a rebuild. They all
-    // track the position; only some of them are likely to be what the renderer
-    // reads, and only one of them is likely to be what a melee writes.
-    // AND NOW WE KNOW WHICH ONE (2026-09-26, from the +640 window).
-    //
-    // "fld [esi+3B0] / fstp [esi+640]" - so +3B0 feeds +640, which feeds +30,
-    // which feeds +1F0. One value copied down a pipeline, not four places the
-    // camera keeps its position, which is also why writing into the middle of
-    // it skewed the eyes.
-    //
-    // So there is no reason to cycle any more. Every press watches the source,
-    // and presses are not wasted on copies.
-    //
-    // THE CHAIN, NOT THE COPIES (2026-09-26, from the first two windows).
-    //
-    // +30 is written from +640, and +1F0 is written from +30 - the watchpoint
-    // caught both moves verbatim: "fld [esi+640] / lea eax,[esi+30] / fstp
-    // [eax]", then "fld [esi+30] / fstp [esi+1F0]". So three of the four
-    // places are copies and only the highest is upstream of the rest.
-    //
-    // Which also explains the eyes going wrong when the write was switched on:
-    // it was writing into the middle of that chain, so the camera was being
-    // fed its own position back before the per-eye matrices were built.
-    //
-    // Highest offset first, so the source is the first thing looked at.
     constexpr int kTheSource = 0x3B0;
     int off = -1;
     for (int i = 0; i < camerafind::g_candCount; ++i)
         if (camerafind::g_cand[i] == kTheSource)
             off = kTheSource;
     if (off < 0) {
-        // A different build or a different camera: fall back to the highest,
-        // which is the most likely to be upstream of the others.
         off = camerafind::g_cand[camerafind::g_candCount - 1];
     }
     static char what[96];
@@ -572,20 +708,6 @@ void CullingPatch_FindCameraWriter()
     AimFinder_Start(static_cast<unsigned char*>(camera) + off, what);
 }
 
-// WHERE THE DISPLACEMENT ENTERS (2026-09-26, from two matched windows).
-//
-// Standing still and vaulting produce exactly the same three writers of +3B0,
-// in the same order, differing only in how often they ran. So the vault does
-// not run different camera code - it runs the same code with a different
-// answer, and watchpoints cannot tell us any more than that.
-//
-// What can is reading the pipeline itself. +3B0 is the source, it is copied to
-// +640, something adds an offset to it there, and it reaches +30 and +1F0 from
-// that. Print all four beside the player position and the stage where the
-// camera stops agreeing with the body names itself.
-//
-// Only while something is actually happening, so ordinary play does not fill
-// the log: the camera has to be at least half a metre from the player.
 void WatchThePipeline()
 {
     void* camera = camerafind::g_mainCamera.load(std::memory_order_relaxed);
@@ -606,19 +728,6 @@ void WatchThePipeline()
     if (camerafind::g_candCount < 4)
         return;
 
-    // How far each stage has drifted from the player. The first stage that is
-    // a long way out is the one doing it.
-    // SIDEWAYS AND UP, NOT JUST FAR (2026-09-26, user: "oh but it did leave my
-    // body when i jumped off ledges and stuff").
-    //
-    // And a plain distance could never have shown that. A third person camera
-    // ORBITS: it swings from above your head to behind your shoulder at a more
-    // or less fixed radius, so the one number I was printing stays near 170
-    // throughout and reads as "it never moved". It moved the whole time.
-    //
-    // Horizontal distance is the one that tells the truth. In your head it is
-    // near zero and the height is all of it; behind your shoulder the
-    // horizontal part is most of it.
     float away[4], flat[4], up[4];
     for (int i = 0; i < 4; ++i) {
         const float dx = at[i][0] - man[0], dy = at[i][1] - man[1], dz = at[i][2] - man[2];
@@ -634,9 +743,6 @@ void WatchThePipeline()
     for (int i = 0; i < 4; ++i)
         if (flat[i] > worstFlat)
             worstFlat = flat[i];
-    // Only when the camera is genuinely out to the SIDE of him. Standing in
-    // his head is a large height and almost no horizontal offset, and that is
-    // not worth a line.
     if (worstFlat < 45.0f)
         return;
 
@@ -656,12 +762,6 @@ void WatchThePipeline()
 void CullingPatch_OnEndScene()
 {
     WatchThePipeline();
-    // F7 arms it by hand (2026-09-17, user: "How bout I press something on the
-    // keyboard when a cutscene is about to happen?"). Far better than arming
-    // itself: the window is four seconds and fires once, so it has to land on
-    // the moment scenery is actually vanishing, and only the person watching
-    // knows when that is about to be. The checkbox stays for arming as soon as
-    // a camera appears.
     {
         static bool s_wasDown = false;
         const bool down = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
@@ -691,8 +791,8 @@ void CullingPatch_OnEndScene()
     const LONG culls = InterlockedExchange(&g_wouldCull, 0);
     const LONG builds = InterlockedExchange(&g_frustumBuilds, 0);
     const LONG widened = InterlockedExchange(&g_widened, 0);
-    if (calls || builds)
-        Log_Printf("CullingPatch: last 5 s - %ld sphere test(s), %ld would have been culled, all drawn; the frustum "
-                   "was built %ld time(s) and widened %ld of them",
+    if (calls || builds || widened)
+        Log_Printf("CullingPatch: last 5 s - %ld sphere/box test(s), %ld would have been culled, all drawn; frustums "
+                   "built %ld time(s) and widened %ld time(s)",
             calls, culls, builds, widened);
 }

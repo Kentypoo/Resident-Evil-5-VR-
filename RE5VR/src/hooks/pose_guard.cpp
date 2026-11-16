@@ -16,7 +16,7 @@
 namespace {
 
 constexpr int kSlots = 4;  // debug registers, and there are only four
-constexpr int kHeld = 16;  // joints whose pose we put back, which can be more
+constexpr int kHeld = 32;  // joints whose pose we put back, which can be more
 
 struct Slot {
     volatile LONG active;   // 0 = unused

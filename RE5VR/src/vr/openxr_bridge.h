@@ -101,6 +101,33 @@ bool VRBridge_GetEyeViews(XRBridgeEyeView& outLeft, XRBridgeEyeView& outRight, X
 // reference has been captured, or while XR output is off.
 bool VRBridge_GetTrackingFrame(float outRows[9]);
 
+// Quest 3 Inside-Out Upper Body Tracking (XR_FB_body_tracking + 3-point biomechanical estimator).
+struct XRBridgeUpperBodyPose {
+    bool active = false;            // true when hardware XR_FB_body_tracking OR inside-out estimator is active
+    bool hardwareTracked = false;   // true when XR_FB_body_tracking is supplying live camera/IMU joints
+    float confidence = 0.0f;
+    bool haveNeck = false;
+    float neckMeters[3] = {};       // Cervical neck pivot in g_xrLocalSpace
+    float uprightHeadMeters[3] = {}; // Pitch/roll-compensated head anchor above neck in g_xrLocalSpace
+    bool haveChest = false;
+    float chestMeters[3] = {};      // Upper chest/sternum in g_xrLocalSpace
+    float chestForward[3] = {};     // Horizontal torso forward direction in g_xrLocalSpace
+    float chestRight[3] = {};       // Horizontal torso right direction in g_xrLocalSpace
+    float torsoYawDeg = 0.0f;       // Upper-body/chest yaw in degrees right of reference (decoupled from pure head turns)
+    float waistYawDeg = 0.0f;       // Hips/waist yaw in degrees right of reference
+    bool haveHips = false;
+    float hipsMeters[3] = {};       // Hips/pelvis in g_xrLocalSpace
+    bool haveClav[2] = {};
+    float clavMeters[2][3] = {};    // Left(0)/Right(1) clavicle in g_xrLocalSpace
+    bool haveShoulder[2] = {};
+    float shoulderMeters[2][3] = {}; // Left(0)/Right(1) shoulder (upper arm root) in g_xrLocalSpace
+    bool haveElbow[2] = {};
+    float elbowMeters[2][3] = {};   // Left(0)/Right(1) elbow in g_xrLocalSpace
+    bool haveWrist[2] = {};
+    float wristMeters[2][3] = {};   // Left(0)/Right(1) wrist in g_xrLocalSpace
+};
+bool VRBridge_GetUpperBodyPose(XRBridgeUpperBodyPose& out);
+
 // ---- Rendered-pose tracking (2026-09-12) -------------------------------
 // A tester reported VR being janky and twitchy while the desktop split view
 // was perfectly smooth. Cause: xrEndFrame was submitting the pose from the

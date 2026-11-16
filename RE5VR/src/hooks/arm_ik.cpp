@@ -261,12 +261,31 @@ constexpr int kArmSlots = kArmBodies * 2;
 constexpr int kPlayerSlot = 0;
 constexpr int kPartnerSlot = 2;
 
+static const float kGoldenWrist[2][9] = {
+    // Left hand:
+    { -0.957203f,  0.289414f, -0.001249f,  0.289157f,  0.956519f,  0.038191f, -0.012248f, -0.036195f,  0.999270f },
+    // Right hand:
+    { -0.977836f, -0.101939f, -0.182881f, -0.146618f,  0.956940f,  0.250537f, -0.149467f, -0.271798f,  0.950676f }
+};
+
+static const float kGoldenCtrlRef[2][9] = {
+    // Left hand:
+    { -0.213569f,  0.289157f, -0.933154f,  0.103349f,  0.956519f,  0.272744f, -0.971446f,  0.038191f,  0.234167f },
+    // Right hand:
+    { -0.085071f, -0.146618f, -0.985528f,  0.240138f,  0.956940f, -0.163094f, -0.967004f,  0.250537f,  0.046200f }
+};
+
 float g_ctrlWorld[kArmSlots][9] = {};
 bool g_haveCtrl[kArmSlots] = {};
 // The controller orientation captured at the T-pose. Twist shared up the arm is
 // measured from this, so neutral really is zero and both directions are equal.
-float g_ctrlRef[kArmSlots][9] = {};
-bool g_haveCtrlRef[kArmSlots] = {};
+float g_ctrlRef[kArmSlots][9] = {
+    { -0.213569f,  0.289157f, -0.933154f,  0.103349f,  0.956519f,  0.272744f, -0.971446f,  0.038191f,  0.234167f },
+    { -0.085071f, -0.146618f, -0.985528f,  0.240138f,  0.956940f, -0.163094f, -0.967004f,  0.250537f,  0.046200f },
+    { -0.213569f,  0.289157f, -0.933154f,  0.103349f,  0.956519f,  0.272744f, -0.971446f,  0.038191f,  0.234167f },
+    { -0.085071f, -0.146618f, -0.985528f,  0.240138f,  0.956940f, -0.163094f, -0.967004f,  0.250537f,  0.046200f }
+};
+bool g_haveCtrlRef[kArmSlots] = { true, true, true, true };
 // The partner's skeleton, for touch. Read only, and only ever this frame's.
 unsigned char* g_otherJoints = nullptr;
 int g_otherCount = 0;
@@ -311,19 +330,19 @@ bool AimSettled()
 {
     return g_aimingNow; // rolled back: no settle delay
 }
-// 1:1 Identity ties: wrists and arms follow VR controllers directly without needing calibration.
+// 1:1 Neutral ties: absorbing the 90 deg lateral authoring rotation so hands point straight forward naturally
 float g_wristOffset[kArmSlots][9] = {
-    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
-    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
-    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
-    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f }
+    { -0.957203f,  0.289414f, -0.001249f,  0.289157f,  0.956519f,  0.038191f, -0.012248f, -0.036195f,  0.999270f },
+    { -0.977836f, -0.101939f, -0.182881f, -0.146618f,  0.956940f,  0.250537f, -0.149467f, -0.271798f,  0.950676f },
+    { -0.957203f,  0.289414f, -0.001249f,  0.289157f,  0.956519f,  0.038191f, -0.012248f, -0.036195f,  0.999270f },
+    { -0.977836f, -0.101939f, -0.182881f, -0.146618f,  0.956940f,  0.250537f, -0.149467f, -0.271798f,  0.950676f }
 };
 bool g_haveWristOffset[kArmSlots] = { true, true, true, true };
 float g_armOffset[kArmSlots][9] = {
-    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
-    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
-    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
-    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f }
+    { -0.957203f,  0.289414f, -0.001249f,  0.289157f,  0.956519f,  0.038191f, -0.012248f, -0.036195f,  0.999270f },
+    { -0.977836f, -0.101939f, -0.182881f, -0.146618f,  0.956940f,  0.250537f, -0.149467f, -0.271798f,  0.950676f },
+    { -0.957203f,  0.289414f, -0.001249f,  0.289157f,  0.956519f,  0.038191f, -0.012248f, -0.036195f,  0.999270f },
+    { -0.977836f, -0.101939f, -0.182881f, -0.146618f,  0.956940f,  0.250537f, -0.149467f, -0.271798f,  0.950676f }
 };
 bool g_haveArmOffset[kArmSlots] = { true, true, true, true };
 // The weapon socket: a joint sitting exactly where the wrist is but hanging off
@@ -6787,11 +6806,9 @@ void ArmIk_SetBody(const ArmIkBody& body)
                 g_haveShoulderFromHead[slot] = true;
                 g_tiesCalibrated[slot] = true;
 
-                for (int r = 0; r < 9; ++r) {
-                    g_wristOffset[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
-                    g_armOffset[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
-                    g_ctrlRef[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
-                }
+                std::memcpy(g_wristOffset[slot], kGoldenWrist[h], sizeof(g_wristOffset[slot]));
+                std::memcpy(g_armOffset[slot], kGoldenWrist[h], sizeof(g_armOffset[slot]));
+                std::memcpy(g_ctrlRef[slot], kGoldenCtrlRef[h], sizeof(g_ctrlRef[slot]));
                 g_haveWristOffset[slot] = true;
                 g_haveArmOffset[slot] = true;
                 g_haveCtrlRef[slot] = true;
@@ -7257,11 +7274,6 @@ void ArmIk_Calibrate()
 
 void ArmIk_ResetCalibration()
 {
-    char ini[MAX_PATH];
-    GetRe5VrIniPath(ini);
-    // Erase the [Calibration] section from re5vr.ini
-    WritePrivateProfileStringA("Calibration", nullptr, nullptr, ini);
-
     for (int h = 0; h < 2; ++h) {
         const int slot = kPlayerSlot + h;
         g_calUnitsPerMetre[slot] = 68.0f;
@@ -7270,13 +7282,12 @@ void ArmIk_ResetCalibration()
         g_shoulderFromHead[slot][1] = -0.22f;
         g_shoulderFromHead[slot][2] = 0.04f;
         g_haveShoulderFromHead[slot] = true;
-        g_tiesCalibrated[slot] = false;
+        g_tiesCalibrated[slot] = true;
 
-        for (int r = 0; r < 9; ++r) {
-            g_wristOffset[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
-            g_armOffset[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
-            g_ctrlRef[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
-        }
+        std::memcpy(g_wristOffset[slot], kGoldenWrist[h], sizeof(g_wristOffset[slot]));
+        std::memcpy(g_armOffset[slot], kGoldenWrist[h], sizeof(g_armOffset[slot]));
+        std::memcpy(g_ctrlRef[slot], kGoldenCtrlRef[h], sizeof(g_ctrlRef[slot]));
+
         g_haveWristOffset[slot] = true;
         g_haveArmOffset[slot] = true;
         g_haveCtrlRef[slot] = true;
@@ -7286,7 +7297,8 @@ void ArmIk_ResetCalibration()
         g_foreSign[slot] = 1.0f;
     }
     InterlockedExchange(&g_calibratePending, 0);
-    Log_Printf("ArmIk: Calibration reset to default 1:1 auto-aligned state and erased from re5vr.ini");
+    ArmIk_SaveCalibration();
+    Log_Printf("ArmIk: Calibration reset to golden 1:1 forward-pointing state and saved to re5vr.ini");
 }
 
 void ArmIk_SetReachAllowance(float metres)

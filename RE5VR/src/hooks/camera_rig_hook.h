@@ -228,7 +228,7 @@ struct CameraRigSettings {
     bool vrEyeOnNeck = true;
     float vrEyeAboveNeck = 20.0f; // units above the neck bone, about 23 cm
     bool vrMatchCullFov = true;        // VR: cull with the headset's own FOV
-    float vrCullMarginPct = 15.0f;     // VR: extra culling angle on top of the headset's FOV
+    float vrCullMarginPct = 25.0f;     // VR: extra culling angle on top of the headset's FOV
     float vrCullTurnLookaheadMs = 0.0f; // VR: widen culling by how far the head turns in this long (developer)
     // Off for now (2026-09-18): it causes more trouble than it solves while the
     // arm work is in flight, and wants debugging on its own rather than as a
