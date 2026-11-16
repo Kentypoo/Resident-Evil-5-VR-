@@ -4034,27 +4034,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 g_calHaveHand[slot] = true;
             }
 
-            // Automatic calibration tie: on the first valid frame, tie the local player's
-            // wrist offset and controller reference against the skeleton's root joint.
-            // This guarantees exact neutral alignment with 0.00 deg twist on elbow and forearm,
-            // requiring ZERO manual calibration!
-            if (!g_haveWristOffset[slot]) {
-                const int rootJoint = RootJoint(parents, count, arm.shoulder);
-                float restBasis[9];
-                if (WorldRot(body.joints, rootJoint, restBasis)) {
-                    float ctrlT[9];
-                    Transpose3(g_ctrlWorld[slot], ctrlT);
-                    Mul3(restBasis, ctrlT, g_wristOffset[slot]);
-                    std::memcpy(g_armOffset[slot], g_wristOffset[slot], sizeof(g_armOffset[slot]));
-                    std::memcpy(g_ctrlRef[slot], g_ctrlWorld[slot], sizeof(g_ctrlRef[slot]));
-                    g_haveWristOffset[slot] = true;
-                    g_haveArmOffset[slot] = true;
-                    g_haveCtrlRef[slot] = true;
-                    g_tiesCalibrated[slot] = true;
-                    Log_Printf("ArmIk: automatically tied local %s hand to controller - zero calibration needed!",
-                        hand == 1 ? "right" : "left");
-                }
-            }
+
             if (hand == 1) {
                 std::memcpy(g_lastLocal, local, sizeof(g_lastLocal));
                 std::memcpy(g_lastTarget, target, sizeof(g_lastTarget));
