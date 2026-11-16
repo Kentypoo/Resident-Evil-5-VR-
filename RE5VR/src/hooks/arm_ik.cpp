@@ -2002,8 +2002,8 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                         && (g_aimingNow || (g_aimEdgeMs != 0 && clavNowMs - g_aimEdgeMs <= 400)));
                     if (lockClavWhileAiming)
                         clavShare = 0.0f;
-                    // Always solve clavicle to rest orientation every frame to eliminate idle breathing heave and aim shoulder protraction:
-                    if (haveClav && g_boneInRow >= 0) {
+                    // When aiming, clavicle is locked to standing rest pose by ArmIk_UntwistTorso:
+                    if (haveClav && !lockClavWhileAiming && g_boneInRow >= 0) {
                         const int rootJoint = RootJoint(parents, count, arm.shoulder);
                         float bindDir[3];
                         float clavPos[3];
@@ -6541,8 +6541,7 @@ void ArmIk_SetBody(const ArmIkBody& body)
             add(g_partnerBody.joints, g_partnerBody.left.elbow, g_partnerBody.right.elbow);
         } else if (driveMine) {
             add(body.joints, body.left.elbow, body.right.elbow);
-            add(body.joints, g_socket[0] >= 0 ? g_socket[0] : body.left.wrist,
-                g_socket[1] >= 0 ? g_socket[1] : body.right.wrist);
+            add(body.joints, body.left.shoulder, body.right.shoulder);
         } else if (driveTheirs) {
             add(g_partnerBody.joints, g_partnerBody.left.elbow, g_partnerBody.right.elbow);
             add(g_partnerBody.joints, g_partnerBody.left.wrist, g_partnerBody.right.wrist);
@@ -11121,6 +11120,80 @@ void ArmIk_UntwistTorso()
         WriteLocalRotation(g_body.joints, chestPivot, charBasis, chestParentWorld);
         g_solvingBody = prevSolvingBody;
         g_solvingJoints = prevSolvingJoints;
+    }
+
+    // Lock clavicles to standing rest orientation relative to chestPivot when aiming
+    // so Capcom's weapon aim animations cannot blade the right shoulder forward and left shoulder back:
+    const int rawLeftClav = s_parent[g_body.left.shoulder];
+    const int leftClav = (rawLeftClav >= 0 && rawLeftClav < count && rawLeftClav != chestPivot) ? rawLeftClav : -1;
+    const int rawRightClav = s_parent[g_body.right.shoulder];
+    const int rightClav = (rawRightClav >= 0 && rawRightClav < count && rawRightClav != chestPivot) ? rawRightClav : -1;
+
+    static float s_standClavRel[2][9] = {};
+    static bool s_haveStandClav = false;
+    static unsigned char* s_lastClavChar = nullptr;
+    if (g_body.character != s_lastClavChar) {
+        s_lastClavChar = g_body.character;
+        s_haveStandClav = false;
+    }
+
+    const unsigned long long nowMs = GetTickCount64();
+    const bool inAim = g_body.aiming || (g_aimEdgeMs != 0 && (nowMs - g_aimEdgeMs <= 400));
+    float charBasisT[9];
+    Transpose3(charBasis, charBasisT);
+
+    if (leftClav >= 0 && rightClav >= 0) {
+        float lClavW[9], rClavW[9];
+        if (WorldRot(g_body.joints, leftClav, lClavW) && WorldRot(g_body.joints, rightClav, rClavW)) {
+            if (!inAim || !s_haveStandClav) {
+                // Capture the calm standing clavicle orientation relative to chestPivot:
+                Mul3(lClavW, charBasisT, s_standClavRel[0]);
+                Mul3(rClavW, charBasisT, s_standClavRel[1]);
+                s_haveStandClav = true;
+            }
+            if (inAim && s_haveStandClav) {
+                const int clavJoints[2] = { leftClav, rightClav };
+                for (int h = 0; h < 2; ++h) {
+                    const int cJoint = clavJoints[h];
+                    float curCW[9], cPos[3];
+                    if (!WorldRot(g_body.joints, cJoint, curCW) || !JointWorldPos(g_body.joints, cJoint, cPos))
+                        continue;
+                    float wantCW[9];
+                    Mul3(s_standClavRel[h], charBasis, wantCW);
+                    float curCWT[9], Mc[9];
+                    Transpose3(curCW, curCWT);
+                    Mul3(curCWT, wantCW, Mc);
+
+                    // Rigidly rotate the arm subtree around cPos to un-blade the shoulder:
+                    for (int i = 0; i < count; ++i) {
+                        bool inSubtree = false;
+                        int j = i, guard = 0;
+                        while (j >= 0 && j < count && guard++ < count) {
+                            if (j == cJoint) {
+                                inSubtree = true;
+                                break;
+                            }
+                            const int up = s_parent[j];
+                            if (up == 0xFF || up == j || up >= count)
+                                break;
+                            j = up;
+                        }
+                        if (inSubtree)
+                            LeanOneJoint(g_body.joints + i * kJointStride, Mc, cPos);
+                    }
+
+                    if (settings.armIkWriteLocal) {
+                        const int prevSolvingBody = g_solvingBody;
+                        unsigned char* const prevSolvingJoints = g_solvingJoints;
+                        g_solvingBody = kPlayerBody;
+                        g_solvingJoints = g_body.joints;
+                        WriteLocalRotation(g_body.joints, cJoint, wantCW, charBasis);
+                        g_solvingBody = prevSolvingBody;
+                        g_solvingJoints = prevSolvingJoints;
+                    }
+                }
+            }
+        }
     }
 
     // ---- Cervical Neck IK: articulate neck joint (parent of head) toward headset yaw/pitch ----
