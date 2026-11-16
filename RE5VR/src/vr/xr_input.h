@@ -267,9 +267,7 @@ struct XrInputSettings {
     float handOffsetXCm = 0.0f; // Left/Right offset in cm
     float handOffsetYCm = 0.0f; // Up/Down offset in cm
     float handOffsetZCm = 0.0f; // Forward/Back offset in cm
-    float handPitchDeg = 0.0f;  // Hand pitch in deg (both hands)
-    float handPitchLeftDeg = 0.0f;  // Left hand pitch trim in deg
-    float handPitchRightDeg = 0.0f; // Right hand pitch trim in deg
+    float handPitchDeg = 0.0f;  // Hand pitch in deg
     float handYawDeg = 0.0f;    // Hand yaw in deg
     float handRollDeg = 0.0f;   // Hand roll in deg
     float armReachMult = 1.0f;  // Reach multiplier (default 1.0 for true 1:1 motion and natural elbow bending)
