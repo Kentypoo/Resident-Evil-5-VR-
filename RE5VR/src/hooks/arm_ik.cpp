@@ -1261,26 +1261,16 @@ void PublishStatus(const ArmIkStatus& s)
 // under control even on the frames the animation wins the pose, and both come
 // from the same solve so they cannot disagree.
 void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, int count, const ArmIkArm& arm,
-    const Rot3& r1, const Rot3& r2, const float shoulder[3], const float shoulderShift[3])
+    const Rot3& r1, const Rot3& r2, const float shoulder[3])
 {
     int subtree[kMaxJoints];
     const int n = Subtree(parents, count, arm.shoulder, subtree);
 
-    // 1. Translate the entire arm hierarchy from the shoulder so twist bones and joints move rigidly together (zero mesh pinching):
-    if (shoulderShift && (shoulderShift[0] != 0.0f || shoulderShift[1] != 0.0f || shoulderShift[2] != 0.0f)) {
-        for (int i = 0; i < n; ++i)
-            TranslateJointWorld(joints, subtree[i], shoulderShift);
-    }
-
-    // 2. Rotate upper arm subtree around the updated shoulder pivot:
-    float shPivot[3];
-    if (!JointWorldPos(joints, arm.shoulder, shPivot)) {
-        shPivot[0] = shoulder[0]; shPivot[1] = shoulder[1]; shPivot[2] = shoulder[2];
-    }
+    // 1. Rotate upper arm subtree around the shoulder pivot (pure rigid rotation, zero stretching):
     for (int i = 0; i < n; ++i)
-        RotateJointWorld(joints, subtree[i], r1, shPivot);
+        RotateJointWorld(joints, subtree[i], r1, shoulder);
 
-    // 3. Rotate forearm subtree around the true, updated elbow position:
+    // 2. Rotate forearm subtree around the true, updated elbow position:
     float elbowNow[3];
     if (JointWorldPos(joints, arm.elbow, elbowNow)) {
         const int nElbow = Subtree(parents, count, arm.elbow, subtree);
@@ -1332,16 +1322,6 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     if (!Normalise3(dir))
         return false;
     const float wanted = Length3(toTarget);
-
-    // Smooth shoulder protraction & elevation: when reaching beyond base 53.2 cm arm reach,
-    // move the shoulder socket forward/upward so Chris's hand reaches the player's hand with ZERO invisible walls!
-    float shoulderShift[3] = { 0.0f, 0.0f, 0.0f };
-    if (wanted > baseSpan) {
-        const float excess = wanted - baseSpan;
-        const float protract = (std::min)(excess, 22.0f); // up to 22 cm reach extension
-        for (int i = 0; i < 3; ++i)
-            shoulderShift[i] = dir[i] * protract;
-    }
 
     const float minD = std::fabs(l1 - l2) + 0.2f;
     const float maxD = baseSpan;
@@ -2493,7 +2473,7 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                     }
 
 
-                    ApplyWorldRotations(joints, parents, count, arm, r1, r2, shoulder, shoulderShift);
+                    ApplyWorldRotations(joints, parents, count, arm, r1, r2, shoulder);
                     return true;
                 }
             }
@@ -2543,7 +2523,7 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
 
     // Or the result, for when the pose cannot be reached in time: moves the arm
     // on screen and nothing else, because everything else recomposes.
-    ApplyWorldRotations(joints, parents, count, arm, r1, r2, shoulder, shoulderShift);
+    ApplyWorldRotations(joints, parents, count, arm, r1, r2, shoulder);
     return true;
 }
 
@@ -3933,20 +3913,8 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 const float rel[3] = { local[0] - g_shoulderFromHead[slot][0],
                     local[1] - g_shoulderFromHead[slot][1], local[2] - g_shoulderFromHead[slot][2] };
 
-                // Dynamic shoulder protraction and elevation:
-                // 1. Forward protraction along 'forward':
-                const float reachForwardM = (std::max)(0.0f, rel[2] - 0.15f);
-                const float pullFactor = (settings.shoulderForwardPull >= 0.0f) ? settings.shoulderForwardPull : 0.6f;
-                const float dynPullCm = reachForwardM * pullFactor * 22.0f; // up to 10-12 cm dynamic forward pull
-
-                // 2. Biomechanical vertical elevation (scapulohumeral rhythm) along 'up':
-                // Elevates shoulder socket upward by up to 15 cm when aiming up / reaching overhead,
-                // completely preventing locked arms from bending when aiming up!
-                const float reachUpM = (std::max)(0.0f, rel[1] - 0.02f);
-                const float dynElevCm = (std::min)(16.0f, reachUpM * 24.0f);
-
-                for (int i = 0; i < 3; ++i)
-                    shoulderPos[i] += forward[i] * (2.0f + dynPullCm) + up[i] * dynElevCm;
+                // Natural rigid shoulder anchor: no artificial translation pushing target into space
+                // Hands stay directly on controllers 1:1
 
 
 
