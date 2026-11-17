@@ -3596,8 +3596,17 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         s_overlay = WrapDeg180(-bodyRightDeg);
         const float target = WrapDeg180(s_heading + s_overlay);
         const float delta = WrapDeg180(target - theta);
-        if (std::fabs(delta) > 0.05f)
-            TurnBodyBy(character, delta);
+
+        // Human neck yaw deadzone: keep torso stationary when glancing/turning head slightly.
+        // Decouples character body & shoulder positions from head rotation, preventing hand swinging!
+        const float deadzone = aiming ? 40.0f : 28.0f;
+        if (std::fabs(delta) > deadzone) {
+            const float excess = (delta > 0.0f) ? (delta - deadzone) : (delta + deadzone);
+            TurnBodyBy(character, excess);
+            s_lastTarget = WrapDeg180(theta + excess);
+        } else {
+            s_lastTarget = theta;
+        }
         if (nowMs - s_toldMs >= 1000) {
             s_toldMs = nowMs;
             Log_Printf("BodyFollow: head %.1f deg right of the room, body overlay %.1f, heading %.1f, "

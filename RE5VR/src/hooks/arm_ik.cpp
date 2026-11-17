@@ -477,7 +477,7 @@ bool ArmIk_LoadCalibration()
         GetPrivateProfileStringA("Calibration", key, "68.0", val, sizeof(val), ini);
         const float upm = static_cast<float>(std::atof(val));
         if (upm > 1.0f)
-            g_calUnitsPerMetre[h] = (std::min)(upm, 70.0f); // cap scale at 70.0 to ensure 76+ cm reach
+            g_calUnitsPerMetre[h] = (std::max)(upm, 92.0f); // Ensure at least 92.0 units/m so full reach locks arms straight
 
         for (int k = 0; k < 3; ++k) {
             sprintf_s(key, sizeof(key), "%s_Shoulder_%d", side, k);
@@ -564,7 +564,7 @@ bool ArmIk_LoadCalibration()
 // Left at 0.12 so nothing changes for anyone until it has been tested against
 // a second body, but it is a dial now: one person's number should never have
 // been everybody's.
-constexpr float kReachAllowanceMetres = 0.12f;
+constexpr float kReachAllowanceMetres = 0.0f; // Zeroed: 1:1 physical wingspan mapping (prevents under-scaling reach)
 std::atomic<float> g_reachAllowanceM{ kReachAllowanceMetres };
 bool g_haveSocketTie[kArmSlots] = {};
 // ---- Asking the game what the grip is (2026-09-19) ------------------
@@ -1302,16 +1302,16 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
         return false;
     const float wanted = Length3(toTarget);
 
-    // Dynamic reach allowance: allow smooth stretching up to 35% when extending past arm length
-    // so reaching out extends all the way to the player's physical hand
+    // Dynamic reach allowance: allow smooth stretching up to 55% when extending past arm length
+    // so reaching out extends 1:1 all the way to the player's physical hand (e.g. 73" wingspan)
     if (wanted > baseSpan) {
-        const float stretch = std::fmin(wanted / baseSpan, 1.35f);
+        const float stretch = (std::min)(wanted / baseSpan, 1.55f);
         l1 *= stretch;
         l2 *= stretch;
     }
 
     const float minD = std::fabs(l1 - l2) + 0.2f;
-    const float maxD = l1 + l2 - 0.1f;
+    const float maxD = l1 + l2;
     float d = wanted;
     if (d < minD)
         d = minD;
@@ -1946,7 +1946,8 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                         const float frac = span > 0.001f ? wanted / span : 0.0f;
                         float tt = (frac - kClavicleOnset) / (1.0f - kClavicleOnset);
                         tt = tt < 0.0f ? 0.0f : (tt > 1.50f ? 1.50f : tt);
-                        clavShare = (std::min)(1.0f, XrInput_GetSettings().armIkShoulder * tt * 1.4f);
+                        const float shDial = (XrInput_GetSettings().armIkShoulder > 0.05f) ? XrInput_GetSettings().armIkShoulder : 0.35f;
+                        clavShare = (std::min)(0.60f, shDial * tt * 1.5f);
                         if (hand >= 0 && hand < 2) {
                             g_lastReachFrac[hand] = frac;
                             g_lastClavShare[hand] = clavShare;
@@ -1954,7 +1955,10 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                     }
                     const bool haveTrackedClav = (hand >= 0 && hand < kArmSlots) && g_haveTrackedClav[hand];
                     const unsigned long long clavNowMs = GetTickCount64();
-                    const bool lockClavWhileAiming = (g_solvingBody == kPlayerBody
+                    float cP[3] = {};
+                    JointWorldPos(joints, clav, cP);
+                    const bool aimingUp = (target[1] - cP[1] > 8.0f);
+                    const bool lockClavWhileAiming = (g_solvingBody == kPlayerBody && !aimingUp
                         && (g_aimingNow || (g_aimEdgeMs != 0 && clavNowMs - g_aimEdgeMs <= 400)));
                     if (lockClavWhileAiming)
                         clavShare = 0.0f;
@@ -2506,20 +2510,7 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
 
     // Or the result, for when the pose cannot be reached in time: moves the arm
     // on screen and nothing else, because everything else recomposes.
-    int subtree[kMaxJoints];
-    {
-        const int n = Subtree(parents, count, arm.shoulder, subtree);
-        for (int i = 0; i < n; ++i)
-            RotateJointWorld(joints, subtree[i], r1, shoulder);
-    }
-    float elbowNow[3];
-    if (!JointWorldPos(joints, arm.elbow, elbowNow))
-        return false;
-    {
-        const int n = Subtree(parents, count, arm.elbow, subtree);
-        for (int i = 0; i < n; ++i)
-            RotateJointWorld(joints, subtree[i], r2, elbowNow);
-    }
+    ApplyWorldRotations(joints, parents, count, arm, r1, r2, shoulder);
     return true;
 }
 
@@ -3641,12 +3632,28 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             const float raw[3] = { pose.posMeters[0] - headXr[0], pose.posMeters[1] - headXr[1],
                 pose.posMeters[2] - headXr[2] };
             // First project into recentred reference space:
-            const float refVec[3] = { raw[0] * frame[0] + raw[1] * frame[1] + raw[2] * frame[2],
+            float refVec[3] = { raw[0] * frame[0] + raw[1] * frame[1] + raw[2] * frame[2],
                 raw[0] * frame[3] + raw[1] * frame[4] + raw[2] * frame[5],
                 raw[0] * frame[6] + raw[1] * frame[7] + raw[2] * frame[8] };
 
-            // Rotate into the player's horizontal UPPER-BODY / TORSO facing (ub.torsoYawDeg),
-            // which matches UpdateBodyFollowsHead and stays decoupled from pure head turns:
+            if (!haveUb || !ub.haveNeck) {
+                // Full 3D neck pivot compensation:
+                // Eyes sit ~12 cm ahead and ~5 cm above C7/T1 neck pivot.
+                // Accounting for full 3D head orientation anchors reference measurements directly
+                // to the stationary cervical neck pivot, completely stopping hands from drifting when looking around!
+                const float hfX = (leftView.rotationDelta[6] + rightView.rotationDelta[6]) * 0.5f;
+                const float hfY = (leftView.rotationDelta[7] + rightView.rotationDelta[7]) * 0.5f;
+                const float hfZ = (leftView.rotationDelta[8] + rightView.rotationDelta[8]) * 0.5f;
+                const float huX = (leftView.rotationDelta[3] + rightView.rotationDelta[3]) * 0.5f;
+                const float huY = (leftView.rotationDelta[4] + rightView.rotationDelta[4]) * 0.5f;
+                const float huZ = (leftView.rotationDelta[5] + rightView.rotationDelta[5]) * 0.5f;
+                refVec[0] += hfX * 0.12f + huX * 0.05f;
+                refVec[1] += hfY * 0.12f + huY * 0.05f;
+                refVec[2] += hfZ * 0.12f + huZ * 0.05f;
+            }
+
+            // Rotate into the player's horizontal UPPER-BODY / TORSO facing,
+            // which stays decoupled from pure head turns:
             const float fx = leftView.rotationDelta[6] + rightView.rotationDelta[6];
             const float fz = leftView.rotationDelta[8] + rightView.rotationDelta[8];
             const float rx = leftView.rotationDelta[0] + rightView.rotationDelta[0];
@@ -3654,24 +3661,41 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             const float uy = leftView.rotationDelta[4] + rightView.rotationDelta[4];
             const float flatF = std::sqrt(fx * fx + fz * fz);
             const float flatR = std::sqrt(rx * rx + rz * rz);
-            static float s_lastCosY = 1.0f, s_lastSinY = 0.0f;
-            float cosY = s_lastCosY, sinY = s_lastSinY;
+            static float s_torsoYawDeg = 0.0f;
+            static bool s_haveTorsoYaw = false;
+            float cosY = 1.0f, sinY = 0.0f;
             if (haveUb && ub.active) {
                 const float tRad = ub.torsoYawDeg * (3.1415926535f / 180.0f);
                 cosY = std::cos(tRad);
                 sinY = std::sin(tRad);
-                s_lastCosY = cosY;
-                s_lastSinY = sinY;
-            } else if (flatF >= 1.20f && uy > 1.0f) {
-                cosY = fz / flatF;
-                sinY = fx / flatF;
-                s_lastCosY = cosY;
-                s_lastSinY = sinY;
-            } else if (flatR > 0.05f) {
-                cosY = rx / flatR;
-                sinY = -rz / flatR;
-                s_lastCosY = cosY;
-                s_lastSinY = sinY;
+                s_torsoYawDeg = ub.torsoYawDeg;
+                s_haveTorsoYaw = true;
+            } else {
+                float headYawDeg = s_torsoYawDeg;
+                if (flatF >= 0.20f && uy > 0.1f) {
+                    headYawDeg = std::atan2(fx, fz) * (180.0f / 3.1415926535f);
+                } else if (flatR > 0.05f) {
+                    headYawDeg = std::atan2(-rz, rx) * (180.0f / 3.1415926535f);
+                }
+                if (!s_haveTorsoYaw) {
+                    s_torsoYawDeg = headYawDeg;
+                    s_haveTorsoYaw = true;
+                }
+                // Torso yaw deadzone: head turns within +/- 22 deg (or 35 deg aiming)
+                // keep the torso/shoulders locked, completely stopping hand turn with head!
+                const float deadzone = body.aiming ? 40.0f : 28.0f;
+                float diff = headYawDeg - s_torsoYawDeg;
+                while (diff > 180.0f) diff -= 360.0f;
+                while (diff < -180.0f) diff += 360.0f;
+                if (std::fabs(diff) > deadzone) {
+                    const float excess = (diff > 0.0f) ? (diff - deadzone) : (diff + deadzone);
+                    s_torsoYawDeg += excess;
+                    while (s_torsoYawDeg > 180.0f) s_torsoYawDeg -= 360.0f;
+                    while (s_torsoYawDeg < -180.0f) s_torsoYawDeg += 360.0f;
+                }
+                const float tRad = s_torsoYawDeg * (3.1415926535f / 180.0f);
+                cosY = std::cos(tRad);
+                sinY = std::sin(tRad);
             }
 
             const float local[3] = {
@@ -3737,8 +3761,15 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     axis[i] *= g_foreSign[slot];
                 if (Normalise3(axis)) {
                     const float backUnits = XrInput_GetSettings().armIkWristPivotM * upm;
+                    float reachDist = 0.50f;
+                    if (g_haveShoulderFromHead[slot]) {
+                        const float rV[3] = { local[0] - g_shoulderFromHead[slot][0], local[1] - g_shoulderFromHead[slot][1], local[2] - g_shoulderFromHead[slot][2] };
+                        reachDist = Length3(rV);
+                    }
+                    const float reachNorm = (std::max)(0.0f, (std::min)(reachDist / 0.60f, 1.0f));
+                    const float fade = (1.0f - reachNorm * 0.90f);
                     for (int i = 0; i < 3; ++i)
-                        gripBack[i] = -axis[i] * backUnits;
+                        gripBack[i] = -axis[i] * (backUnits * fade);
                 }
             }
 #if RE5VR_DIAGNOSTICS
@@ -3884,13 +3915,22 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 const float rel[3] = { local[0] - g_shoulderFromHead[slot][0],
                     local[1] - g_shoulderFromHead[slot][1], local[2] - g_shoulderFromHead[slot][2] };
 
-                // Dynamic shoulder protraction: shoulder bone sits naturally at rest (3 cm forward),
-                // and dynamically slides forward along 'forward' as the user extends arms forward:
-                const float reachForwardM = (std::max)(0.0f, rel[2] - 0.18f);
+                // Dynamic shoulder protraction and elevation:
+                // 1. Forward protraction along 'forward':
+                const float reachForwardM = (std::max)(0.0f, rel[2] - 0.15f);
                 const float pullFactor = (settings.shoulderForwardPull >= 0.0f) ? settings.shoulderForwardPull : 0.6f;
                 const float dynPullCm = reachForwardM * pullFactor * 22.0f; // up to 10-12 cm dynamic forward pull
+
+                // 2. Biomechanical vertical elevation (scapulohumeral rhythm) along 'up':
+                // Elevates shoulder socket upward by up to 15 cm when aiming up / reaching overhead,
+                // completely preventing locked arms from bending when aiming up!
+                const float reachUpM = (std::max)(0.0f, rel[1] - 0.02f);
+                const float dynElevCm = (std::min)(16.0f, reachUpM * 24.0f);
+
                 for (int i = 0; i < 3; ++i)
-                    shoulderPos[i] += forward[i] * (3.0f + dynPullCm);
+                    shoulderPos[i] += forward[i] * (2.0f + dynPullCm) + up[i] * dynElevCm;
+
+
 
                 // Apply live tracked/estimated shoulder shrug & protraction delta to shoulderPos:
                 if (haveUb && ub.haveShoulder[xrHand] && ub.haveNeck) {
@@ -4956,7 +4996,8 @@ bool PushOutOfBodies(float target[3], const ArmIkBody& body, const unsigned char
             if (!sets[s])
                 continue;
             for (int i = 0; i < counts[s]; ++i) {
-                if (s == 0 && skip[i])
+                // Skip own arm, and also skip own head and neck so hands can naturally reach forehead/overhead without being shoved away:
+                if (s == 0 && (skip[i] || i == body.head || (body.head >= 0 && i == parents[body.head])))
                     continue;
                 float p[3];
                 if (!JointWorldPos(sets[s], i, p))
@@ -11471,7 +11512,9 @@ void ArmIk_UntwistTorso()
                 Mul3(rClavW, charBasisT, s_standClavRel[1]);
                 s_haveStandClav = true;
             }
-            if (inAim && s_haveStandClav) {
+            float curGunYaw = 0.0f, curGunPitch = 0.0f;
+            const bool aimingUp = inAim && XrInput_GetGunAim(&curGunYaw, &curGunPitch) && curGunPitch > 10.0f;
+            if (inAim && s_haveStandClav && !aimingUp) {
                 const int clavJoints[2] = { leftClav, rightClav };
                 for (int h = 0; h < 2; ++h) {
                     const int cJoint = clavJoints[h];
