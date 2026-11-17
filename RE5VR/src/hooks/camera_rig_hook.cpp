@@ -3597,13 +3597,12 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         const float target = WrapDeg180(s_heading + s_overlay);
         const float delta = WrapDeg180(target - theta);
 
-        // Human neck yaw deadzone: keep torso stationary when glancing/turning head slightly.
-        // Decouples character body & shoulder positions from head rotation, preventing hand swinging!
-        const float deadzone = aiming ? 40.0f : 28.0f;
+        // Smooth, natural body follow: gentle 10-degree neck slack with continuous damped turning (zero jerks/snaps)
+        const float deadzone = 10.0f;
         if (std::fabs(delta) > deadzone) {
             const float excess = (delta > 0.0f) ? (delta - deadzone) : (delta + deadzone);
-            TurnBodyBy(character, excess);
-            s_lastTarget = WrapDeg180(theta + excess);
+            TurnBodyBy(character, excess * 0.35f);
+            s_lastTarget = WrapDeg180(theta + excess * 0.35f);
         } else {
             s_lastTarget = theta;
         }
@@ -3685,28 +3684,30 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         }
     }
 
+    float lean[3] = {};
+    float roomDx = 0.0f, roomDz = 0.0f;
+    float bRight[3] = {}, bFwd[3] = {};
+    const bool haveLean = StereoTest_GetLeanData(lean, &roomDx, &roomDz, bRight, bFwd);
+    const float curLeanX = haveLean ? lean[0] : 0.0f;
+    const float curLeanZ = haveLean ? lean[2] : 0.0f;
+
     if (!s_anchorSet || character != s_lastChar) {
-        // Anchor tracking origin directly at Chris's neck
-        s_anchorX = pos[0] + neckOffsetX;
-        s_anchorZ = pos[2] + neckOffsetZ;
+        // Anchor tracking origin directly at Chris's neck minus current physical lean
+        s_anchorX = pos[0] + neckOffsetX - curLeanX;
+        s_anchorZ = pos[2] + neckOffsetZ - curLeanZ;
         s_lastWrittenX = pos[0];
         s_lastWrittenZ = pos[2];
         s_lastChar = character;
         s_anchorSet = true;
         s_prevLeanValid = false;
-        g_playerWorldX = s_anchorX;
-        g_playerWorldZ = s_anchorZ;
+        g_playerWorldX = s_anchorX + curLeanX;
+        g_playerWorldZ = s_anchorZ + curLeanZ;
         g_havePlayerWorld = true;
     }
 
-    float lean[3] = {};
-    float roomDx = 0.0f, roomDz = 0.0f;
-    float bRight[3] = {}, bFwd[3] = {};
-    const bool haveLean = StereoTest_GetLeanData(lean, &roomDx, &roomDz, bRight, bFwd);
-
     if (g_recenterRoomscale.exchange(false, std::memory_order_acquire)) {
-        s_anchorX = pos[0] + neckOffsetX;
-        s_anchorZ = pos[2] + neckOffsetZ;
+        s_anchorX = pos[0] + neckOffsetX - curLeanX;
+        s_anchorZ = pos[2] + neckOffsetZ - curLeanZ;
         s_lastWrittenX = pos[0];
         s_lastWrittenZ = pos[2];
         if (haveLean) {
@@ -3728,13 +3729,13 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     const bool inCutscene = (nowHook - g_lastPlayerHeadMs >= kHookQuietMs)
         || !g_keepCameraOnHead.load(std::memory_order_relaxed);
     if (inCutscene) {
-        s_anchorX = pos[0] + neckOffsetX;
-        s_anchorZ = pos[2] + neckOffsetZ;
+        s_anchorX = pos[0] + neckOffsetX - curLeanX;
+        s_anchorZ = pos[2] + neckOffsetZ - curLeanZ;
         s_lastWrittenX = pos[0];
         s_lastWrittenZ = pos[2];
         s_prevLeanValid = false;
-        g_playerWorldX = s_anchorX;
-        g_playerWorldZ = s_anchorZ;
+        g_playerWorldX = s_anchorX + curLeanX;
+        g_playerWorldZ = s_anchorZ + curLeanZ;
         g_havePlayerWorld = true;
         return;
     }
@@ -3745,8 +3746,8 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     if (std::fabs(gameMovedX) > 1e-4f || std::fabs(gameMovedZ) > 1e-4f) {
         if (gameMovedX * gameMovedX + gameMovedZ * gameMovedZ > 120.0f * 120.0f) {
             // Discontinuity, spawn, or level load (> 1.2m in one frame): re-anchor cleanly at new position!
-            s_anchorX = pos[0] + neckOffsetX;
-            s_anchorZ = pos[2] + neckOffsetZ;
+            s_anchorX = pos[0] + neckOffsetX - curLeanX;
+            s_anchorZ = pos[2] + neckOffsetZ - curLeanZ;
             s_prevLeanValid = false;
         } else {
             // In RE5, Chris is rooted during aiming unless thumbstick locomotion is used.
@@ -3781,8 +3782,8 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         if (dWalkX * dWalkX + dWalkZ * dWalkZ > 45.0f * 45.0f) {
             // OVRAS space turn or manual redirected walking snap (> 45cm in 1 frame)!
             // Re-anchor to current position so the space turn does NOT teleport Chris through walls or map floor:
-            s_anchorX = pos[0] + neckOffsetX;
-            s_anchorZ = pos[2] + neckOffsetZ;
+            s_anchorX = pos[0] + neckOffsetX - lean[0];
+            s_anchorZ = pos[2] + neckOffsetZ - lean[2];
             s_prevLeanX = lean[0];
             s_prevLeanZ = lean[2];
             s_prevRoomDx = roomDx;

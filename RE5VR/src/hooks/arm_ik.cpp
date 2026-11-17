@@ -228,6 +228,27 @@ void RotateJointWorld(unsigned char* joints, int index, const Rot3& r, const flo
     rows[13] = pivot[1] + turned[1];
     rows[14] = pivot[2] + turned[2];
     TryWrite(m, rows, sizeof(rows));
+    const float newPos[3] = { rows[12], rows[13], rows[14] };
+    TryWrite(joints + index * kJointStride + kOffJointWorldPos, newPos, sizeof(newPos));
+}
+
+void TranslateJointWorld(unsigned char* joints, int index, const float delta[3])
+{
+    unsigned char* m = joints + index * kJointStride + kOffJointWorldMatrix;
+    float rows[16];
+    if (TryRead(rows, m, sizeof(rows))) {
+        rows[12] += delta[0];
+        rows[13] += delta[1];
+        rows[14] += delta[2];
+        TryWrite(m, rows, sizeof(rows));
+    }
+    float pos[3];
+    if (JointWorldPos(joints, index, pos)) {
+        pos[0] += delta[0];
+        pos[1] += delta[1];
+        pos[2] += delta[2];
+        TryWrite(joints + index * kJointStride + kOffJointWorldPos, pos, sizeof(pos));
+    }
 }
 
 // The pose the solve last worked out, per joint, so it can be put back the
@@ -477,7 +498,7 @@ bool ArmIk_LoadCalibration()
         GetPrivateProfileStringA("Calibration", key, "68.0", val, sizeof(val), ini);
         const float upm = static_cast<float>(std::atof(val));
         if (upm > 1.0f)
-            g_calUnitsPerMetre[h] = (std::max)(upm, 92.0f); // Ensure at least 92.0 units/m so full reach locks arms straight
+            g_calUnitsPerMetre[h] = upm;
 
         for (int k = 0; k < 3; ++k) {
             sprintf_s(key, sizeof(key), "%s_Shoulder_%d", side, k);
@@ -1240,20 +1261,30 @@ void PublishStatus(const ArmIkStatus& s)
 // under control even on the frames the animation wins the pose, and both come
 // from the same solve so they cannot disagree.
 void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, int count, const ArmIkArm& arm,
-    const Rot3& r1, const Rot3& r2, const float shoulder[3])
+    const Rot3& r1, const Rot3& r2, const float shoulder[3], const float shoulderShift[3])
 {
     int subtree[kMaxJoints];
-    {
-        const int n = Subtree(parents, count, arm.shoulder, subtree);
+    const int n = Subtree(parents, count, arm.shoulder, subtree);
+
+    // 1. Translate the entire arm hierarchy from the shoulder so twist bones and joints move rigidly together (zero mesh pinching):
+    if (shoulderShift && (shoulderShift[0] != 0.0f || shoulderShift[1] != 0.0f || shoulderShift[2] != 0.0f)) {
         for (int i = 0; i < n; ++i)
-            RotateJointWorld(joints, subtree[i], r1, shoulder);
+            TranslateJointWorld(joints, subtree[i], shoulderShift);
     }
+
+    // 2. Rotate upper arm subtree around the updated shoulder pivot:
+    float shPivot[3];
+    if (!JointWorldPos(joints, arm.shoulder, shPivot)) {
+        shPivot[0] = shoulder[0]; shPivot[1] = shoulder[1]; shPivot[2] = shoulder[2];
+    }
+    for (int i = 0; i < n; ++i)
+        RotateJointWorld(joints, subtree[i], r1, shPivot);
+
+    // 3. Rotate forearm subtree around the true, updated elbow position:
     float elbowNow[3];
-    if (!JointWorldPos(joints, arm.elbow, elbowNow))
-        return;
-    {
-        const int n = Subtree(parents, count, arm.elbow, subtree);
-        for (int i = 0; i < n; ++i)
+    if (JointWorldPos(joints, arm.elbow, elbowNow)) {
+        const int nElbow = Subtree(parents, count, arm.elbow, subtree);
+        for (int i = 0; i < nElbow; ++i)
             RotateJointWorld(joints, subtree[i], r2, elbowNow);
     }
 }
@@ -1302,16 +1333,18 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
         return false;
     const float wanted = Length3(toTarget);
 
-    // Dynamic reach allowance: allow smooth stretching up to 55% when extending past arm length
-    // so reaching out extends 1:1 all the way to the player's physical hand (e.g. 73" wingspan)
+    // Smooth shoulder protraction & elevation: when reaching beyond base 53.2 cm arm reach,
+    // move the shoulder socket forward/upward so Chris's hand reaches the player's hand with ZERO invisible walls!
+    float shoulderShift[3] = { 0.0f, 0.0f, 0.0f };
     if (wanted > baseSpan) {
-        const float stretch = (std::min)(wanted / baseSpan, 1.55f);
-        l1 *= stretch;
-        l2 *= stretch;
+        const float excess = wanted - baseSpan;
+        const float protract = (std::min)(excess, 22.0f); // up to 22 cm reach extension
+        for (int i = 0; i < 3; ++i)
+            shoulderShift[i] = dir[i] * protract;
     }
 
     const float minD = std::fabs(l1 - l2) + 0.2f;
-    const float maxD = l1 + l2;
+    const float maxD = baseSpan;
     float d = wanted;
     if (d < minD)
         d = minD;
@@ -2460,7 +2493,7 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                     }
 
 
-                    ApplyWorldRotations(joints, parents, count, arm, r1, r2, shoulder);
+                    ApplyWorldRotations(joints, parents, count, arm, r1, r2, shoulder, shoulderShift);
                     return true;
                 }
             }
@@ -2510,7 +2543,7 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
 
     // Or the result, for when the pose cannot be reached in time: moves the arm
     // on screen and nothing else, because everything else recomposes.
-    ApplyWorldRotations(joints, parents, count, arm, r1, r2, shoulder);
+    ApplyWorldRotations(joints, parents, count, arm, r1, r2, shoulder, shoulderShift);
     return true;
 }
 
@@ -3636,21 +3669,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 raw[0] * frame[3] + raw[1] * frame[4] + raw[2] * frame[5],
                 raw[0] * frame[6] + raw[1] * frame[7] + raw[2] * frame[8] };
 
-            if (!haveUb || !ub.haveNeck) {
-                // Full 3D neck pivot compensation:
-                // Eyes sit ~12 cm ahead and ~5 cm above C7/T1 neck pivot.
-                // Accounting for full 3D head orientation anchors reference measurements directly
-                // to the stationary cervical neck pivot, completely stopping hands from drifting when looking around!
-                const float hfX = (leftView.rotationDelta[6] + rightView.rotationDelta[6]) * 0.5f;
-                const float hfY = (leftView.rotationDelta[7] + rightView.rotationDelta[7]) * 0.5f;
-                const float hfZ = (leftView.rotationDelta[8] + rightView.rotationDelta[8]) * 0.5f;
-                const float huX = (leftView.rotationDelta[3] + rightView.rotationDelta[3]) * 0.5f;
-                const float huY = (leftView.rotationDelta[4] + rightView.rotationDelta[4]) * 0.5f;
-                const float huZ = (leftView.rotationDelta[5] + rightView.rotationDelta[5]) * 0.5f;
-                refVec[0] += hfX * 0.12f + huX * 0.05f;
-                refVec[1] += hfY * 0.12f + huY * 0.05f;
-                refVec[2] += hfZ * 0.12f + huZ * 0.05f;
-            }
+            // Clean reference space: eyes to controllers directly in recentered reference frame (zero coordinate mixup)
 
             // Rotate into the player's horizontal UPPER-BODY / TORSO facing,
             // which stays decoupled from pure head turns:
@@ -3681,15 +3700,14 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     s_torsoYawDeg = headYawDeg;
                     s_haveTorsoYaw = true;
                 }
-                // Torso yaw deadzone: head turns within +/- 22 deg (or 35 deg aiming)
-                // keep the torso/shoulders locked, completely stopping hand turn with head!
-                const float deadzone = body.aiming ? 40.0f : 28.0f;
+                // Smooth continuous torso orientation: no jerky 40-degree deadzone latch!
                 float diff = headYawDeg - s_torsoYawDeg;
                 while (diff > 180.0f) diff -= 360.0f;
                 while (diff < -180.0f) diff += 360.0f;
+                const float deadzone = 10.0f;
                 if (std::fabs(diff) > deadzone) {
                     const float excess = (diff > 0.0f) ? (diff - deadzone) : (diff + deadzone);
-                    s_torsoYawDeg += excess;
+                    s_torsoYawDeg += excess * 0.35f;
                     while (s_torsoYawDeg > 180.0f) s_torsoYawDeg -= 360.0f;
                     while (s_torsoYawDeg < -180.0f) s_torsoYawDeg += 360.0f;
                 }
@@ -4969,6 +4987,8 @@ void PokeJoint(const ArmIkBody& body, const unsigned char* parents, int count, c
 bool PushOutOfBodies(float target[3], const ArmIkBody& body, const unsigned char* parents, int count,
     const ArmIkArm& arm, float* outDepth)
 {
+    // Completely disabled self-collision pushing: removes invisible bumper-car walls around chest and torso!
+    return false;
     const XrInputSettings settings = XrInput_GetSettings();
     if (!settings.armIkTouch)
         return false;
