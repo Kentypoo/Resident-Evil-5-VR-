@@ -75,6 +75,58 @@ int __fastcall LaserTrace_Hook(void* thisPtr, void* dummyEdx)
     return res;
 }
 
+constexpr DWORD kGetMatrixRva = 0x18B300;
+typedef float* (__thiscall *GetMatrixFn)(void* thisPtr, int remapId);
+GetMatrixFn g_origGetMatrix = nullptr;
+
+float* __fastcall GetMatrix_Hook(void* thisPtr, void* dummyEdx, int remapId)
+{
+    float* mat = g_origGetMatrix ? g_origGetMatrix(thisPtr, remapId) : nullptr;
+    if (remapId < 0 && mat && thisPtr && ArmIk_IsActiveWeapon(thisPtr) && ArmIk_IsTargetWeapon(thisPtr)) {
+        static thread_local float s_vrMatrix[16];
+        if (ArmIk_TransformWeaponMatrix(mat, s_vrMatrix)) {
+            return s_vrMatrix;
+        }
+    }
+    return mat;
+}
+
+constexpr DWORD kCreateEffectRva = 0x7570E0;
+typedef void (__thiscall *CreateEffectFn)(void* thisPtr, int effectId, void* transform);
+CreateEffectFn g_origCreateEffect = nullptr;
+
+void __fastcall CreateEffect_Hook(void* thisPtr, void* dummyEdx, int effectId, void* transform)
+{
+    float vrPos[4] = {};
+    void* actualTransform = transform;
+    if (thisPtr && transform && ArmIk_IsActiveWeapon(thisPtr) && ArmIk_IsTargetWeapon(thisPtr)) {
+        if (ArmIk_TransformWeaponEffectPos(thisPtr, static_cast<const float*>(transform), vrPos)) {
+            actualTransform = vrPos;
+        }
+    }
+    if (g_origCreateEffect) {
+        g_origCreateEffect(thisPtr, effectId, actualTransform);
+    }
+}
+
+constexpr DWORD kCreateEffect2Rva = 0x757110;
+typedef void (__thiscall *CreateEffect2Fn)(void* thisPtr, int effectId, void* transform, int parent);
+CreateEffect2Fn g_origCreateEffect2 = nullptr;
+
+void __fastcall CreateEffect2_Hook(void* thisPtr, void* dummyEdx, int effectId, void* transform, int parent)
+{
+    float vrPos[4] = {};
+    void* actualTransform = transform;
+    if (thisPtr && transform && ArmIk_IsActiveWeapon(thisPtr) && ArmIk_IsTargetWeapon(thisPtr)) {
+        if (ArmIk_TransformWeaponEffectPos(thisPtr, static_cast<const float*>(transform), vrPos)) {
+            actualTransform = vrPos;
+        }
+    }
+    if (g_origCreateEffect2) {
+        g_origCreateEffect2(thisPtr, effectId, actualTransform, parent);
+    }
+}
+
 struct Patch {
     DWORD rva;          // "test r8,r8 / je rel8"; the je opcode is at +2
     BYTE original[4];
@@ -152,6 +204,36 @@ void LaserPatch_Install()
         Log_Printf("LaserPatch: hooked laser collision trace at re5dx9.exe+%lX", kLaserTraceRva);
     } else {
         Log_Printf("LaserPatch: failed to hook laser trace (%d)", static_cast<int>(st));
+    }
+
+    // Weapon matrix hook for cartridge ejection (0x58b300 / RVA 0x18B300):
+    void* getMatrixTarget = exe + kGetMatrixRva;
+    st = MH_CreateHook(getMatrixTarget, reinterpret_cast<void*>(&GetMatrix_Hook), reinterpret_cast<void**>(&g_origGetMatrix));
+    if (st == MH_OK) {
+        MH_EnableHook(getMatrixTarget);
+        Log_Printf("LaserPatch: hooked cWp::getMatrix at re5dx9.exe+%lX", kGetMatrixRva);
+    } else {
+        Log_Printf("LaserPatch: failed to hook cWp::getMatrix (%d)", static_cast<int>(st));
+    }
+
+    // Weapon muzzle flash / smoke effect hook (0xb570e0 / RVA 0x7570E0):
+    void* createEffectTarget = exe + kCreateEffectRva;
+    st = MH_CreateHook(createEffectTarget, reinterpret_cast<void*>(&CreateEffect_Hook), reinterpret_cast<void**>(&g_origCreateEffect));
+    if (st == MH_OK) {
+        MH_EnableHook(createEffectTarget);
+        Log_Printf("LaserPatch: hooked cWp::createEffect at re5dx9.exe+%lX", kCreateEffectRva);
+    } else {
+        Log_Printf("LaserPatch: failed to hook cWp::createEffect (%d)", static_cast<int>(st));
+    }
+
+    // Weapon effect 2 hook (0xb57110 / RVA 0x757110):
+    void* createEffect2Target = exe + kCreateEffect2Rva;
+    st = MH_CreateHook(createEffect2Target, reinterpret_cast<void*>(&CreateEffect2_Hook), reinterpret_cast<void**>(&g_origCreateEffect2));
+    if (st == MH_OK) {
+        MH_EnableHook(createEffect2Target);
+        Log_Printf("LaserPatch: hooked cWp::createEffect2 at re5dx9.exe+%lX", kCreateEffect2Rva);
+    } else {
+        Log_Printf("LaserPatch: failed to hook cWp::createEffect2 (%d)", static_cast<int>(st));
     }
 }
 

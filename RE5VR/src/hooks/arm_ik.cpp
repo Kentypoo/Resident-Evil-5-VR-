@@ -5995,6 +5995,7 @@ static float g_activeLaserMuzPos[3] = {};
 static float g_activeLaserMuzDir[3] = {};
 static bool g_activeLaserHaveMuz = false;
 static const void* g_activeLaserChar = nullptr;
+static const void* g_activeLaserWeapon = nullptr;
 static unsigned long long g_activeLaserMs = 0;
 
 // How many joints from the start of `joints` look like real ones: a unit
@@ -9678,29 +9679,19 @@ void SteadyGunNow()
 
                 // Muzzle bone Row 0 is the weapon's barrel bore axis (dot product = +1.000):
                 float fwdDir[3] = { g_activeLaserMuzDir[0], g_activeLaserMuzDir[1], g_activeLaserMuzDir[2] };
-                // Ensure direction points forward in the same hemisphere as the arm/hand pointing direction:
-                if (Dot3(fwdDir, armFwd) < 0.0f) {
-                    fwdDir[0] = -fwdDir[0];
-                    fwdDir[1] = -fwdDir[1];
-                    fwdDir[2] = -fwdDir[2];
-                }
                 Normalise3(fwdDir);
                 std::memcpy(g_activeLaserDir, fwdDir, sizeof(fwdDir));
             } else {
                 g_activeLaserHaveMuz = false;
                 // Fallback to weapon orientation Row 0:
                 float fwdDir[3] = { want[0], want[1], want[2] };
-                if (Dot3(fwdDir, armFwd) < 0.0f) {
-                    fwdDir[0] = -fwdDir[0];
-                    fwdDir[1] = -fwdDir[1];
-                    fwdDir[2] = -fwdDir[2];
-                }
                 Normalise3(fwdDir);
                 std::memcpy(g_activeLaserDir, fwdDir, sizeof(fwdDir));
                 float mPos[3] = { wantPos[0] + fwdDir[0] * 15.0f, wantPos[1] + fwdDir[1] * 15.0f, wantPos[2] + fwdDir[2] * 15.0f };
                 std::memcpy(g_activeLaserOrig, mPos, sizeof(mPos));
             }
             g_activeLaserChar = g_body.character;
+            g_activeLaserWeapon = sk.object;
             g_activeLaserMs = nowMs;
             // And whatever hangs off the weapon's transform rather than off
             // its bones (2026-09-23, user: "the laser doesn't quite make it
@@ -9749,7 +9740,7 @@ void SteadyGunNow()
                 // of plausible length. Anything failing that is not a
                 // transform and is left alone, which is the same guard the
                 // named three already had, just applied to all of them.
-                constexpr DWORD kSweepTo = 0x400;
+                constexpr DWORD kSweepTo = 0x2000;
                 for (DWORD off = 0; off + 64 <= kSweepTo; off += 16) {
                     float t[16];
                     if (!TryRead(t, at.object + off, sizeof(t)) || std::fabs(t[15] - 1.0f) > 1e-3f)
@@ -9764,6 +9755,9 @@ void SteadyGunNow()
                     }
                     if (!looksRight)
                         continue;
+                    const float td[3] = { t[12] - isPos[0], t[13] - isPos[1], t[14] - isPos[2] };
+                    if (Length3(td) > 200.0f)
+                        continue; // only transform matrices attached to / within reach of weapon
                     float out[16];
                     std::memcpy(out, t, sizeof(t));
                     for (int r = 0; r < 3; ++r) {
@@ -9772,7 +9766,6 @@ void SteadyGunNow()
                                 + t[r * 4 + 2] * move[6 + k];
                         }
                     }
-                    const float td[3] = { t[12] - isPos[0], t[13] - isPos[1], t[14] - isPos[2] };
                     for (int k = 0; k < 3; ++k)
                         out[12 + k] = wantPos[k] + td[0] * move[k] + td[1] * move[3 + k] + td[2] * move[6 + k];
                     // t was read a few lines up, before this write: that is
@@ -11762,12 +11755,15 @@ void ArmIk_LeanSpine()
                 // always checked. So the lean has been carrying nothing on
                 // the weapon object, and every centimetre of head movement
                 // has been a centimetre the laser was wrong by.
-                constexpr DWORD kSweepTo = 0x400;
+                constexpr DWORD kSweepTo = 0x2000;
                 for (DWORD off = 0; off + 64 <= kSweepTo; off += 16) {
                     float m[16];
                     if (!TryRead(m, sk.object + off, sizeof(m)))
                         continue;
                     if (std::fabs(m[15] - 1.0f) > 1e-3f || m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f)
+                        continue;
+                    const float td[3] = { m[12] - pivotPos[0], m[13] - pivotPos[1], m[14] - pivotPos[2] };
+                    if (Length3(td) > 200.0f)
                         continue;
                     bool unitish = true;
                     for (int r = 0; r < 3 && unitish; ++r) {
@@ -11881,5 +11877,80 @@ bool ArmIk_TransformLaserRay(const void* character, const float inOrig[3], const
     // Direction is rigidly locked to the weapon barrel bore axis in VR hand:
     // (Never read or recurse on Capcom's inDir, eliminating 45-deg reticle tilt and circular clock spin):
     std::memcpy(outDir, g_activeLaserDir, sizeof(g_activeLaserDir));
+    return true;
+}
+
+bool ArmIk_IsActiveWeapon(const void* weapon)
+{
+    if (!weapon) return false;
+    if (weapon == g_activeLaserWeapon) return true;
+    if (g_body.character) {
+        void* activeWep = nullptr;
+        if (TryRead(&activeWep, g_body.character + 0x2634, sizeof(activeWep)) && activeWep == weapon)
+            return true;
+    }
+    return false;
+}
+
+bool ArmIk_IsTargetWeapon(const void* weapon)
+{
+    if (!weapon) return false;
+    uintptr_t vt = 0;
+    if (!TryRead(&vt, weapon, sizeof(vt))) return false;
+    const uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
+    return vt == (base + 0xC329B0) || vt == (base + 0xC32780) || vt == (base + 0xC32BA8)
+        || vt == 0x10329b0 || vt == 0x1032780 || vt == 0x1032ba8;
+}
+
+bool ArmIk_TransformWeaponMatrix(const float* inMat, float outMat[16])
+{
+    if (!inMat || !outMat) return false;
+    if (GetTickCount64() - g_activeLaserMs > 500) return false;
+    float origMat[16];
+    if (!TryRead(origMat, inMat, sizeof(origMat))) return false;
+    if (std::fabs(origMat[15] - 1.0f) > 0.05f) return false;
+    std::memcpy(outMat, origMat, sizeof(origMat));
+    for (int r = 0; r < 3; ++r) {
+        for (int k = 0; k < 3; ++k) {
+            outMat[r * 4 + k] = origMat[r * 4] * g_activeLaserMove[k]
+                + origMat[r * 4 + 1] * g_activeLaserMove[3 + k]
+                + origMat[r * 4 + 2] * g_activeLaserMove[6 + k];
+        }
+    }
+    const float dPos[3] = {
+        origMat[12] - g_activeLaserIsPos[0],
+        origMat[13] - g_activeLaserIsPos[1],
+        origMat[14] - g_activeLaserIsPos[2]
+    };
+    for (int k = 0; k < 3; ++k) {
+        outMat[12 + k] = g_activeLaserWantPos[k]
+            + dPos[0] * g_activeLaserMove[k]
+            + dPos[1] * g_activeLaserMove[3 + k]
+            + dPos[2] * g_activeLaserMove[6 + k];
+    }
+    outMat[15] = 1.0f;
+    return true;
+}
+
+bool ArmIk_TransformWeaponEffectPos(const void* weapon, const float inPos[4], float outPos[4])
+{
+    if (!weapon || !inPos || !outPos) return false;
+    if (GetTickCount64() - g_activeLaserMs > 500) return false;
+    float origPos[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    if (!TryRead(origPos, inPos, 12)) return false;
+    TryRead(&origPos[3], reinterpret_cast<const float*>(inPos) + 3, sizeof(float));
+    const float d[3] = {
+        origPos[0] - g_activeLaserIsPos[0],
+        origPos[1] - g_activeLaserIsPos[1],
+        origPos[2] - g_activeLaserIsPos[2]
+    };
+    if (Length3(d) > 200.0f) return false;
+    for (int k = 0; k < 3; ++k) {
+        outPos[k] = g_activeLaserWantPos[k]
+            + d[0] * g_activeLaserMove[k]
+            + d[1] * g_activeLaserMove[3 + k]
+            + d[2] * g_activeLaserMove[6 + k];
+    }
+    outPos[3] = origPos[3];
     return true;
 }

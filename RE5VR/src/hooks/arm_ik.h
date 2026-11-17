@@ -279,3 +279,9 @@ bool ArmIk_GetGunLaserRay(const void* character, float outOrig[3], float outDir[
 bool ArmIk_TransformLaserRay(const void* character, const float inOrig[3], const float inDir[3],
     float outOrig[3], float outDir[3]);
 
+// Weapon effects & cartridge ejection alignment (2026-11-16):
+bool ArmIk_IsActiveWeapon(const void* weapon);
+bool ArmIk_IsTargetWeapon(const void* weapon);
+bool ArmIk_TransformWeaponMatrix(const float* inMat, float outMat[16]);
+bool ArmIk_TransformWeaponEffectPos(const void* weapon, const float inPos[4], float outPos[4]);
+
