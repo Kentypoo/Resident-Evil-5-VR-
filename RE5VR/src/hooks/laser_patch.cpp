@@ -28,10 +28,6 @@ constexpr DWORD kLaserTraceRva = 0x768E10;
 typedef int (__thiscall *LaserTraceFn)(void* thisPtr);
 LaserTraceFn g_origLaserTrace = nullptr;
 
-constexpr DWORD kLaserGamepadTraceRva = 0x769280;
-typedef int (__thiscall *LaserGamepadTraceFn)(void* thisPtr);
-LaserGamepadTraceFn g_origLaserGamepadTrace = nullptr;
-
 int __fastcall LaserTrace_Hook(void* thisPtr, void* dummyEdx)
 {
     unsigned char* c = static_cast<unsigned char*>(thisPtr);
@@ -52,18 +48,14 @@ int __fastcall LaserTrace_Hook(void* thisPtr, void* dummyEdx)
                 finalOrig[2] + finalDir[2] * 10000.0f
             };
 
-            // Raycast origin AND visual laser renderer origin (both mouse and gamepad slots):
+            // Raycast origin AND visual laser renderer origin:
             std::memcpy(c + 0x26f0, finalOrig, sizeof(finalOrig));
             std::memcpy(c + 0x2710, finalOrig, sizeof(finalOrig));
-            std::memcpy(c + 0x2830, finalOrig, sizeof(finalOrig));
 
             // Raycast target AND previous/interpolated target coordinates:
             std::memcpy(c + 0x2720, targ, sizeof(targ));
             std::memcpy(c + 0x2730, targ, sizeof(targ));
             std::memcpy(c + 0x2740, targ, sizeof(targ));
-            std::memcpy(c + 0x2840, targ, sizeof(targ));
-            std::memcpy(c + 0x2850, targ, sizeof(targ));
-            std::memcpy(c + 0x2860, targ, sizeof(targ));
 
             // Normalized direction:
             std::memcpy(c + 0x2750, finalDir, sizeof(finalDir));
@@ -79,94 +71,8 @@ int __fastcall LaserTrace_Hook(void* thisPtr, void* dummyEdx)
         unsigned char* c = static_cast<unsigned char*>(thisPtr);
         // Ensure visual hit point reflects the collision trace result without lag:
         std::memcpy(c + 0x2740, c + 0x2720, 12);
-        std::memcpy(c + 0x2860, c + 0x2720, 12);
     }
     return res;
-}
-
-int __fastcall LaserGamepadTrace_Hook(void* thisPtr, void* dummyEdx)
-{
-    unsigned char* c = static_cast<unsigned char*>(thisPtr);
-    bool overridden = false;
-    if (c) {
-        float capcomOrig[3] = {};
-        float dummyDir[3] = {};
-
-        std::memcpy(capcomOrig, c + 0x2830, sizeof(capcomOrig));
-        if (capcomOrig[0] == 0.0f && capcomOrig[1] == 0.0f && capcomOrig[2] == 0.0f)
-            std::memcpy(capcomOrig, c + 0x26f0, sizeof(capcomOrig));
-
-        float finalOrig[3], finalDir[3];
-        if (ArmIk_TransformLaserRay(thisPtr, capcomOrig, dummyDir, finalOrig, finalDir)) {
-            float targ[3] = {
-                finalOrig[0] + finalDir[0] * 10000.0f,
-                finalOrig[1] + finalDir[1] * 10000.0f,
-                finalOrig[2] + finalDir[2] * 10000.0f
-            };
-
-            // Gamepad mode raycast origin and targets:
-            std::memcpy(c + 0x2830, finalOrig, sizeof(finalOrig));
-            std::memcpy(c + 0x2840, targ, sizeof(targ));
-            std::memcpy(c + 0x2850, targ, sizeof(targ));
-            std::memcpy(c + 0x2860, targ, sizeof(targ));
-
-            // Mouse mode slots for crosshair / bullet trace consistency:
-            std::memcpy(c + 0x26f0, finalOrig, sizeof(finalOrig));
-            std::memcpy(c + 0x2710, finalOrig, sizeof(finalOrig));
-            std::memcpy(c + 0x2720, targ, sizeof(targ));
-            std::memcpy(c + 0x2730, targ, sizeof(targ));
-            std::memcpy(c + 0x2740, targ, sizeof(targ));
-            std::memcpy(c + 0x2750, finalDir, sizeof(finalDir));
-
-            c[0x2764] = 0;
-            *reinterpret_cast<float*>(c + 0x276c) = 0.0f;
-            overridden = true;
-        }
-    }
-    int res = g_origLaserGamepadTrace ? g_origLaserGamepadTrace(thisPtr) : 0;
-    if (overridden && thisPtr) {
-        unsigned char* c = static_cast<unsigned char*>(thisPtr);
-        // Ensure visual hit point reflects the collision trace result without lag:
-        std::memcpy(c + 0x2860, c + 0x2840, 12);
-        std::memcpy(c + 0x2740, c + 0x2840, 12);
-    }
-    return res;
-}
-
-constexpr DWORD kCreateEffectRva = 0x7570E0;
-typedef void (__thiscall *CreateEffectFn)(void* thisPtr, int effectId, void* transform);
-CreateEffectFn g_origCreateEffect = nullptr;
-
-void __fastcall CreateEffect_Hook(void* thisPtr, void* dummyEdx, int effectId, void* transform)
-{
-    float vrMat[16] = {};
-    void* actualTransform = transform;
-    if (thisPtr && transform && ArmIk_IsActiveWeapon(thisPtr) && ArmIk_IsTargetWeapon(thisPtr)) {
-        if (ArmIk_TransformWeaponEffectMatrix(thisPtr, static_cast<const float*>(transform), vrMat)) {
-            actualTransform = vrMat;
-        }
-    }
-    if (g_origCreateEffect) {
-        g_origCreateEffect(thisPtr, effectId, actualTransform);
-    }
-}
-
-constexpr DWORD kCreateEffect2Rva = 0x757110;
-typedef void (__thiscall *CreateEffect2Fn)(void* thisPtr, int effectId, void* transform, int parent);
-CreateEffect2Fn g_origCreateEffect2 = nullptr;
-
-void __fastcall CreateEffect2_Hook(void* thisPtr, void* dummyEdx, int effectId, void* transform, int parent)
-{
-    float vrMat[16] = {};
-    void* actualTransform = transform;
-    if (thisPtr && transform && ArmIk_IsActiveWeapon(thisPtr) && ArmIk_IsTargetWeapon(thisPtr)) {
-        if (ArmIk_TransformWeaponEffectMatrix(thisPtr, static_cast<const float*>(transform), vrMat)) {
-            actualTransform = vrMat;
-        }
-    }
-    if (g_origCreateEffect2) {
-        g_origCreateEffect2(thisPtr, effectId, actualTransform, parent);
-    }
 }
 
 struct Patch {
@@ -246,36 +152,6 @@ void LaserPatch_Install()
         Log_Printf("LaserPatch: hooked mouse laser collision trace at re5dx9.exe+%lX", kLaserTraceRva);
     } else {
         Log_Printf("LaserPatch: failed to hook mouse laser trace (%d)", static_cast<int>(st));
-    }
-
-    // Hook gamepad laser collision raycast (0x769280 / RVA 0x769280):
-    void* gamepadTraceTarget = exe + kLaserGamepadTraceRva;
-    st = MH_CreateHook(gamepadTraceTarget, reinterpret_cast<void*>(&LaserGamepadTrace_Hook), reinterpret_cast<void**>(&g_origLaserGamepadTrace));
-    if (st == MH_OK) {
-        MH_EnableHook(gamepadTraceTarget);
-        Log_Printf("LaserPatch: hooked gamepad laser collision trace at re5dx9.exe+%lX", kLaserGamepadTraceRva);
-    } else {
-        Log_Printf("LaserPatch: failed to hook gamepad laser trace (%d)", static_cast<int>(st));
-    }
-
-    // Weapon muzzle flash / smoke effect hook (0xb570e0 / RVA 0x7570E0):
-    void* createEffectTarget = exe + kCreateEffectRva;
-    st = MH_CreateHook(createEffectTarget, reinterpret_cast<void*>(&CreateEffect_Hook), reinterpret_cast<void**>(&g_origCreateEffect));
-    if (st == MH_OK) {
-        MH_EnableHook(createEffectTarget);
-        Log_Printf("LaserPatch: hooked cWp::createEffect at re5dx9.exe+%lX", kCreateEffectRva);
-    } else {
-        Log_Printf("LaserPatch: failed to hook cWp::createEffect (%d)", static_cast<int>(st));
-    }
-
-    // Weapon effect 2 hook (0xb57110 / RVA 0x757110):
-    void* createEffect2Target = exe + kCreateEffect2Rva;
-    st = MH_CreateHook(createEffect2Target, reinterpret_cast<void*>(&CreateEffect2_Hook), reinterpret_cast<void**>(&g_origCreateEffect2));
-    if (st == MH_OK) {
-        MH_EnableHook(createEffect2Target);
-        Log_Printf("LaserPatch: hooked cWp::createEffect2 at re5dx9.exe+%lX", kCreateEffect2Rva);
-    } else {
-        Log_Printf("LaserPatch: failed to hook cWp::createEffect2 (%d)", static_cast<int>(st));
     }
 }
 

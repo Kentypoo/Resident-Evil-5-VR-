@@ -9464,15 +9464,7 @@ void SteadyGunNow()
                         continue;
                     sk.settleFrames = 0;
                 }
-                int gripJoint = nearestIdx;
-                unsigned char* remap = nullptr;
-                if (TryRead(&remap, sk.object + 0x31c, sizeof(remap)) && remap) {
-                    unsigned char gIdx = 0xFF;
-                    if (TryRead(&gIdx, remap + 1, sizeof(gIdx)) && gIdx != 0xFF && gIdx < n && s_good[gIdx]) {
-                        gripJoint = gIdx;
-                    }
-                }
-                sk.anchor = gripJoint;
+                sk.anchor = nearestIdx;
                 std::memcpy(sk.holdRot[0], s_rel[sk.anchor], sizeof(s_rel[0]));
                 std::memcpy(sk.holdPos[0], s_relPos[sk.anchor], sizeof(s_relPos[0]));
                 // Learned, so the next time this weapon comes up it goes
@@ -9571,37 +9563,6 @@ void SteadyGunNow()
             // The gun handle must NEVER translate out of the palm during recoil kick:
             for (int k = 0; k < 3; ++k)
                 usePos[k] = sk.holdPos[0][k];
-
-            // User-requested weapon grip alignment along hand forward/back axis (local Z, hr[6..8]):
-            // (1 game unit is ~1.16 cm; 1 inch is ~2.54 cm -> ~2.2 units)
-            uintptr_t wepVt = 0;
-            TryRead(&wepVt, sk.object, sizeof(wepVt));
-            const uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
-
-            unsigned char remapBytes[128] = {};
-            unsigned char* pRemap = nullptr;
-            if (TryRead(&pRemap, sk.object + 0x31c, sizeof(pRemap)) && pRemap) {
-                TryRead(remapBytes, pRemap, sizeof(remapBytes));
-            }
-
-            const bool isBeretta = (wepVt == 0x1030840 || wepVt == (base + 0xC30840) || wepVt == 0x10329b0 || wepVt == (base + 0xC329B0)
-                || (remapBytes[0x65] == 7 && remapBytes[0x64] == 4));
-            const bool isColt = (wepVt == 0x1030668 || wepVt == (base + 0xC30668) || wepVt == 0x1032780 || wepVt == (base + 0xC32780)
-                || (remapBytes[0x65] == 3 && remapBytes[0x64] == 4));
-            const bool isShotgun = (wepVt == 0x1027450 || wepVt == (base + 0xC27450) || wepVt == 0x1027bb0 || wepVt == (base + 0xC27BB0)
-                || wepVt == 0x1032ba8 || wepVt == (base + 0xC32BA8)
-                || remapBytes[0x67] == 6 || (remapBytes[0x64] == 3 && remapBytes[0x67] == 4));
-
-            if (isBeretta) {
-                // Beretta: move forward 1 inch (-2.2 units along wrist X barrel axis)
-                usePos[0] -= 2.2f;
-            } else if (isColt) {
-                // Colt Magnum: move backward 1 inch (+2.2 units along wrist X barrel axis)
-                usePos[0] += 2.2f;
-            } else if (isShotgun) {
-                // Shotgun: move backward 1 inch (+2.2 units along wrist X barrel axis)
-                usePos[0] += 2.2f;
-            }
 
             float want[9], wantPos[3];
             Mul3(useRot, hr, want);
@@ -9718,39 +9679,25 @@ void SteadyGunNow()
 
                 // Muzzle bone Row 0 is the weapon's barrel bore axis:
                 float fwdDir[3] = { g_activeLaserMuzDir[0], g_activeLaserMuzDir[1], g_activeLaserMuzDir[2] };
-                const float handFwd[3] = { -hr[0], -hr[1], -hr[2] };
-                float refFwd[3] = { handFwd[0], handFwd[1], handFwd[2] };
                 if (haveGrip) {
                     const float fromGrip[3] = { realMuzPos[0] - realGripPos[0], realMuzPos[1] - realGripPos[1], realMuzPos[2] - realGripPos[2] };
-                    if (Length3(fromGrip) > 5.0f) {
-                        refFwd[0] = fromGrip[0];
-                        refFwd[1] = fromGrip[1];
-                        refFwd[2] = fromGrip[2];
-                        Normalise3(refFwd);
-                        if (Dot3(refFwd, handFwd) < 0.0f) {
-                            refFwd[0] = handFwd[0];
-                            refFwd[1] = handFwd[1];
-                            refFwd[2] = handFwd[2];
+                    if (Length3(fromGrip) > 3.0f) {
+                        float boreDir[3] = { fromGrip[0], fromGrip[1], fromGrip[2] };
+                        Normalise3(boreDir);
+                        // If fwdDir points opposite to boreDir (towards receiver), flip it forward:
+                        if (Dot3(fwdDir, boreDir) < 0.0f) {
+                            fwdDir[0] = -fwdDir[0];
+                            fwdDir[1] = -fwdDir[1];
+                            fwdDir[2] = -fwdDir[2];
                         }
                     }
-                }
-                if (Dot3(fwdDir, refFwd) < 0.0f) {
-                    fwdDir[0] = -fwdDir[0];
-                    fwdDir[1] = -fwdDir[1];
-                    fwdDir[2] = -fwdDir[2];
                 }
                 Normalise3(fwdDir);
                 std::memcpy(g_activeLaserDir, fwdDir, sizeof(fwdDir));
             } else {
                 g_activeLaserHaveMuz = false;
-                // Fallback to weapon orientation Row 0:
-                float fwdDir[3] = { want[0], want[1], want[2] };
-                const float handFwd[3] = { -hr[0], -hr[1], -hr[2] };
-                if (Dot3(fwdDir, handFwd) < 0.0f) {
-                    fwdDir[0] = -fwdDir[0];
-                    fwdDir[1] = -fwdDir[1];
-                    fwdDir[2] = -fwdDir[2];
-                }
+                // Fallback to weapon orientation Row 2:
+                float fwdDir[3] = { want[6], want[7], want[8] };
                 Normalise3(fwdDir);
                 std::memcpy(g_activeLaserDir, fwdDir, sizeof(fwdDir));
                 float mPos[3] = { wantPos[0] + fwdDir[0] * 15.0f, wantPos[1] + fwdDir[1] * 15.0f, wantPos[2] + fwdDir[2] * 15.0f };
@@ -11911,28 +11858,25 @@ bool ArmIk_TransformLaserRay(const void* character, const float inOrig[3], const
     if (GetTickCount64() - g_activeLaserMs > 500)
         return false;
 
-    // Check if Capcom provided a valid origin:
-    const float origLen2 = inOrig[0] * inOrig[0] + inOrig[1] * inOrig[1] + inOrig[2] * inOrig[2];
-    const bool haveCapcomOrig = origLen2 > 1.0f;
-
-    if (haveCapcomOrig) {
-        // Delta from Capcom's vanilla aim stance grip anchor to Capcom's computed laser origin:
-        const float dOrig[3] = {
-            inOrig[0] - g_activeLaserIsPos[0],
-            inOrig[1] - g_activeLaserIsPos[1],
-            inOrig[2] - g_activeLaserIsPos[2]
-        };
-        // Transform origin rigidly by the exact weapon move to VR hand:
-        for (int k = 0; k < 3; ++k) {
-            outOrig[k] = g_activeLaserWantPos[k]
-                + dOrig[0] * g_activeLaserMove[k]
-                + dOrig[1] * g_activeLaserMove[3 + k]
-                + dOrig[2] * g_activeLaserMove[6 + k];
-        }
-    } else if (g_activeLaserHaveMuz) {
+    if (g_activeLaserHaveMuz) {
         std::memcpy(outOrig, g_activeLaserMuzPos, sizeof(g_activeLaserMuzPos));
     } else {
-        std::memcpy(outOrig, g_activeLaserOrig, sizeof(g_activeLaserOrig));
+        const float origLen2 = inOrig[0] * inOrig[0] + inOrig[1] * inOrig[1] + inOrig[2] * inOrig[2];
+        if (origLen2 > 1.0f) {
+            const float dOrig[3] = {
+                inOrig[0] - g_activeLaserIsPos[0],
+                inOrig[1] - g_activeLaserIsPos[1],
+                inOrig[2] - g_activeLaserIsPos[2]
+            };
+            for (int k = 0; k < 3; ++k) {
+                outOrig[k] = g_activeLaserWantPos[k]
+                    + dOrig[0] * g_activeLaserMove[k]
+                    + dOrig[1] * g_activeLaserMove[3 + k]
+                    + dOrig[2] * g_activeLaserMove[6 + k];
+            }
+        } else {
+            std::memcpy(outOrig, g_activeLaserOrig, sizeof(g_activeLaserOrig));
+        }
     }
 
     // Direction is rigidly locked to the weapon barrel bore axis in VR hand:
