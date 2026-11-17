@@ -284,4 +284,5 @@ bool ArmIk_IsActiveWeapon(const void* weapon);
 bool ArmIk_IsTargetWeapon(const void* weapon);
 bool ArmIk_TransformWeaponMatrix(const float* inMat, float outMat[16]);
 bool ArmIk_TransformWeaponEffectPos(const void* weapon, const float inPos[4], float outPos[4]);
+bool ArmIk_TransformWeaponEffectMatrix(const void* weapon, const float inMat[16], float outMat[16]);
 

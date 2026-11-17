@@ -9575,18 +9575,32 @@ void SteadyGunNow()
             // User-requested weapon grip alignment along hand forward/back axis (local Z, hr[6..8]):
             // (1 game unit is ~1.16 cm; 1 inch is ~2.54 cm -> ~2.2 units)
             uintptr_t wepVt = 0;
-            if (TryRead(&wepVt, sk.object, sizeof(wepVt))) {
-                const uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
-                if (wepVt == 0x10329b0 || wepVt == (base + 0xC329B0)) {
-                    // Beretta: move forward 1 inch (+2.2 units)
-                    usePos[2] += 2.2f;
-                } else if (wepVt == 0x1032780 || wepVt == (base + 0xC32780)) {
-                    // Colt Magnum: move backward 1 inch (-2.2 units)
-                    usePos[2] -= 2.2f;
-                } else if (wepVt == 0x1032ba8 || wepVt == (base + 0xC32BA8)) {
-                    // Shotgun: move backward 1 inch (-2.2 units)
-                    usePos[2] -= 2.2f;
-                }
+            TryRead(&wepVt, sk.object, sizeof(wepVt));
+            const uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
+
+            unsigned char remapBytes[128] = {};
+            unsigned char* pRemap = nullptr;
+            if (TryRead(&pRemap, sk.object + 0x31c, sizeof(pRemap)) && pRemap) {
+                TryRead(remapBytes, pRemap, sizeof(remapBytes));
+            }
+
+            const bool isBeretta = (wepVt == 0x1030840 || wepVt == (base + 0xC30840) || wepVt == 0x10329b0 || wepVt == (base + 0xC329B0)
+                || (remapBytes[0x65] == 7 && remapBytes[0x64] == 4));
+            const bool isColt = (wepVt == 0x1030668 || wepVt == (base + 0xC30668) || wepVt == 0x1032780 || wepVt == (base + 0xC32780)
+                || (remapBytes[0x65] == 3 && remapBytes[0x64] == 4));
+            const bool isShotgun = (wepVt == 0x1027450 || wepVt == (base + 0xC27450) || wepVt == 0x1027bb0 || wepVt == (base + 0xC27BB0)
+                || wepVt == 0x1032ba8 || wepVt == (base + 0xC32BA8)
+                || remapBytes[0x67] == 6 || (remapBytes[0x64] == 3 && remapBytes[0x67] == 4));
+
+            if (isBeretta) {
+                // Beretta: move forward 1 inch (-2.2 units along wrist X barrel axis)
+                usePos[0] -= 2.2f;
+            } else if (isColt) {
+                // Colt Magnum: move backward 1 inch (+2.2 units along wrist X barrel axis)
+                usePos[0] += 2.2f;
+            } else if (isShotgun) {
+                // Shotgun: move backward 1 inch (+2.2 units along wrist X barrel axis)
+                usePos[0] += 2.2f;
             }
 
             float want[9], wantPos[3];
@@ -9704,22 +9718,26 @@ void SteadyGunNow()
 
                 // Muzzle bone Row 0 is the weapon's barrel bore axis:
                 float fwdDir[3] = { g_activeLaserMuzDir[0], g_activeLaserMuzDir[1], g_activeLaserMuzDir[2] };
+                const float handFwd[3] = { -hr[0], -hr[1], -hr[2] };
+                float refFwd[3] = { handFwd[0], handFwd[1], handFwd[2] };
                 if (haveGrip) {
-                    // Vector from grip anchor to barrel muzzle points forward along the weapon:
                     const float fromGrip[3] = { realMuzPos[0] - realGripPos[0], realMuzPos[1] - realGripPos[1], realMuzPos[2] - realGripPos[2] };
-                    if (Length3(fromGrip) > 5.0f && Dot3(fwdDir, fromGrip) < 0.0f) {
-                        fwdDir[0] = -fwdDir[0];
-                        fwdDir[1] = -fwdDir[1];
-                        fwdDir[2] = -fwdDir[2];
+                    if (Length3(fromGrip) > 5.0f) {
+                        refFwd[0] = fromGrip[0];
+                        refFwd[1] = fromGrip[1];
+                        refFwd[2] = fromGrip[2];
+                        Normalise3(refFwd);
+                        if (Dot3(refFwd, handFwd) < 0.0f) {
+                            refFwd[0] = handFwd[0];
+                            refFwd[1] = handFwd[1];
+                            refFwd[2] = handFwd[2];
+                        }
                     }
-                } else {
-                    // Fallback to hand forward pointing direction (never use animated Chris forearm):
-                    const float handFwd[3] = { hr[6], hr[7], hr[8] };
-                    if (Dot3(fwdDir, handFwd) < 0.0f) {
-                        fwdDir[0] = -fwdDir[0];
-                        fwdDir[1] = -fwdDir[1];
-                        fwdDir[2] = -fwdDir[2];
-                    }
+                }
+                if (Dot3(fwdDir, refFwd) < 0.0f) {
+                    fwdDir[0] = -fwdDir[0];
+                    fwdDir[1] = -fwdDir[1];
+                    fwdDir[2] = -fwdDir[2];
                 }
                 Normalise3(fwdDir);
                 std::memcpy(g_activeLaserDir, fwdDir, sizeof(fwdDir));
@@ -9727,7 +9745,7 @@ void SteadyGunNow()
                 g_activeLaserHaveMuz = false;
                 // Fallback to weapon orientation Row 0:
                 float fwdDir[3] = { want[0], want[1], want[2] };
-                const float handFwd[3] = { hr[6], hr[7], hr[8] };
+                const float handFwd[3] = { -hr[0], -hr[1], -hr[2] };
                 if (Dot3(fwdDir, handFwd) < 0.0f) {
                     fwdDir[0] = -fwdDir[0];
                     fwdDir[1] = -fwdDir[1];
@@ -11941,8 +11959,24 @@ bool ArmIk_IsTargetWeapon(const void* weapon)
     uintptr_t vt = 0;
     if (!TryRead(&vt, weapon, sizeof(vt))) return false;
     const uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
-    return vt == (base + 0xC329B0) || vt == (base + 0xC32780) || vt == (base + 0xC32BA8)
-        || vt == 0x10329b0 || vt == 0x1032780 || vt == 0x1032ba8;
+    if (vt == (base + 0xC30840) || vt == 0x1030840     // Beretta M92F
+        || vt == (base + 0xC30668) || vt == 0x1030668 // Colt Magnum
+        || vt == (base + 0xC27450) || vt == 0x1027450 // Shotgun 1
+        || vt == (base + 0xC27BB0) || vt == 0x1027bb0 // Shotgun 2
+        || vt == (base + 0xC329B0) || vt == 0x10329b0
+        || vt == (base + 0xC32780) || vt == 0x1032780
+        || vt == (base + 0xC32BA8) || vt == 0x1032ba8) {
+        return true;
+    }
+    // Also check remap signatures for generic fallback:
+    unsigned char* pRemap = nullptr;
+    if (TryRead(&pRemap, static_cast<const unsigned char*>(weapon) + 0x31c, sizeof(pRemap)) && pRemap) {
+        unsigned char r[128] = {};
+        if (TryRead(r, pRemap, sizeof(r))) {
+            if (r[0x64] != 0xFF || r[0x67] != 0xFF) return true;
+        }
+    }
+    return false;
 }
 
 bool ArmIk_TransformWeaponMatrix(const float* inMat, float outMat[16])
@@ -11975,10 +12009,46 @@ bool ArmIk_TransformWeaponMatrix(const float* inMat, float outMat[16])
     return true;
 }
 
+bool ArmIk_TransformWeaponEffectMatrix(const void* weapon, const float inMat[16], float outMat[16])
+{
+    if (!weapon || !inMat || !outMat) return false;
+    if (GetTickCount64() - g_activeLaserMs > 500) return false;
+
+    // Start with weapon matrix transformed into VR space:
+    if (!ArmIk_TransformWeaponMatrix(inMat, outMat)) {
+        if (!TryRead(outMat, inMat, sizeof(float) * 16)) return false;
+    }
+
+    // Anchor position directly to the verified physical VR muzzle tip for muzzle flashes and smoke:
+    if (g_activeLaserHaveMuz) {
+        outMat[12] = g_activeLaserMuzPos[0];
+        outMat[13] = g_activeLaserMuzPos[1];
+        outMat[14] = g_activeLaserMuzPos[2];
+        outMat[15] = 1.0f;
+
+        // Ensure Row 0 points strictly forward along the barrel bore axis:
+        outMat[0] = g_activeLaserDir[0];
+        outMat[1] = g_activeLaserDir[1];
+        outMat[2] = g_activeLaserDir[2];
+        outMat[3] = 0.0f;
+    }
+    return true;
+}
+
 bool ArmIk_TransformWeaponEffectPos(const void* weapon, const float inPos[4], float outPos[4])
 {
     if (!weapon || !inPos || !outPos) return false;
     if (GetTickCount64() - g_activeLaserMs > 500) return false;
+
+    // Anchor directly to the verified physical VR muzzle tip for muzzle flashes and smoke:
+    if (g_activeLaserHaveMuz) {
+        outPos[0] = g_activeLaserMuzPos[0];
+        outPos[1] = g_activeLaserMuzPos[1];
+        outPos[2] = g_activeLaserMuzPos[2];
+        outPos[3] = 1.0f;
+        return true;
+    }
+
     float origPos[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     if (!TryRead(origPos, inPos, 12)) return false;
     TryRead(&origPos[3], reinterpret_cast<const float*>(inPos) + 3, sizeof(float));
