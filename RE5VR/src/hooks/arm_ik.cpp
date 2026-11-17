@@ -9564,6 +9564,74 @@ void SteadyGunNow()
             for (int k = 0; k < 3; ++k)
                 usePos[k] = sk.holdPos[0][k];
 
+            // Weapon grip placement along hand longitudinal axis (Axis 0):
+            // Default Capcom attachment leaves Colt and Shotgun sitting forward on the knuckles (+3.5 units moves them back into palm).
+            // Beretta sits slightly too far back (-2.2 units moves it forward 1 inch).
+            uintptr_t wepVt = 0;
+            TryRead(&wepVt, sk.object, sizeof(wepVt));
+            const uintptr_t base = (uintptr_t)GetModuleHandleA(nullptr);
+
+            unsigned int wepId14 = 0;
+            TryRead(&wepId14, sk.object + 0x14, sizeof(wepId14));
+            unsigned int wepId24 = 0;
+            TryRead(&wepId24, sk.object + 0x24, sizeof(wepId24));
+
+            unsigned char remapBytes[128] = {};
+            unsigned char* pRemap = nullptr;
+            if (TryRead(&pRemap, sk.object + 0x31c, sizeof(pRemap)) && pRemap) {
+                TryRead(remapBytes, pRemap, sizeof(remapBytes));
+            }
+
+            const bool isShotgun = ((wepId14 == 0x0203 || (wepId14 & 0xFF) == 3 || wepId24 == 0x0203
+                || wepVt == 0x1027450 || wepVt == (base + 0xC27450)
+                || wepVt == 0x1027bb0 || wepVt == (base + 0xC27BB0)
+                || wepVt == 0x1032ba8 || wepVt == (base + 0xC32BA8)
+                || (pRemap && remapBytes[0x67] != 0xFF && remapBytes[0x67] < sk.count))
+                && (wepId14 != 0x0204 && (wepId14 & 0xFF) != 4));
+
+            const bool isColt = (!isShotgun && (wepId14 == 0x0205 || (wepId14 & 0xFF) == 5 || wepId24 == 0x0205
+                || wepVt == 0x1030668 || wepVt == (base + 0xC30668)
+                || wepVt == 0x1032780 || wepVt == (base + 0xC32780)
+                || (pRemap && remapBytes[0x67] == 0xFF && (remapBytes[0x65] == 3 || (remapBytes[0x64] == 4 && remapBytes[0x65] < 6)))));
+
+            const bool isBeretta = (!isShotgun && !isColt && (wepId14 == 0x0201 || (wepId14 & 0xFF) == 1 || wepId24 == 0x0201
+                || wepVt == 0x1030840 || wepVt == (base + 0xC30840)
+                || wepVt == 0x10329b0 || wepVt == (base + 0xC329B0)
+                || (pRemap && remapBytes[0x67] == 0xFF && remapBytes[0x65] == 7)));
+
+            static float s_iniColt = 3.5f, s_iniShotgun = 3.5f, s_iniBeretta = -2.2f;
+            static bool s_iniGripLoaded = false;
+            if (!s_iniGripLoaded) {
+                s_iniGripLoaded = true;
+                char ini[MAX_PATH];
+                GetRe5VrIniPath(ini);
+                char val[32];
+                if (GetPrivateProfileStringA("VR", "ColtGripOffset", "", val, sizeof(val), ini) > 0)
+                    s_iniColt = static_cast<float>(std::atof(val));
+                if (GetPrivateProfileStringA("VR", "ShotgunGripOffset", "", val, sizeof(val), ini) > 0)
+                    s_iniShotgun = static_cast<float>(std::atof(val));
+                if (GetPrivateProfileStringA("VR", "BerettaGripOffset", "", val, sizeof(val), ini) > 0)
+                    s_iniBeretta = static_cast<float>(std::atof(val));
+            }
+
+            const float handSign = settings.characterLeftHanded ? -1.0f : 1.0f;
+            if (isShotgun) {
+                usePos[0] += s_iniShotgun * handSign;
+            } else if (isColt) {
+                usePos[0] += s_iniColt * handSign;
+            } else if (isBeretta) {
+                usePos[0] += s_iniBeretta * handSign;
+            }
+
+            static const void* s_lastWepLogged = nullptr;
+            if (sk.object != s_lastWepLogged) {
+                s_lastWepLogged = sk.object;
+                Log_Printf("WeaponGrip: obj=%p vt=%08X id14=%08X id24=%08X remap[67]=%02X -> shotgun=%d colt=%d beretta=%d (offset=%.2f)",
+                    sk.object, static_cast<unsigned>(wepVt), wepId14, wepId24, remapBytes[0x67],
+                    isShotgun ? 1 : 0, isColt ? 1 : 0, isBeretta ? 1 : 0,
+                    isShotgun ? s_iniShotgun : (isColt ? s_iniColt : (isBeretta ? s_iniBeretta : 0.0f)));
+            }
+
             float want[9], wantPos[3];
             Mul3(useRot, hr, want);
             for (int k = 0; k < 3; ++k)
@@ -11923,6 +11991,12 @@ bool ArmIk_IsTargetWeapon(const void* weapon)
         || vt == (base + 0xC32BA8) || vt == 0x1032ba8) {
         return true;
     }
+    unsigned int id14 = 0;
+    if (TryRead(&id14, static_cast<const unsigned char*>(weapon) + 0x14, sizeof(id14))) {
+        unsigned short cat = static_cast<unsigned short>(id14 & 0xFFFF);
+        if (cat >= 0x0201 && cat <= 0x0207) return true;
+        if (id14 >= 1 && id14 <= 7) return true;
+    }
     // Also check remap signatures for generic fallback:
     unsigned char* pRemap = nullptr;
     if (TryRead(&pRemap, static_cast<const unsigned char*>(weapon) + 0x31c, sizeof(pRemap)) && pRemap) {
@@ -11981,11 +12055,29 @@ bool ArmIk_TransformWeaponEffectMatrix(const void* weapon, const float inMat[16]
         outMat[14] = g_activeLaserMuzPos[2];
         outMat[15] = 1.0f;
 
-        // Ensure Row 0 points strictly forward along the barrel bore axis:
-        outMat[0] = g_activeLaserDir[0];
-        outMat[1] = g_activeLaserDir[1];
-        outMat[2] = g_activeLaserDir[2];
-        outMat[3] = 0.0f;
+        // Build a proper orthonormal 3x3 orientation from bore direction:
+        float fwd[3] = { g_activeLaserDir[0], g_activeLaserDir[1], g_activeLaserDir[2] };
+        Normalise3(fwd);
+        float up[3] = { outMat[4], outMat[5], outMat[6] };
+        const float dot = Dot3(up, fwd);
+        up[0] -= fwd[0] * dot;
+        up[1] -= fwd[1] * dot;
+        up[2] -= fwd[2] * dot;
+        if (!Normalise3(up)) {
+            up[0] = 0.0f; up[1] = 1.0f; up[2] = 0.0f;
+            const float dot2 = Dot3(up, fwd);
+            up[0] -= fwd[0] * dot2;
+            up[1] -= fwd[1] * dot2;
+            up[2] -= fwd[2] * dot2;
+            Normalise3(up);
+        }
+        float right[3];
+        Cross3(up, fwd, right);
+        Normalise3(right);
+
+        outMat[0] = fwd[0];   outMat[1] = fwd[1];   outMat[2] = fwd[2];   outMat[3] = 0.0f;
+        outMat[4] = up[0];    outMat[5] = up[1];    outMat[6] = up[2];    outMat[7] = 0.0f;
+        outMat[8] = right[0]; outMat[9] = right[1]; outMat[10] = right[2]; outMat[11] = 0.0f;
     }
     return true;
 }
