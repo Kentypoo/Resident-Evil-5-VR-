@@ -9591,12 +9591,12 @@ void SteadyGunNow()
             }
 
             // Identify muzzle joint from weapon's bone remap table:
-            // 0x67 is barrel tip (shotguns), 0x64 is muzzle slot (pistols/rifles), 0x11 is alt muzzle.
-            // Never include 0x65 (which is the rear sight/hammer on handguns!).
+            // 0x64 is muzzle slot (handguns/rifles/shotguns/magnums), 0x11 is alt muzzle.
+            // Never include 0x67 (stock/buttplate) or 0x65 (rear sight/hammer).
             int muzzleJoint = -1;
             unsigned char* remap = nullptr;
             if (TryRead(&remap, sk.object + 0x31c, sizeof(remap)) && remap) {
-                const unsigned char kMuzzleIds[] = { 0x67, 0x64, 0x11 };
+                const unsigned char kMuzzleIds[] = { 0x64, 0x11 };
                 for (unsigned char mid : kMuzzleIds) {
                     unsigned char mIdx = 0xFF;
                     if (TryRead(&mIdx, remap + mid, sizeof(mIdx)) && mIdx != 0xFF && mIdx < n && s_good[mIdx]) {
@@ -9606,13 +9606,15 @@ void SteadyGunNow()
                 }
             }
             if (muzzleJoint < 0) {
+                float gunFwd[3] = { s_mat[anchor][0], s_mat[anchor][1], s_mat[anchor][2] };
+                Normalise3(gunFwd);
                 float bestProj = 0.0f;
                 for (int i = 0; i < n; ++i) {
                     if (!s_good[i] || i == anchor) continue;
                     const float* mMat = s_mat[i];
                     const float* aMat = s_mat[anchor];
                     const float dVec[3] = { mMat[12] - aMat[12], mMat[13] - aMat[13], mMat[14] - aMat[14] };
-                    const float proj = Dot3(dVec, armFwd);
+                    const float proj = Dot3(dVec, gunFwd);
                     if (proj > bestProj) {
                         bestProj = proj;
                         muzzleJoint = i;
@@ -9691,14 +9693,23 @@ void SteadyGunNow()
                             fwdDir[2] = -fwdDir[2];
                         }
                     }
+                } else if (Dot3(fwdDir, armFwd) < 0.0f) {
+                    fwdDir[0] = -fwdDir[0];
+                    fwdDir[1] = -fwdDir[1];
+                    fwdDir[2] = -fwdDir[2];
                 }
                 Normalise3(fwdDir);
                 std::memcpy(g_activeLaserDir, fwdDir, sizeof(fwdDir));
             } else {
                 g_activeLaserHaveMuz = false;
-                // Fallback to weapon orientation Row 2:
-                float fwdDir[3] = { want[6], want[7], want[8] };
+                // Fallback to weapon orientation Row 0:
+                float fwdDir[3] = { want[0], want[1], want[2] };
                 Normalise3(fwdDir);
+                if (Dot3(fwdDir, armFwd) < 0.0f) {
+                    fwdDir[0] = -fwdDir[0];
+                    fwdDir[1] = -fwdDir[1];
+                    fwdDir[2] = -fwdDir[2];
+                }
                 std::memcpy(g_activeLaserDir, fwdDir, sizeof(fwdDir));
                 float mPos[3] = { wantPos[0] + fwdDir[0] * 15.0f, wantPos[1] + fwdDir[1] * 15.0f, wantPos[2] + fwdDir[2] * 15.0f };
                 std::memcpy(g_activeLaserOrig, mPos, sizeof(mPos));
