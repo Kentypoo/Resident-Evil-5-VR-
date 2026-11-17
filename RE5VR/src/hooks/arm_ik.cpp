@@ -1261,16 +1261,27 @@ void PublishStatus(const ArmIkStatus& s)
 // under control even on the frames the animation wins the pose, and both come
 // from the same solve so they cannot disagree.
 void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, int count, const ArmIkArm& arm,
-    const Rot3& r1, const Rot3& r2, const float shoulder[3])
+    const Rot3& r1, const Rot3& r2, const float shoulder[3], int clavJoint = -1, const Rot3* rClav = nullptr, const float* clavPivot = nullptr)
 {
     int subtree[kMaxJoints];
-    const int n = Subtree(parents, count, arm.shoulder, subtree);
 
-    // 1. Rotate upper arm subtree around the shoulder pivot (pure rigid rotation, zero stretching):
-    for (int i = 0; i < n; ++i)
-        RotateJointWorld(joints, subtree[i], r1, shoulder);
+    // 1. Natural rotational shoulder forward swing: rotate clavicle and arm subtree around sternum (zero bone stretching):
+    if (rClav && clavJoint >= 0 && clavJoint < count && clavPivot) {
+        const int nClav = Subtree(parents, count, clavJoint, subtree);
+        for (int i = 0; i < nClav; ++i)
+            RotateJointWorld(joints, subtree[i], *rClav, clavPivot);
+    }
 
-    // 2. Rotate forearm subtree around the true, updated elbow position:
+    // 2. Rotate upper arm subtree around the updated shoulder pivot:
+    float shPivot[3];
+    if (!JointWorldPos(joints, arm.shoulder, shPivot)) {
+        shPivot[0] = shoulder[0]; shPivot[1] = shoulder[1]; shPivot[2] = shoulder[2];
+    }
+    const int nSh = Subtree(parents, count, arm.shoulder, subtree);
+    for (int i = 0; i < nSh; ++i)
+        RotateJointWorld(joints, subtree[i], r1, shPivot);
+
+    // 3. Rotate forearm subtree around the true, updated elbow position:
     float elbowNow[3];
     if (JointWorldPos(joints, arm.elbow, elbowNow)) {
         const int nElbow = Subtree(parents, count, arm.elbow, subtree);
@@ -1316,8 +1327,59 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     if (outReach)
         *outReach = baseSpan;
 
+    // Natural rotational clavicle swing around sternum pivot (pure rotation, zero bone elongation):
+    const int clav = (arm.shoulder >= 0 && arm.shoulder < count) ? parents[arm.shoulder] : -1;
+    float clavPos[3];
+    Rot3 rClav = RotIdentity();
+    bool useClav = false;
+    float liveShoulder[3] = { shoulder[0], shoulder[1], shoulder[2] };
+
+    float toTargetOld[3];
+    Sub3(target, shoulder, toTargetOld);
+    const float rawDist = Length3(toTargetOld);
+
+    if (clav >= 0 && clav < count && JointWorldPos(joints, clav, clavPos)) {
+        float curClavV[3];
+        Sub3(shoulder, clavPos, curClavV);
+        const float clavLen = Length3(curClavV);
+        if (clavLen > 1.0f) {
+            float curClavDir[3] = { curClavV[0] / clavLen, curClavV[1] / clavLen, curClavV[2] / clavLen };
+            float toTargetFromClav[3];
+            Sub3(target, clavPos, toTargetFromClav);
+            const float distFromClav = Length3(toTargetFromClav);
+            if (distFromClav > 1.0f) {
+                float toward[3] = { toTargetFromClav[0] / distFromClav, toTargetFromClav[1] / distFromClav, toTargetFromClav[2] / distFromClav };
+
+                // Reach fraction: start protracting shoulders naturally when reaching out:
+                const float frac = baseSpan > 0.001f ? rawDist / baseSpan : 0.0f;
+                float tt = (frac - kClavicleOnset) / (1.0f - kClavicleOnset);
+                tt = tt < 0.0f ? 0.0f : (tt > 1.50f ? 1.50f : tt);
+                const float shDial = (XrInput_GetSettings().armIkShoulder > 0.05f) ? XrInput_GetSettings().armIkShoulder : 0.35f;
+                const float clavShare = (std::min)(0.55f, shDial * tt * 1.5f);
+
+                if (clavShare > 0.001f) {
+                    float clavDir[3];
+                    for (int i = 0; i < 3; ++i)
+                        clavDir[i] = curClavDir[i] + (toward[i] - curClavDir[i]) * clavShare;
+                    if (Normalise3(clavDir)) {
+                        rClav = RotBetween(curClavDir, clavDir);
+                        useClav = true;
+
+                        // Rotate the shoulder position around clavPos (sternum) by rClav:
+                        // Pure rigid arc rotation, zero bone elongation!
+                        float turned[3];
+                        RotApply(rClav, curClavV, turned);
+                        liveShoulder[0] = clavPos[0] + turned[0];
+                        liveShoulder[1] = clavPos[1] + turned[1];
+                        liveShoulder[2] = clavPos[2] + turned[2];
+                    }
+                }
+            }
+        }
+    }
+
     float toTarget[3];
-    Sub3(target, shoulder, toTarget);
+    Sub3(target, liveShoulder, toTarget);
     float dir[3] = { toTarget[0], toTarget[1], toTarget[2] };
     if (!Normalise3(dir))
         return false;
@@ -1354,34 +1416,35 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
             perp[0] = 1.0f; perp[1] = 0.0f; perp[2] = 0.0f;
         }
     }
-    float newElbow[3] = { shoulder[0] + dir[0] * a + perp[0] * h, shoulder[1] + dir[1] * a + perp[1] * h,
-        shoulder[2] + dir[2] * a + perp[2] * h };
-    float newWrist[3] = { shoulder[0] + dir[0] * d, shoulder[1] + dir[1] * d, shoulder[2] + dir[2] * d };
+    float newElbow[3] = { liveShoulder[0] + dir[0] * a + perp[0] * h, liveShoulder[1] + dir[1] * a + perp[1] * h,
+        liveShoulder[2] + dir[2] * a + perp[2] * h };
+    float newWrist[3] = { liveShoulder[0] + dir[0] * d, liveShoulder[1] + dir[1] * d, liveShoulder[2] + dir[2] * d };
 
-    // Two swings: the upper arm about the shoulder to put the elbow where it
+    // Two swings: the upper arm about the live shoulder to put the elbow where it
     // belongs, then the forearm about the elbow to put the hand on the target.
-    // Both are worked out here as world rotations, and only then turned into
-    // whichever kind of write is in use.
+    float haveUpper[3];
+    if (useClav)
+        RotApply(rClav, upperV, haveUpper);
+    else {
+        haveUpper[0] = upperV[0]; haveUpper[1] = upperV[1]; haveUpper[2] = upperV[2];
+    }
     float wantUpper[3];
-    Sub3(newElbow, shoulder, wantUpper);
-    float haveUpper[3] = { upperV[0], upperV[1], upperV[2] };
+    Sub3(newElbow, liveShoulder, wantUpper);
     if (!Normalise3(wantUpper) || !Normalise3(haveUpper))
         return false;
     const Rot3 r1 = RotBetween(haveUpper, wantUpper);
 
-    // Where the hand ends up after that first swing, worked out rather than
-    // read back: the forearm's rotation has to be measured from there, and
-    // with the local-pose write nothing has been moved yet to read.
-    float wristRel[3], wristAfter[3];
-    Sub3(wrist, shoulder, wristRel);
-    RotApply(r1, wristRel, wristAfter);
-    wristAfter[0] += shoulder[0];
-    wristAfter[1] += shoulder[1];
-    wristAfter[2] += shoulder[2];
-
-    float wantFore[3], haveFore[3];
+    // Forearm swing about elbow:
+    float foreAfterClav[3];
+    if (useClav)
+        RotApply(rClav, foreV, foreAfterClav);
+    else {
+        foreAfterClav[0] = foreV[0]; foreAfterClav[1] = foreV[1]; foreAfterClav[2] = foreV[2];
+    }
+    float haveFore[3];
+    RotApply(r1, foreAfterClav, haveFore);
+    float wantFore[3];
     Sub3(newWrist, newElbow, wantFore);
-    Sub3(wristAfter, newElbow, haveFore);
     if (!Normalise3(wantFore) || !Normalise3(haveFore))
         return false;
     const Rot3 r2 = RotBetween(haveFore, wantFore);
@@ -1452,7 +1515,7 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                 }
                 const float handed = Handedness(shoulderW);
                 float upperDir[3], foreDir[3];
-                Sub3(newElbow, shoulder, upperDir);
+                Sub3(newElbow, liveShoulder, upperDir);
                 Sub3(newWrist, newElbow, foreDir);
 
                 // 1:1 (2026-09-18). Up to here the forearm points from the elbow
@@ -1967,14 +2030,8 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                         }
                     }
                     const bool haveTrackedClav = (hand >= 0 && hand < kArmSlots) && g_haveTrackedClav[hand];
-                    const unsigned long long clavNowMs = GetTickCount64();
-                    float cP[3] = {};
-                    JointWorldPos(joints, clav, cP);
-                    const bool aimingUp = (target[1] - cP[1] > 8.0f);
-                    const bool lockClavWhileAiming = (g_solvingBody == kPlayerBody && !aimingUp
-                        && (g_aimingNow || (g_aimEdgeMs != 0 && clavNowMs - g_aimEdgeMs <= 400)));
-                    if (lockClavWhileAiming)
-                        clavShare = 0.0f;
+                    // Do not lock clavicle while aiming - allow natural rotational forward bend
+                    const bool lockClavWhileAiming = false;
                     // When aiming, clavicle is locked to standing rest pose by ArmIk_UntwistTorso:
                     if (haveClav && !lockClavWhileAiming && g_boneInRow >= 0) {
                         const int rootJoint = RootJoint(parents, count, arm.shoulder);
@@ -2473,7 +2530,8 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                     }
 
 
-                    ApplyWorldRotations(joints, parents, count, arm, r1, r2, shoulder);
+                    ApplyWorldRotations(joints, parents, count, arm, r1, r2, liveShoulder,
+                        useClav ? clav : -1, useClav ? &rClav : nullptr, useClav ? clavPos : nullptr);
                     return true;
                 }
             }
@@ -2523,7 +2581,8 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
 
     // Or the result, for when the pose cannot be reached in time: moves the arm
     // on screen and nothing else, because everything else recomposes.
-    ApplyWorldRotations(joints, parents, count, arm, r1, r2, shoulder);
+    ApplyWorldRotations(joints, parents, count, arm, r1, r2, liveShoulder,
+                        useClav ? clav : -1, useClav ? &rClav : nullptr, useClav ? clavPos : nullptr);
     return true;
 }
 
@@ -3904,7 +3963,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     } else if (inAim && s_haveStandingShoulder[hand]) {
                         const float dR = std::clamp(s_standingShoulderLocal[hand][0] - curLocal[0], -25.0f, 25.0f);
                         const float dU = std::clamp(s_standingShoulderLocal[hand][1] - curLocal[1], -25.0f, 25.0f);
-                        const float dF = std::clamp(s_standingShoulderLocal[hand][2] - curLocal[2], -25.0f, 25.0f);
+                        const float dF = 0.0f; // Do not lock shoulder anchor backwards on forward axis! Allow natural forward reach
                         for (int i = 0; i < 3; ++i)
                             shoulderPos[i] += right[i] * dR + up[i] * dU + forward[i] * dF;
                     }
@@ -11502,7 +11561,7 @@ void ArmIk_UntwistTorso()
             }
             float curGunYaw = 0.0f, curGunPitch = 0.0f;
             const bool aimingUp = inAim && XrInput_GetGunAim(&curGunYaw, &curGunPitch) && curGunPitch > 10.0f;
-            if (inAim && s_haveStandClav && !aimingUp) {
+            if (false && inAim && s_haveStandClav && !aimingUp) { // Do not lock clavicles back, allow natural forward reach
                 const int clavJoints[2] = { leftClav, rightClav };
                 for (int h = 0; h < 2; ++h) {
                     const int cJoint = clavJoints[h];
