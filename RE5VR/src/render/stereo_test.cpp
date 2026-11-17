@@ -1487,7 +1487,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const float neckDx = dx - hx * (kNeckAheadMeters * scale);
             const float neckDz = dz - hz * (kNeckAheadMeters * scale);
 
-            const bool roomscaleCapsuleActive = haveBodyEye && !departed && XrInput_GetSettings().roomStep;
+            const bool roomscaleCapsuleActive = haveBodyEye && XrInput_GetSettings().roomStep;
             if (roomscaleCapsuleActive) {
                 // Capsule position incorporates the neck roomscale offset (neckDx, neckDz).
                 // Add the eye-to-neck delta (dx - neckDx, dz - neckDz) directly to basis.camPos
@@ -1497,9 +1497,14 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 for (int i = 0; i < 3; ++i)
                     basis.camPos[i] += baseBasis.right[i] * eyeDiffX + baseBasis.forward[i] * eyeDiffZ;
                 basis.camPos[1] += dy;
-            } else {
+            } else if (!XrInput_GetSettings().roomStep) {
+                // Legacy lean-and-peek (roomscale capsule disabled):
                 for (int i = 0; i < 3; ++i)
                     basis.camPos[i] += baseBasis.right[i] * dx + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
+            } else {
+                // roomStep is enabled: Chris is already physically moved in room tracking space.
+                // Never add raw dx/dz room displacement to basis.camPos!
+                basis.camPos[1] += dy;
             }
             if (leftEye) {
                 AcquireSRWLockExclusive(&s_leanLock);

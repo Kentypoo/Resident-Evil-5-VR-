@@ -1820,9 +1820,12 @@ void PumpXrEvents()
             }
         } else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
             const auto& spaceEvent = reinterpret_cast<const XrEventDataReferenceSpaceChangePending&>(event);
-            Log_Printf("XRBridge: OpenXR reference space changed (type=%d) -> triggering full recenter",
+            Log_Printf("XRBridge: OpenXR reference space changed (type=%d) - preserving roomscale anchor",
                        static_cast<int>(spaceEvent.referenceSpaceType));
-            VRBridge_RequestRecenter("Meta button OpenXR system recenter");
+            // Do NOT call VRBridge_RequestRecenter here:
+            // SteamVR, Meta dashboard pauses, and OVRAS chaperone / redirected walking updates
+            // fire this event. Resetting the lean reference and anchor here caused players to
+            // teleport across the map or fall through the floor on pause.
         }
         event = { XR_TYPE_EVENT_DATA_BUFFER };
     }
@@ -1985,10 +1988,22 @@ void XrSubmitOneFrame()
                     StereoTest_RecenterTheatre();
                     Log_Printf("XRBridge: recentering - forward is now wherever the headset faces (yaw only)");
                 }
+                const bool positionValid = haveViews &&
+                    (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0 &&
+                    (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_TRACKED_BIT) != 0;
+
                 for (int eye = 0; eye < static_cast<int>(viewCount); ++eye) {
-                    next[eye].positionMeters[0] = views[eye].pose.position.x;
-                    next[eye].positionMeters[1] = views[eye].pose.position.y;
-                    next[eye].positionMeters[2] = views[eye].pose.position.z;
+                    if (positionValid) {
+                        const float px = views[eye].pose.position.x;
+                        const float py = views[eye].pose.position.y;
+                        const float pz = views[eye].pose.position.z;
+                        const bool isZero = (std::fabs(px) < 1e-4f && std::fabs(py) < 1e-4f && std::fabs(pz) < 1e-4f);
+                        if (!isZero || g_framesSincePoseLock < kPoseSettleFrames) {
+                            next[eye].positionMeters[0] = px;
+                            next[eye].positionMeters[1] = py;
+                            next[eye].positionMeters[2] = pz;
+                        }
+                    }
 
                     const XrQuaternionf& q = views[eye].pose.orientation;
                     // Belt-and-suspenders on top of orientationValid: this

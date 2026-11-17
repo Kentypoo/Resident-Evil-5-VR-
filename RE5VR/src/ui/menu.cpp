@@ -637,8 +637,17 @@ LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 {
     // The game is closing: VR has to be shut down while the process is still
     // whole, or d3d11.dll crashes on the way out.
-    if (msg == WM_CLOSE || msg == WM_DESTROY)
-        VRBridge_Shutdown(msg == WM_CLOSE ? "game window closing" : "game window destroyed");
+    if (msg == WM_CLOSE) {
+        VRBridge_Shutdown("game window closing");
+        Log_Printf("MenuWndProc: WM_CLOSE intercepted - exiting cleanly without confirmation popups");
+        ExitProcess(0);
+        return 0;
+    }
+    if (msg == WM_DESTROY) {
+        VRBridge_Shutdown("game window destroyed");
+        ExitProcess(0);
+        return 0;
+    }
     // One pointer, not two: over the game's own menus Windows shows its
     // cursor too, sitting on top of ours. Windows asks for the cursor shape
     // with WM_SETCURSOR on every mouse move, so answering "none" while the

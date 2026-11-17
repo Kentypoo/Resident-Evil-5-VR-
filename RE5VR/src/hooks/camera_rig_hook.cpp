@@ -6449,7 +6449,7 @@ bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[
             if (neckIndex != headIndex && neckIndex < 200
                 && TryRead(neck, g_lastPlayerJoints + neckIndex * kJointStride + kOffJointWorldPos, sizeof(neck))) {
                 const float gap[3] = { pivot[0] - neck[0], pivot[1] - neck[1], pivot[2] - neck[2] };
-                if (Length3(gap) < 60.0f) {
+                if (Length3(gap) < 60.0f || !g_watchdogRestored) {
                     std::memcpy(pivot, neck, sizeof(neck));
                     eyeAbove = g_vrEyeAboveNeck.load(std::memory_order_relaxed);
                 }
@@ -6537,7 +6537,7 @@ bool BuildHeadLockedView(void* self, float* out)
                 headAboveNeck = pivot[1] - neckPos[1];
                 // Only a neck: a joint a long way from the head is not one.
                 const float d[3] = { pivot[0] - neckPos[0], pivot[1] - neckPos[1], pivot[2] - neckPos[2] };
-                if (Length3(d) < 60.0f) {
+                if (Length3(d) < 60.0f || !g_watchdogRestored) {
                     std::memcpy(pivot, neckPos, sizeof(neckPos));
                     eyeAbove = g_vrEyeAboveNeck.load(std::memory_order_relaxed);
                     onNeck = true;
@@ -7967,11 +7967,34 @@ void HeadWatchdog_Tick()
     // head? - can be answered every frame regardless. In first person the
     // camera sits about 19 from the head PIVOT (the eye is 15 ahead and 11
     // above it), so 35 is inside-the-head with margin to spare.
-    bool wantVisible = true;
+    // Measure against the UNCOLLAPSED neck or chest joint so setting head scale to 0
+    // does NOT collapse our measurement point and cause infinite strobing!
     float pivot[3], cam[3];
-    if (TryRead(pivot, g_lastPlayerHead + kOffJointWorldPos, sizeof(pivot)) && LastCameraPosition(cam)) {
+    bool havePivot = false;
+    if (g_lastPlayerJoints && g_lastPlayerHead) {
+        unsigned char links[4] = {};
+        if (TryRead(links, g_lastPlayerHead + kOffJointLinks, sizeof(links))) {
+            const int neckIndex = links[1];
+            if (neckIndex < 200 && TryRead(pivot, g_lastPlayerJoints + neckIndex * kJointStride + kOffJointWorldPos, sizeof(pivot))) {
+                havePivot = true;
+            }
+        }
+    }
+    if (!havePivot) {
+        havePivot = TryRead(pivot, g_lastPlayerHead + kOffJointWorldPos, sizeof(pivot));
+    }
+
+    bool wantVisible = true;
+    if (havePivot && LastCameraPosition(cam)) {
         const float d[3] = { pivot[0] - cam[0], pivot[1] - cam[1], pivot[2] - cam[2] };
-        wantVisible = Length3(d) > kWatchdogHideDistance;
+        const float dist = Length3(d);
+        // Hysteresis: if currently restored, camera must come inside 35 units to hide;
+        // if currently hidden, camera must move beyond 65 units to restore.
+        if (g_watchdogRestored) {
+            wantVisible = dist > 35.0f;
+        } else {
+            wantVisible = dist > 65.0f;
+        }
     }
     // The flicker guard outranks this: if two cameras are being read as one,
     // the watchdog would happily join in the strobing.
@@ -7980,6 +8003,12 @@ void HeadWatchdog_Tick()
 
     if (wantVisible == g_watchdogRestored)
         return; // already in the state we want
+
+    // Minimum dwell time: do not toggle head visibility faster than once per 250ms
+    static unsigned long long s_lastToggleMs = 0;
+    if (now - s_lastToggleMs < 250)
+        return;
+    s_lastToggleMs = now;
     SetHeadScale(g_lastPlayerHead, wantVisible ? 1.0f : 0.0f);
     g_watchdogRestored = wantVisible;
     if (wantVisible) {
@@ -10921,7 +10950,7 @@ void PinCameraToBody()
     // same way. Four hundred units is about four and a half metres: far wider
     // than any head, far narrower than space. Out of range and nothing is
     // written at all, which leaves the game's camera exactly as it was.
-    {
+    if (!g_havePlayerWorld) {
         float man[3];
         if (CameraRigHook_GetPlayerWorldPos(man)) {
             const float dx = head[0] - man[0], dy = head[1] - man[1], dz = head[2] - man[2];
