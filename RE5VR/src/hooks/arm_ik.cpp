@@ -3836,12 +3836,12 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 continue;
             XRBridgeUpperBodyPose ub;
             const bool haveUb = VRBridge_GetUpperBodyPose(ub);
-            // Anchor hand measurement to the Quest 3 tracked/inside-out cervical neck pivot's upright head equivalent
-            // so pitching/nodding or rolling the head never pulls the hands or gun backward/upward!
+            // Measure hands directly from the true HMD eye midpoint so controllers line up 1:1
+            // without adding the 9 cm backward neck-pivot offset.
             const float headXr[3] = {
-                (haveUb && ub.haveNeck) ? ub.uprightHeadMeters[0] : (leftView.positionMeters[0] + rightView.positionMeters[0]) * 0.5f,
-                (haveUb && ub.haveNeck) ? ub.uprightHeadMeters[1] : (leftView.positionMeters[1] + rightView.positionMeters[1]) * 0.5f,
-                (haveUb && ub.haveNeck) ? ub.uprightHeadMeters[2] : (leftView.positionMeters[2] + rightView.positionMeters[2]) * 0.5f
+                (leftView.positionMeters[0] + rightView.positionMeters[0]) * 0.5f,
+                (leftView.positionMeters[1] + rightView.positionMeters[1]) * 0.5f,
+                (leftView.positionMeters[2] + rightView.positionMeters[2]) * 0.5f
             };
             const float raw[3] = { pose.posMeters[0] - headXr[0], pose.posMeters[1] - headXr[1],
                 pose.posMeters[2] - headXr[2] };
@@ -3850,7 +3850,36 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 raw[0] * frame[3] + raw[1] * frame[4] + raw[2] * frame[5],
                 raw[0] * frame[6] + raw[1] * frame[7] + raw[2] * frame[8] };
 
-            // Clean reference space: eyes to controllers directly in recentered reference frame (zero coordinate mixup)
+            // Clean reference space: apply base pose offsets and live sliders along the player's horizontal
+            // head/view axes in room space so sliders stay locked to view forward/right/up regardless of torso angle.
+            {
+                const float fx = leftView.rotationDelta[6] + rightView.rotationDelta[6];
+                const float fz = leftView.rotationDelta[8] + rightView.rotationDelta[8];
+                const float rx = leftView.rotationDelta[0] + rightView.rotationDelta[0];
+                const float rz = leftView.rotationDelta[2] + rightView.rotationDelta[2];
+                const float uy = leftView.rotationDelta[4] + rightView.rotationDelta[4];
+                const float flatF = std::sqrt(fx * fx + fz * fz);
+                const float flatR = std::sqrt(rx * rx + rz * rz);
+                float hfx = 0.0f, hfz = 1.0f;
+                if (flatF >= 0.20f && uy > 0.1f) {
+                    hfx = fx / flatF;
+                    hfz = fz / flatF;
+                } else if (flatR > 0.05f) {
+                    hfx = -rz / flatR;
+                    hfz = rx / flatR;
+                }
+                const float hrx = hfz;
+                const float hrz = -hfx;
+
+                // Base pose adjustment: 4 inches (10.16 cm) back total (9.0 cm from true eye headXr + 1.16 cm here)
+                // and 3 inches (7.62 cm) down, plus live slider offsets along the player's horizontal view axes:
+                const float offRightM = settings.handOffsetXCm * 0.01f;
+                const float offUpM = (-7.62f + settings.handOffsetYCm) * 0.01f;
+                const float offFwdM = (-1.16f + settings.handOffsetZCm) * 0.01f;
+                refVec[0] += hrx * offRightM + hfx * offFwdM;
+                refVec[1] += offUpM;
+                refVec[2] += hrz * offRightM + hfz * offFwdM;
+            }
 
             // Transform room-frame controller vectors into Chris's steady horizontal body frame.
             // refVec is measured in recentered room space whose RE5 world heading is playspaceDeg,
@@ -4077,14 +4106,11 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
 
                 const float rawReach = (settings.armReachMult > 0.05f) ? settings.armReachMult : 1.0f;
                 const float reachMultFwd = (std::max)(1.0f, (std::min)(rawReach, 2.0f));
-                const float hOffRight = 3.81f + settings.handOffsetXCm;
-                const float hOffUp = -7.62f + settings.handOffsetYCm;
-                const float hOffFwd = -10.16f + settings.handOffsetZCm;
                 for (int i = 0; i < 3; ++i) {
                     target[i] = eyeAnchor[i]
-                        + right[i] * (local[0] * upm + hOffRight)
-                        + up[i] * (local[1] * upm + hOffUp)
-                        + forward[i] * (local[2] * upm * reachMultFwd + hOffFwd)
+                        + right[i] * (local[0] * upm)
+                        + up[i] * (local[1] * upm)
+                        + forward[i] * (local[2] * upm * reachMultFwd)
                         + gripBack[i];
                 }
 #if RE5VR_DIAGNOSTICS
@@ -4131,14 +4157,11 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             } else {
                 const float rawReach = (settings.armReachMult > 0.05f) ? settings.armReachMult : 1.0f;
                 const float reachMultFwd = (std::max)(1.0f, (std::min)(rawReach, 2.0f));
-                const float hOffRight = 3.81f + settings.handOffsetXCm;
-                const float hOffUp = -7.62f + settings.handOffsetYCm;
-                const float hOffFwd = -10.16f + settings.handOffsetZCm;
                 for (int i = 0; i < 3; ++i) {
                     target[i] = eyeAnchor[i]
-                        + right[i] * (local[0] * upm + hOffRight)
-                        + up[i] * (local[1] * upm + hOffUp)
-                        + forward[i] * (local[2] * upm * reachMultFwd + hOffFwd)
+                        + right[i] * (local[0] * upm)
+                        + up[i] * (local[1] * upm)
+                        + forward[i] * (local[2] * upm * reachMultFwd)
                         + gripBack[i];
                 }
             }
@@ -5118,7 +5141,7 @@ bool PushOutOfBodies(float target[3], const ArmIkBody& body, const unsigned char
     for (int pass = 0; pass < 2; ++pass) {
         const unsigned char* sets[2] = { body.joints, g_otherJoints };
         const int counts[2] = { count, (GetTickCount64() - g_otherMs < 500) ? g_otherCount : 0 };
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 1; s < 2; ++s) {
             if (!sets[s])
                 continue;
             for (int i = 0; i < counts[s]; ++i) {

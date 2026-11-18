@@ -3522,7 +3522,7 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
     unsigned char* character = nullptr;
     float theta = 0.0f;
     const bool usable = g_enabled && controller && XrInput_GetSettings().bodyFollowsHead
-        && !CameraRigHook_InScriptedCamera() && !InputBlock_IsBlocking()
+        && !CameraRigHook_InScriptedCamera()
         && TryRead(&character, controller + kOffControllerCharacter, sizeof(character)) && character
         && BodyFacingDegrees(character, &theta);
 
@@ -3589,8 +3589,10 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         if (!s_wasFollow)
             s_heading = WrapDeg180(theta - s_overlay);
         // The room turns with the right stick.
-        s_heading = WrapDeg180(s_heading - g_lookTurnAsk.load(std::memory_order_relaxed)
-                * kBodyFollowStickDegPerSec * dt);
+        if (!InputBlock_IsBlocking()) {
+            s_heading = WrapDeg180(s_heading - g_lookTurnAsk.load(std::memory_order_relaxed)
+                    * kBodyFollowStickDegPerSec * dt);
+        }
         XRBridgeUpperBodyPose ub = {};
         const bool haveUbPose = VRBridge_GetUpperBodyPose(ub) && ub.active;
         const float bodyRightDeg = haveUbPose ? ub.torsoYawDeg : headRightDeg;
