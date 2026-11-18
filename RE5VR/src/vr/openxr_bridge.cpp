@@ -2362,12 +2362,23 @@ void XrSubmitOneFrame()
 
                     // 2) Upper-body torso alignment:
                     // When dedicated hardware chest trackers are present, use their authoritative orientation.
-                    // Without hardware trackers, torso forward naturally aligns with horizontal head facing (flatFwd).
-                    // NEVER pull torso facing toward hand controllers: doing so twists the torso coordinate frame
-                    // whenever hands move laterally, cancelling out left/right hand motion and creating a massive lateral IK dead zone!
+                    // Without hardware trackers, maintain torso orientation independently from head turns (+/- 50 deg neck deadzone).
+                    // Turning your head left/right within 50 deg does NOT rotate the torso, shoulders, or hands!
+                    // If the head turns past 50 deg, the torso smoothly follows the excess turn.
+                    // And hands never drag the torso, eliminating lateral deadzones completely.
                     if (!haveChestTracker) {
-                        s_torsoFwd[0] = flatFwd[0];
-                        s_torsoFwd[1] = flatFwd[2];
+                        const float dotHT = std::clamp(flatFwd[0] * s_torsoFwd[0] + flatFwd[2] * s_torsoFwd[1], -1.0f, 1.0f);
+                        const float crossHT = flatFwd[0] * s_torsoFwd[1] - flatFwd[2] * s_torsoFwd[0];
+                        const float neckAngleRad = std::atan2(crossHT, dotHT);
+                        constexpr float kMaxNeckRad = 50.0f * 3.1415926535f / 180.0f;
+                        if (std::fabs(neckAngleRad) > kMaxNeckRad) {
+                            const float excess = (neckAngleRad > 0.0f) ? (neckAngleRad - kMaxNeckRad) : (neckAngleRad + kMaxNeckRad);
+                            const float ce = std::cos(excess), se = std::sin(excess);
+                            const float nx = s_torsoFwd[0] * ce + s_torsoFwd[1] * se;
+                            const float nz = -s_torsoFwd[0] * se + s_torsoFwd[1] * ce;
+                            s_torsoFwd[0] = nx;
+                            s_torsoFwd[1] = nz;
+                        }
                     }
 
                     // 4) Waist / Hips forward:
