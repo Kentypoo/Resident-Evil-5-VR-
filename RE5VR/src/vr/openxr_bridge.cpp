@@ -2367,13 +2367,13 @@ void XrSubmitOneFrame()
                     // If the head turns past 50 deg, the torso smoothly follows the excess turn.
                     // And hands never drag the torso, eliminating lateral deadzones completely.
                     if (!haveChestTracker) {
-                        // Neck deadzone (25 deg): Head glances do NOT immediately rotate the chest,
-                        // but deliberate head turns past 25 deg smoothly pull the chest along without sluggish delay.
+                        // Neck deadzone (20 deg): Head glances do NOT immediately rotate the chest,
+                        // but deliberate head turns past 20 deg smoothly pull the chest along without sluggish delay.
                         // Controllers NEVER steer the chest, ensuring hands move 100% independently from the torso.
                         const float dotHT = std::clamp(flatFwd[0] * s_torsoFwd[0] + flatFwd[2] * s_torsoFwd[1], -1.0f, 1.0f);
                         const float crossHT = flatFwd[0] * s_torsoFwd[1] - flatFwd[2] * s_torsoFwd[0];
                         const float neckAngleRad = std::atan2(crossHT, dotHT);
-                        constexpr float kMaxNeckRad = 25.0f * 3.1415926535f / 180.0f;
+                        constexpr float kMaxNeckRad = 20.0f * 3.1415926535f / 180.0f;
                         if (std::fabs(neckAngleRad) > kMaxNeckRad) {
                             const float excess = (neckAngleRad > 0.0f) ? (neckAngleRad - kMaxNeckRad) : (neckAngleRad + kMaxNeckRad);
                             const float ce = std::cos(excess), se = std::sin(excess);

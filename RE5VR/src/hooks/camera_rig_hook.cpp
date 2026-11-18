@@ -3592,13 +3592,15 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         s_heading = WrapDeg180(s_heading - g_lookTurnAsk.load(std::memory_order_relaxed)
                 * kBodyFollowStickDegPerSec * dt);
         XRBridgeUpperBodyPose ub = {};
-        const float bodyRightDeg = (VRBridge_GetUpperBodyPose(ub) && ub.active) ? ub.torsoYawDeg : headRightDeg;
+        const bool haveUbPose = VRBridge_GetUpperBodyPose(ub) && ub.active;
+        const float bodyRightDeg = haveUbPose ? ub.torsoYawDeg : headRightDeg;
         s_overlay = WrapDeg180(-bodyRightDeg);
         const float target = WrapDeg180(s_heading + s_overlay);
         const float delta = WrapDeg180(target - theta);
 
-        // Smooth, natural body follow: gentle 10-degree neck slack with continuous damped turning (zero jerks/snaps)
-        const float deadzone = 10.0f;
+        // When upper-body pose is active, ub.torsoYawDeg already includes the 20-deg neck deadzone,
+        // so avoid stacking a second 10-deg deadzone on top of it.
+        const float deadzone = haveUbPose ? 0.5f : 10.0f;
         if (std::fabs(delta) > deadzone) {
             const float excess = (delta > 0.0f) ? (delta - deadzone) : (delta + deadzone);
             TurnBodyBy(character, excess * 0.35f);
@@ -5779,6 +5781,15 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                 }
             }
 #endif
+            if (g_enabled && vrActive) {
+                unsigned char* capChar = nullptr;
+                if (TryRead(&capChar, controller + kOffControllerCharacter, sizeof(capChar)) && capChar)
+                    UpdateRoomscaleCapsule(capChar);
+                unsigned char aimEarly = 0;
+                const bool aimingEarly = TryRead(&aimEarly, controller + kOffControllerAimFlag, sizeof(aimEarly))
+                    && aimEarly == 1;
+                UpdateBodyFollowsHead(controller, aimingEarly);
+            }
             if (haveBody && s_arms.valid && s_arms.head >= 0 && s_reported == character
                 && s_reportedJoints == joints) {
                 ArmIkBody ikBody;
@@ -5798,7 +5809,6 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                 ikBody.aiming = TryRead(&aimNow, controller + kOffControllerAimFlag, sizeof(aimNow))
                     && aimNow == 1;
                 ArmIk_SetBody(ikBody);
-                ArmIk_UntwistTorso();
                 ArmIk_LeanSpine(); // does nothing unless the body is set to lean with you
                 ArmIk_SteadyGun(); // does nothing unless 'Steady the gun when firing' is ticked
             }
@@ -5966,11 +5976,6 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
     }
 
     if (controller == g_playerController && vrActive) {
-        unsigned char* character = nullptr;
-        if (TryRead(&character, controller + kOffControllerCharacter, sizeof(character)) && character) {
-            UpdateRoomscaleCapsule(character);
-        }
-        UpdateBodyFollowsHead(controller, aiming);
         if (aiming) {
             AimFromController(controller);
         } else {
