@@ -3377,6 +3377,11 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             eyeAnchor[2] = neckPos[2];
         }
     }
+    if (!remote) {
+        float leanWorld[3] = {};
+        if (StereoTest_GetLeanWorld(leanWorld))
+            eyeAnchor[1] += leanWorld[1];
+    }
 
 #if RE5VR_DIAGNOSTICS
     {
@@ -3800,16 +3805,16 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             XRBridgeUpperBodyPose ub;
             const bool haveUb = VRBridge_GetUpperBodyPose(ub);
             const float headXr[3] = {
-                haveUb ? ub.uprightHeadMeters[0] : (leftView.positionMeters[0] + rightView.positionMeters[0]) * 0.5f,
-                haveUb ? ub.uprightHeadMeters[1] : (leftView.positionMeters[1] + rightView.positionMeters[1]) * 0.5f,
-                haveUb ? ub.uprightHeadMeters[2] : (leftView.positionMeters[2] + rightView.positionMeters[2]) * 0.5f
+                (leftView.positionMeters[0] + rightView.positionMeters[0]) * 0.5f,
+                (leftView.positionMeters[1] + rightView.positionMeters[1]) * 0.5f,
+                (leftView.positionMeters[2] + rightView.positionMeters[2]) * 0.5f
             };
             // Shift from OpenXR controller aim point to the physical wrist joint in controller-local axes
             // (pose.rot row 0 = Right, row 1 = Up, row 2 = Forward) so twisting/rotating the controller
             // pivots cleanly around the wrist instead of swinging the hand through a 4-5 inch arc.
             const float offRightM = settings.handOffsetXCm * 0.01f;
-            const float offUpM = (-7.62f + settings.handOffsetYCm) * 0.01f;
-            const float offFwdM = (-10.16f + settings.handOffsetZCm) * 0.01f;
+            const float offUpM = (-3.32f + settings.handOffsetYCm) * 0.01f;
+            const float offFwdM = (-9.96f + settings.handOffsetZCm) * 0.01f;
             const float wristMeters[3] = {
                 pose.posMeters[0] + pose.rot[0] * offRightM + pose.rot[3] * offUpM + pose.rot[6] * offFwdM,
                 pose.posMeters[1] + pose.rot[1] * offRightM + pose.rot[4] * offUpM + pose.rot[7] * offFwdM,
