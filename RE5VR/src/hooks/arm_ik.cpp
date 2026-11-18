@@ -1262,7 +1262,8 @@ void PublishStatus(const ArmIkStatus& s)
 // from the same solve so they cannot disagree.
 void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, int count, const ArmIkArm& arm,
     const Rot3& r1, const Rot3& r2, const float shoulder[3], int clavJoint = -1, const Rot3* rClav = nullptr, const float* clavPivot = nullptr,
-    const float deltaClav[3] = nullptr, const float deltaElbow[3] = nullptr, const float deltaWrist[3] = nullptr)
+    const float deltaClav[3] = nullptr, const float deltaElbow[3] = nullptr, const float deltaWrist[3] = nullptr,
+    const float target[3] = nullptr)
 {
     int subtree[kMaxJoints];
 
@@ -1309,6 +1310,24 @@ void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, in
         const int nWrist = Subtree(parents, count, arm.wrist, subtree);
         for (int i = 0; i < nWrist; ++i)
             TranslateJointWorld(joints, subtree[i], deltaWrist);
+    }
+
+    // 7. Exact 1:1 Controller Lock:
+    // Ensure the wrist and hand sit EXACTLY at target without any overshoot:
+    if (target) {
+        float curWrist[3];
+        if (JointWorldPos(joints, arm.wrist, curWrist)) {
+            const float snapDelta[3] = {
+                target[0] - curWrist[0],
+                target[1] - curWrist[1],
+                target[2] - curWrist[2]
+            };
+            if (snapDelta[0] != 0.0f || snapDelta[1] != 0.0f || snapDelta[2] != 0.0f) {
+                const int nWrist = Subtree(parents, count, arm.wrist, subtree);
+                for (int i = 0; i < nWrist; ++i)
+                    TranslateJointWorld(joints, subtree[i], snapDelta);
+            }
+        }
     }
 }
 
@@ -1418,17 +1437,6 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     float deltaElbow[3] = { 0.0f, 0.0f, 0.0f };
     float deltaWrist[3] = { 0.0f, 0.0f, 0.0f };
 
-    // Cache original local bind offsets (+0x10) to support dynamic stretch and restoration:
-    static float s_origBind[kMaxJoints][4] = {};
-    static bool s_haveOrigBind[kMaxJoints] = {};
-    const int armBones[3] = { arm.shoulder, arm.elbow, arm.wrist };
-    for (int b : armBones) {
-        if (b >= 0 && b < count && !s_haveOrigBind[b]) {
-            TryRead(s_origBind[b], joints + b * kJointStride + 0x10, sizeof(s_origBind[b]));
-            s_haveOrigBind[b] = true;
-        }
-    }
-
     if (wanted > baseSpan) {
         // Equal 3-way stretch across shoulder, bicep, and forearm:
         const float deltaTotal = wanted - baseSpan;
@@ -1453,31 +1461,6 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
 
         // Effective span from the moved liveShoulder:
         d = effL1 + effL2;
-
-        // Update local bind offsets (+0x10) proportionally so FK recomposition preserves the stretch:
-        const float sClav = (l1 > 1.0f) ? (1.0f + deltaEach / l1) : 1.0f;
-        const float sUpper = (l1 > 1.0f) ? (effL1 / l1) : 1.0f;
-        const float sFore = (l2 > 1.0f) ? (effL2 / l2) : 1.0f;
-
-        if (arm.shoulder >= 0 && arm.shoulder < count && s_haveOrigBind[arm.shoulder]) {
-            float b[4] = { s_origBind[arm.shoulder][0] * sClav, s_origBind[arm.shoulder][1] * sClav, s_origBind[arm.shoulder][2] * sClav, s_origBind[arm.shoulder][3] };
-            TryWrite(joints + arm.shoulder * kJointStride + 0x10, b, sizeof(b));
-        }
-        if (arm.elbow >= 0 && arm.elbow < count && s_haveOrigBind[arm.elbow]) {
-            float b[4] = { s_origBind[arm.elbow][0] * sUpper, s_origBind[arm.elbow][1] * sUpper, s_origBind[arm.elbow][2] * sUpper, s_origBind[arm.elbow][3] };
-            TryWrite(joints + arm.elbow * kJointStride + 0x10, b, sizeof(b));
-        }
-        if (arm.wrist >= 0 && arm.wrist < count && s_haveOrigBind[arm.wrist]) {
-            float b[4] = { s_origBind[arm.wrist][0] * sFore, s_origBind[arm.wrist][1] * sFore, s_origBind[arm.wrist][2] * sFore, s_origBind[arm.wrist][3] };
-            TryWrite(joints + arm.wrist * kJointStride + 0x10, b, sizeof(b));
-        }
-    } else {
-        // Restore default rest bind offsets when within normal reach:
-        for (int b : armBones) {
-            if (b >= 0 && b < count && s_haveOrigBind[b]) {
-                TryWrite(joints + b * kJointStride + 0x10, s_origBind[b], sizeof(s_origBind[b]));
-            }
-        }
     }
     if (outMiss)
         *outMiss = 0.0f;
@@ -2619,7 +2602,7 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
 
                     ApplyWorldRotations(joints, parents, count, arm, r1, r2, liveShoulder,
                         useClav ? clav : -1, useClav ? &rClav : nullptr, useClav ? clavPos : nullptr,
-                        deltaClav, deltaElbow, deltaWrist);
+                        deltaClav, deltaElbow, deltaWrist, target);
                     return true;
                 }
             }
@@ -2671,7 +2654,7 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     // on screen and nothing else, because everything else recomposes.
     ApplyWorldRotations(joints, parents, count, arm, r1, r2, liveShoulder,
                         useClav ? clav : -1, useClav ? &rClav : nullptr, useClav ? clavPos : nullptr,
-                        deltaClav, deltaElbow, deltaWrist);
+                        deltaClav, deltaElbow, deltaWrist, target);
     return true;
 }
 
@@ -3831,7 +3814,26 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 float diff = headYawDeg - s_torsoYawDeg;
                 while (diff > 180.0f) diff -= 360.0f;
                 while (diff < -180.0f) diff += 360.0f;
-                constexpr float kNeckDeadzone = 50.0f;
+                // If hand is turned, turn the torso/chest towards where the hand is pointing:
+                float hfx = pose.rot[6] * frame[0] + pose.rot[7] * frame[1] + pose.rot[8] * frame[2];
+                float hfz = pose.rot[6] * frame[6] + pose.rot[7] * frame[7] + pose.rot[8] * frame[8];
+                const float hfLen = std::sqrt(hfx * hfx + hfz * hfz);
+                if (hfLen > 0.20f) {
+                    const float handYawDeg = std::atan2(hfx, hfz) * (180.0f / 3.1415926535f);
+                    float hDiff = handYawDeg - s_torsoYawDeg;
+                    while (hDiff > 180.0f) hDiff -= 360.0f;
+                    while (hDiff < -180.0f) hDiff += 360.0f;
+                    constexpr float kHandDeadzone = 8.0f;
+                    if (std::fabs(hDiff) > kHandDeadzone) {
+                        const float excessH = (hDiff > 0.0f) ? (hDiff - kHandDeadzone) : (hDiff + kHandDeadzone);
+                        s_torsoYawDeg += excessH * 0.12f;
+                        while (s_torsoYawDeg > 180.0f) s_torsoYawDeg -= 360.0f;
+                        while (s_torsoYawDeg < -180.0f) s_torsoYawDeg += 360.0f;
+                    }
+                }
+
+                // Neck deadzone (25 deg):
+                constexpr float kNeckDeadzone = 25.0f;
                 if (std::fabs(diff) > kNeckDeadzone) {
                     const float excess = (diff > 0.0f) ? (diff - kNeckDeadzone) : (diff + kNeckDeadzone);
                     s_torsoYawDeg += excess;
