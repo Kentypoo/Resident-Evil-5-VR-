@@ -4077,7 +4077,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
 
                 const float rawReach = (settings.armReachMult > 0.05f) ? settings.armReachMult : 1.0f;
                 const float reachMultFwd = (std::max)(1.0f, (std::min)(rawReach, 2.0f));
-                const float hOffRight = settings.handOffsetXCm * outward;
+                const float hOffRight = settings.handOffsetXCm;
                 const float hOffUp = settings.handOffsetYCm;
                 const float hOffFwd = settings.handOffsetZCm;
                 for (int i = 0; i < 3; ++i) {
@@ -4131,7 +4131,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             } else {
                 const float rawReach = (settings.armReachMult > 0.05f) ? settings.armReachMult : 1.0f;
                 const float reachMultFwd = (std::max)(1.0f, (std::min)(rawReach, 2.0f));
-                const float hOffRight = settings.handOffsetXCm * outward;
+                const float hOffRight = settings.handOffsetXCm;
                 const float hOffUp = settings.handOffsetYCm;
                 const float hOffFwd = settings.handOffsetZCm;
                 for (int i = 0; i < 3; ++i) {

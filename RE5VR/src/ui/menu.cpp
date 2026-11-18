@@ -1461,11 +1461,11 @@ void DrawVrTab(AllSettings& s, bool& changed)
             HelpMarker("1.00x gives true 1:1 hand tracking and allows elbows to bend immediately when hands are pulled toward the chest.");
             changed |= ImGui::SliderFloat("Shoulder pull on reach", &s.xrInput.shoulderForwardPull, 0.0f, 1.5f, "%.2f");
             HelpMarker("How much your shoulder bone slides forward as you reach your hands forward, giving extra natural reach.");
-            changed |= ImGui::SliderFloat("Hand forward/back", &s.xrInput.handOffsetZCm, -20.0f, 20.0f, "%.1f cm");
+            changed |= ImGui::SliderFloat("Hand forward/back", &s.xrInput.handOffsetZCm, -30.0f, 30.0f, "%.1f cm");
             HelpMarker("Shifts Chris\'s hands forward or backward along the controller.");
-            changed |= ImGui::SliderFloat("Hand up/down", &s.xrInput.handOffsetYCm, -20.0f, 20.0f, "%.1f cm");
+            changed |= ImGui::SliderFloat("Hand up/down", &s.xrInput.handOffsetYCm, -30.0f, 30.0f, "%.1f cm");
             HelpMarker("Shifts Chris\'s hands up or down relative to the controller.");
-            changed |= ImGui::SliderFloat("Hand left/right", &s.xrInput.handOffsetXCm, -20.0f, 20.0f, "%.1f cm");
+            changed |= ImGui::SliderFloat("Hand left/right", &s.xrInput.handOffsetXCm, -30.0f, 30.0f, "%.1f cm");
             HelpMarker("Shifts Chris\'s hands left or right relative to the controller.");
             changed |= ImGui::SliderFloat("Hand pitch", &s.xrInput.handPitchDeg, -90.0f, 90.0f, "%.0f deg");
             changed |= ImGui::SliderFloat("Hand yaw", &s.xrInput.handYawDeg, -90.0f, 90.0f, "%.0f deg");
