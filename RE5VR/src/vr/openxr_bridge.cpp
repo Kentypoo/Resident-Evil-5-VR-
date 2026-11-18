@@ -1540,14 +1540,46 @@ bool CreateXrSessionAndSwapchains(UINT eyeWidth, UINT eyeHeight, D3DFORMAT d3d9F
     // sync, and attaching is final (v0.4.3).
     XrInput_AttachToSession(g_xrSession);
 
+    // Enumerate supported reference spaces and prioritize XR_REFERENCE_SPACE_TYPE_STAGE
+    // for true physical roomscale locking. STAGE locks the tracking origin and Guardian
+    // boundary to the physical room floor so walking across large spaces (e.g. 18ft garage)
+    // never causes the Guardian boundary to slide or drift with the player!
+    uint32_t refSpaceCount = 0;
+    xrEnumerateReferenceSpaces(g_xrSession, 0, &refSpaceCount, nullptr);
+    bool stageSupported = false;
+    if (refSpaceCount > 0) {
+        std::vector<XrReferenceSpaceType> refSpaces(refSpaceCount);
+        if (XR_SUCCEEDED(xrEnumerateReferenceSpaces(g_xrSession, refSpaceCount, &refSpaceCount, refSpaces.data()))) {
+            for (auto type : refSpaces) {
+                if (type == XR_REFERENCE_SPACE_TYPE_STAGE) {
+                    stageSupported = true;
+                    break;
+                }
+            }
+        }
+    }
+
     XrReferenceSpaceCreateInfo spaceInfo{ XR_TYPE_REFERENCE_SPACE_CREATE_INFO };
-    spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    spaceInfo.referenceSpaceType = stageSupported ? XR_REFERENCE_SPACE_TYPE_STAGE : XR_REFERENCE_SPACE_TYPE_LOCAL;
     spaceInfo.poseInReferenceSpace.orientation = { 0, 0, 0, 1 };
+    spaceInfo.poseInReferenceSpace.position = { 0, 0, 0 };
     r = xrCreateReferenceSpace(g_xrSession, &spaceInfo, &g_xrLocalSpace);
     if (XR_FAILED(r)) {
-        Log_Printf("XRBridge: xrCreateReferenceSpace failed -> %s", XrResultName(r));
-        return false;
+        Log_Printf("XRBridge: xrCreateReferenceSpace (%s) failed -> %s, attempting LOCAL fallback",
+                   stageSupported ? "STAGE" : "LOCAL", XrResultName(r));
+        if (stageSupported) {
+            spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+            r = xrCreateReferenceSpace(g_xrSession, &spaceInfo, &g_xrLocalSpace);
+        }
+        if (XR_FAILED(r)) {
+            Log_Printf("XRBridge: xrCreateReferenceSpace failed -> %s", XrResultName(r));
+            return false;
+        }
     }
+    Log_Printf("XRBridge: successfully created reference space: %s",
+               spaceInfo.referenceSpaceType == XR_REFERENCE_SPACE_TYPE_STAGE
+                   ? "XR_REFERENCE_SPACE_TYPE_STAGE (true physical roomscale, Guardian locked)"
+                   : "XR_REFERENCE_SPACE_TYPE_LOCAL (fallback)");
 
     if (g_bodyTrackingExtSupported && g_systemSupportsBodyTracking && g_xrCreateBodyTrackerFB) {
         XrBodyTrackerCreateInfoFB btCreateInfo{ XR_TYPE_BODY_TRACKER_CREATE_INFO_FB };
