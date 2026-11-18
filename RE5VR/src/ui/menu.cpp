@@ -389,6 +389,18 @@ void ApplySettings(const AllSettings& in)
     X("Menu", "CheckForUpdates", menu.checkForUpdates)
 
 char g_iniPath[MAX_PATH] = "";
+FILETIME g_lastIniWriteTime = {};
+
+bool ReadIniWriteTime(FILETIME* outTime)
+{
+    if (!g_iniPath[0] || !outTime)
+        return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExA(g_iniPath, GetFileExInfoStandard, &fad))
+        return false;
+    *outTime = fad.ftLastWriteTime;
+    return true;
+}
 
 void ReadValue(const char* section, const char* key, bool& v)
 {
@@ -457,6 +469,7 @@ void LoadSettings(AllSettings& s)
 #define X(section, key, member) ReadValue(section, key, s.member);
     RE5VR_SETTINGS(X)
 #undef X
+    ReadIniWriteTime(&g_lastIniWriteTime);
 }
 
 // The whole file is written fresh from RE5VR_SETTINGS, so a setting that is
@@ -571,6 +584,7 @@ void SaveSettings(const AllSettings& s)
         DeleteFileA(tmp.c_str());
         return;
     }
+    ReadIniWriteTime(&g_lastIniWriteTime);
     Log_Printf("Menu: settings saved to %s", g_iniPath);
 }
 
@@ -3081,6 +3095,25 @@ void Menu_OnPresent(IDirect3DDevice9* device)
         if (g_prefs.autoStartVr && VRBridge_IsAvailable()) {
             Log_Printf("Menu: starting VR automatically (StartInVR=1)");
             VRBridge_RequestXrMode(true);
+        }
+    }
+
+    // Hot-reload external edits to re5vr.ini every 500 ms when no local menu save is pending.
+    {
+        static ULONGLONG s_lastIniCheckMs = 0;
+        if (!g_dirty && g_iniPath[0] && nowMs - s_lastIniCheckMs >= 500) {
+            s_lastIniCheckMs = nowMs;
+            FILETIME ft = {};
+            if (ReadIniWriteTime(&ft) && CompareFileTime(&ft, &g_lastIniWriteTime) != 0) {
+                AllSettings s = CaptureSettings();
+                LoadSettings(s);
+                const std::string reloaded = Serialize(s);
+                if (reloaded != g_savedSnapshot) {
+                    ApplySettings(s);
+                    g_savedSnapshot = reloaded;
+                    Log_Printf("Menu: hot-reloaded settings from %s", g_iniPath);
+                }
+            }
         }
     }
 

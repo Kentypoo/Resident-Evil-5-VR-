@@ -264,9 +264,9 @@ struct XrInputSettings {
     bool untwistTorso = true;
 
     // Hand & Controller Alignment Tuning:
-    float handOffsetXCm = 3.8f;   // +1.5 inches right
-    float handOffsetYCm = -7.6f;  // -3.0 inches down
-    float handOffsetZCm = -10.2f; // -4.0 inches back
+    float handOffsetXCm = 0.0f; // Left/Right trim in cm (on top of +3.81 cm base)
+    float handOffsetYCm = 0.0f; // Up/Down trim in cm (on top of -7.62 cm base)
+    float handOffsetZCm = 0.0f; // Forward/Back trim in cm (on top of -10.16 cm base)
     float handPitchDeg = 0.0f;  // Hand pitch in deg
     float handYawDeg = 0.0f;    // Hand yaw in deg
     float handRollDeg = 0.0f;   // Hand roll in deg
