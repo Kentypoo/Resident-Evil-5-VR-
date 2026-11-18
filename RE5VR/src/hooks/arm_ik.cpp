@@ -1261,7 +1261,8 @@ void PublishStatus(const ArmIkStatus& s)
 // under control even on the frames the animation wins the pose, and both come
 // from the same solve so they cannot disagree.
 void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, int count, const ArmIkArm& arm,
-    const Rot3& r1, const Rot3& r2, const float shoulder[3], int clavJoint = -1, const Rot3* rClav = nullptr, const float* clavPivot = nullptr)
+    const Rot3& r1, const Rot3& r2, const float shoulder[3], int clavJoint = -1, const Rot3* rClav = nullptr, const float* clavPivot = nullptr,
+    const float deltaElbow[3] = nullptr, const float deltaWrist[3] = nullptr)
 {
     int subtree[kMaxJoints];
 
@@ -1287,6 +1288,18 @@ void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, in
         const int nElbow = Subtree(parents, count, arm.elbow, subtree);
         for (int i = 0; i < nElbow; ++i)
             RotateJointWorld(joints, subtree[i], r2, elbowNow);
+    }
+
+    // 4. Accommodate user wingspan / reach (e.g. 73" wingspan): dynamically translate elbow and wrist subtrees:
+    if (deltaElbow && (deltaElbow[0] != 0.0f || deltaElbow[1] != 0.0f || deltaElbow[2] != 0.0f)) {
+        const int nElbow = Subtree(parents, count, arm.elbow, subtree);
+        for (int i = 0; i < nElbow; ++i)
+            TranslateJointWorld(joints, subtree[i], deltaElbow);
+    }
+    if (deltaWrist && (deltaWrist[0] != 0.0f || deltaWrist[1] != 0.0f || deltaWrist[2] != 0.0f)) {
+        const int nWrist = Subtree(parents, count, arm.wrist, subtree);
+        for (int i = 0; i < nWrist; ++i)
+            TranslateJointWorld(joints, subtree[i], deltaWrist);
     }
 }
 
@@ -1386,19 +1399,32 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     const float wanted = Length3(toTarget);
 
     const float minD = std::fabs(l1 - l2) + 0.2f;
-    const float maxD = baseSpan;
+    float effL1 = l1;
+    float effL2 = l2;
     float d = wanted;
     if (d < minD)
         d = minD;
-    if (d > maxD)
-        d = maxD;
+    if (d > baseSpan) {
+        const float stretch = d / baseSpan;
+        effL1 = l1 * stretch;
+        effL2 = l2 * stretch;
+    }
     if (outMiss)
-        *outMiss = wanted - d;
+        *outMiss = 0.0f;
+
+    float deltaElbow[3] = { 0.0f, 0.0f, 0.0f };
+    float deltaWrist[3] = { 0.0f, 0.0f, 0.0f };
+    if (wanted > baseSpan) {
+        for (int k = 0; k < 3; ++k) {
+            deltaElbow[k] = dir[k] * (effL1 - l1);
+            deltaWrist[k] = dir[k] * (effL2 - l2);
+        }
+    }
 
     // Where the elbow has to be for the two bones to span d, pushed around the
     // shoulder-to-hand line until it points the way an elbow points.
-    const float a = (l1 * l1 - l2 * l2 + d * d) / (2.0f * d);
-    float hSq = l1 * l1 - a * a;
+    const float a = (effL1 * effL1 - effL2 * effL2 + d * d) / (2.0f * d);
+    float hSq = effL1 * effL1 - a * a;
     if (hSq < 0.0f)
         hSq = 0.0f;
     const float h = std::sqrt(hSq);
@@ -2531,7 +2557,8 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
 
 
                     ApplyWorldRotations(joints, parents, count, arm, r1, r2, liveShoulder,
-                        useClav ? clav : -1, useClav ? &rClav : nullptr, useClav ? clavPos : nullptr);
+                        useClav ? clav : -1, useClav ? &rClav : nullptr, useClav ? clavPos : nullptr,
+                        deltaElbow, deltaWrist);
                     return true;
                 }
             }
@@ -2582,7 +2609,8 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     // Or the result, for when the pose cannot be reached in time: moves the arm
     // on screen and nothing else, because everything else recomposes.
     ApplyWorldRotations(joints, parents, count, arm, r1, r2, liveShoulder,
-                        useClav ? clav : -1, useClav ? &rClav : nullptr, useClav ? clavPos : nullptr);
+                        useClav ? clav : -1, useClav ? &rClav : nullptr, useClav ? clavPos : nullptr,
+                        deltaElbow, deltaWrist);
     return true;
 }
 
@@ -3722,7 +3750,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             static float s_torsoYawDeg = 0.0f;
             static bool s_haveTorsoYaw = false;
             float cosY = 1.0f, sinY = 0.0f;
-            if (haveUb && ub.active) {
+            if (haveUb && ub.active && ub.hardwareTracked) {
                 const float tRad = ub.torsoYawDeg * (3.1415926535f / 180.0f);
                 cosY = std::cos(tRad);
                 sinY = std::sin(tRad);
@@ -3735,21 +3763,8 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 } else if (flatR > 0.05f) {
                     headYawDeg = std::atan2(-rz, rx) * (180.0f / 3.1415926535f);
                 }
-                if (!s_haveTorsoYaw) {
-                    s_torsoYawDeg = headYawDeg;
-                    s_haveTorsoYaw = true;
-                }
-                // Smooth continuous torso orientation: no jerky 40-degree deadzone latch!
-                float diff = headYawDeg - s_torsoYawDeg;
-                while (diff > 180.0f) diff -= 360.0f;
-                while (diff < -180.0f) diff += 360.0f;
-                const float deadzone = 10.0f;
-                if (std::fabs(diff) > deadzone) {
-                    const float excess = (diff > 0.0f) ? (diff - deadzone) : (diff + deadzone);
-                    s_torsoYawDeg += excess * 0.35f;
-                    while (s_torsoYawDeg > 180.0f) s_torsoYawDeg -= 360.0f;
-                    while (s_torsoYawDeg < -180.0f) s_torsoYawDeg += 360.0f;
-                }
+                s_torsoYawDeg = headYawDeg;
+                s_haveTorsoYaw = true;
                 const float tRad = s_torsoYawDeg * (3.1415926535f / 180.0f);
                 cosY = std::cos(tRad);
                 sinY = std::sin(tRad);
@@ -3826,7 +3841,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     const float reachNorm = (std::max)(0.0f, (std::min)(reachDist / 0.60f, 1.0f));
                     const float fade = (1.0f - reachNorm * 0.90f);
                     for (int i = 0; i < 3; ++i)
-                        gripBack[i] = -axis[i] * (backUnits * fade);
+                        gripBack[i] = 0.0f;
                 }
             }
 #if RE5VR_DIAGNOSTICS
@@ -6241,19 +6256,24 @@ void DiscoverGunSkeletons(const ArmIkBody& body, const XrInputSettings& settings
             for (int w = 0; w < wasCount && w < kMaxGunSkeletons; ++w) {
                 if (s_was[w].joints != joints || s_was[w].object != obj)
                     continue;
-                sk.hold = s_was[w].hold;
-                sk.anchor = s_was[w].anchor;
-                std::memcpy(sk.holdRot, s_was[w].holdRot, sizeof(sk.holdRot));
-                std::memcpy(sk.holdPos, s_was[w].holdPos, sizeof(sk.holdPos));
-                std::memcpy(sk.offSince, s_was[w].offSince, sizeof(sk.offSince));
-                sk.offSinceAll = s_was[w].offSinceAll;
-                std::memcpy(sk.learnedRot, s_was[w].learnedRot, sizeof(sk.learnedRot));
-                std::memcpy(sk.learnedPos, s_was[w].learnedPos, sizeof(sk.learnedPos));
-                sk.learnedAnchor = s_was[w].learnedAnchor;
-                sk.haveLearned = s_was[w].haveLearned;
-                std::memcpy(sk.baseRelRot, s_was[w].baseRelRot, sizeof(sk.baseRelRot));
-                std::memcpy(sk.baseRelPos, s_was[w].baseRelPos, sizeof(sk.baseRelPos));
-                sk.haveBaseRel = s_was[w].haveBaseRel;
+                if (Length3(s_was[w].learnedPos) > 18.0f) {
+                    sk.haveLearned = false;
+                    sk.hold = false;
+                } else {
+                    sk.hold = s_was[w].hold;
+                    sk.anchor = s_was[w].anchor;
+                    std::memcpy(sk.holdRot, s_was[w].holdRot, sizeof(sk.holdRot));
+                    std::memcpy(sk.holdPos, s_was[w].holdPos, sizeof(sk.holdPos));
+                    std::memcpy(sk.offSince, s_was[w].offSince, sizeof(sk.offSince));
+                    sk.offSinceAll = s_was[w].offSinceAll;
+                    std::memcpy(sk.learnedRot, s_was[w].learnedRot, sizeof(sk.learnedRot));
+                    std::memcpy(sk.learnedPos, s_was[w].learnedPos, sizeof(sk.learnedPos));
+                    sk.learnedAnchor = s_was[w].learnedAnchor;
+                    sk.haveLearned = s_was[w].haveLearned;
+                    std::memcpy(sk.baseRelRot, s_was[w].baseRelRot, sizeof(sk.baseRelRot));
+                    std::memcpy(sk.baseRelPos, s_was[w].baseRelPos, sizeof(sk.baseRelPos));
+                    sk.haveBaseRel = s_was[w].haveBaseRel;
+                }
                 break;
             }
             if (k < 0x3000 / 4)
@@ -6828,7 +6848,7 @@ void ArmIk_SetBody(const ArmIkBody& body)
         if (!ArmIk_LoadCalibration()) {
             for (int h = 0; h < 2; ++h) {
                 const int slot = kPlayerSlot + h;
-                g_calUnitsPerMetre[slot] = 68.0f;
+                g_calUnitsPerMetre[slot] = 100.0f;
                 g_calHaveHand[slot] = false;
                 g_shoulderFromHead[slot][0] = (h == 0 ? -0.19f : 0.19f);
                 g_shoulderFromHead[slot][1] = -0.22f;
@@ -9467,35 +9487,17 @@ void SteadyGunNow()
             }
 
             if (!sk.hold && sk.haveLearned && !kicking && sk.learnedAnchor >= 0 && sk.learnedAnchor < n) {
-                // STRAIGHT INTO THE HAND (2026-09-25, user: "the gun doesn't
-                // arrive into the hand fast enough. The drift shouldn't happen at
-                // all. When I press aim, the gun should already be in the hand.
-                // This is similar to the hopping bug").
-                //
-                // Same root as the hopping, yes. Every time the gun comes up the
-                // grip is worked out again from scratch, which means waiting for
-                // the game's draw animation to finish putting it somewhere worth
-                // measuring - and that wait IS the drift. Tightening the test for
-                // when it has arrived, which is what the last build did, makes
-                // the wait more correct and no shorter.
-                //
-                // But how a weapon sits in a hand is a property of the weapon.
-                // It was true the last time it was raised and it is true now.
-                // Once it has been learned there is nothing to wait for: put the
-                // gun where it belongs on the first frame it is near the hand and
-                // let the draw animation play out underneath, held.
-                //
-                // Measuring still happens, once, the first time each weapon is
-                // raised - and that one time still waits for the grip to stop
-                // moving, because a number learned wrongly would now be reapplied
-                // instantly for ever after.
-                sk.anchor = sk.learnedAnchor;
-                std::memcpy(sk.holdRot[0], sk.learnedRot, sizeof(sk.learnedRot));
-                std::memcpy(sk.holdPos[0], sk.learnedPos, sizeof(sk.learnedPos));
-                sk.offSinceAll = 0;
-                sk.settleFrames = 0;
-                sk.hold = true;
-                continue;
+                if (Length3(sk.learnedPos) > 18.0f) {
+                    sk.haveLearned = false;
+                } else {
+                    sk.anchor = sk.learnedAnchor;
+                    std::memcpy(sk.holdRot[0], sk.learnedRot, sizeof(sk.learnedRot));
+                    std::memcpy(sk.holdPos[0], sk.learnedPos, sizeof(sk.learnedPos));
+                    sk.offSinceAll = 0;
+                    sk.settleFrames = 0;
+                    sk.hold = true;
+                    continue;
+                }
             }
             if (!sk.hold) {
                 // Never read mid-swing: the game draws the gun from where your
@@ -9547,8 +9549,10 @@ void SteadyGunNow()
                 sk.anchor = nearestIdx;
                 std::memcpy(sk.holdRot[0], s_rel[sk.anchor], sizeof(s_rel[0]));
                 std::memcpy(sk.holdPos[0], s_relPos[sk.anchor], sizeof(s_relPos[0]));
-                // Learned, so the next time this weapon comes up it goes
-                // straight there.
+                if (Length3(sk.holdPos[0]) > 18.0f) {
+                    sk.hold = false;
+                    continue;
+                }
                 std::memcpy(sk.learnedRot, sk.holdRot[0], sizeof(sk.learnedRot));
                 std::memcpy(sk.learnedPos, sk.holdPos[0], sizeof(sk.learnedPos));
                 sk.learnedAnchor = sk.anchor;
@@ -9558,11 +9562,9 @@ void SteadyGunNow()
                 continue;
             }
             const int anchor = sk.anchor >= 0 && sk.anchor < n && s_good[sk.anchor] ? sk.anchor : -1;
-            // A held place that is not in the hand is a floating gun, whatever
-            // it was when it was read. Once it is held the gun sits exactly
-            // where it is put, so nothing else would ever notice.
-            if (!inAim && sk.object != activeWeapon && (anchor < 0 || Length3(sk.holdPos[0]) > 25.0f)) {
+            if (anchor < 0 || Length3(sk.holdPos[0]) > 18.0f) {
                 sk.hold = false;
+                sk.haveLearned = false;
                 continue;
             }
 
@@ -9716,7 +9718,16 @@ void SteadyGunNow()
                 }
                 float newRows[9];
                 Mul3(rows, move, newRows);
-                const float d[3] = { s_mat[i][12] - isPos[0], s_mat[i][13] - isPos[1], s_mat[i][14] - isPos[2] };
+                float d[3] = { s_mat[i][12] - isPos[0], s_mat[i][13] - isPos[1], s_mat[i][14] - isPos[2] };
+                if (i == anchor) {
+                    d[0] = d[1] = d[2] = 0.0f;
+                } else {
+                    const float dLen = Length3(d);
+                    if (dLen > 75.0f) {
+                        const float scl = 75.0f / dLen;
+                        d[0] *= scl; d[1] *= scl; d[2] *= scl;
+                    }
+                }
                 float pos[3];
                 for (int k = 0; k < 3; ++k)
                     pos[k] = wantPos[k] + d[0] * move[k] + d[1] * move[3 + k] + d[2] * move[6 + k];
@@ -12073,11 +12084,18 @@ bool ArmIk_TransformWeaponMatrix(const float* inMat, float outMat[16])
         origMat[13] - g_activeLaserIsPos[1],
         origMat[14] - g_activeLaserIsPos[2]
     };
-    for (int k = 0; k < 3; ++k) {
-        outMat[12 + k] = g_activeLaserWantPos[k]
-            + dPos[0] * g_activeLaserMove[k]
-            + dPos[1] * g_activeLaserMove[3 + k]
-            + dPos[2] * g_activeLaserMove[6 + k];
+    const float dPosLen = Length3(dPos);
+    if (dPosLen > 40.0f) {
+        outMat[12] = g_activeLaserWantPos[0];
+        outMat[13] = g_activeLaserWantPos[1];
+        outMat[14] = g_activeLaserWantPos[2];
+    } else {
+        for (int k = 0; k < 3; ++k) {
+            outMat[12 + k] = g_activeLaserWantPos[k]
+                + dPos[0] * g_activeLaserMove[k]
+                + dPos[1] * g_activeLaserMove[3 + k]
+                + dPos[2] * g_activeLaserMove[6 + k];
+        }
     }
     outMat[15] = 1.0f;
     return true;

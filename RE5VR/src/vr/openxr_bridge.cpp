@@ -2360,74 +2360,14 @@ void XrSubmitOneFrame()
                         }
                     }
 
-                    // 2) Quest 3 Inside-Out Upper-Body Estimator (shoulder-to-hand vectors + controller headings):
-                    // Guard against steep pitch-down (headFwd[1] < -0.50f) where the head leans forward past the
-                    // hanging hands, and require hand vectors to remain in the front hemisphere of both flatFwd
-                    // and s_torsoFwd so hands at the sides/hips can never walk s_torsoFwd into a 180-deg flip!
-                    const bool steepLookDown = (headFwd[1] < -0.50f || headUp[1] < 0.50f);
-                    for (int h = 0; h < 2; ++h) {
-                        if (!haveHand[h] || steepLookDown)
-                            continue;
-                        const float sideSign = (h == 0) ? -1.0f : 1.0f;
-                        const float shEstX = nextUb.neckMeters[0] + curRight[0] * (sideSign * 0.18f);
-                        const float shEstZ = nextUb.neckMeters[2] + curRight[1] * (sideSign * 0.18f);
-                        const float ax = hp[h].posMeters[0] - shEstX;
-                        const float az = hp[h].posMeters[2] - shEstZ;
-                        const float aLen = std::sqrt(ax * ax + az * az);
-                        if (aLen > 0.18f) {
-                            const float dirX = ax / aLen, dirZ = az / aLen;
-                            if (dirX * s_torsoFwd[0] + dirZ * s_torsoFwd[1] > 0.25f
-                                && dirX * flatFwd[0] + dirZ * flatFwd[2] > 0.25f) {
-                                wantFwdX += dirX * 1.0f;
-                                wantFwdZ += dirZ * 1.0f;
-                                haveTorsoCue = true;
-                            }
-                        }
-                        const float cfx = hp[h].rot[6], cfz = hp[h].rot[8];
-                        const float cfLen = std::sqrt(cfx * cfx + cfz * cfz);
-                        if (cfLen > 0.25f) {
-                            const float nfx = cfx / cfLen, nfz = cfz / cfLen;
-                            if (nfx * s_torsoFwd[0] + nfz * s_torsoFwd[1] > 0.25f
-                                && nfx * flatFwd[0] + nfz * flatFwd[2] > 0.25f) {
-                                wantFwdX += nfx * 0.45f;
-                                wantFwdZ += nfz * 0.45f;
-                                haveTorsoCue = true;
-                            }
-                        }
-                    }
-
-                    if (haveTorsoCue) {
-                        const float wLen = std::sqrt(wantFwdX * wantFwdX + wantFwdZ * wantFwdZ);
-                        if (wLen > 1e-4f) {
-                            wantFwdX /= wLen;
-                            wantFwdZ /= wLen;
-                            // Smoothly blend torso forward toward hand/tracker cue:
-                            s_torsoFwd[0] += (wantFwdX - s_torsoFwd[0]) * 0.22f;
-                            s_torsoFwd[1] += (wantFwdZ - s_torsoFwd[1]) * 0.22f;
-                            const float sLen = std::sqrt(s_torsoFwd[0] * s_torsoFwd[0] + s_torsoFwd[1] * s_torsoFwd[1]);
-                            if (sLen > 1e-4f) {
-                                s_torsoFwd[0] /= sLen;
-                                s_torsoFwd[1] /= sLen;
-                            }
-                        }
-                    }
-
-                    // 3) Anatomical neck-turn limit (+/- 50 deg):
-                    // Turning your head within +/- 50 deg does NOT twist the shoulders/chest at all!
-                    // Only if the head turns past 50 deg relative to the chest does the chest follow the excess.
+                    // 2) Upper-body torso alignment:
+                    // When dedicated hardware chest trackers are present, use their authoritative orientation.
+                    // Without hardware trackers, torso forward naturally aligns with horizontal head facing (flatFwd).
+                    // NEVER pull torso facing toward hand controllers: doing so twists the torso coordinate frame
+                    // whenever hands move laterally, cancelling out left/right hand motion and creating a massive lateral IK dead zone!
                     if (!haveChestTracker) {
-                        const float dotHT = std::clamp(flatFwd[0] * s_torsoFwd[0] + flatFwd[2] * s_torsoFwd[1], -1.0f, 1.0f);
-                        const float crossHT = flatFwd[0] * s_torsoFwd[1] - flatFwd[2] * s_torsoFwd[0];
-                        const float neckAngleRad = std::atan2(crossHT, dotHT);
-                        constexpr float kMaxNeckRad = 50.0f * 3.1415926535f / 180.0f;
-                        if (std::fabs(neckAngleRad) > kMaxNeckRad) {
-                            const float excess = (neckAngleRad > 0.0f) ? (neckAngleRad - kMaxNeckRad) : (neckAngleRad + kMaxNeckRad);
-                            const float ce = std::cos(excess), se = std::sin(excess);
-                            const float nx = s_torsoFwd[0] * ce + s_torsoFwd[1] * se;
-                            const float nz = -s_torsoFwd[0] * se + s_torsoFwd[1] * ce;
-                            s_torsoFwd[0] = nx;
-                            s_torsoFwd[1] = nz;
-                        }
+                        s_torsoFwd[0] = flatFwd[0];
+                        s_torsoFwd[1] = flatFwd[2];
                     }
 
                     // 4) Waist / Hips forward:
