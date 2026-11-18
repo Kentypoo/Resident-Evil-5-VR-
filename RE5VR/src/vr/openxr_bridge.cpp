@@ -2367,41 +2367,9 @@ void XrSubmitOneFrame()
                     // If the head turns past 50 deg, the torso smoothly follows the excess turn.
                     // And hands never drag the torso, eliminating lateral deadzones completely.
                     if (!haveChestTracker) {
-                        // 2a) Hands guide torso orientation:
-                        // When the player turns their hands (aiming or holding controllers left/right),
-                        // smoothly turn the chest to face where the hands are aiming:
-                        const int gunHand = XrInput_GetSettings().swapHands ? 0 : 1;
-                        int steerHand = -1;
-                        if (haveHand[gunHand]) steerHand = gunHand;
-                        else if (haveHand[1 - gunHand]) steerHand = 1 - gunHand;
-
-                        if (steerHand >= 0) {
-                            float hx = hp[steerHand].rot[6];
-                            float hz = hp[steerHand].rot[8];
-                            const float hLen = std::sqrt(hx * hx + hz * hz);
-                            if (hLen > 0.20f) {
-                                hx /= hLen;
-                                hz /= hLen;
-                                const float dotHand = std::clamp(hx * s_torsoFwd[0] + hz * s_torsoFwd[1], -1.0f, 1.0f);
-                                const float crossHand = hx * s_torsoFwd[1] - hz * s_torsoFwd[0];
-                                const float handAngleRad = std::atan2(crossHand, dotHand);
-                                // If hands are turned more than 8 degrees away from current torso facing:
-                                constexpr float kHandDeadzoneRad = 8.0f * 3.1415926535f / 180.0f;
-                                if (std::fabs(handAngleRad) > kHandDeadzoneRad) {
-                                    const float excessHand = (handAngleRad > 0.0f) ? (handAngleRad - kHandDeadzoneRad) : (handAngleRad + kHandDeadzoneRad);
-                                    constexpr float kHandTurnRate = 0.12f;
-                                    const float step = excessHand * kHandTurnRate;
-                                    const float cs = std::cos(step), ss = std::sin(step);
-                                    const float nx = s_torsoFwd[0] * cs + s_torsoFwd[1] * ss;
-                                    const float nz = -s_torsoFwd[0] * ss + s_torsoFwd[1] * cs;
-                                    s_torsoFwd[0] = nx;
-                                    s_torsoFwd[1] = nz;
-                                }
-                            }
-                        }
-
-                        // 2b) Neck deadzone (25 deg): Head glances do NOT immediately rotate the chest,
-                        // but deliberate head turns past 25 deg smoothly pull the chest along without sluggish delay:
+                        // Neck deadzone (25 deg): Head glances do NOT immediately rotate the chest,
+                        // but deliberate head turns past 25 deg smoothly pull the chest along without sluggish delay.
+                        // Controllers NEVER steer the chest, ensuring hands move 100% independently from the torso.
                         const float dotHT = std::clamp(flatFwd[0] * s_torsoFwd[0] + flatFwd[2] * s_torsoFwd[1], -1.0f, 1.0f);
                         const float crossHT = flatFwd[0] * s_torsoFwd[1] - flatFwd[2] * s_torsoFwd[0];
                         const float neckAngleRad = std::atan2(crossHT, dotHT);

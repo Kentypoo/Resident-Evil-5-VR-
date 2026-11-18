@@ -1310,10 +1310,20 @@ void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, in
         const int nWrist = Subtree(parents, count, arm.wrist, subtree);
         for (int i = 0; i < nWrist; ++i)
             TranslateJointWorld(joints, subtree[i], deltaWrist);
+
+        // Also translate intermediate distal forearm roll & twist bones that skin the wrist junction:
+        const int rollParent = (arm.wrist >= 0 && arm.wrist < count) ? parents[arm.wrist] : -1;
+        if (rollParent >= 0 && rollParent < count && rollParent != arm.elbow) {
+            TranslateJointWorld(joints, rollParent, deltaWrist);
+        }
+        const int twistBone = (arm.wrist == 54) ? 51 : ((arm.wrist == 81) ? 99 : -1);
+        if (twistBone >= 0 && twistBone < count) {
+            TranslateJointWorld(joints, twistBone, deltaWrist);
+        }
     }
 
     // 7. Exact 1:1 Controller Lock:
-    // Ensure the wrist and hand sit EXACTLY at target without any overshoot:
+    // Ensure the wrist, distal forearm roll, and hand sit EXACTLY at target without any overshoot or mesh separation:
     if (target) {
         float curWrist[3];
         if (JointWorldPos(joints, arm.wrist, curWrist)) {
@@ -1326,6 +1336,17 @@ void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, in
                 const int nWrist = Subtree(parents, count, arm.wrist, subtree);
                 for (int i = 0; i < nWrist; ++i)
                     TranslateJointWorld(joints, subtree[i], snapDelta);
+
+                // Move distal forearm roll and twist bones along with the wrist joint,
+                // completely eliminating the skinning tear / wrist-over-hand mesh deformation:
+                const int rollParent = (arm.wrist >= 0 && arm.wrist < count) ? parents[arm.wrist] : -1;
+                if (rollParent >= 0 && rollParent < count && rollParent != arm.elbow) {
+                    TranslateJointWorld(joints, rollParent, snapDelta);
+                }
+                const int twistBone = (arm.wrist == 54) ? 51 : ((arm.wrist == 81) ? 99 : -1);
+                if (twistBone >= 0 && twistBone < count) {
+                    TranslateJointWorld(joints, twistBone, snapDelta);
+                }
             }
         }
     }
@@ -3814,24 +3835,6 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 float diff = headYawDeg - s_torsoYawDeg;
                 while (diff > 180.0f) diff -= 360.0f;
                 while (diff < -180.0f) diff += 360.0f;
-                // If hand is turned, turn the torso/chest towards where the hand is pointing:
-                float hfx = pose.rot[6] * frame[0] + pose.rot[7] * frame[1] + pose.rot[8] * frame[2];
-                float hfz = pose.rot[6] * frame[6] + pose.rot[7] * frame[7] + pose.rot[8] * frame[8];
-                const float hfLen = std::sqrt(hfx * hfx + hfz * hfz);
-                if (hfLen > 0.20f) {
-                    const float handYawDeg = std::atan2(hfx, hfz) * (180.0f / 3.1415926535f);
-                    float hDiff = handYawDeg - s_torsoYawDeg;
-                    while (hDiff > 180.0f) hDiff -= 360.0f;
-                    while (hDiff < -180.0f) hDiff += 360.0f;
-                    constexpr float kHandDeadzone = 8.0f;
-                    if (std::fabs(hDiff) > kHandDeadzone) {
-                        const float excessH = (hDiff > 0.0f) ? (hDiff - kHandDeadzone) : (hDiff + kHandDeadzone);
-                        s_torsoYawDeg += excessH * 0.12f;
-                        while (s_torsoYawDeg > 180.0f) s_torsoYawDeg -= 360.0f;
-                        while (s_torsoYawDeg < -180.0f) s_torsoYawDeg += 360.0f;
-                    }
-                }
-
                 // Neck deadzone (25 deg):
                 constexpr float kNeckDeadzone = 25.0f;
                 if (std::fabs(diff) > kNeckDeadzone) {
@@ -3845,10 +3848,14 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 sinY = std::sin(tRad);
             }
 
+            // Controllers are tracked directly in the room reference frame:
+            // refVec[0] = lateral (right), refVec[1] = vertical (up), refVec[2] = forward.
+            // Neither head-look turns nor wrist rotations may swing the controller target coordinate system,
+            // guaranteeing 100% independent 1:1 motion without gates, stutter, or cross-arm dragging!
             const float local[3] = {
-                refVec[0] * cosY - refVec[2] * sinY,
+                refVec[0],
                 refVec[1],
-                refVec[0] * sinY + refVec[2] * cosY
+                refVec[2]
             };
             // Anchored to the SHOULDER once calibrated (2026-09-18).
             //
@@ -9621,12 +9628,22 @@ void SteadyGunNow()
                         continue;
                     sk.settleFrames = 0;
                 }
-                sk.anchor = nearestIdx;
+                sk.anchor = (nearestIdx >= 0) ? nearestIdx : 0;
                 std::memcpy(sk.holdRot[0], s_rel[sk.anchor], sizeof(s_rel[0]));
                 std::memcpy(sk.holdPos[0], s_relPos[sk.anchor], sizeof(s_relPos[0]));
                 if (Length3(sk.holdPos[0]) > 50.0f) {
-                    sk.hold = false;
-                    continue;
+                    if (sk.object == activeWeapon) {
+                        // For the active equipped weapon (Beretta/handgun), snap firmly into Chris's palm:
+                        sk.holdPos[0][0] = 0.0f;
+                        sk.holdPos[0][1] = -2.5f;
+                        sk.holdPos[0][2] = 5.0f;
+                        const float kIdent[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+                        std::memcpy(sk.holdRot[0], kIdent, sizeof(kIdent));
+                        sk.anchor = 0;
+                    } else {
+                        sk.hold = false;
+                        continue;
+                    }
                 }
                 std::memcpy(sk.learnedRot, sk.holdRot[0], sizeof(sk.learnedRot));
                 std::memcpy(sk.learnedPos, sk.holdPos[0], sizeof(sk.learnedPos));
@@ -9637,7 +9654,7 @@ void SteadyGunNow()
                 continue;
             }
             const int anchor = sk.anchor >= 0 && sk.anchor < n && s_good[sk.anchor] ? sk.anchor : -1;
-            if (anchor < 0 || Length3(sk.holdPos[0]) > 50.0f) {
+            if (anchor < 0 || (sk.object != activeWeapon && Length3(sk.holdPos[0]) > 50.0f)) {
                 sk.hold = false;
                 sk.haveLearned = false;
                 continue;
