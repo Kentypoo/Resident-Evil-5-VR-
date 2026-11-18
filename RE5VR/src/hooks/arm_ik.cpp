@@ -1192,6 +1192,16 @@ void BasisForBone(
     }
 }
 
+// Neutral outward reference axis perpendicular to bone primary and elbow pole so zero-twist matches resting grips.
+void OutwardRefFromPole(const float dir[3], float sign, const float pole[3], float out[3])
+{
+    float primary[3] = { dir[0] * sign, dir[1] * sign, dir[2] * sign };
+    Normalise3(primary);
+    Cross3(primary, pole, out);
+    if (!Normalise3(out))
+        std::memcpy(out, pole, sizeof(float) * 3);
+}
+
 // +1 or -1: whether the skeleton's own matrices are right or left handed.
 float Handedness(const float m[9])
 {
@@ -1814,8 +1824,9 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                     //
                     // The pole is computed fresh from the body's own axes every
                     // frame and never from anything we wrote, so it cannot drift.
-                    const float keepShoulder[3] = { 0.0f, 0.0f, 0.0f };
-                    BasisForBone(upperAxis, upperSign, upperDir, poleDir, keepShoulder, handed, wantShoulder);
+                    float upperOutward[3];
+                    OutwardRefFromPole(upperDir, upperSign, poleDir, upperOutward);
+                    BasisForBone(upperAxis, upperSign, upperDir, upperOutward, nullptr, handed, wantShoulder);
                     // The forearm's ROLL comes from your controller, not from
                     // the animation (2026-09-18). This is what makes the gun turn
                     // over, and it is the user's idea: the weapon hangs off a
@@ -1850,7 +1861,9 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                     // a share of the angle. A rotation about a known axis has no
                     // degenerate direction: when there is no twist the answer is
                     // zero rather than an arbitrary heading.
-                    BasisForBone(foreAxis, foreSign, foreDir, poleDir, nullptr, handed, wantElbow);
+                    float foreOutward[3];
+                    OutwardRefFromPole(foreDir, foreSign, poleDir, foreOutward);
+                    BasisForBone(foreAxis, foreSign, foreDir, foreOutward, nullptr, handed, wantElbow);
                     const bool rollFromHand
                         = XrInput_GetSettings().armIkWrist && hand >= 0 && hand < kArmSlots && g_haveCtrl[hand];
                     if (rollFromHand && g_haveArmOffset[hand] && g_quatConvention >= 0) {
@@ -1902,25 +1915,10 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                             // it moves smoothly through the singularity instead of
                             // leaping across it.
                             const float sh = kForearmTwistShare;
-                            float rollAng = 2.0f
+                            const float kMaxRollRad = 3.14159265358979f * 0.5f;
+                            const float rawRollAng = 2.0f
                                 * std::atan2(tq[0] * ax[0] + tq[1] * ax[1] + tq[2] * ax[2], tq[3]);
-                            if (hand >= 0 && hand < kArmSlots) {
-                                static float s_lastRollAng[kArmSlots] = {};
-                                static bool s_haveRollAng[kArmSlots] = {};
-                                if (s_haveRollAng[hand]) {
-                                    while (rollAng - s_lastRollAng[hand] > 3.14159265358979f)
-                                        rollAng -= 6.28318530717959f;
-                                    while (rollAng - s_lastRollAng[hand] < -3.14159265358979f)
-                                        rollAng += 6.28318530717959f;
-                                }
-                                const float cap = 6.28318530717959f * 0.75f;
-                                if (rollAng > cap)
-                                    rollAng = cap;
-                                if (rollAng < -cap)
-                                    rollAng = -cap;
-                                s_lastRollAng[hand] = rollAng;
-                                s_haveRollAng[hand] = true;
-                            }
+                            const float rollAng = std::clamp(rawRollAng, -kMaxRollRad, kMaxRollRad);
                             const float rollHalf = rollAng * sh * 0.5f;
                             const float rollSin = std::sin(rollHalf);
                             float sq[4] = { ax[0] * rollSin, ax[1] * rollSin, ax[2] * rollSin,
@@ -2002,7 +2000,6 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                             // does not change the pose, it only picks which of the
                             // identical answers to call it. Bounded well past what a
                             // shoulder allows, so a dropped frame cannot wind it up.
-                            const float kTau = 6.28318530717959f;
                             // Measured from the pose you CALIBRATED in, not from the
                             // pole (2026-09-19). The pole is an anatomical hint that
                             // sits well away from where a hand rests, and it is
@@ -2019,27 +2016,7 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                             // Physical roll angle of your hand around the arm axis (unwrapped in rollAng above).
                             // Driving bicep / upper-arm twist directly from rollAng guarantees the humerus actively
                             // moves with your hand both palm-up and palm-down, completely preventing elbow pinch-twist!
-                            float theta = rollAng;
-                            {
-                                static float s_lastTwist[kArmSlots] = {};
-                                static bool s_haveTwist[kArmSlots] = {};
-                                if (hand >= 0 && hand < kArmSlots) {
-                                    if (s_haveTwist[hand]) {
-                                        while (theta - s_lastTwist[hand] > kTau * 0.5f)
-                                            theta -= kTau;
-                                        while (theta - s_lastTwist[hand] < -kTau * 0.5f)
-                                            theta += kTau;
-                                    }
-                                    // No arm turns past three quarters of a circle.
-                                    const float cap = kTau * 0.375f;
-                                    if (theta > cap)
-                                        theta = cap;
-                                    if (theta < -cap)
-                                        theta = -cap;
-                                    s_lastTwist[hand] = theta;
-                                    s_haveTwist[hand] = true;
-                                }
-                            }
+                            const float theta = rollAng;
                             const float limit = kForearmTwistLimitDeg * 3.14159265358979f / 180.0f;
                             const float mag = std::fabs(theta);
                             const float sign = theta < 0.0f ? -1.0f : 1.0f;
@@ -2332,24 +2309,10 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                     float handWantWorld[9];
                     bool haveHandWant = false;
                     if (rollFromHand && !g_gripProbe) {
+                        // Build directly on wantElbow instead of reading intermediate twist parents back
+                        // from last frame's write so frame-to-frame feedback cannot wind up wrist roll.
                         float wristParentAbs[9];
-                        const int wp = parents[arm.wrist];
-                        if (wp == arm.elbow || wp >= count) {
-                            std::memcpy(wristParentAbs, wantElbow, sizeof(wristParentAbs));
-                        } else {
-                            // A twist bone between elbow and wrist, carried round
-                            // by the elbow the same way the elbow was by the
-                            // shoulder.
-                            float was[9], elbowNow[9];
-                            if (WorldRot(joints, wp, was) && WorldRot(joints, arm.elbow, elbowNow)) {
-                                float elbowNowT[9], rel[9];
-                                Transpose3(elbowNow, elbowNowT);
-                                Mul3(was, elbowNowT, rel);
-                                Mul3(rel, wantElbow, wristParentAbs);
-                            } else {
-                                std::memcpy(wristParentAbs, wantElbow, sizeof(wristParentAbs));
-                            }
-                        }
+                        std::memcpy(wristParentAbs, wantElbow, sizeof(wristParentAbs));
                         // Tied only while the gun is UP (2026-09-18). Taken at
                         // rest it recorded the hand hanging down against a
                         // controller held level, and that ninety degrees then rode
@@ -3836,50 +3799,28 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 continue;
             XRBridgeUpperBodyPose ub;
             const bool haveUb = VRBridge_GetUpperBodyPose(ub);
-            // Measure hands directly from the true HMD eye midpoint so controllers line up 1:1
-            // without adding the 9 cm backward neck-pivot offset.
             const float headXr[3] = {
-                (leftView.positionMeters[0] + rightView.positionMeters[0]) * 0.5f,
-                (leftView.positionMeters[1] + rightView.positionMeters[1]) * 0.5f,
-                (leftView.positionMeters[2] + rightView.positionMeters[2]) * 0.5f
+                haveUb ? ub.uprightHeadMeters[0] : (leftView.positionMeters[0] + rightView.positionMeters[0]) * 0.5f,
+                haveUb ? ub.uprightHeadMeters[1] : (leftView.positionMeters[1] + rightView.positionMeters[1]) * 0.5f,
+                haveUb ? ub.uprightHeadMeters[2] : (leftView.positionMeters[2] + rightView.positionMeters[2]) * 0.5f
             };
-            const float raw[3] = { pose.posMeters[0] - headXr[0], pose.posMeters[1] - headXr[1],
-                pose.posMeters[2] - headXr[2] };
-            // First project into recentred reference space:
-            float refVec[3] = { raw[0] * frame[0] + raw[1] * frame[1] + raw[2] * frame[2],
+            // Shift from OpenXR controller aim point to the physical wrist joint in controller-local axes
+            // (pose.rot row 0 = Right, row 1 = Up, row 2 = Forward) so twisting/rotating the controller
+            // pivots cleanly around the wrist instead of swinging the hand through a 4-5 inch arc.
+            const float offRightM = settings.handOffsetXCm * 0.01f;
+            const float offUpM = (-7.62f + settings.handOffsetYCm) * 0.01f;
+            const float offFwdM = (-10.16f + settings.handOffsetZCm) * 0.01f;
+            const float wristMeters[3] = {
+                pose.posMeters[0] + pose.rot[0] * offRightM + pose.rot[3] * offUpM + pose.rot[6] * offFwdM,
+                pose.posMeters[1] + pose.rot[1] * offRightM + pose.rot[4] * offUpM + pose.rot[7] * offFwdM,
+                pose.posMeters[2] + pose.rot[2] * offRightM + pose.rot[5] * offUpM + pose.rot[8] * offFwdM
+            };
+            const float raw[3] = { wristMeters[0] - headXr[0], wristMeters[1] - headXr[1],
+                wristMeters[2] - headXr[2] };
+            // Project into recentred reference space:
+            const float refVec[3] = { raw[0] * frame[0] + raw[1] * frame[1] + raw[2] * frame[2],
                 raw[0] * frame[3] + raw[1] * frame[4] + raw[2] * frame[5],
                 raw[0] * frame[6] + raw[1] * frame[7] + raw[2] * frame[8] };
-
-            // Clean reference space: apply base pose offsets and live sliders along the player's horizontal
-            // head/view axes in room space so sliders stay locked to view forward/right/up regardless of torso angle.
-            {
-                const float fx = leftView.rotationDelta[6] + rightView.rotationDelta[6];
-                const float fz = leftView.rotationDelta[8] + rightView.rotationDelta[8];
-                const float rx = leftView.rotationDelta[0] + rightView.rotationDelta[0];
-                const float rz = leftView.rotationDelta[2] + rightView.rotationDelta[2];
-                const float uy = leftView.rotationDelta[4] + rightView.rotationDelta[4];
-                const float flatF = std::sqrt(fx * fx + fz * fz);
-                const float flatR = std::sqrt(rx * rx + rz * rz);
-                float hfx = 0.0f, hfz = 1.0f;
-                if (flatF >= 0.20f && uy > 0.1f) {
-                    hfx = fx / flatF;
-                    hfz = fz / flatF;
-                } else if (flatR > 0.05f) {
-                    hfx = -rz / flatR;
-                    hfz = rx / flatR;
-                }
-                const float hrx = hfz;
-                const float hrz = -hfx;
-
-                // Base pose adjustment: 4 inches (10.16 cm) back total (9.0 cm from true eye headXr + 1.16 cm here)
-                // and 3 inches (7.62 cm) down, plus live slider offsets along the player's horizontal view axes:
-                const float offRightM = settings.handOffsetXCm * 0.01f;
-                const float offUpM = (-7.62f + settings.handOffsetYCm) * 0.01f;
-                const float offFwdM = (-1.16f + settings.handOffsetZCm) * 0.01f;
-                refVec[0] += hrx * offRightM + hfx * offFwdM;
-                refVec[1] += offUpM;
-                refVec[2] += hrz * offRightM + hfz * offFwdM;
-            }
 
             // Transform room-frame controller vectors into Chris's steady horizontal body frame.
             // refVec is measured in recentered room space whose RE5 world heading is playspaceDeg,
@@ -4037,7 +3978,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 g_haveTrackedClav[slot] = Normalise3(g_trackedClavDir[slot]);
                 g_trackedClavWeight[slot] = ub.hardwareTracked ? 0.85f : 0.65f;
             }
-            if (haveUb && ub.haveElbow[xrHand] && ub.haveShoulder[xrHand]) {
+            if (haveUb && ub.hardwareTracked && ub.haveElbow[xrHand] && ub.haveShoulder[xrHand]) {
                 const float elRaw[3] = {
                     ub.elbowMeters[xrHand][0] - ub.shoulderMeters[xrHand][0],
                     ub.elbowMeters[xrHand][1] - ub.shoulderMeters[xrHand][1],
@@ -11653,63 +11594,6 @@ void ArmIk_UntwistTorso()
         WriteLocalRotation(g_body.joints, chestPivot, charBasis, chestParentWorld);
         g_solvingBody = prevSolvingBody;
         g_solvingJoints = prevSolvingJoints;
-    }
-
-    // Lock clavicles to standing rest orientation relative to chestPivot when aiming
-    // so Capcom's weapon aim animations cannot blade the right shoulder forward and left shoulder back:
-    const int rawLeftClav = s_parent[g_body.left.shoulder];
-    const int leftClav = (rawLeftClav >= 0 && rawLeftClav < count && rawLeftClav != chestPivot) ? rawLeftClav : -1;
-    const int rawRightClav = s_parent[g_body.right.shoulder];
-    const int rightClav = (rawRightClav >= 0 && rawRightClav < count && rawRightClav != chestPivot) ? rawRightClav : -1;
-
-    static float s_standClavRel[2][9] = {};
-    static bool s_haveStandClav = false;
-    static unsigned char* s_lastClavChar = nullptr;
-    if (g_body.character != s_lastClavChar) {
-        s_lastClavChar = g_body.character;
-        s_haveStandClav = false;
-    }
-
-    float charBasisT[9];
-    Transpose3(charBasis, charBasisT);
-
-    if (leftClav >= 0 && rightClav >= 0) {
-        float lClavW[9], rClavW[9];
-        if (WorldRot(g_body.joints, leftClav, lClavW) && WorldRot(g_body.joints, rightClav, rClavW)) {
-            if (!s_haveStandClav) {
-                // Capture the calm standing clavicle orientation relative to chestPivot once on initial neutral spawn:
-                Mul3(lClavW, charBasisT, s_standClavRel[0]);
-                Mul3(rClavW, charBasisT, s_standClavRel[1]);
-                s_haveStandClav = true;
-            }
-            if (s_haveStandClav) {
-                const int clavJoints[2] = { leftClav, rightClav };
-                for (int h = 0; h < 2; ++h) {
-                    const int cJoint = clavJoints[h];
-                    float curCW[9], cPos[3];
-                    if (!WorldRot(g_body.joints, cJoint, curCW) || !JointWorldPos(g_body.joints, cJoint, cPos))
-                        continue;
-                    float wantCW[9];
-                    Mul3(s_standClavRel[h], charBasis, wantCW);
-                    float curCWT[9], Mc[9];
-                    Transpose3(curCW, curCWT);
-                    Mul3(curCWT, wantCW, Mc);
-
-                    // Un-blade clavicle bone itself (keeps shoulders square, zero twisting/blading):
-                    LeanOneJoint(g_body.joints + cJoint * kJointStride, Mc, cPos);
-
-                    if (settings.armIkWriteLocal) {
-                        const int prevSolvingBody = g_solvingBody;
-                        unsigned char* const prevSolvingJoints = g_solvingJoints;
-                        g_solvingBody = kPlayerBody;
-                        g_solvingJoints = g_body.joints;
-                        WriteLocalRotation(g_body.joints, cJoint, wantCW, charBasis);
-                        g_solvingBody = prevSolvingBody;
-                        g_solvingJoints = prevSolvingJoints;
-                    }
-                }
-            }
-        }
     }
 
     // ---- Cervical Neck IK: articulate neck joint (parent of head) toward headset yaw/pitch ----

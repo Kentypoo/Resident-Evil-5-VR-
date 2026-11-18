@@ -2287,18 +2287,17 @@ void XrSubmitOneFrame()
 
                     nextUb.active = true;
                     if (!nextUb.haveNeck) {
-                        // Cervical neck pivot (C7/T1): stationary cervical pivot isolated on gravity-aligned axes:
-                        // Subtracting flatFwd * 0.09m keeps the neck pivot stationary on 360-deg head turns AND
-                        // pitching up to look at the sky, completely eliminating the backward/upward reach ballooning!
-                        nextUb.neckMeters[0] = headPos[0] - flatFwd[0] * 0.09f;
-                        nextUb.neckMeters[1] = headPos[1] - 0.14f;
-                        nextUb.neckMeters[2] = headPos[2] - flatFwd[2] * 0.09f;
+                        // Cervical neck pivot (C7/T1): subtract rotated head offsets along headFwd/headUp
+                        // so pitching up to look at the sky keeps the neck pivot stationary instead of
+                        // sinking/pulling backward and inflating virtual hand reach.
+                        for (int i = 0; i < 3; ++i)
+                            nextUb.neckMeters[i] = headPos[i] - headFwd[i] * 0.09f - headUp[i] * 0.14f;
                         nextUb.haveNeck = true;
                     }
-                    // Upright-equivalent head anchor directly above the stationary cervical neck pivot:
-                    // Zero horizontal offset from neckMeters so 360-deg head turns produce 0.0 cm horizontal shift!
+                    // Upright-equivalent head anchor relative to the stationary cervical neck pivot:
+                    // reconstructs where eyes sit when head is level at the current body yaw.
                     for (int i = 0; i < 3; ++i)
-                        nextUb.uprightHeadMeters[i] = nextUb.neckMeters[i] + flatUp[i] * 0.14f;
+                        nextUb.uprightHeadMeters[i] = nextUb.neckMeters[i] + flatFwd[i] * 0.09f + flatUp[i] * 0.14f;
 
                     // Estimate horizontal chest & waist orientation by fusing:
                     // 1) Hardware trackers (XR_FB_body_tracking or Vive Chest/Waist/Shoulder/Elbow trackers)
