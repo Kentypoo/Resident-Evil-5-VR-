@@ -3838,9 +3838,9 @@ void UpdateRoomscaleCapsule(unsigned char* character)
                 const float sinPitchDown = (fwdY < 0.0f) ? (-fwdY > 1.0f ? 1.0f : -fwdY) : 0.0f;
                 pitchDownRetract = sinPitchDown * 3.5f;
             }
-            // Shift Chris's root and belt back ~2 inches (7.0 units back instead of 2.0 units)
-            // while arm IK extends forward reach to keep shoulders and hands naturally placed:
-            const float backDist = 7.0f + pitchDownRetract;
+            // Zero horizontal offset: keeps Chris's capsule root directly centered under the neck pivot
+            // so 360-degree head turns and body rotation produce 0.0 cm sideways shift!
+            const float backDist = 0.0f;
             pos[0] += (row0[2] / flat) * backDist;
             pos[2] += (-row0[0] / flat) * backDist;
 
@@ -7758,15 +7758,9 @@ void AimAnglesWritten(unsigned char* aimStruct)
     // unit and the whole range is one number. That is everything absolute
     // pointing needs on this axis - no servo, no debt, no learned gain. Write
     // where the controller points and the gun is there this frame.
-    const float wantPitch = g_absoluteAimPitchDeg.load(std::memory_order_relaxed);
-    if (GetTickCount64() - g_absoluteAimMs.load(std::memory_order_relaxed) < 250) {
-        float value = -wantPitch / kAimPitchDegPerUnit;
-        if (value > 1.0f)
-            value = 1.0f;
-        if (value < -1.0f)
-            value = -1.0f;
-        TryWrite(aimStruct + 0x4B8, &value, sizeof(value));
-    }
+    // Disable Capcom's canned aim pitch animation: keep value 0.0f so Capcom never pitches or bends the upper body!
+    const float value = 0.0f;
+    TryWrite(aimStruct + 0x4B8, &value, sizeof(value));
 
     // Yaw's number is not an angle at all - see the log run - so it is only
     // watched here, paired with how far the gun's bearing moved in the same

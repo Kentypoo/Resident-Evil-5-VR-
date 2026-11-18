@@ -3877,22 +3877,18 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     clRef[1],
                     clRef[0] * sinY + clRef[2] * cosY
                 };
-                // Add biomechanical scapulohumeral rhythm (elevation/shrug + protraction/retraction from hand/elbow),
-                // but do not add extra forward protraction while aiming so the gun never extends on grip:
-                const unsigned long long clavAimNowMs = GetTickCount64();
-                const bool inAimClav = body.aiming || (g_aimEdgeMs != 0 && (clavAimNowMs - g_aimEdgeMs <= 400));
+                // Add biomechanical scapulohumeral rhythm (elevation/shrug + protraction/retraction from hand/elbow)
+                // equally at all times (aiming or not aiming) with zero stiffness on aim press:
                 const float handRelY = local[1] - (-0.20f);
                 const float handRelZ = local[2];
                 const float handCross = -local[0] * outward;
-                if (!inAimClav) {
-                    if (handRelY > -0.05f)
-                        clLocal[1] += std::clamp((handRelY + 0.05f) * 0.14f, 0.0f, 0.07f);
-                    if (handRelZ > 0.20f || handCross > -0.05f) {
-                        const float pro = std::clamp((handRelZ - 0.20f) * 0.12f + (std::max)(0.0f, handCross + 0.05f) * 0.16f, 0.0f, 0.075f);
-                        clLocal[2] += pro;
-                    } else if (handRelZ < 0.05f) {
-                        clLocal[2] += std::clamp((handRelZ - 0.05f) * 0.12f, -0.045f, 0.0f);
-                    }
+                if (handRelY > -0.05f)
+                    clLocal[1] += std::clamp((handRelY + 0.05f) * 0.14f, 0.0f, 0.07f);
+                if (handRelZ > 0.20f || handCross > -0.05f) {
+                    const float pro = std::clamp((handRelZ - 0.20f) * 0.12f + (std::max)(0.0f, handCross + 0.05f) * 0.16f, 0.0f, 0.075f);
+                    clLocal[2] += pro;
+                } else if (handRelZ < 0.05f) {
+                    clLocal[2] += std::clamp((handRelZ - 0.05f) * 0.12f, -0.045f, 0.0f);
                 }
                 for (int i = 0; i < 3; ++i)
                     g_trackedClavDir[slot][i] = right[i] * clLocal[0] + up[i] * clLocal[1] + forward[i] * clLocal[2];
@@ -3928,10 +3924,8 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             bool anchored = g_haveShoulderFromHead[slot]
                 && JointWorldPos(body.joints, arm.shoulder, shoulderPos);
             if (anchored) {
-                // Full 3D standing shoulder lock (matching ApplyStandingRigNeckLock in camera_rig_hook.cpp):
-                // When Chris widens his stance and hunches his spine to aim, his shoulders drop down AND shift
-                // forward/sideways. Lock all 3 character-local axes (right, up, forward) of shoulderPos to the
-                // standing shoulder offset so the gun neither drops down nor extends forward on aim!
+                // Stabilize shoulder anchor consistently at all times (aiming or not aiming):
+                // Capture standing reference ONCE on initial neutral spawn (never update continuously on idle sway):
                 static float s_standingShoulderLocal[2][3] = {};
                 static bool s_haveStandingShoulder[2] = { false, false };
                 static unsigned char* s_lastChar = nullptr;
@@ -3951,19 +3945,18 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                         Dot3(relSh, up),
                         Dot3(relSh, forward)
                     };
-                    const unsigned long long nowMs = GetTickCount64();
-                    const bool inAim = body.aiming || (g_aimEdgeMs != 0 && (nowMs - g_aimEdgeMs <= 400));
-                    if (!inAim && curLocal[1] > 50.0f && curLocal[1] < 220.0f) {
-                        if (!s_haveStandingShoulder[hand] || curLocal[1] >= s_standingShoulderLocal[hand][1] - 0.5f) {
+                    if (!s_haveStandingShoulder[hand]) {
+                        if (curLocal[1] > 50.0f && curLocal[1] < 220.0f) {
                             s_standingShoulderLocal[hand][0] = curLocal[0];
                             s_standingShoulderLocal[hand][1] = curLocal[1];
                             s_standingShoulderLocal[hand][2] = curLocal[2];
                             s_haveStandingShoulder[hand] = true;
                         }
-                    } else if (inAim && s_haveStandingShoulder[hand]) {
+                    }
+                    if (s_haveStandingShoulder[hand]) {
                         const float dR = std::clamp(s_standingShoulderLocal[hand][0] - curLocal[0], -25.0f, 25.0f);
                         const float dU = std::clamp(s_standingShoulderLocal[hand][1] - curLocal[1], -25.0f, 25.0f);
-                        const float dF = 0.0f; // Do not lock shoulder anchor backwards on forward axis! Allow natural forward reach
+                        const float dF = std::clamp(s_standingShoulderLocal[hand][2] - curLocal[2], -25.0f, 25.0f);
                         for (int i = 0; i < 3; ++i)
                             shoulderPos[i] += right[i] * dR + up[i] * dU + forward[i] * dF;
                     }
@@ -3971,11 +3964,6 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
 
                 const float rel[3] = { local[0] - g_shoulderFromHead[slot][0],
                     local[1] - g_shoulderFromHead[slot][1], local[2] - g_shoulderFromHead[slot][2] };
-
-                // Natural rigid shoulder anchor: no artificial translation pushing target into space
-                // Hands stay directly on controllers 1:1
-
-
 
                 // Apply live tracked/estimated shoulder shrug & protraction delta to shoulderPos:
                 if (haveUb && ub.haveShoulder[xrHand] && ub.haveNeck) {
@@ -4003,14 +3991,16 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                         shoulderPos[i] += (right[i] * shDelta[0] + up[i] * shDelta[1] + forward[i] * shDelta[2]) * upm;
                 }
 
-                const float rawReach = (settings.armReachMult > 0.05f) ? settings.armReachMult : 1.20f;
-                const float reachMultiplier = (std::max)(1.0f, (std::min)(rawReach, 2.5f));
+                const float rawReach = (settings.armReachMult > 0.05f) ? settings.armReachMult : 1.0f;
+                const float reachMultFwd = (std::max)(1.0f, (std::min)(rawReach, 2.0f));
                 const float hOffRight = settings.handOffsetXCm * outward;
                 const float hOffUp = settings.handOffsetYCm;
                 const float hOffFwd = settings.handOffsetZCm;
                 for (int i = 0; i < 3; ++i) {
                     target[i] = shoulderPos[i]
-                        + (right[i] * rel[0] + up[i] * rel[1] + forward[i] * rel[2]) * (upm * reachMultiplier)
+                        + right[i] * (rel[0] * upm)
+                        + up[i] * (rel[1] * upm)
+                        + forward[i] * (rel[2] * upm * reachMultFwd)
                         + right[i] * hOffRight + up[i] * hOffUp + forward[i] * hOffFwd
                         + gripBack[i];
                 }
@@ -4056,11 +4046,13 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 }
 #endif
             } else {
-                const float rawReach = (settings.armReachMult > 0.05f) ? settings.armReachMult : 1.24f;
-                const float reachMultiplier = (std::max)(1.0f, (std::min)(rawReach, 2.5f));
+                const float rawReach = (settings.armReachMult > 0.05f) ? settings.armReachMult : 1.0f;
+                const float reachMultFwd = (std::max)(1.0f, (std::min)(rawReach, 2.0f));
                 for (int i = 0; i < 3; ++i) {
                     target[i] = eye[i]
-                        + (right[i] * local[0] + up[i] * local[1] + forward[i] * local[2]) * (upm * reachMultiplier);
+                        + right[i] * (local[0] * upm)
+                        + up[i] * (local[1] * upm)
+                        + forward[i] * (local[2] * upm * reachMultFwd);
                 }
             }
             status.handTracked[hand] = true;
@@ -11413,16 +11405,11 @@ void ArmIk_UntwistTorso()
             };
             if (!s_haveStandingWaist) {
                 if (curWaistLocal[1] > 40.0f && curWaistLocal[1] < 160.0f) {
-                    s_standingWaistLocal[0] = curWaistLocal[0];
+                    s_standingWaistLocal[0] = 0.0f; // Permanently center horizontally on capsule axis
                     s_standingWaistLocal[1] = curWaistLocal[1];
-                    s_standingWaistLocal[2] = curWaistLocal[2];
+                    s_standingWaistLocal[2] = 0.0f; // Permanently center horizontally on capsule axis
                     s_haveStandingWaist = true;
                 }
-            } else if (canCapture && curWaistLocal[1] >= s_standingWaistLocal[1] - 0.5f) {
-                // Upright update: never capture a dip or knee-bend downwards!
-                s_standingWaistLocal[0] = curWaistLocal[0];
-                s_standingWaistLocal[1] = curWaistLocal[1];
-                s_standingWaistLocal[2] = curWaistLocal[2];
             }
 
             if (s_haveStandingWaist && s_lockWeight > 0.001f) {
@@ -11440,11 +11427,45 @@ void ArmIk_UntwistTorso()
                 TryWrite(g_body.joints + 1 * kJointStride + kOffJointWorldPos, targetWaistPos, sizeof(targetWaistPos));
                 float wM[16];
                 if (TryRead(wM, g_body.joints + 1 * kJointStride + kOffJointWorldMatrix, sizeof(wM))) {
+                    // Lock Joint 1 (pelvis / waist) world rotation matrix to charBasis:
+                    wM[0] = charBasis[0]; wM[1] = charBasis[1]; wM[2] = charBasis[2];
+                    wM[4] = charBasis[3]; wM[5] = charBasis[4]; wM[6] = charBasis[5];
+                    wM[8] = charBasis[6]; wM[9] = charBasis[7]; wM[10] = charBasis[8];
                     wM[12] = targetWaistPos[0];
                     wM[13] = targetWaistPos[1];
                     wM[14] = targetWaistPos[2];
                     TryWrite(g_body.joints + 1 * kJointStride + kOffJointWorldMatrix, wM, sizeof(wM));
                 }
+                if (settings.armIkWriteLocal) {
+                    DecideQuatConvention(g_body.joints, s_parent, count, g_body.right.elbow);
+                    const int prevSolvingBody = g_solvingBody;
+                    unsigned char* const prevSolvingJoints = g_solvingJoints;
+                    g_solvingBody = kPlayerBody;
+                    g_solvingJoints = g_body.joints;
+                    WriteLocalRotation(g_body.joints, 1, charBasis, charBasis);
+                    g_solvingBody = prevSolvingBody;
+                    g_solvingJoints = prevSolvingJoints;
+                }
+            }
+        }
+
+        // Lock all spine joints between pelvis (Joint 1) and chestPivot (e.g. Joint 2) to charBasis:
+        for (int sp = s_parent[chestPivot]; sp > 1 && sp < count; sp = s_parent[sp]) {
+            float spM[16];
+            if (TryRead(spM, g_body.joints + sp * kJointStride + kOffJointWorldMatrix, sizeof(spM))) {
+                spM[0] = charBasis[0]; spM[1] = charBasis[1]; spM[2] = charBasis[2];
+                spM[4] = charBasis[3]; spM[5] = charBasis[4]; spM[6] = charBasis[5];
+                spM[8] = charBasis[6]; spM[9] = charBasis[7]; spM[10] = charBasis[8];
+                TryWrite(g_body.joints + sp * kJointStride + kOffJointWorldMatrix, spM, sizeof(spM));
+            }
+            if (settings.armIkWriteLocal) {
+                const int prevSolvingBody = g_solvingBody;
+                unsigned char* const prevSolvingJoints = g_solvingJoints;
+                g_solvingBody = kPlayerBody;
+                g_solvingJoints = g_body.joints;
+                WriteLocalRotation(g_body.joints, sp, charBasis, charBasis);
+                g_solvingBody = prevSolvingBody;
+                g_solvingJoints = prevSolvingJoints;
             }
         }
 
@@ -11461,15 +11482,11 @@ void ArmIk_UntwistTorso()
 
         if (!s_haveStandingChestRel) {
             if (curLocal[1] > 50.0f && curLocal[1] < 200.0f) {
-                s_standingChestRel[0] = curLocal[0];
+                s_standingChestRel[0] = 0.0f; // Permanently center horizontally on capsule axis
                 s_standingChestRel[1] = curLocal[1];
-                s_standingChestRel[2] = curLocal[2];
+                s_standingChestRel[2] = 0.0f; // Permanently center horizontally on capsule axis
                 s_haveStandingChestRel = true;
             }
-        } else if (canCapture && curLocal[1] >= s_standingChestRel[1] - 0.5f) {
-            s_standingChestRel[0] = curLocal[0];
-            s_standingChestRel[1] = curLocal[1];
-            s_standingChestRel[2] = curLocal[2];
         }
 
         float targetPivotPos[3];
@@ -11553,15 +11570,13 @@ void ArmIk_UntwistTorso()
     if (leftClav >= 0 && rightClav >= 0) {
         float lClavW[9], rClavW[9];
         if (WorldRot(g_body.joints, leftClav, lClavW) && WorldRot(g_body.joints, rightClav, rClavW)) {
-            if (!inAim || !s_haveStandClav) {
-                // Capture the calm standing clavicle orientation relative to chestPivot when not aiming:
+            if (!s_haveStandClav) {
+                // Capture the calm standing clavicle orientation relative to chestPivot once on initial neutral spawn:
                 Mul3(lClavW, charBasisT, s_standClavRel[0]);
                 Mul3(rClavW, charBasisT, s_standClavRel[1]);
                 s_haveStandClav = true;
             }
-            float curGunYaw = 0.0f, curGunPitch = 0.0f;
-            const bool aimingUp = inAim && XrInput_GetGunAim(&curGunYaw, &curGunPitch) && curGunPitch > 10.0f;
-            if (false && inAim && s_haveStandClav && !aimingUp) { // Do not lock clavicles back, allow natural forward reach
+            if (s_haveStandClav) {
                 const int clavJoints[2] = { leftClav, rightClav };
                 for (int h = 0; h < 2; ++h) {
                     const int cJoint = clavJoints[h];
@@ -11574,7 +11589,7 @@ void ArmIk_UntwistTorso()
                     Transpose3(curCW, curCWT);
                     Mul3(curCWT, wantCW, Mc);
 
-                    // Un-blade clavicle bone itself (do NOT rotate the whole arm subtree down to fingers):
+                    // Un-blade clavicle bone itself (keeps shoulders square, zero twisting/blading):
                     LeanOneJoint(g_body.joints + cJoint * kJointStride, Mc, cPos);
 
                     if (settings.armIkWriteLocal) {
@@ -11655,8 +11670,16 @@ void ArmIk_LeanSpine()
         const float tiltRefZ = tiltRaw[0] * frame[6] + tiltRaw[1] * frame[7] + tiltRaw[2] * frame[8];
         const float tRad = ub.torsoYawDeg * (3.1415926535f / 180.0f);
         const float cosY = std::cos(tRad), sinY = std::sin(tRad);
-        const float localRightM = std::clamp(tiltRefX * cosY - tiltRefZ * sinY, -0.30f, 0.30f) * pitchDamp;
-        const float localFwdM = std::clamp(tiltRefX * sinY + tiltRefZ * cosY, -0.30f, 0.30f) * pitchDamp;
+        // Deadzone filter: prevents estimated upper body tilt from artificially leaning Chris's spine during head turns:
+        const float deadzone = ub.hardwareTracked ? 0.02f : 0.08f;
+        float rawRight = tiltRefX * cosY - tiltRefZ * sinY;
+        float rawFwd = tiltRefX * sinY + tiltRefZ * cosY;
+        if (std::fabs(rawRight) < deadzone) rawRight = 0.0f;
+        else rawRight = (rawRight > 0.0f ? rawRight - deadzone : rawRight + deadzone);
+        if (std::fabs(rawFwd) < deadzone) rawFwd = 0.0f;
+        else rawFwd = (rawFwd > 0.0f ? rawFwd - deadzone : rawFwd + deadzone);
+        const float localRightM = std::clamp(rawRight, -0.30f, 0.30f) * pitchDamp;
+        const float localFwdM = std::clamp(rawFwd, -0.30f, 0.30f) * pitchDamp;
         for (int k = 0; k < 3; ++k)
             lean[k] = (g_charRight[k] * localRightM + g_charForward[k] * localFwdM) * upm;
     } else {

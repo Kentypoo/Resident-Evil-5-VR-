@@ -1483,7 +1483,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             // CRITICAL: Keeping basis.camPos (stereo shader camera) 100% locked to baseBasis.camPos (game camera)
             // ensures RE5's Z-prepass/shadow pass and main color pass never diverge horizontally,
             // completely eliminating the black flickering / doubled-up untextured mesh!
-            constexpr float kNeckAheadMeters = 0.0f;
+            constexpr float kNeckAheadMeters = 0.09f;
             const float neckDx = dx - hx * (kNeckAheadMeters * scale);
             const float neckDz = dz - hz * (kNeckAheadMeters * scale);
 

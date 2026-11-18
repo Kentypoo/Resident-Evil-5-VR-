@@ -2255,18 +2255,18 @@ void XrSubmitOneFrame()
 
                     nextUb.active = true;
                     if (!nextUb.haveNeck) {
-                        // Cervical neck pivot (C7/T1): 12cm down headUp and 9cm back along headFwd from HMD eyes,
-                        // plus pitch-down retraction along -flatFwd so looking straight down at the floor does not
-                        // push neckMeters forward ahead of the chest and controllers:
-                        const float pitchDown = (headFwd[1] < 0.0f) ? (-headFwd[1] > 1.0f ? 1.0f : -headFwd[1]) : 0.0f;
-                        for (int i = 0; i < 3; ++i)
-                            nextUb.neckMeters[i] = headPos[i] - headUp[i] * 0.12f - headFwd[i] * 0.09f - flatFwd[i] * (pitchDown * 0.10f);
+                        // Cervical neck pivot (C7/T1): stationary cervical pivot isolated on gravity-aligned axes:
+                        // Subtracting flatFwd * 0.09m keeps the neck pivot stationary on 360-deg head turns AND
+                        // pitching up to look at the sky, completely eliminating the backward/upward reach ballooning!
+                        nextUb.neckMeters[0] = headPos[0] - flatFwd[0] * 0.09f;
+                        nextUb.neckMeters[1] = headPos[1] - 0.14f;
+                        nextUb.neckMeters[2] = headPos[2] - flatFwd[2] * 0.09f;
                         nextUb.haveNeck = true;
                     }
                     // Upright-equivalent head anchor directly above the stationary cervical neck pivot:
                     // Zero horizontal offset from neckMeters so 360-deg head turns produce 0.0 cm horizontal shift!
                     for (int i = 0; i < 3; ++i)
-                        nextUb.uprightHeadMeters[i] = nextUb.neckMeters[i] + flatUp[i] * 0.12f;
+                        nextUb.uprightHeadMeters[i] = nextUb.neckMeters[i] + flatUp[i] * 0.14f;
 
                     // Estimate horizontal chest & waist orientation by fusing:
                     // 1) Hardware trackers (XR_FB_body_tracking or Vive Chest/Waist/Shoulder/Elbow trackers)
