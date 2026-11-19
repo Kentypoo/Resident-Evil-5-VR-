@@ -429,9 +429,19 @@ Mat3 g_eyeReference[2] = { Mat3Identity(), Mat3Identity() };
 // which is what makes delta = now * transpose(reference) a proper rotation.
 // Dynamic frame-pacing sync between the XR submit thread and game render thread.
 std::atomic<int> g_xrSessionState{ XR_SESSION_STATE_UNKNOWN };
-HANDLE g_xrFrameTickEvent = nullptr;
+SRWLOCK g_xrTickLock = SRWLOCK_INIT;
+CONDITION_VARIABLE g_xrTickCv = CONDITION_VARIABLE_INIT;
 std::atomic<uint64_t> g_xrFrameSeq{ 0 };
 std::atomic<bool> g_xrShouldRender{ false };
+
+void SignalXrFrameTick(bool incrementSeq)
+{
+    AcquireSRWLockExclusive(&g_xrTickLock);
+    if (incrementSeq)
+        g_xrFrameSeq.fetch_add(1, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_xrTickLock);
+    WakeAllConditionVariable(&g_xrTickCv);
+}
 std::atomic<float> g_nominalPeriodMs{ 0.0f };
 float g_periodRing[9] = {};
 int g_periodRingPos = 0;
@@ -1963,8 +1973,7 @@ void PumpXrEvents()
                 xrEndSession(g_xrSession);
                 g_xrSessionRunning = false;
                 g_xrShouldRender.store(false, std::memory_order_release);
-                if (g_xrFrameTickEvent)
-                    SetEvent(g_xrFrameTickEvent);
+                SignalXrFrameTick(false);
                 Log_Printf("XRBridge: xrEndSession called (STOPPING)");
             }
         } else if (event.type == XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
@@ -2864,9 +2873,7 @@ void XrSubmitOneFrame()
                     Log_Printf("XRBridge: recentering - forward is now wherever the headset faces (yaw only)");
                 }
                 g_currentPoseId.store(poseId, std::memory_order_release);
-                g_xrFrameSeq.fetch_add(1, std::memory_order_release);
-                if (g_xrFrameTickEvent)
-                    SetEvent(g_xrFrameTickEvent);
+                SignalXrFrameTick(true);
             }
 
             // Read whichever slot the producer most recently published as
@@ -3409,8 +3416,7 @@ void DestroySession()
     g_pendingSystemRecenterTime = 0;
     g_pendingSystemRecenterMs = 0;
     g_pendingSystemRecenterDelayFrames = 0;
-    if (g_xrFrameTickEvent)
-        SetEvent(g_xrFrameTickEvent);
+    SignalXrFrameTick(false);
     D3D12AddonBridge_Shutdown();
     g_usingD3D12AddonPath = false;
     g_bridgeReady = false;
@@ -3461,8 +3467,6 @@ void EnsureXrThreadStarted()
     if (g_xrThreadStarted)
         return;
     g_xrThreadStarted = true;
-    if (!g_xrFrameTickEvent)
-        g_xrFrameTickEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     MMRESULT tpResult = timeBeginPeriod(1);
     Log_Printf("XRBridge: timeBeginPeriod(1) -> %d", static_cast<int>(tpResult));
     g_xrThread = CreateThread(nullptr, 0, XrSubmitThreadProc, nullptr, 0, nullptr);
@@ -3909,8 +3913,7 @@ void VRBridge_Shutdown(const char* why)
     g_shuttingDown.store(true, std::memory_order_release);
     g_xrOutputOn.store(false, std::memory_order_release);
     g_xrShouldRender.store(false, std::memory_order_release);
-    if (g_xrFrameTickEvent)
-        SetEvent(g_xrFrameTickEvent);
+    SignalXrFrameTick(false);
     if (!g_xrInitialized && !g_d3d11Device)
         return; // VR never started this run: nothing to shut down
     Log_Printf("XRBridge: shutting down (%s)", why ? why : "?");
@@ -3927,10 +3930,6 @@ void VRBridge_Shutdown(const char* why)
         Log_Printf("XRBridge: submit thread %s", waited == WAIT_OBJECT_0 ? "stopped" : "did NOT stop within 2 s");
         CloseHandle(g_xrThread);
         g_xrThread = nullptr;
-    }
-    if (g_xrFrameTickEvent) {
-        CloseHandle(g_xrFrameTickEvent);
-        g_xrFrameTickEvent = nullptr;
     }
     if (g_xrSession != XR_NULL_HANDLE)
         DestroySession();
@@ -4002,22 +4001,30 @@ float VRBridge_GetNominalDisplayPeriodMs()
 void VRBridge_WaitForNextFrameTick()
 {
     static uint64_t s_lastSeenSeq = 0;
-    if (!VRBridge_IsSessionRunning() || !g_xrShouldRender.load(std::memory_order_acquire)
-        || !g_xrFrameTickEvent) {
+    if (!VRBridge_IsSessionRunning() || !g_xrShouldRender.load(std::memory_order_acquire)) {
         s_lastSeenSeq = g_xrFrameSeq.load(std::memory_order_acquire);
-        return;
-    }
-    const uint64_t cur = g_xrFrameSeq.load(std::memory_order_acquire);
-    if (cur != s_lastSeenSeq) {
-        s_lastSeenSeq = cur;
         return;
     }
     const float periodMs = VRBridge_GetNominalDisplayPeriodMs();
     const DWORD timeoutMs = (periodMs >= 5.0f && periodMs <= 25.0f)
         ? static_cast<DWORD>(periodMs * 1.5f + 2.0f)
         : 25u;
-    WaitForSingleObject(g_xrFrameTickEvent, timeoutMs);
-    s_lastSeenSeq = g_xrFrameSeq.load(std::memory_order_acquire);
+    AcquireSRWLockExclusive(&g_xrTickLock);
+    uint64_t cur = g_xrFrameSeq.load(std::memory_order_acquire);
+    if (cur == s_lastSeenSeq) {
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        while (cur == s_lastSeenSeq && VRBridge_IsSessionRunning()
+            && g_xrShouldRender.load(std::memory_order_acquire)) {
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline)
+                break;
+            SleepConditionVariableSRW(&g_xrTickCv, &g_xrTickLock,
+                static_cast<DWORD>(deadline - now), 0);
+            cur = g_xrFrameSeq.load(std::memory_order_acquire);
+        }
+    }
+    s_lastSeenSeq = cur;
+    ReleaseSRWLockExclusive(&g_xrTickLock);
 }
 
 void VRBridge_ApplyDashboardStageComp(float posMeters[3], float rotMat3[9])

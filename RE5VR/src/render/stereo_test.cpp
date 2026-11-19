@@ -3160,15 +3160,17 @@ void StereoTest_PrePresent()
     }
 }
 
-void StereoTest_OnPresent()
+void StereoTest_NotePresented()
 {
     // The frame that was just presented is the one rendered with the pose
-    // latched at the PREVIOUS Present, so hand that id over before taking a
-    // new one - the bridge tags the outgoing image with it so the compositor
-    // is told the pose those pixels were really drawn from.
+    // latched at the PREVIOUS Present, so hand that id over immediately upon
+    // Present return before waiting for the next XR frame tick.
     VRBridge_NoteFramePresented(g_frameCameraPoseId != 0 ? g_frameCameraPoseId : g_frameViewsPoseId);
     g_frameCameraPoseId = 0;
+}
 
+void StereoTest_OnPresent()
+{
     // Views and their pose id together, in one read (2026-09-16). Asking for
     // the id separately let the submit thread publish a new pose in between,
     // so the picture was drawn with one head rotation and handed to the
@@ -3178,6 +3180,51 @@ void StereoTest_OnPresent()
     g_frameViewsPoseId = g_haveFrameViews ? viewsPoseId : 0;
     g_lastPresentMs = GetTickCount64();
     ++g_presentCount;
+
+    // Immediately refresh g_leanWorld / g_leanRoomDx / g_leanRoomDz from the
+    // newly latched g_frameViews so UpdateRoomscaleCapsule() and skeleton bodyEye
+    // never lag a full frame behind head/room movement during fast motion.
+    if (g_haveFrameViews && g_headPositionTracking && g_leanReferenceSet) {
+        const float headMeters[3] = {
+            (g_frameViews[0].positionMeters[0] + g_frameViews[1].positionMeters[0]) * 0.5f,
+            (g_frameViews[0].positionMeters[1] + g_frameViews[1].positionMeters[1]) * 0.5f,
+            (g_frameViews[0].positionMeters[2] + g_frameViews[1].positionMeters[2]) * 0.5f
+        };
+        const float scale = 100.0f * g_leanScale;
+        float trackFrame[9] = {};
+        float relX = headMeters[0] - g_leanReference[0];
+        float relY = headMeters[1] - g_leanReference[1];
+        float relZ = -(headMeters[2] - g_leanReference[2]);
+        if (VRBridge_GetTrackingFrame(trackFrame)) {
+            const float d0 = headMeters[0] - g_leanReference[0];
+            const float d1 = headMeters[1] - g_leanReference[1];
+            const float d2 = headMeters[2] - g_leanReference[2];
+            relX = d0 * trackFrame[0] + d1 * trackFrame[1] + d2 * trackFrame[2];
+            relY = d0 * trackFrame[3] + d1 * trackFrame[4] + d2 * trackFrame[5];
+            relZ = d0 * trackFrame[6] + d1 * trackFrame[7] + d2 * trackFrame[8];
+        }
+        const float dx = relX * scale;
+        const float dy = relY * scale;
+        const float dz = relZ * scale;
+        constexpr float kNeckAheadMeters = 0.09f;
+        constexpr float kNeckAboveMeters = 0.15f;
+        const float hfX = (g_frameViews[0].rotationDelta[6] + g_frameViews[1].rotationDelta[6]) * 0.5f;
+        const float hfZ = (g_frameViews[0].rotationDelta[8] + g_frameViews[1].rotationDelta[8]) * 0.5f;
+        const float huX = (g_frameViews[0].rotationDelta[3] + g_frameViews[1].rotationDelta[3]) * 0.5f;
+        const float huZ = (g_frameViews[0].rotationDelta[5] + g_frameViews[1].rotationDelta[5]) * 0.5f;
+        const float neckDx = dx - (hfX * kNeckAheadMeters + huX * kNeckAboveMeters) * scale;
+        const float neckDz = dz - (hfZ * kNeckAheadMeters + huZ * kNeckAboveMeters) * scale;
+
+        AcquireSRWLockExclusive(&s_leanLock);
+        if (g_haveLeanWorld) {
+            g_leanWorld[0] = g_leanRight[0] * neckDx + g_leanForward[0] * neckDz;
+            g_leanWorld[1] = dy;
+            g_leanWorld[2] = g_leanRight[2] * neckDx + g_leanForward[2] * neckDz;
+            g_leanRoomDx = neckDx;
+            g_leanRoomDz = neckDz;
+        }
+        ReleaseSRWLockExclusive(&s_leanLock);
+    }
 }
 
 // ---- In-game menu (2026-09-13) -----------------------------------------

@@ -36,6 +36,10 @@ void StereoTest_OnEndScene(IDirect3DDevice9* pDevice);
 // pose ID this frame was rendered with so it can stamp it atomically with the copy.
 void StereoTest_PrePresent();
 
+// Call immediately after IDirect3DDevice9::Present returns so the bridge can
+// stamp the just-presented frame's pose before waiting on the next XR frame tick.
+void StereoTest_NotePresented();
+
 // Call right after every IDirect3DDevice9::Present: latches the head pose
 // that every draw of the next frame will use.
 void StereoTest_OnPresent();

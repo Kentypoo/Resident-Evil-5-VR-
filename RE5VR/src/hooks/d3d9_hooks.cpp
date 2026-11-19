@@ -295,10 +295,10 @@ void __fastcall hkSMainUpdateTimer(void* sMain, void* edx)
         if (timeScale > 0.01f && rawDt > 0.0f && idealDt > 0.0f) {
             float snappedDt = rawDt;
             bool snapped = false;
-            if (rawDt >= idealDt * 0.55f && rawDt <= idealDt * 1.45f) {
+            if (rawDt >= idealDt * 0.80f && rawDt <= idealDt * 1.25f) {
                 snappedDt = idealDt;
                 snapped = true;
-            } else if (rawDt >= idealDt * 1.65f && rawDt <= idealDt * 2.35f) {
+            } else if (rawDt >= idealDt * 1.80f && rawDt <= idealDt * 2.25f) {
                 snappedDt = idealDt * 2.0f;
                 snapped = true;
             }
@@ -399,6 +399,7 @@ HRESULT WINAPI hkPresent(IDirect3DDevice9* This, const RECT* pSourceRect, const 
     }
     StereoTest_PrePresent();
     const HRESULT hr = oPresent(This, pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion);
+    StereoTest_NotePresented();
     VRBridge_WaitForNextFrameTick();
     LARGE_INTEGER afterPresent;
     QueryPerformanceCounter(&afterPresent);
