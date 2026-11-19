@@ -723,6 +723,7 @@ float g_posePos[kArmBodies][kMaxJoints][3] = {};
 bool g_posePosValid[kArmBodies][kMaxJoints] = {};
 
 std::atomic<float> g_currentDuckDrop{ 0.0f };
+std::atomic<bool> g_playerAttacked{ false };
 float g_currentHipDrop = 0.0f;
 float g_currentHipBack = 0.0f;
 float g_currentTorsoPitchRad = 0.0f;
@@ -1885,45 +1886,29 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                     //
                     // The pole is computed fresh from the body's own axes every
                     // frame and never from anything we wrote, so it cannot drift.
+                    // Use the arm-plane hinge normal (dir x perp) instead of
+                    // crossing upperDir/foreDir with poleDir, so flexing hands
+                    // to the chest with flared elbows cannot flip the reference
+                    // axis by 180 deg and pinch/twist the elbow.
+                    float hingeAxis[3] = {};
+                    Cross3(dir, perp, hingeAxis);
+                    const bool haveHinge = Normalise3(hingeAxis);
+
                     float upperOutward[3];
-                    OutwardRefFromPole(upperDir, upperSign, poleDir, upperOutward);
+                    if (haveHinge) {
+                        for (int i = 0; i < 3; ++i)
+                            upperOutward[i] = hingeAxis[i] * upperSign;
+                    } else {
+                        OutwardRefFromPole(upperDir, upperSign, poleDir, upperOutward);
+                    }
                     BasisForBone(upperAxis, upperSign, upperDir, upperOutward, nullptr, handed, wantShoulder);
-                    // The forearm's ROLL comes from your controller, not from
-                    // the animation (2026-09-18). This is what makes the gun turn
-                    // over, and it is the user's idea: the weapon hangs off a
-                    // socket below the elbow, so rolling the forearm rolls the gun
-                    // and the hand follows - exactly what happens in the game's own
-                    // poses. Turning the hand alone could never do it, because the
-                    // socket sits above the wrist in the hierarchy.
-                    //
-                    // The controller's RIGHT axis is the reference, mirrored per
-                    // hand (2026-09-18). Using its up axis left the roll ninety
-                    // degrees out and the user was holding the correction by hand -
-                    // the right controller turned right, the left turned left,
-                    // which is what a ninety degree error about the bone looks like
-                    // on a mirrored pair. Right is that same axis already turned.
-                    // ---- The forearm's roll (2026-09-19, rebuilt) ----------
-                    // Every version of this so far picked ONE axis out of the
-                    // hand's basis and handed it to BasisForBone as a reference.
-                    // That axis is only a usable reference while it points across
-                    // the bone. Turn your hand until it lines up with the forearm
-                    // and its perpendicular part shrinks to nothing, so the
-                    // direction that survives is noise - and the forearm chases
-                    // that noise as fast as the frames arrive.
-                    //
-                    // Which is what the user is describing: it spins the whole
-                    // time, certain angles send it wild, and it goes quiet in the
-                    // one pose where that axis happens to sit squarely across the
-                    // bone - the palm-down grip it was calibrated in.
-                    //
-                    // So stop projecting an axis. Build the forearm from the pole
-                    // alone, which is stable, then measure how far the hand is
-                    // TWISTED about the bone relative to that and give the forearm
-                    // a share of the angle. A rotation about a known axis has no
-                    // degenerate direction: when there is no twist the answer is
-                    // zero rather than an arbitrary heading.
                     float foreOutward[3];
-                    OutwardRefFromPole(foreDir, foreSign, poleDir, foreOutward);
+                    if (haveHinge) {
+                        for (int i = 0; i < 3; ++i)
+                            foreOutward[i] = hingeAxis[i] * foreSign;
+                    } else {
+                        OutwardRefFromPole(foreDir, foreSign, poleDir, foreOutward);
+                    }
                     BasisForBone(foreAxis, foreSign, foreDir, foreOutward, nullptr, handed, wantElbow);
                     const bool rollFromHand
                         = XrInput_GetSettings().armIkWrist && hand >= 0 && hand < kArmSlots && g_haveCtrl[hand];
@@ -4774,9 +4759,9 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         }
         const float chestHeight = std::clamp((handLocalY + 0.55f) / 0.20f, 0.0f, 1.0f);
         const float flare = palmDown * chestHeight;
-        const float poleDown = 1.0f - flare;
+        const float poleDown = (std::max)(0.12f, 1.0f - 0.88f * flare);
         const float poleOut = 0.35f + 0.85f * flare;
-        const float poleBack = 0.25f - 0.10f * flare;
+        const float poleBack = 0.25f + 0.20f * flare;
         float pole[3];
         for (int i = 0; i < 3; ++i)
             pole[i] = -up[i] * poleDown + right[i] * (outward * poleOut) - forward[i] * poleBack;
@@ -7138,9 +7123,24 @@ void ArmIk_SetBody(const ArmIkBody& body)
     // sockets, falling back to the wrists on rigs with no socket. A flatscreen
     // player watching a VR partner drives nobody's arms but theirs, so every
     // register goes to the partner - which until today got none at all.
+    const bool attacked = body.character && CameraRigHook_IsPlayerAttacked(body.character);
+    const bool wasAttacked = g_playerAttacked.exchange(attacked, std::memory_order_relaxed);
+    if (attacked) {
+        std::memset(g_poseQuatValid[kPlayerBody], 0, sizeof(g_poseQuatValid[kPlayerBody]));
+        std::memset(g_posePosValid[kPlayerBody], 0, sizeof(g_posePosValid[kPlayerBody]));
+        g_poseQuatMs[kPlayerBody] = 0;
+        g_currentDuckDrop.store(0.0f, std::memory_order_relaxed);
+        g_currentHipDrop = 0.0f;
+        g_currentHipBack = 0.0f;
+        g_currentTorsoPitchRad = 0.0f;
+        g_lowerBodyDriven = false;
+    } else if (wasAttacked) {
+        g_untwistedThisFrame = false;
+    }
+
     {
-        const bool driveMine = settings.armIk && settings.armIkWriteLocal && body.joints && body.left.valid
-            && body.right.valid;
+        const bool driveMine = !attacked && settings.armIk && settings.armIkWriteLocal && body.joints
+            && body.left.valid && body.right.valid;
         const bool driveTheirs = g_havePartnerBody && g_partnerBody.joints && g_partnerBody.left.valid
             && g_partnerBody.right.valid && g_poseQuatMs[kPartnerBody]
             && GetTickCount64() - g_poseQuatMs[kPartnerBody] < 500;
@@ -7527,6 +7527,10 @@ void ArmIk_SetBody(const ArmIkBody& body)
     // Driving the pose: solve here, every frame, on a skeleton that has
     // finished being built. The quaternions are cached and go in later, when the
     // animation has set its own and nothing has composed from them yet.
+    if (attacked) {
+        SolvePartner();
+        return;
+    }
     if (settings.armIkWriteLocal) {
         ++g_lateSolves;
         g_lateSolveMs = GetTickCount64();
@@ -7632,6 +7636,10 @@ void ArmIk_OnJointBuilt(unsigned char* joint)
                         g_poseQuatJoints[kPlayerBody], g_body.joints);
                 }
 #endif
+            } else if (g_playerAttacked.load(std::memory_order_relaxed)) {
+                std::memset(g_poseQuatValid[kPlayerBody], 0, sizeof(g_poseQuatValid[kPlayerBody]));
+                std::memset(g_posePosValid[kPlayerBody], 0, sizeof(g_posePosValid[kPlayerBody]));
+                g_poseQuatMs[kPlayerBody] = 0;
             } else {
                 for (int i = 0; i < kMaxJoints && i < g_body.jointCount; ++i) {
                     if (g_poseQuatValid[kPlayerBody][i])
@@ -7821,6 +7829,12 @@ void ArmIk_OnPoseComplete(unsigned char* joint)
         return;
     }
 
+    if (whose == kPlayerBody && g_playerAttacked.load(std::memory_order_relaxed)) {
+        std::memset(g_poseQuatValid[kPlayerBody], 0, sizeof(g_poseQuatValid[kPlayerBody]));
+        std::memset(g_posePosValid[kPlayerBody], 0, sizeof(g_posePosValid[kPlayerBody]));
+        g_poseQuatMs[kPlayerBody] = 0;
+        return;
+    }
     if (GetTickCount64() - g_poseQuatMs[whose] > 500) {
         // The solve has stopped; give the animation its arm back rather than
         // hold the character in the last pose we happened to write.
@@ -11791,6 +11805,8 @@ void ArmIk_UntwistTorso()
     if (!settings.untwistTorso || !g_haveBody || !g_body.joints || !g_body.character
         || !g_body.left.valid || !g_body.right.valid)
         return;
+    if (g_playerAttacked.load(std::memory_order_relaxed) || CameraRigHook_IsPlayerAttacked(g_body.character))
+        return;
     // Once per frame only: the second call (the camera hook's, after the solve)
     // would rotate the neck again and move the hands the solve just placed.
     if (g_untwistedThisFrame)
@@ -11865,7 +11881,19 @@ void ArmIk_UntwistTorso()
     };
 
     const unsigned long long nowMs = GetTickCount64();
-    const bool inAim = g_body.aiming || (g_aimEdgeMs != 0 && (nowMs - g_aimEdgeMs <= 400));
+    char actName[96] = {};
+    const bool inWeaponAct = g_body.character
+        && CameraRigHook_GetPlayerActionName(g_body.character, actName, sizeof(actName))
+        && (std::strstr(actName, "weapon_ready") != nullptr
+            || std::strstr(actName, "weapon_change") != nullptr
+            || std::strstr(actName, "weapon_fire") != nullptr
+            || std::strstr(actName, "weapon_reload") != nullptr
+            || std::strstr(actName, "knife_ready") != nullptr);
+    static unsigned long long s_lastWeaponOrAimUntwistMs = 0;
+    if (g_body.aiming || inWeaponAct)
+        s_lastWeaponOrAimUntwistMs = nowMs;
+    const bool inAim = g_body.aiming || inWeaponAct
+        || (s_lastWeaponOrAimUntwistMs != 0 && (nowMs - s_lastWeaponOrAimUntwistMs <= 900ull));
 
     constexpr float kMaxDuckCm = 55.0f;
     float duckDrop = 0.0f;
@@ -12294,6 +12322,9 @@ void ArmIk_LeanSpine()
 {
     const XrInputSettings settings = XrInput_GetSettings();
     if (!settings.spineLean || !settings.armIk || !g_haveBody || !g_body.joints || g_body.head < 0)
+        return;
+    if (g_playerAttacked.load(std::memory_order_relaxed)
+        || (g_body.character && CameraRigHook_IsPlayerAttacked(g_body.character)))
         return;
     const float upm = g_solvedUpm > 1.0f ? g_solvedUpm : 85.8f;
     float lean[3] = {};

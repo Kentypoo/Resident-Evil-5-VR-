@@ -22,7 +22,9 @@
 #include <atomic>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 std::atomic<bool> g_recenterRoomscale{ false };
 
@@ -1739,8 +1741,164 @@ const unsigned char* g_playerController = nullptr;
 // Shared across UpdateHead, ComputeBodyEye, PinCameraToBody, and BuildHeadLockedView
 static float g_standingRigNeck[3] = { 0.0f, 160.0f, 0.0f };
 static bool g_haveStandingRig = false;
-static bool g_wasAimingShared = false;
-static unsigned long long g_aimReleaseMsShared = 0;
+static const unsigned char* g_lastRigController = nullptr;
+static unsigned long long g_lastWeaponOrAimNeckMs = 0;
+
+bool ReadPlayerActionName(const unsigned char* character, char* out, size_t outSize)
+{
+    if (!out || outSize == 0)
+        return false;
+    out[0] = '\0';
+    if (!character)
+        return false;
+
+    void* curAct = nullptr;
+    if (!TryRead(&curAct, character + 0x10f8, sizeof(curAct)) || !curAct)
+        return false;
+
+    uintptr_t vt = 0;
+    if (!TryRead(&vt, curAct, sizeof(vt)) || !vt)
+        return false;
+
+    uintptr_t fnGetDti = 0;
+    if (!TryRead(&fnGetDti, reinterpret_cast<const void*>(vt + 0x10), sizeof(fnGetDti)) || !fnGetDti)
+        return false;
+
+    unsigned char stub[6] = {};
+    if (!TryRead(stub, reinterpret_cast<const void*>(fnGetDti), sizeof(stub)))
+        return false;
+    // MT Framework GetDTI is: mov eax, <dti>; ret (B8 xx xx xx xx C3)
+    if (stub[0] != 0xB8 || stub[5] != 0xC3)
+        return false;
+
+    uintptr_t dti = 0;
+    std::memcpy(&dti, stub + 1, sizeof(dti));
+    if (!dti)
+        return false;
+
+    uintptr_t namePtr = 0;
+    if (!TryRead(&namePtr, reinterpret_cast<const void*>(dti + 4), sizeof(namePtr)) || !namePtr)
+        return false;
+
+    char buf[96] = {};
+    const size_t toRead = (outSize - 1) < (sizeof(buf) - 1) ? (outSize - 1) : (sizeof(buf) - 1);
+    if (toRead == 0 || !TryRead(buf, reinterpret_cast<const void*>(namePtr), toRead))
+        return false;
+    buf[toRead] = '\0';
+    std::memcpy(out, buf, toRead + 1);
+    return out[0] != '\0';
+}
+
+bool IsWeaponStanceActionName(const char* actName)
+{
+    if (!actName || !actName[0])
+        return false;
+    return std::strstr(actName, "weapon_ready") != nullptr
+        || std::strstr(actName, "weapon_fire") != nullptr
+        || std::strstr(actName, "weapon_reload") != nullptr
+        || std::strstr(actName, "weapon_change") != nullptr
+        || std::strstr(actName, "knife_ready") != nullptr
+        || std::strstr(actName, "knife_attack") != nullptr
+        || std::strstr(actName, "ready_wait") != nullptr;
+}
+
+bool IsTraversalOrScriptedActionName(const char* actName)
+{
+    if (!actName || !actName[0])
+        return false;
+    return std::strstr(actName, "jump_") != nullptr
+        || std::strstr(actName, "bump_") != nullptr
+        || std::strstr(actName, "fence") != nullptr
+        || std::strstr(actName, "ladder") != nullptr
+        || std::strstr(actName, "coop_") != nullptr
+        || std::strstr(actName, "climb_") != nullptr
+        || std::strstr(actName, "grasp_") != nullptr
+        || std::strstr(actName, "avoid_") != nullptr
+        || std::strstr(actName, "attack_") != nullptr
+        || std::strstr(actName, "turn_180") != nullptr
+        || std::strstr(actName, "wall_") != nullptr
+        || std::strstr(actName, "gunemp_") != nullptr
+        || std::strstr(actName, "boatair") != nullptr
+        || std::strstr(actName, "item_") != nullptr;
+}
+
+bool IsAttackedActionName(const char* actName)
+{
+    if (!actName || !actName[0])
+        return false;
+    return std::strstr(actName, "damage_") != nullptr
+        || std::strstr(actName, "die_") != nullptr
+        || std::strstr(actName, "plaga_") != nullptr
+        || std::strstr(actName, "PlEvent") != nullptr
+        || std::strstr(actName, "Catch") != nullptr
+        || std::strstr(actName, "Hold") != nullptr
+        || std::strstr(actName, "Grab") != nullptr
+        || std::strstr(actName, "setEventAct") != nullptr;
+}
+
+bool IsPlayerAttackedImpl(const unsigned char* character)
+{
+    static SRWLOCK s_attackLock = SRWLOCK_INIT;
+    static const unsigned char* s_prevChar = nullptr;
+    static int16_t s_prevHp = 0;
+    static unsigned long long s_attackedUntilMs = 0;
+    static bool s_wasAttacked = false;
+
+    if (!character)
+        return false;
+
+    int16_t hpPair[2] = {};
+    const bool haveHp = TryRead(hpPair, character + 0x1364, sizeof(hpPair));
+    const int16_t curHp = hpPair[0];
+    const int16_t maxHp = hpPair[1];
+
+    float dmgTimer = 0.0f;
+    TryRead(&dmgTimer, character + 0x1368, sizeof(dmgTimer));
+    float bleedTimer = 0.0f;
+    TryRead(&bleedTimer, character + 0x1bac, sizeof(bleedTimer));
+    uint8_t actionCamFlag = 0;
+    TryRead(&actionCamFlag, character + 0x1078, sizeof(actionCamFlag));
+
+    char actName[96] = {};
+    ReadPlayerActionName(character, actName, sizeof(actName));
+    const bool actionAttacked = IsAttackedActionName(actName);
+    const bool hpCritical = haveHp && maxHp > 0 && maxHp <= 10000 && curHp <= 1;
+    const bool timersActive = (dmgTimer > 0.001f && dmgTimer < 30.0f)
+        || (bleedTimer > 0.001f && bleedTimer < 300.0f);
+    const bool scriptedAction = (actionCamFlag != 0 && CameraRigHook_InScriptedCamera());
+    const bool attackedNow = actionAttacked || hpCritical || timersActive || scriptedAction;
+
+    const unsigned long long now = GetTickCount64();
+
+    AcquireSRWLockExclusive(&s_attackLock);
+    if (character != s_prevChar) {
+        s_prevChar = character;
+        s_prevHp = (haveHp && maxHp > 0 && maxHp <= 10000) ? curHp : 0;
+        s_attackedUntilMs = 0;
+    } else if (haveHp && maxHp > 0 && maxHp <= 10000) {
+        if (s_prevHp > 0 && curHp < s_prevHp) {
+            const unsigned long long until = now + 1500ull;
+            if (until > s_attackedUntilMs)
+                s_attackedUntilMs = until;
+        }
+        s_prevHp = curHp;
+    }
+    if (actionAttacked) {
+        const unsigned long long until = now + 250ull;
+        if (until > s_attackedUntilMs)
+            s_attackedUntilMs = until;
+    }
+
+    const bool result = attackedNow || (now < s_attackedUntilMs);
+    if (result != s_wasAttacked) {
+        s_wasAttacked = result;
+        Log_Printf("ArmIk: player attacked=%d (%s, hp=%d/%d, dmg=%.2f, bleed=%.2f)",
+            result ? 1 : 0, actName[0] ? actName : "unknown",
+            static_cast<int>(curHp), static_cast<int>(maxHp), dmgTimer, bleedTimer);
+    }
+    ReleaseSRWLockExclusive(&s_attackLock);
+    return result;
+}
 
 bool CameraRigHook_IsVrAimHeld() {
     XINPUT_GAMEPAD pad = {};
@@ -1761,26 +1919,45 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
     if (!controller) controller = g_playerController;
     if (!controller) return;
 
+    unsigned char* character = nullptr;
+    TryRead(&character, controller + kOffControllerCharacter, sizeof(character));
+    if (character && IsPlayerAttackedImpl(character))
+        return;
+
     pivotWorld[1] += ArmIk_GetCurrentDuckDrop();
 
-    const bool isAiming = CameraRigHook_IsPlayerAiming(controller);
-    if (g_wasAimingShared && !isAiming) {
-        g_aimReleaseMsShared = now;
+    if (controller != g_lastRigController) {
+        g_lastRigController = controller;
+        g_haveStandingRig = false;
+        g_lastWeaponOrAimNeckMs = 0;
     }
-    g_wasAimingShared = isAiming;
+
+    const bool isAiming = CameraRigHook_IsPlayerAiming(controller);
+    char actName[96] = {};
+    const bool inWeaponAnim = character
+        && ReadPlayerActionName(character, actName, sizeof(actName))
+        && IsWeaponStanceActionName(actName);
+
+    if (isAiming || inWeaponAnim)
+        g_lastWeaponOrAimNeckMs = now;
+    const bool inRecovery = !(isAiming || inWeaponAnim)
+        && (g_lastWeaponOrAimNeckMs != 0 && now - g_lastWeaponOrAimNeckMs < 900ull);
+    const bool holdFullStanding = g_haveStandingRig && (isAiming || inWeaponAnim || inRecovery);
 
     float rigNow[3] = {};
     WorldToRig(controller, kOffNormalTransform, pivotWorld, rigNow);
-    const bool inRecovery = !isAiming && (now - g_aimReleaseMsShared < 350);
-    const bool holdStanding = g_haveStandingRig && (isAiming || (inRecovery && rigNow[1] < g_standingRigNeck[1] - 1.0f));
 
-    if (!holdStanding) {
+    if (holdFullStanding) {
+        RigToWorld(controller, kOffNormalTransform, g_standingRigNeck, pivotWorld);
+    } else if (!g_haveStandingRig || std::fabs(rigNow[1] - g_standingRigNeck[1]) >= 15.0f) {
         if (rigNow[1] >= 80.0f && rigNow[1] <= 250.0f) {
             std::memcpy(g_standingRigNeck, rigNow, sizeof(g_standingRigNeck));
             g_haveStandingRig = true;
         }
     } else {
-        RigToWorld(controller, kOffNormalTransform, g_standingRigNeck, pivotWorld);
+        // Keep natural horizontal rig position while holding neck vertical offset steady on flat ground.
+        rigNow[1] = g_standingRigNeck[1];
+        RigToWorld(controller, kOffNormalTransform, rigNow, pivotWorld);
     }
 }
 
@@ -3642,23 +3819,44 @@ static float g_playerWorldZ = 0.0f;
 static bool g_havePlayerWorld = false;
 extern std::atomic<bool> g_keepCameraOnHead;
 
+static float g_rsAnchorX = 0.0f;
+static float g_rsAnchorZ = 0.0f;
+static float g_rsLastWrittenX = 0.0f;
+static float g_rsLastWrittenZ = 0.0f;
+static unsigned char* g_rsLastChar = nullptr;
+static bool g_rsAnchorSet = false;
+
+void RoomscaleCapsule_AddIntentionalStep(unsigned char* character, float stepX, float stepZ)
+{
+    if (!g_rsAnchorSet || character != g_rsLastChar)
+        return;
+    g_rsAnchorX += stepX;
+    g_rsAnchorZ += stepZ;
+    g_rsLastWrittenX += stepX;
+    g_rsLastWrittenZ += stepZ;
+    if (g_havePlayerWorld) {
+        g_playerWorldX += stepX;
+        g_playerWorldZ += stepZ;
+    }
+    for (int t = 0; t < 2; ++t) {
+        float* row3 = reinterpret_cast<float*>(character + kOffBodyTransform[t] + 0x30);
+        row3[0] += stepX;
+        row3[2] += stepZ;
+    }
+}
+
 void UpdateRoomscaleCapsule(unsigned char* character)
 {
     if (!character || !XrInput_GetSettings().roomStep)
         return;
-
-    static float s_anchorX = 0.0f;
-    static float s_anchorZ = 0.0f;
-    static float s_lastWrittenX = 0.0f;
-    static float s_lastWrittenZ = 0.0f;
-    static unsigned char* s_lastChar = nullptr;
-    static bool s_anchorSet = false;
 
     static float s_prevLeanX = 0.0f;
     static float s_prevLeanZ = 0.0f;
     static float s_prevRoomDx = 0.0f;
     static float s_prevRoomDz = 0.0f;
     static bool s_prevLeanValid = false;
+    static unsigned long long s_lastWeaponOrAimMs = 0;
+    static unsigned long long s_lastStickMs = 0;
 
     float* pos = reinterpret_cast<float*>(character + kOffCharacterPos);
 
@@ -3697,25 +3895,27 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     const float curLeanX = haveLean ? lean[0] : 0.0f;
     const float curLeanZ = haveLean ? lean[2] : 0.0f;
 
-    if (!s_anchorSet || character != s_lastChar) {
+    if (!g_rsAnchorSet || character != g_rsLastChar) {
         // Anchor tracking origin directly at Chris's neck minus current physical lean
-        s_anchorX = pos[0] + neckOffsetX - curLeanX;
-        s_anchorZ = pos[2] + neckOffsetZ - curLeanZ;
-        s_lastWrittenX = pos[0];
-        s_lastWrittenZ = pos[2];
-        s_lastChar = character;
-        s_anchorSet = true;
+        g_rsAnchorX = pos[0] + neckOffsetX - curLeanX;
+        g_rsAnchorZ = pos[2] + neckOffsetZ - curLeanZ;
+        g_rsLastWrittenX = pos[0];
+        g_rsLastWrittenZ = pos[2];
+        g_rsLastChar = character;
+        g_rsAnchorSet = true;
         s_prevLeanValid = false;
-        g_playerWorldX = s_anchorX + curLeanX;
-        g_playerWorldZ = s_anchorZ + curLeanZ;
+        s_lastWeaponOrAimMs = 0;
+        s_lastStickMs = 0;
+        g_playerWorldX = g_rsAnchorX + curLeanX;
+        g_playerWorldZ = g_rsAnchorZ + curLeanZ;
         g_havePlayerWorld = true;
     }
 
     if (g_recenterRoomscale.exchange(false, std::memory_order_acquire)) {
-        s_anchorX = pos[0] + neckOffsetX - curLeanX;
-        s_anchorZ = pos[2] + neckOffsetZ - curLeanZ;
-        s_lastWrittenX = pos[0];
-        s_lastWrittenZ = pos[2];
+        g_rsAnchorX = pos[0] + neckOffsetX - curLeanX;
+        g_rsAnchorZ = pos[2] + neckOffsetZ - curLeanZ;
+        g_rsLastWrittenX = pos[0];
+        g_rsLastWrittenZ = pos[2];
         if (haveLean) {
             s_prevLeanX = lean[0];
             s_prevLeanZ = lean[2];
@@ -3725,7 +3925,7 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         } else {
             s_prevLeanValid = false;
         }
-        Log_Printf("CameraRigHook: roomscale recentered at neck (%.1f, %.1f) - anchor updated", s_anchorX, s_anchorZ);
+        Log_Printf("CameraRigHook: roomscale recentered at neck (%.1f, %.1f) - anchor updated", g_rsAnchorX, g_rsAnchorZ);
     }
 
     // Detect cutscene / scripted sequence / loading screen:
@@ -3735,40 +3935,58 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     const bool inCutscene = (nowHook - g_lastPlayerHeadMs >= kHookQuietMs)
         || !g_keepCameraOnHead.load(std::memory_order_relaxed);
     if (inCutscene) {
-        s_anchorX = pos[0] + neckOffsetX - curLeanX;
-        s_anchorZ = pos[2] + neckOffsetZ - curLeanZ;
-        s_lastWrittenX = pos[0];
-        s_lastWrittenZ = pos[2];
+        g_rsAnchorX = pos[0] + neckOffsetX - curLeanX;
+        g_rsAnchorZ = pos[2] + neckOffsetZ - curLeanZ;
+        g_rsLastWrittenX = pos[0];
+        g_rsLastWrittenZ = pos[2];
         s_prevLeanValid = false;
-        g_playerWorldX = s_anchorX + curLeanX;
-        g_playerWorldZ = s_anchorZ + curLeanZ;
+        g_playerWorldX = g_rsAnchorX + curLeanX;
+        g_playerWorldZ = g_rsAnchorZ + curLeanZ;
         g_havePlayerWorld = true;
         return;
     }
 
+    const bool aimingNow = CameraRigHook_IsPlayerAiming(g_playerController);
+    char actName[96] = {};
+    ReadPlayerActionName(character, actName, sizeof(actName));
+    const bool inWeaponAnim = IsWeaponStanceActionName(actName);
+    if (aimingNow || inWeaponAnim)
+        s_lastWeaponOrAimMs = nowHook;
+    const bool inWeaponGrace = (s_lastWeaponOrAimMs != 0 && (nowHook - s_lastWeaponOrAimMs < 900ull));
+
+    float stickFwd = 0.0f, stickStrafe = 0.0f;
+    const bool analogStickActive = ReadLeftStick(&stickFwd, &stickStrafe)
+        && (stickFwd * stickFwd + stickStrafe * stickStrafe > 0.05f * 0.05f);
+    const auto keyHeld = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+    const bool wasdActive = (keyHeld('W') != keyHeld('S')) || (keyHeld('D') != keyHeld('A'));
+    const bool stickActive = analogStickActive || wasdActive;
+    if (stickActive)
+        s_lastStickMs = nowHook;
+    const bool isAttacked = IsPlayerAttackedImpl(character);
+    const bool isTraversal = IsTraversalOrScriptedActionName(actName);
+
     // Detect game locomotion / level load / teleport:
-    const float gameMovedX = pos[0] - s_lastWrittenX;
-    const float gameMovedZ = pos[2] - s_lastWrittenZ;
+    const float gameMovedX = pos[0] - g_rsLastWrittenX;
+    const float gameMovedZ = pos[2] - g_rsLastWrittenZ;
     if (std::fabs(gameMovedX) > 1e-4f || std::fabs(gameMovedZ) > 1e-4f) {
         if (gameMovedX * gameMovedX + gameMovedZ * gameMovedZ > 120.0f * 120.0f) {
             // Discontinuity, spawn, or level load (> 1.2m in one frame): re-anchor cleanly at new position!
-            s_anchorX = pos[0] + neckOffsetX - curLeanX;
-            s_anchorZ = pos[2] + neckOffsetZ - curLeanZ;
+            g_rsAnchorX = pos[0] + neckOffsetX - curLeanX;
+            g_rsAnchorZ = pos[2] + neckOffsetZ - curLeanZ;
             s_prevLeanValid = false;
-        } else {
-            // In RE5, Chris is rooted during aiming unless thumbstick locomotion is used.
-            // Do NOT let the aim stance animation root motion displace the roomscale anchor!
-            unsigned char aimVal = 0;
-            const bool isAiming = g_playerController 
-                && TryRead(&aimVal, g_playerController + kOffControllerAimFlag, sizeof(aimVal)) 
-                && aimVal == 1;
-            float stickFwd = 0.0f, stickStrafe = 0.0f;
-            const bool stickActive = ReadLeftStick(&stickFwd, &stickStrafe) 
-                && (stickFwd * stickFwd + stickStrafe * stickStrafe > 0.05f * 0.05f);
-            if (!isAiming || stickActive) {
-                s_anchorX += gameMovedX;
-                s_anchorZ += gameMovedZ;
+        } else if (aimingNow) {
+            // Never absorb root motion while aiming (AimWalk updates g_rsAnchor explicitly).
+        } else if (inWeaponAnim || inWeaponGrace) {
+            if (stickActive || isAttacked) {
+                g_rsAnchorX += gameMovedX;
+                g_rsAnchorZ += gameMovedZ;
             }
+        } else if (stickActive || (s_lastStickMs != 0 && nowHook - s_lastStickMs < 250ull)
+            || isAttacked || isTraversal) {
+            g_rsAnchorX += gameMovedX;
+            g_rsAnchorZ += gameMovedZ;
+        } else {
+            // Ignore uncommanded idle/wait/fidget root motion.
         }
     }
 
@@ -3788,8 +4006,8 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         if (dWalkX * dWalkX + dWalkZ * dWalkZ > 45.0f * 45.0f) {
             // OVRAS space turn or manual redirected walking snap (> 45cm in 1 frame)!
             // Re-anchor to current position so the space turn does NOT teleport Chris through walls or map floor:
-            s_anchorX = pos[0] + neckOffsetX - lean[0];
-            s_anchorZ = pos[2] + neckOffsetZ - lean[2];
+            g_rsAnchorX = pos[0] + neckOffsetX - lean[0];
+            g_rsAnchorZ = pos[2] + neckOffsetZ - lean[2];
             s_prevLeanX = lean[0];
             s_prevLeanZ = lean[2];
             s_prevRoomDx = roomDx;
@@ -3810,8 +4028,8 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         const float rotLeanChangeZ = totalLeanChangeZ - walkWorldZ;
 
         // Shift anchor to cancel rotational swing, keeping the player's physical neck as rotation pivot:
-        s_anchorX -= rotLeanChangeX;
-        s_anchorZ -= rotLeanChangeZ;
+        g_rsAnchorX -= rotLeanChangeX;
+        g_rsAnchorZ -= rotLeanChangeZ;
 
         s_prevLeanX = lean[0];
         s_prevLeanZ = lean[2];
@@ -3820,8 +4038,8 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     }
 
     // Player's physical neck in room tracking space:
-    const float playerX = s_anchorX + lean[0];
-    const float playerZ = s_anchorZ + lean[2];
+    const float playerX = g_rsAnchorX + lean[0];
+    const float playerZ = g_rsAnchorZ + lean[2];
 
     g_playerWorldX = playerX;
     g_playerWorldZ = playerZ;
@@ -3879,8 +4097,8 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         }
     }
 
-    s_lastWrittenX = pos[0];
-    s_lastWrittenZ = pos[2];
+    g_rsLastWrittenX = pos[0];
+    g_rsLastWrittenZ = pos[2];
 
     // Update matrix translation rows (+0x60 and +0xA0) immediately
     for (int t = 0; t < 2; ++t) {
@@ -5095,8 +5313,11 @@ void AimWalk(unsigned char* controller)
     if (!TryRead(&character, controller + kOffControllerCharacter, sizeof(character)) || !character)
         return;
     float* pos = reinterpret_cast<float*>(character + kOffCharacterPos);
-    pos[0] += dx * kAimWalkSpeed * speedScale * dt;
-    pos[2] += dz * kAimWalkSpeed * speedScale * dt;
+    const float stepX = dx * kAimWalkSpeed * speedScale * dt;
+    const float stepZ = dz * kAimWalkSpeed * speedScale * dt;
+    pos[0] += stepX;
+    pos[2] += stepZ;
+    RoomscaleCapsule_AddIntentionalStep(character, stepX, stepZ);
 
     // Commit the step the way the game's own movement code does after a
     // root-motion step (re5dx9.exe+87A69B / +87ACF8): mark the character as
@@ -11156,6 +11377,16 @@ bool CameraRigHook_InScriptedCamera()
         return false;
     const unsigned long long last = g_lastPlayerHeadMs;
     return last != 0 && GetTickCount64() - last >= kScriptedQuietMs;
+}
+
+bool CameraRigHook_GetPlayerActionName(const unsigned char* character, char* out, size_t outSize)
+{
+    return ReadPlayerActionName(character, out, outSize);
+}
+
+bool CameraRigHook_IsPlayerAttacked(const unsigned char* character)
+{
+    return IsPlayerAttackedImpl(character);
 }
 
 bool CameraRigHook_GameIsDrivingCamera()

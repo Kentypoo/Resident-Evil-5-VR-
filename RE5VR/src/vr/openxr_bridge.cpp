@@ -1163,6 +1163,10 @@ bool ActiveRuntimeLooksLikeOculus()
     return oculus;
 }
 
+#ifndef XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME
+#define XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME "XR_VALVE_frame_controller_interaction"
+#endif
+
 bool InitOpenXRInstanceAndSystem()
 {
     // Check whether this runtime supports XR_FB_display_refresh_rate before
@@ -1176,6 +1180,7 @@ bool InitOpenXRInstanceAndSystem()
     bool havePerfSettingsExt = false;
     bool haveBodyTrackingExt = false;
     bool haveViveTrackerExt = false;
+    bool haveFrameControllerExt = false;
     for (const auto& ext : extProps) {
         if (std::strcmp(ext.extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME) == 0) {
             haveDisplayRefreshRateExt = true;
@@ -1185,6 +1190,8 @@ bool InitOpenXRInstanceAndSystem()
             haveBodyTrackingExt = true;
         } else if (std::strcmp(ext.extensionName, XR_HTCX_VIVE_TRACKER_INTERACTION_EXTENSION_NAME) == 0) {
             haveViveTrackerExt = true;
+        } else if (std::strcmp(ext.extensionName, XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME) == 0) {
+            haveFrameControllerExt = true;
         }
     }
     Log_Printf("XRBridge: %s supported by runtime",
@@ -1222,6 +1229,13 @@ bool InitOpenXRInstanceAndSystem()
         extensions.push_back(XR_HTCX_VIVE_TRACKER_INTERACTION_EXTENSION_NAME);
     } else {
         Log_Printf("XRBridge: %s NOT supported by runtime", XR_HTCX_VIVE_TRACKER_INTERACTION_EXTENSION_NAME);
+    }
+    if (haveFrameControllerExt) {
+        Log_Printf("XRBridge: %s supported by runtime (Steam Frame controllers enabled)",
+            XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME);
+        extensions.push_back(XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME);
+    } else {
+        Log_Printf("XRBridge: %s NOT supported by runtime", XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME);
     }
 
     XrInstanceCreateInfo instanceInfo{ XR_TYPE_INSTANCE_CREATE_INFO };
@@ -1346,8 +1360,8 @@ bool InitOpenXRInstanceAndSystem()
         Log_Printf("XRBridge: xrEnumerateViewConfigurationViews failed -> %s", XrResultName(r));
     }
 
-    // Motion controllers & optional Vive Trackers: actions must exist before any session does.
-    XrInput_OnInstanceCreated(g_xrInstance, haveViveTrackerExt);
+    // Motion controllers & optional Vive Trackers / Steam Frame controllers: actions must exist before any session does.
+    XrInput_OnInstanceCreated(g_xrInstance, haveViveTrackerExt, haveFrameControllerExt);
 
     return true;
 }

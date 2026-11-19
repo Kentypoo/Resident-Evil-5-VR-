@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 
 // ---- Why ------------------------------------------------------------------
@@ -35,42 +36,79 @@
 namespace {
 
 constexpr uintptr_t kOffRegisterContact = 0x00868ac0; // RVA: 0x00c68ac0 - 0x00400000
+constexpr uintptr_t kOffObjAdjApply     = 0x00867640; // RVA: 0x00c67640 - 0x00400000
 constexpr uintptr_t kOffPlayerVtable0   = 0x0077fdf0; // RVA: 0x00b7fdf0 - 0x00400000
 
 typedef void(__fastcall* RegisterContact_t)(void* thisNode, void* edxUnused, void* otherNode, void* contactData);
+typedef unsigned char(__fastcall* ObjAdjApply_t)(void* thisObjAdj, void* edxUnused, float* pos,
+    const float* prevPos, unsigned char useDelta, unsigned char allowY);
+
 static RegisterContact_t g_origRegisterContact = nullptr;
+static ObjAdjApply_t g_origObjAdjApply = nullptr;
 
 static std::atomic<bool> g_disablePartnerCollision{true};
 static std::atomic<unsigned long long> s_suppressedCount{0};
+
+static bool IsPlayerUnit(uintptr_t unit, uintptr_t playerVtable0)
+{
+    if (!unit)
+        return false;
+    uintptr_t vt = *reinterpret_cast<uintptr_t*>(unit);
+    if (!vt)
+        return false;
+    uintptr_t fn0 = *reinterpret_cast<uintptr_t*>(vt);
+    return fn0 == playerVtable0;
+}
+
+static uintptr_t ReadNodeUnit(void* node)
+{
+    if (!node)
+        return 0;
+    uintptr_t baseAddr = reinterpret_cast<uintptr_t>(node);
+    uintptr_t unit = *reinterpret_cast<uintptr_t*>(baseAddr + 0x90);
+    if (!unit)
+        unit = *reinterpret_cast<uintptr_t*>(baseAddr + 0x30);
+    return unit;
+}
+
+static bool ArePartnerUnits(uintptr_t unitA, uintptr_t unitB, uintptr_t playerVtable0)
+{
+    if (!unitA || !unitB || unitA == unitB)
+        return false;
+    const bool aPlayer = IsPlayerUnit(unitA, playerVtable0);
+    const bool bPlayer = IsPlayerUnit(unitB, playerVtable0);
+    if (aPlayer && bPlayer)
+        return true;
+    if (aPlayer) {
+        uintptr_t p0 = *reinterpret_cast<uintptr_t*>(unitA + 0x2a74);
+        uintptr_t p1 = *reinterpret_cast<uintptr_t*>(unitA + 0x2a7c);
+        if (p0 == unitB || p1 == unitB)
+            return true;
+    }
+    if (bPlayer) {
+        uintptr_t p0 = *reinterpret_cast<uintptr_t*>(unitB + 0x2a74);
+        uintptr_t p1 = *reinterpret_cast<uintptr_t*>(unitB + 0x2a7c);
+        if (p0 == unitA || p1 == unitA)
+            return true;
+    }
+    return false;
+}
 
 static void __fastcall hkRegisterContact(void* thisNode, void* edxUnused, void* otherNode, void* contactData)
 {
     if (g_disablePartnerCollision.load(std::memory_order_relaxed) && thisNode && otherNode) {
         __try {
-            // [node + 0x90] is mpUnit (owning character/unit)
-            uintptr_t unitA = *reinterpret_cast<uintptr_t*>(reinterpret_cast<uintptr_t>(thisNode) + 0x90);
-            uintptr_t unitB = *reinterpret_cast<uintptr_t*>(reinterpret_cast<uintptr_t>(otherNode) + 0x90);
+            uintptr_t unitA = ReadNodeUnit(thisNode);
+            uintptr_t unitB = ReadNodeUnit(otherNode);
+            const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+            const uintptr_t kPlayerVtable0 = base + kOffPlayerVtable0;
 
-            if (unitA && unitB && unitA != unitB) {
-                uintptr_t vtA = *reinterpret_cast<uintptr_t*>(unitA);
-                uintptr_t vtB = *reinterpret_cast<uintptr_t*>(unitB);
-
-                const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
-                const uintptr_t kPlayerVtable0 = base + kOffPlayerVtable0;
-
-                if (vtA && vtB) {
-                    uintptr_t fnA0 = *reinterpret_cast<uintptr_t*>(vtA);
-                    uintptr_t fnB0 = *reinterpret_cast<uintptr_t*>(vtB);
-
-                    if (fnA0 == kPlayerVtable0 && fnB0 == kPlayerVtable0) {
-                        // Suppress partner capsule push collision!
-                        unsigned long long c = ++s_suppressedCount;
-                        if ((c % 300) == 1) {
-                            Log_Printf("PartnerCollision: suppressed partner collision contact (#%llu)", c);
-                        }
-                        return;
-                    }
+            if (ArePartnerUnits(unitA, unitB, kPlayerVtable0)) {
+                unsigned long long c = ++s_suppressedCount;
+                if ((c % 300) == 1) {
+                    Log_Printf("PartnerCollision: suppressed partner collision contact (#%llu)", c);
                 }
+                return;
             }
         }
         __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -79,6 +117,71 @@ static void __fastcall hkRegisterContact(void* thisNode, void* edxUnused, void* 
     }
 
     g_origRegisterContact(thisNode, edxUnused, otherNode, contactData);
+}
+
+static unsigned char __fastcall hkObjAdjApply(void* thisObjAdj, void* edxUnused, float* pos,
+    const float* prevPos, unsigned char useDelta, unsigned char allowY)
+{
+    if (g_disablePartnerCollision.load(std::memory_order_relaxed) && thisObjAdj) {
+        bool isPlayer = false;
+        __try {
+            const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+            const uintptr_t kPlayerVtable0 = base + kOffPlayerVtable0;
+            uintptr_t objAddr = reinterpret_cast<uintptr_t>(thisObjAdj);
+            uintptr_t ownerUnit = *reinterpret_cast<uintptr_t*>(objAddr + 0x90);
+
+            if (IsPlayerUnit(ownerUnit, kPlayerVtable0)) {
+                isPlayer = true;
+                uintptr_t* nodes = *reinterpret_cast<uintptr_t**>(objAddr + 0x8c);
+                uint32_t nodeCount = *reinterpret_cast<uint32_t*>(objAddr + 0x98);
+                if (nodes && nodeCount > 0) {
+                    if (nodeCount > 16)
+                        nodeCount = 16;
+                    for (uint32_t n = 0; n < nodeCount; ++n) {
+                        uintptr_t node = nodes[n];
+                        if (!node)
+                            continue;
+                        uint32_t cCount = *reinterpret_cast<uint32_t*>(node + 0x2c0);
+                        if (cCount == 0)
+                            continue;
+                        if (cCount > 8)
+                            cCount = 8;
+                        uint32_t writeIdx = 0;
+                        for (uint32_t i = 0; i < cCount; ++i) {
+                            uintptr_t entry = node + ((i + 3) << 6);
+                            uintptr_t otherUnit = *reinterpret_cast<uintptr_t*>(entry + 0x30);
+                            if (ArePartnerUnits(ownerUnit, otherUnit, kPlayerVtable0)) {
+                                unsigned long long c = ++s_suppressedCount;
+                                if ((c % 300) == 1) {
+                                    Log_Printf("PartnerCollision: scrubbed residual partner contact (#%llu)", c);
+                                }
+                                continue;
+                            }
+                            if (writeIdx != i) {
+                                uintptr_t dstEntry = node + ((writeIdx + 3) << 6);
+                                std::memcpy(reinterpret_cast<void*>(dstEntry),
+                                    reinterpret_cast<const void*>(entry), 0x40);
+                            }
+                            ++writeIdx;
+                        }
+                        if (writeIdx != cCount)
+                            *reinterpret_cast<uint32_t*>(node + 0x2c0) = writeIdx;
+                    }
+                }
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            // Guard against teardown/invalid pointers
+        }
+
+        if (isPlayer) {
+            // Disallow vertical pushout in cObjAdj::Apply for player capsules;
+            // all floor/stair/ladder Y positioning comes from cScrAdj::AdjustPos.
+            allowY = 0;
+        }
+    }
+
+    return g_origObjAdjApply(thisObjAdj, edxUnused, pos, prevPos, useDelta, allowY);
 }
 
 } // namespace
@@ -114,22 +217,44 @@ void PartnerCollisionPatch_Install()
     static const unsigned char kPrologue[] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x08 };
     if (std::memcmp(target, kPrologue, sizeof(kPrologue)) != 0) {
         Log_Printf("PartnerCollisionPatch_Install: prologue mismatch at %p - not hooking", target);
-        return;
+    } else {
+        MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&hkRegisterContact),
+            reinterpret_cast<void**>(&g_origRegisterContact));
+        if (st != MH_OK && st != MH_ERROR_ALREADY_CREATED) {
+            Log_Printf("PartnerCollisionPatch_Install: MH_CreateHook(RegisterContact) failed -> %d",
+                static_cast<int>(st));
+        } else {
+            st = MH_EnableHook(target);
+            if (st != MH_OK) {
+                Log_Printf("PartnerCollisionPatch_Install: MH_EnableHook(RegisterContact) failed -> %d",
+                    static_cast<int>(st));
+            } else {
+                Log_Printf("PartnerCollisionPatch_Install: hooked cObjAdjTree::Node::RegisterContact at %p (disable=%d)",
+                    target, g_disablePartnerCollision.load() ? 1 : 0);
+            }
+        }
     }
 
-    MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&hkRegisterContact),
-        reinterpret_cast<void**>(&g_origRegisterContact));
-    if (st != MH_OK && st != MH_ERROR_ALREADY_CREATED) {
-        Log_Printf("PartnerCollisionPatch_Install: MH_CreateHook failed -> %d", static_cast<int>(st));
-        return;
+    void* applyTarget = reinterpret_cast<void*>(base + kOffObjAdjApply);
+    // Prologue check: push ebp / mov ebp,esp / and esp,-16 / sub esp,0x18
+    static const unsigned char kApplyPrologue[] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x18 };
+    if (std::memcmp(applyTarget, kApplyPrologue, sizeof(kApplyPrologue)) != 0) {
+        Log_Printf("PartnerCollisionPatch_Install: ObjAdj_Apply prologue mismatch at %p - not hooking", applyTarget);
+    } else {
+        MH_STATUS st = MH_CreateHook(applyTarget, reinterpret_cast<void*>(&hkObjAdjApply),
+            reinterpret_cast<void**>(&g_origObjAdjApply));
+        if (st != MH_OK && st != MH_ERROR_ALREADY_CREATED) {
+            Log_Printf("PartnerCollisionPatch_Install: MH_CreateHook(ObjAdj_Apply) failed -> %d",
+                static_cast<int>(st));
+        } else {
+            st = MH_EnableHook(applyTarget);
+            if (st != MH_OK) {
+                Log_Printf("PartnerCollisionPatch_Install: MH_EnableHook(ObjAdj_Apply) failed -> %d",
+                    static_cast<int>(st));
+            } else {
+                Log_Printf("PartnerCollisionPatch_Install: hooked cObjAdj::Apply at %p (allowY=0 for uPlayer)",
+                    applyTarget);
+            }
+        }
     }
-
-    st = MH_EnableHook(target);
-    if (st != MH_OK) {
-        Log_Printf("PartnerCollisionPatch_Install: MH_EnableHook failed -> %d", static_cast<int>(st));
-        return;
-    }
-
-    Log_Printf("PartnerCollisionPatch_Install: successfully hooked cObjAdjTree::Node::RegisterContact at %p (disable=%d)",
-        target, g_disablePartnerCollision.load() ? 1 : 0);
 }

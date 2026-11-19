@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 // Phase 4: forces RE5's camera-rig structs (Horizontal/Vertical Distance,
 // Distance, Horizontal/Vertical Adjustment, Angle, Field of View) to a
 // fixed set of values every frame, collapsing the over-the-shoulder rig
@@ -49,6 +51,11 @@ void CameraRigHook_OnEndScene();
 bool CameraRigHook_IsEnabled();
 
 bool CameraRigHook_IsVrAimHeld();
+
+// Reads the active cPlAction DTI name on a uPlayer object (e.g. "cPlAction_pl_act_wait").
+bool CameraRigHook_GetPlayerActionName(const unsigned char* character, char* out, size_t outSize);
+// True while the player is taking damage, grabbed, held, staggered, or dying.
+bool CameraRigHook_IsPlayerAttacked(const unsigned char* character);
 
 // Copies out the struct bases a live hook hit recorded within the last
 // 250ms (see the lifetime notes in camera_rig_hook.cpp). Returns the count.

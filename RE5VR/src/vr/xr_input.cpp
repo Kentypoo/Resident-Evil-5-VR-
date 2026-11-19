@@ -53,6 +53,20 @@ XrAction g_aimPose = XR_NULL_HANDLE;    // pose: where the controller points
 XrAction g_haptic = XR_NULL_HANDLE;     // output: the only thing we send BACK
 XrSpace g_aimSpace[2] = { XR_NULL_HANDLE, XR_NULL_HANDLE };
 
+// Steam Frame controllers (XR_VALVE_frame_controller_interaction) expose an
+// Xbox 360-style split layout: A/B/X/Y + Menu on the right hand, D-pad + View
+// on the left hand, and bumpers on both. Kept separate so other interaction
+// profiles remain untouched when Frame is not active.
+bool g_frameControllerExt = false;
+XrAction g_faceX = XR_NULL_HANDLE;
+XrAction g_faceY = XR_NULL_HANDLE;
+XrAction g_bumper = XR_NULL_HANDLE;
+XrAction g_dpadUp = XR_NULL_HANDLE;
+XrAction g_dpadDown = XR_NULL_HANDLE;
+XrAction g_dpadLeft = XR_NULL_HANDLE;
+XrAction g_dpadRight = XR_NULL_HANDLE;
+XrAction g_view = XR_NULL_HANDLE;
+
 bool g_viveTrackersEnabled = false;
 XrPath g_trackerPath[kTrackerRoleCount] = {};
 XrAction g_trackerPose = XR_NULL_HANDLE;
@@ -166,11 +180,11 @@ struct Binding {
 // Suggest one controller's bindings. A runtime is free to ignore or remap
 // these - SteamVR in particular lets the player rebind - so this is the
 // default, not a decree.
-void Suggest(const char* profile, const Binding* bindings, int count)
+bool Suggest(const char* profile, const Binding* bindings, int count)
 {
-    XrActionSuggestedBinding list[32] = {};
+    XrActionSuggestedBinding list[48] = {};
     int n = 0;
-    for (int i = 0; i < count && n < 32; ++i) {
+    for (int i = 0; i < count && n < 48; ++i) {
         if (!bindings[i].action)
             continue;
         const XrPath p = Path(bindings[i].path);
@@ -189,6 +203,7 @@ void Suggest(const char* profile, const Binding* bindings, int count)
     // A runtime that doesn't know a profile says so and carries on; that is
     // normal, not a failure of ours.
     Log_Printf("XrInput: %d bindings for %s -> %s", n, profile, XrName(r));
+    return XR_SUCCEEDED(r);
 }
 
 void SuggestEveryProfile()
@@ -294,6 +309,36 @@ void SuggestEveryProfile()
         };
         Suggest("/interaction_profiles/khr/simple_controller", b, _countof(b));
     }
+    if (g_frameControllerExt) {
+        const Binding b[] = {
+            { g_trigger, "/user/hand/left/input/trigger/value" },
+            { g_trigger, "/user/hand/right/input/trigger/value" },
+            { g_squeeze, "/user/hand/left/input/squeeze/value" },
+            { g_squeeze, "/user/hand/right/input/squeeze/value" },
+            { g_stick, "/user/hand/left/input/thumbstick" },
+            { g_stick, "/user/hand/right/input/thumbstick" },
+            { g_stickClick, "/user/hand/left/input/thumbstick/click" },
+            { g_stickClick, "/user/hand/right/input/thumbstick/click" },
+            { g_primary, "/user/hand/right/input/a/click" },
+            { g_secondary, "/user/hand/right/input/b/click" },
+            { g_faceX, "/user/hand/right/input/x/click" },
+            { g_faceY, "/user/hand/right/input/y/click" },
+            { g_dpadUp, "/user/hand/left/input/dpad_up/click" },
+            { g_dpadDown, "/user/hand/left/input/dpad_down/click" },
+            { g_dpadLeft, "/user/hand/left/input/dpad_left/click" },
+            { g_dpadRight, "/user/hand/left/input/dpad_right/click" },
+            { g_bumper, "/user/hand/left/input/bumper/click" },
+            { g_bumper, "/user/hand/right/input/bumper/click" },
+            { g_view, "/user/hand/left/input/view/click" },
+            { g_menu, "/user/hand/right/input/menu/click" },
+            { g_aimPose, "/user/hand/left/input/aim/pose" },
+            { g_aimPose, "/user/hand/right/input/aim/pose" },
+            { g_haptic, "/user/hand/left/output/haptic" },
+            { g_haptic, "/user/hand/right/output/haptic" },
+        };
+        Suggest("/interaction_profiles/valve/frame_controller_valve", b, _countof(b));
+        Suggest("/interaction_profiles/valve/frame_controller", b, _countof(b));
+    }
     if (g_viveTrackersEnabled && g_trackerPose != XR_NULL_HANDLE) {
         const Binding b[] = {
             { g_trackerPose, "/user/vive_tracker_htcx/role/chest/input/grip/pose" },
@@ -322,6 +367,14 @@ struct HandState {
     bool secondary = false;
     bool menu = false;
     bool thumbrest = false;
+    bool faceX = false;
+    bool faceY = false;
+    bool bumper = false;
+    bool dpadUp = false;
+    bool dpadDown = false;
+    bool dpadLeft = false;
+    bool dpadRight = false;
+    bool view = false;
     bool anyActive = false;
     // Which actions the runtime actually bound to something on this hand. An
     // action can be bound yet always read zero, and it can be unbound while
@@ -338,14 +391,18 @@ enum BoundBit {
     kBoundSecondary = 1 << 5,
     kBoundMenu = 1 << 6,
     kBoundThumbrest = 1 << 7,
+    kBoundFaceXY = 1 << 8,
+    kBoundBumper = 1 << 9,
+    kBoundDpad = 1 << 10,
+    kBoundView = 1 << 11,
 };
 
 void DescribeBound(unsigned bound, char* out, size_t size)
 {
     static const char* const kNames[] = { "trigger", "grip", "stick", "stick-click", "A/X", "B/Y", "menu",
-        "thumbrest" };
+        "thumbrest", "X/Y", "bumper", "dpad", "view" };
     out[0] = '\0';
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 12; ++i) {
         if (!(bound & (1u << i)))
             continue;
         if (out[0])
@@ -469,6 +526,8 @@ const char* FriendlyName(const char* path)
         { "/interaction_profiles/meta/touch_controller_plus", "Meta Quest Touch Plus" },
         { "/interaction_profiles/meta/touch_pro_controller", "Meta Quest Touch Pro" },
         { "/interaction_profiles/valve/index_controller", "Valve Index" },
+        { "/interaction_profiles/valve/frame_controller", "Steam Frame controllers" },
+        { "/interaction_profiles/valve/frame_controller_valve", "Steam Frame controllers" },
         { "/interaction_profiles/htc/vive_controller", "Vive wands" },
         { "/interaction_profiles/microsoft/motion_controller", "Windows Mixed Reality" },
         { "/interaction_profiles/bytedance/pico_neo3_controller", "Pico Neo 3" },
@@ -482,28 +541,62 @@ const char* FriendlyName(const char* path)
     return nullptr;
 }
 
+bool IsSteamFrameProfilePath(const char* path)
+{
+    return path && (strcmp(path, "/interaction_profiles/valve/frame_controller") == 0
+        || strcmp(path, "/interaction_profiles/valve/frame_controller_valve") == 0);
+}
+
+bool IsActiveProfileSteamFrame()
+{
+    if (g_session == XR_NULL_HANDLE || g_instance == XR_NULL_HANDLE)
+        return false;
+    const XrPath hands[2] = { g_handPath[kRight], g_handPath[kLeft] };
+    for (XrPath hp : hands) {
+        if (hp == XR_NULL_PATH)
+            continue;
+        XrInteractionProfileState state = { XR_TYPE_INTERACTION_PROFILE_STATE };
+        if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(g_session, hp, &state))
+            && state.interactionProfile != XR_NULL_PATH) {
+            char profile[XR_MAX_PATH_LENGTH] = {};
+            uint32_t len = 0;
+            if (XR_SUCCEEDED(xrPathToString(g_instance, state.interactionProfile, XR_MAX_PATH_LENGTH, &len, profile))
+                && len > 0 && IsSteamFrameProfilePath(profile)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void DescribeProfile(char* out, size_t size, const HandState& left, const HandState& right)
 {
     char profile[XR_MAX_PATH_LENGTH] = "unknown controllers";
     if (g_session != XR_NULL_HANDLE) {
-        XrInteractionProfileState state = { XR_TYPE_INTERACTION_PROFILE_STATE };
-        if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(g_session, g_handPath[kRight], &state))
-            && state.interactionProfile != XR_NULL_PATH) {
-            uint32_t len = 0;
-            if (XR_SUCCEEDED(xrPathToString(g_instance, state.interactionProfile, XR_MAX_PATH_LENGTH, &len, profile))
-                && len > 0) {
-                if (const char* friendly = FriendlyName(profile)) {
-                    strncpy_s(profile, friendly, _TRUNCATE);
-                } else {
-                    // Something we don't have a name for: show the tail of the
-                    // path rather than nothing.
-                    const char* tail = strstr(profile, "interaction_profiles/");
-                    if (tail)
-                        memmove(profile, tail + strlen("interaction_profiles/"), strlen(tail));
-                    for (char* c = profile; *c; ++c) {
-                        if (*c == '/' || *c == '_')
-                            *c = ' ';
+        const XrPath hands[2] = { g_handPath[kRight], g_handPath[kLeft] };
+        for (XrPath hp : hands) {
+            if (hp == XR_NULL_PATH)
+                continue;
+            XrInteractionProfileState state = { XR_TYPE_INTERACTION_PROFILE_STATE };
+            if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(g_session, hp, &state))
+                && state.interactionProfile != XR_NULL_PATH) {
+                uint32_t len = 0;
+                if (XR_SUCCEEDED(xrPathToString(g_instance, state.interactionProfile, XR_MAX_PATH_LENGTH, &len, profile))
+                    && len > 0) {
+                    if (const char* friendly = FriendlyName(profile)) {
+                        strncpy_s(profile, friendly, _TRUNCATE);
+                    } else {
+                        // Something we don't have a name for: show the tail of the
+                        // path rather than nothing.
+                        const char* tail = strstr(profile, "interaction_profiles/");
+                        if (tail)
+                            memmove(profile, tail + strlen("interaction_profiles/"), strlen(tail));
+                        for (char* c = profile; *c; ++c) {
+                            if (*c == '/' || *c == '_')
+                                *c = ' ';
+                        }
                     }
+                    break;
                 }
             }
         }
@@ -739,12 +832,13 @@ void XrInput_DescribeStatus(char* out, size_t size)
     ReleaseSRWLockShared(&g_lock);
 }
 
-void XrInput_OnInstanceCreated(XrInstance instance, bool viveTrackersSupported)
+void XrInput_OnInstanceCreated(XrInstance instance, bool viveTrackersSupported, bool frameControllerSupported)
 {
     if (g_actionSet != XR_NULL_HANDLE)
         return;
     g_instance = instance;
     g_viveTrackersEnabled = viveTrackersSupported;
+    g_frameControllerExt = frameControllerSupported;
 
     XrActionSetCreateInfo setInfo = { XR_TYPE_ACTION_SET_CREATE_INFO };
     strcpy_s(setInfo.actionSetName, "gameplay");
@@ -770,6 +864,17 @@ void XrInput_OnInstanceCreated(XrInstance instance, bool viveTrackersSupported)
     g_thumbrest = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "thumbrest", "Thumbrest touch");
     g_aimPose = CreateAction(XR_ACTION_TYPE_POSE_INPUT, "aim_pose", "Where the controller points");
     g_haptic = CreateAction(XR_ACTION_TYPE_VIBRATION_OUTPUT, "haptic", "Vibration");
+
+    if (g_frameControllerExt) {
+        g_faceX = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_x", "Frame X button");
+        g_faceY = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_y", "Frame Y button");
+        g_bumper = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_bumper", "Frame Bumper");
+        g_dpadUp = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_dpad_up", "Frame D-pad up");
+        g_dpadDown = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_dpad_down", "Frame D-pad down");
+        g_dpadLeft = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_dpad_left", "Frame D-pad left");
+        g_dpadRight = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_dpad_right", "Frame D-pad right");
+        g_view = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_view", "Frame View button");
+    }
 
     if (g_viveTrackersEnabled) {
         g_trackerPath[kTrackerChest] = Path("/user/vive_tracker_htcx/role/chest");
@@ -887,6 +992,25 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         h.secondary = ReadBool(g_secondary, p, &h, kBoundSecondary);
         h.menu = ReadBool(g_menu, p, &h, kBoundMenu);
         h.thumbrest = ReadBool(g_thumbrest, p, &h, kBoundThumbrest);
+        if (g_frameControllerExt) {
+            h.faceX = ReadBool(g_faceX, p, &h, kBoundFaceXY);
+            h.faceY = ReadBool(g_faceY, p, &h, kBoundFaceXY);
+            h.bumper = ReadBool(g_bumper, p, &h, kBoundBumper);
+            h.dpadUp = ReadBool(g_dpadUp, p, &h, kBoundDpad);
+            h.dpadDown = ReadBool(g_dpadDown, p, &h, kBoundDpad);
+            h.dpadLeft = ReadBool(g_dpadLeft, p, &h, kBoundDpad);
+            h.dpadRight = ReadBool(g_dpadRight, p, &h, kBoundDpad);
+            h.view = ReadBool(g_view, p, &h, kBoundView);
+        }
+    }
+
+    const bool isFrameController = g_frameControllerExt && IsActiveProfileSteamFrame();
+    static int s_lastControllerKind = -1;
+    const int curKind = isFrameController ? 1 : 0;
+    if (curKind != s_lastControllerKind && (hand[kLeft].anyActive || hand[kRight].anyActive)) {
+        s_lastControllerKind = curKind;
+        Log_Printf("XrInput: active controller profile -> %s",
+            isFrameController ? "Steam Frame (Xbox 360 layout)" : "Standard / Oculus Touch layout");
     }
 
     // Two different questions, and they had one answer between them
@@ -930,47 +1054,80 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             g_lastShotMs = GetTickCount64();
     }
 
-    // A and B live on the right controller and X and Y on the left, on every
-    // headset that has them, and that does not change because Sheva is left
-    // handed.
-    if (padRight.primary)
-        pad.wButtons |= XINPUT_GAMEPAD_A;
-    if (padRight.secondary)
-        pad.wButtons |= XINPUT_GAMEPAD_B;
-    if (padLeft.primary)
-        pad.wButtons |= XINPUT_GAMEPAD_X;
-    if (padLeft.secondary)
-        pad.wButtons |= XINPUT_GAMEPAD_Y;
-    // The off grip is the knife only without holsters (2026-09-22). With them,
-    // the knife comes from its holster and nowhere else, so an accidental
-    // squeeze cannot pull it, and the grip is free to be the support hand.
-    if (off.squeeze > 0.5f && !settings.holsters)
-        pad.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
-    // The menu button is Start; with the off hand's grip held it is Back
-    // (2026-09-22). RE5 skips a cutscene on Back, not Start - Start pauses -
-    // and a Quest controller gives a game exactly one menu button. A hold and
-    // a double tap were both tried and are out: Virtual Desktop takes both on
-    // that button for its own menu. The grip does nothing in a cutscene, so
-    // grip + menu cannot collide with anything, and a plain tap stays instant.
-    {
-        constexpr ULONGLONG kPressMs = 100;
-        static bool s_wasMenu = false;
-        static ULONGLONG s_startUntil = 0, s_backUntil = 0;
-        const ULONGLONG nowMenu = GetTickCount64();
-        const bool menuNow = off.menu || gun.menu;
-        if (menuNow && !s_wasMenu) {
-            if (off.squeeze > 0.5f) {
-                s_backUntil = nowMenu + kPressMs;
-                Log_Printf("Menu button with the grip held - Back (skip)");
-            } else {
-                s_startUntil = nowMenu + kPressMs;
-            }
-        }
-        s_wasMenu = menuNow;
-        if (nowMenu < s_startUntil)
-            pad.wButtons |= XINPUT_GAMEPAD_START;
-        if (nowMenu < s_backUntil)
+    if (isFrameController) {
+        // Steam Frame controllers: split Xbox 360 gamepad layout.
+        // Right controller carries A/B/X/Y + Menu (Start); left carries D-pad + View (Back);
+        // each hand carries its corresponding Bumper (LB / RB).
+        if (hand[kRight].primary)
+            pad.wButtons |= XINPUT_GAMEPAD_A;
+        if (hand[kRight].secondary)
+            pad.wButtons |= XINPUT_GAMEPAD_B;
+        if (hand[kRight].faceX)
+            pad.wButtons |= XINPUT_GAMEPAD_X;
+        if (hand[kRight].faceY)
+            pad.wButtons |= XINPUT_GAMEPAD_Y;
+
+        if (hand[kLeft].dpadUp)
+            pad.wButtons |= XINPUT_GAMEPAD_DPAD_UP;
+        if (hand[kLeft].dpadDown)
+            pad.wButtons |= XINPUT_GAMEPAD_DPAD_DOWN;
+        if (hand[kLeft].dpadLeft)
+            pad.wButtons |= XINPUT_GAMEPAD_DPAD_LEFT;
+        if (hand[kLeft].dpadRight)
+            pad.wButtons |= XINPUT_GAMEPAD_DPAD_RIGHT;
+
+        if (hand[kLeft].bumper || (off.squeeze > 0.5f && !settings.holsters))
+            pad.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+        if (hand[kRight].bumper)
+            pad.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
+
+        if (hand[kLeft].view)
             pad.wButtons |= XINPUT_GAMEPAD_BACK;
+        if (hand[kRight].menu)
+            pad.wButtons |= XINPUT_GAMEPAD_START;
+    } else {
+        // A and B live on the right controller and X and Y on the left, on every
+        // headset that has them, and that does not change because Sheva is left
+        // handed.
+        if (padRight.primary)
+            pad.wButtons |= XINPUT_GAMEPAD_A;
+        if (padRight.secondary)
+            pad.wButtons |= XINPUT_GAMEPAD_B;
+        if (padLeft.primary)
+            pad.wButtons |= XINPUT_GAMEPAD_X;
+        if (padLeft.secondary)
+            pad.wButtons |= XINPUT_GAMEPAD_Y;
+        // The off grip is the knife only without holsters (2026-09-22). With them,
+        // the knife comes from its holster and nowhere else, so an accidental
+        // squeeze cannot pull it, and the grip is free to be the support hand.
+        if (off.squeeze > 0.5f && !settings.holsters)
+            pad.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+        // The menu button is Start; with the off hand's grip held it is Back
+        // (2026-09-22). RE5 skips a cutscene on Back, not Start - Start pauses -
+        // and a Quest controller gives a game exactly one menu button. A hold and
+        // a double tap were both tried and are out: Virtual Desktop takes both on
+        // that button for its own menu. The grip does nothing in a cutscene, so
+        // grip + menu cannot collide with anything, and a plain tap stays instant.
+        {
+            constexpr ULONGLONG kPressMs = 100;
+            static bool s_wasMenu = false;
+            static ULONGLONG s_startUntil = 0, s_backUntil = 0;
+            const ULONGLONG nowMenu = GetTickCount64();
+            const bool menuNow = off.menu || gun.menu;
+            if (menuNow && !s_wasMenu) {
+                if (off.squeeze > 0.5f) {
+                    s_backUntil = nowMenu + kPressMs;
+                    Log_Printf("Menu button with the grip held - Back (skip)");
+                } else {
+                    s_startUntil = nowMenu + kPressMs;
+                }
+            }
+            s_wasMenu = menuNow;
+            if (nowMenu < s_startUntil)
+                pad.wButtons |= XINPUT_GAMEPAD_START;
+            if (nowMenu < s_backUntil)
+                pad.wButtons |= XINPUT_GAMEPAD_BACK;
+        }
     }
 
     // Left stick moves, right stick looks, whoever is holding the gun.
@@ -994,24 +1151,27 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
 
     // The d-pad. Whichever stick is standing in for it stops being a stick
     // while it does, so the game never gets a direction and a push at once.
+    // Steam Frame controllers have a native physical d-pad and skip stick emulation.
     bool dpadFromLook = false, dpadFromMove = false;
-    switch (static_cast<XrDpadMethod>(settings.dpadMethod)) {
-    // Named for the controller they are on, so they follow the controller.
-    case XrDpadMethod::LeftTrigger:
-        dpadFromLook = padLeft.trigger > 0.5f;
-        break;
-    case XrDpadMethod::RightThumbrest:
-        dpadFromMove = padRight.thumbrest;
-        break;
-    case XrDpadMethod::LeftStickClick:
-        dpadFromLook = padLeft.stickClick;
-        break;
-    case XrDpadMethod::RightStickAlways:
-        dpadFromLook = true;
-        break;
-    case XrDpadMethod::Off:
-    default:
-        break;
+    if (!isFrameController) {
+        switch (static_cast<XrDpadMethod>(settings.dpadMethod)) {
+        // Named for the controller they are on, so they follow the controller.
+        case XrDpadMethod::LeftTrigger:
+            dpadFromLook = padLeft.trigger > 0.5f;
+            break;
+        case XrDpadMethod::RightThumbrest:
+            dpadFromMove = padRight.thumbrest;
+            break;
+        case XrDpadMethod::LeftStickClick:
+            dpadFromLook = padLeft.stickClick;
+            break;
+        case XrDpadMethod::RightStickAlways:
+            dpadFromLook = true;
+            break;
+        case XrDpadMethod::Off:
+        default:
+            break;
+        }
     }
 
     if (dpadFromLook) {
@@ -1025,7 +1185,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
 
     // The stick clicks, unless a click is the d-pad modifier: L3 and R3
     // together open the mod menu, and that shouldn't fire while shifting.
-    if (padLeft.stickClick && static_cast<XrDpadMethod>(settings.dpadMethod) != XrDpadMethod::LeftStickClick)
+    if (padLeft.stickClick && (isFrameController || static_cast<XrDpadMethod>(settings.dpadMethod) != XrDpadMethod::LeftStickClick))
         pad.wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
     if (padRight.stickClick)
         pad.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB;
@@ -2196,7 +2356,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         // the button rather than the player, and the swing cannot tell the
         // difference - but this gate could, and would have silently refused
         // every swing off a shoulder draw.
-        const bool knifeUp = (off.squeeze > 0.5f && !settings.holsters) || g_knifeLatched;
+        const bool knifeUp = (off.squeeze > 0.5f && !settings.holsters)
+            || (isFrameController && hand[kLeft].bumper) || g_knifeLatched;
         if (!knifeUp)
             s_gripSince = 0;
         else if (!s_gripSince)
@@ -2422,6 +2583,9 @@ void XrInput_OnInstanceDestroyed()
     g_actionSet = XR_NULL_HANDLE;
     g_trigger = g_squeeze = g_stick = g_stickClick = XR_NULL_HANDLE;
     g_primary = g_secondary = g_menu = g_thumbrest = XR_NULL_HANDLE;
+    g_faceX = g_faceY = g_bumper = XR_NULL_HANDLE;
+    g_dpadUp = g_dpadDown = g_dpadLeft = g_dpadRight = g_view = XR_NULL_HANDLE;
+    g_frameControllerExt = false;
     g_trackerPose = XR_NULL_HANDLE;
     g_instance = XR_NULL_HANDLE;
     g_session = XR_NULL_HANDLE;

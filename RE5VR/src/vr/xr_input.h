@@ -635,7 +635,8 @@ bool XrInput_GetTrackerPose(int role /* XrTrackerRole */, XrHandPose& out);
 #if defined(XR_VERSION_1_0)
 // Actions must exist before the session does, so this is called as soon as
 // the instance is up.
-void XrInput_OnInstanceCreated(XrInstance instance, bool viveTrackersSupported = false);
+void XrInput_OnInstanceCreated(XrInstance instance, bool viveTrackersSupported = false,
+    bool frameControllerSupported = false);
 // Once per session, before the first frame. Attaching is final: no action can
 // be created or changed afterwards.
 void XrInput_AttachToSession(XrSession session);
