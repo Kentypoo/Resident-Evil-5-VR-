@@ -437,16 +437,34 @@ float g_periodRing[9] = {};
 int g_periodRingPos = 0;
 int g_periodRingCount = 0;
 
-// SteamVR dashboard / OVRAS STAGE-offset compensation state (submit thread only).
-bool g_haveLastFocusedRaw = false;
-Mat3 g_lastFocusedYawRef = Mat3Identity();
-float g_lastFocusedPos[3] = {};
+// SteamVR dashboard / OVRAS STAGE-offset compensation state.
+struct DashCompState {
+    bool active = false;
+    Mat3 q = Mat3Identity();
+    float visOrigin[3] = {};
+    float focusOrigin[3] = {};
+};
+SRWLOCK g_dashCompLock = SRWLOCK_INIT;
+DashCompState g_dashCompPublished = {};
+
+// Submit-thread-only tracking for dashboard STAGE shift & restoration.
+bool g_havePrevRaw = false;
+bool g_havePrevRawPos = false;
+Mat3 g_prevRawYawRef = Mat3Identity();
+float g_prevRawPos[3] = {};
 bool g_dashCompActive = false;
 Mat3 g_dashCompQ = Mat3Identity();
 float g_dashVisPosOrigin[3] = {};
 float g_dashFocusPosOrigin[3] = {};
 Mat3 g_lastCompYawRef = Mat3Identity();
+float g_lastCompPos[3] = {};
 ULONGLONG g_dashReturnFocusedMs = 0;
+
+// Pending OpenXR LOCAL reference space recenter (Steam menu button hold).
+bool g_pendingSystemRecenter = false;
+XrTime g_pendingSystemRecenterTime = 0;
+ULONGLONG g_pendingSystemRecenterMs = 0;
+int g_pendingSystemRecenterDelayFrames = 0;
 
 float YawAngleDiffDeg(const Mat3& a, const Mat3& b)
 {
@@ -456,17 +474,55 @@ float YawAngleDiffDeg(const Mat3& a, const Mat3& b)
     return std::acos(d) * 57.2957795f;
 }
 
+float HorizDist2D(const float a[3], const float b[3])
+{
+    const float dx = a[0] - b[0];
+    const float dz = a[2] - b[2];
+    return std::sqrt(dx * dx + dz * dz);
+}
+
+void ApplyDashCompTransform(const DashCompState& s, float pos[3], float rot[9])
+{
+    if (!s.active)
+        return;
+    if (pos) {
+        const float dp[3] = {
+            pos[0] - s.visOrigin[0],
+            pos[1] - s.visOrigin[1],
+            pos[2] - s.visOrigin[2]
+        };
+        for (int c = 0; c < 3; ++c) {
+            pos[c] = s.focusOrigin[c]
+                + dp[0] * s.q.m[0 * 3 + c]
+                + dp[1] * s.q.m[1 * 3 + c]
+                + dp[2] * s.q.m[2 * 3 + c];
+        }
+    }
+    if (rot) {
+        Mat3 m{};
+        std::memcpy(m.m, rot, sizeof(m.m));
+        const Mat3 out = Mat3Multiply(m, s.q);
+        std::memcpy(rot, out.m, sizeof(out.m));
+    }
+}
+
 void ResetDashboardCompensation()
 {
-    g_haveLastFocusedRaw = false;
-    g_lastFocusedYawRef = Mat3Identity();
-    std::memset(g_lastFocusedPos, 0, sizeof(g_lastFocusedPos));
+    g_havePrevRaw = false;
+    g_havePrevRawPos = false;
+    g_prevRawYawRef = Mat3Identity();
+    std::memset(g_prevRawPos, 0, sizeof(g_prevRawPos));
     g_dashCompActive = false;
     g_dashCompQ = Mat3Identity();
     std::memset(g_dashVisPosOrigin, 0, sizeof(g_dashVisPosOrigin));
     std::memset(g_dashFocusPosOrigin, 0, sizeof(g_dashFocusPosOrigin));
     g_lastCompYawRef = Mat3Identity();
+    std::memset(g_lastCompPos, 0, sizeof(g_lastCompPos));
     g_dashReturnFocusedMs = 0;
+
+    AcquireSRWLockExclusive(&g_dashCompLock);
+    g_dashCompPublished = {};
+    ReleaseSRWLockExclusive(&g_dashCompLock);
 }
 
 std::atomic<bool> g_recenterRequested{ false };
@@ -1923,12 +1979,20 @@ void PumpXrEvents()
             }
         } else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
             const auto& spaceEvent = reinterpret_cast<const XrEventDataReferenceSpaceChangePending&>(event);
-            Log_Printf("XRBridge: OpenXR reference space changed (type=%d) - preserving roomscale anchor",
-                       static_cast<int>(spaceEvent.referenceSpaceType));
-            // Do NOT call VRBridge_RequestRecenter here:
-            // SteamVR, Meta dashboard pauses, and OVRAS chaperone / redirected walking updates
-            // fire this event. Resetting the lean reference and anchor here caused players to
-            // teleport across the map or fall through the floor on pause.
+            if (spaceEvent.referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL) {
+                g_pendingSystemRecenter = true;
+                g_pendingSystemRecenterTime = spaceEvent.changeTime;
+                g_pendingSystemRecenterMs = GetTickCount64();
+                g_pendingSystemRecenterDelayFrames = (spaceEvent.changeTime == 0) ? 2 : 0;
+                Log_Printf("XRBridge: OpenXR LOCAL reference space recenter pending (changeTime=%lld) - "
+                           "will lock height and view on next focused frame",
+                           static_cast<long long>(spaceEvent.changeTime));
+            } else {
+                Log_Printf("XRBridge: OpenXR reference space changed (type=%d) - preserving roomscale anchor",
+                           static_cast<int>(spaceEvent.referenceSpaceType));
+                // Do NOT trigger recenter on STAGE-only chaperone / OVRAS updates:
+                // those shift STAGE without user recentering and would reset roomscale/lean anchors.
+            }
         }
         event = { XR_TYPE_EVENT_DATA_BUFFER };
     }
@@ -2012,10 +2076,9 @@ void XrSubmitOneFrame()
         Log_Printf("XRBridge: xrWaitFrame failed -> %s", XrResultName(r));
         return;
     }
-        // Motion controllers, once per frame while the runtime is handing out
-        // predicted times (v0.4.3). Cheap, and the game thread only ever
-        // reads the snapshot this leaves behind.
-        XrInput_Sync(g_xrSession, g_xrLocalSpace, frameState.predictedDisplayTime);
+        // Motion controllers are synced inside `haveViews` once dashboard STAGE
+        // compensation is up to date (or right before xrEndFrame if !haveViews).
+        bool syncedInputThisFrame = false;
 
         if (frameState.shouldRender)
             ++g_realContentFrameCount;
@@ -2095,15 +2158,6 @@ void XrSubmitOneFrame()
                 // thread is the only writer, so reading them here is safe.)
                 XRBridgeEyeView next[2];
                 std::memcpy(next, g_eyeViews, sizeof(next));
-                if (g_recenterRequested.exchange(false, std::memory_order_acquire)) {
-                    g_haveEyeReference[0] = false;
-                    g_haveEyeReference[1] = false;
-                    ResetDashboardCompensation();
-                    StereoTest_RecentreLean();
-                    CameraRigHook_RecenterRoomscale();
-                    StereoTest_RecenterTheatre();
-                    Log_Printf("XRBridge: recentering - forward is now wherever the headset faces (yaw only)");
-                }
                 const bool positionValid = haveViews &&
                     (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0 &&
                     (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_TRACKED_BIT) != 0;
@@ -2123,11 +2177,19 @@ void XrSubmitOneFrame()
                         eyeMat[eye] = QuaternionToMat3(eq.x, eq.y, eq.z, eq.w);
                 }
 
+                bool recenteredThisFrame = g_recenterRequested.exchange(false, std::memory_order_acquire);
+                if (recenteredThisFrame) {
+                    g_haveEyeReference[0] = false;
+                    g_haveEyeReference[1] = false;
+                    ResetDashboardCompensation();
+                    g_pendingSystemRecenter = false;
+                    g_pendingSystemRecenterTime = 0;
+                }
+
                 // Compensate temporary OVRAS / SteamVR STAGE rotation and origin shifts when
-                // opening the SteamVR dashboard (XR_SESSION_STATE_VISIBLE) so gameplay views
-                // never snap to a different angle while the overlay is up. Raw views[eye].pose
-                // stays untouched for xrEndFrame compositor reprojection.
-                if (eyePoseUsable[0] && g_haveEyeReference[0]) {
+                // opening the SteamVR dashboard so gameplay views, hands, and trackers never
+                // snap or stretch across the map. Raw views[eye].pose stays untouched for xrEndFrame.
+                if (!recenteredThisFrame && eyePoseUsable[0] && g_haveEyeReference[0]) {
                     const Mat3 curYawRef = YawOnlyReference(eyeMat[0]);
                     const float curMidPos[3] = {
                         (eyePos[0][0] + eyePos[rightIdx][0]) * 0.5f,
@@ -2135,70 +2197,129 @@ void XrSubmitOneFrame()
                         (eyePos[0][2] + eyePos[rightIdx][2]) * 0.5f
                     };
                     const int curState = g_xrSessionState.load(std::memory_order_relaxed);
-                    if (curState != XR_SESSION_STATE_FOCUSED) {
-                        g_dashReturnFocusedMs = 0;
-                        if (!g_dashCompActive && g_haveLastFocusedRaw) {
-                            const float dYaw = YawAngleDiffDeg(curYawRef, g_lastFocusedYawRef);
-                            const float dPos = std::sqrt(
-                                (curMidPos[0] - g_lastFocusedPos[0]) * (curMidPos[0] - g_lastFocusedPos[0])
-                                + (curMidPos[2] - g_lastFocusedPos[2]) * (curMidPos[2] - g_lastFocusedPos[2]));
-                            if (dYaw > 8.0f || dPos > 0.25f) {
-                                g_dashCompQ = Mat3Multiply(Mat3Transpose(curYawRef), g_lastFocusedYawRef);
-                                std::memcpy(g_dashVisPosOrigin, curMidPos, sizeof(g_dashVisPosOrigin));
-                                std::memcpy(g_dashFocusPosOrigin, g_lastFocusedPos, sizeof(g_dashFocusPosOrigin));
-                                g_dashCompActive = true;
-                                Log_Printf("XRBridge: dashboard STAGE shift detected (dYaw=%.1f deg, dPos=%.2f m) - "
-                                           "holding gameplay orientation",
-                                    dYaw, dPos);
-                            } else {
-                                g_lastFocusedYawRef = curYawRef;
-                                if (positionValid)
-                                    std::memcpy(g_lastFocusedPos, curMidPos, sizeof(g_lastFocusedPos));
-                            }
-                        }
-                    } else {
-                        if (g_dashCompActive) {
-                            const Mat3 compYawRef = Mat3Multiply(curYawRef, g_dashCompQ);
-                            const float errRaw = YawAngleDiffDeg(curYawRef, g_lastCompYawRef);
-                            const float errComp = YawAngleDiffDeg(compYawRef, g_lastCompYawRef);
-                            const ULONGLONG nowDash = GetTickCount64();
+                    const ULONGLONG nowDash = GetTickCount64();
+
+                    if (g_dashCompActive) {
+                        DashCompState curComp{};
+                        curComp.active = true;
+                        curComp.q = g_dashCompQ;
+                        std::memcpy(curComp.visOrigin, g_dashVisPosOrigin, sizeof(curComp.visOrigin));
+                        std::memcpy(curComp.focusOrigin, g_dashFocusPosOrigin, sizeof(curComp.focusOrigin));
+
+                        const Mat3 compYawRef = Mat3Multiply(curYawRef, g_dashCompQ);
+                        float compMidPos[3] = { curMidPos[0], curMidPos[1], curMidPos[2] };
+                        ApplyDashCompTransform(curComp, compMidPos, nullptr);
+
+                        const float errYawRaw = YawAngleDiffDeg(curYawRef, g_lastCompYawRef);
+                        const float errYawComp = YawAngleDiffDeg(compYawRef, g_lastCompYawRef);
+                        const float errPosRaw = HorizDist2D(curMidPos, g_lastCompPos);
+                        const float errPosComp = HorizDist2D(compMidPos, g_lastCompPos);
+
+                        const bool yawCloserRaw = (errYawRaw + 5.0f < errYawComp);
+                        const bool posCloserRaw = positionValid && g_havePrevRawPos && (errPosRaw + 0.25f < errPosComp);
+                        const bool yawOkRaw = (errYawRaw <= errYawComp + 5.0f);
+                        const bool posOkRaw = !positionValid || !g_havePrevRawPos || (errPosRaw <= errPosComp + 0.25f);
+                        const bool restored = (yawCloserRaw && posOkRaw) || (posCloserRaw && yawOkRaw);
+
+                        bool timedOut = false;
+                        if (curState == XR_SESSION_STATE_FOCUSED) {
                             if (!g_dashReturnFocusedMs)
                                 g_dashReturnFocusedMs = nowDash;
-                            if (errRaw + 2.0f < errComp || (nowDash - g_dashReturnFocusedMs > 500)) {
-                                g_dashCompActive = false;
-                                g_dashReturnFocusedMs = 0;
-                                Log_Printf("XRBridge: dashboard closed and STAGE restored - resumed native pose");
-                            }
+                            timedOut = (nowDash - g_dashReturnFocusedMs > 500);
+                        } else {
+                            g_dashReturnFocusedMs = 0;
                         }
-                        if (!g_dashCompActive) {
-                            g_lastFocusedYawRef = curYawRef;
-                            if (positionValid)
-                                std::memcpy(g_lastFocusedPos, curMidPos, sizeof(g_lastFocusedPos));
-                            g_haveLastFocusedRaw = true;
+
+                        if (restored || timedOut) {
+                            g_dashCompActive = false;
+                            g_dashReturnFocusedMs = 0;
+                            Log_Printf("XRBridge: dashboard closed and STAGE restored (%s) - resumed native pose",
+                                restored ? "matched" : "timeout");
+                        }
+                    } else {
+                        g_dashReturnFocusedMs = 0;
+                    }
+
+                    if (!g_dashCompActive && g_havePrevRaw && curState != XR_SESSION_STATE_FOCUSED) {
+                        const float dYaw = YawAngleDiffDeg(curYawRef, g_prevRawYawRef);
+                        const float dPos = (positionValid && g_havePrevRawPos)
+                            ? HorizDist2D(curMidPos, g_prevRawPos)
+                            : 0.0f;
+                        if (dYaw > 8.0f || dPos > 0.25f) {
+                            g_dashCompQ = Mat3Multiply(Mat3Transpose(curYawRef), g_prevRawYawRef);
+                            if (positionValid && g_havePrevRawPos) {
+                                std::memcpy(g_dashVisPosOrigin, curMidPos, sizeof(g_dashVisPosOrigin));
+                                std::memcpy(g_dashFocusPosOrigin, g_prevRawPos, sizeof(g_dashFocusPosOrigin));
+                                std::memcpy(g_lastCompPos, g_prevRawPos, sizeof(g_lastCompPos));
+                            } else {
+                                std::memset(g_dashVisPosOrigin, 0, sizeof(g_dashVisPosOrigin));
+                                std::memset(g_dashFocusPosOrigin, 0, sizeof(g_dashFocusPosOrigin));
+                                std::memset(g_lastCompPos, 0, sizeof(g_lastCompPos));
+                            }
+                            g_lastCompYawRef = g_prevRawYawRef;
+                            g_dashCompActive = true;
+                            g_dashReturnFocusedMs = 0;
+                            Log_Printf("XRBridge: dashboard STAGE shift detected (dYaw=%.1f deg, dPos=%.2f m) - "
+                                       "holding gameplay orientation",
+                                dYaw, dPos);
                         }
                     }
 
-                    if (g_dashCompActive) {
-                        for (int eye = 0; eye < static_cast<int>(viewCount) && eye < 2; ++eye) {
-                            if (eyePoseUsable[eye])
-                                eyeMat[eye] = Mat3Multiply(eyeMat[eye], g_dashCompQ);
+                    g_prevRawYawRef = curYawRef;
+                    g_havePrevRaw = true;
+                    if (positionValid) {
+                        std::memcpy(g_prevRawPos, curMidPos, sizeof(g_prevRawPos));
+                        g_havePrevRawPos = true;
+                    }
+
+                    if (g_pendingSystemRecenter && curState == XR_SESSION_STATE_FOCUSED
+                        && positionValid && eyePoseUsable[0] && !g_dashCompActive) {
+                        if (g_pendingSystemRecenterDelayFrames > 0) {
+                            --g_pendingSystemRecenterDelayFrames;
+                        } else if (g_pendingSystemRecenterTime == 0
+                            || frameState.predictedDisplayTime >= g_pendingSystemRecenterTime
+                            || (nowDash - g_pendingSystemRecenterMs > 300)) {
+                            g_pendingSystemRecenter = false;
+                            g_pendingSystemRecenterTime = 0;
+                            recenteredThisFrame = true;
+                            g_haveEyeReference[0] = false;
+                            g_haveEyeReference[1] = false;
+                            ResetDashboardCompensation();
+                            Log_Printf("XRBridge: applying OpenXR LOCAL system recenter (height, roomscale, forward)");
+                        }
+                    }
+
+                    if (!recenteredThisFrame) {
+                        DashCompState pubComp{};
+                        if (g_dashCompActive) {
+                            pubComp.active = true;
+                            pubComp.q = g_dashCompQ;
+                            std::memcpy(pubComp.visOrigin, g_dashVisPosOrigin, sizeof(pubComp.visOrigin));
+                            std::memcpy(pubComp.focusOrigin, g_dashFocusPosOrigin, sizeof(pubComp.focusOrigin));
+                        }
+                        AcquireSRWLockExclusive(&g_dashCompLock);
+                        g_dashCompPublished = pubComp;
+                        ReleaseSRWLockExclusive(&g_dashCompLock);
+
+                        if (g_dashCompActive) {
+                            for (int eye = 0; eye < static_cast<int>(viewCount) && eye < 2; ++eye) {
+                                ApplyDashCompTransform(pubComp,
+                                    positionValid ? eyePos[eye] : nullptr,
+                                    eyePoseUsable[eye] ? eyeMat[eye].m : nullptr);
+                            }
+                            g_lastCompYawRef = YawOnlyReference(eyeMat[0]);
                             if (positionValid) {
-                                const float dp[3] = {
-                                    eyePos[eye][0] - g_dashVisPosOrigin[0],
-                                    eyePos[eye][1] - g_dashVisPosOrigin[1],
-                                    eyePos[eye][2] - g_dashVisPosOrigin[2]
-                                };
-                                for (int c = 0; c < 3; ++c) {
-                                    eyePos[eye][c] = g_dashFocusPosOrigin[c]
-                                        + dp[0] * g_dashCompQ.m[0 * 3 + c]
-                                        + dp[1] * g_dashCompQ.m[1 * 3 + c]
-                                        + dp[2] * g_dashCompQ.m[2 * 3 + c];
-                                }
+                                for (int c = 0; c < 3; ++c)
+                                    g_lastCompPos[c] = (eyePos[0][c] + eyePos[rightIdx][c]) * 0.5f;
                             }
                         }
-                        g_lastCompYawRef = YawOnlyReference(eyeMat[0]);
                     }
                 }
+
+                // Sync controllers AFTER updating g_dashCompPublished so hands/trackers share
+                // the exact same compensated STAGE frame as the HMD eyes.
+                XrInput_Sync(g_xrSession, g_xrLocalSpace, frameState.predictedDisplayTime);
+                syncedInputThisFrame = true;
 
                 for (int eye = 0; eye < static_cast<int>(viewCount); ++eye) {
                     if (positionValid) {
@@ -2376,6 +2497,7 @@ void XrSubmitOneFrame()
                                 outPos[0] = btJoints[j].pose.position.x;
                                 outPos[1] = btJoints[j].pose.position.y;
                                 outPos[2] = btJoints[j].pose.position.z;
+                                VRBridge_ApplyDashboardStageComp(outPos, nullptr);
                                 haveOut = true;
                             }
                         };
@@ -2735,6 +2857,12 @@ void XrSubmitOneFrame()
                     g_haveTrackingFrame = true;
                 }
                 ReleaseSRWLockExclusive(&g_eyeViewsLock);
+                if (recenteredThisFrame) {
+                    StereoTest_RecentreLean();
+                    CameraRigHook_RecenterRoomscale();
+                    StereoTest_RecenterTheatre();
+                    Log_Printf("XRBridge: recentering - forward is now wherever the headset faces (yaw only)");
+                }
                 g_currentPoseId.store(poseId, std::memory_order_release);
                 g_xrFrameSeq.fetch_add(1, std::memory_order_release);
                 if (g_xrFrameTickEvent)
@@ -3013,6 +3141,9 @@ void XrSubmitOneFrame()
         projLayer.views = projViews;
         const XrCompositionLayerBaseHeader* layers[1] = { reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projLayer) };
 
+        if (!syncedInputThisFrame)
+            XrInput_Sync(g_xrSession, g_xrLocalSpace, frameState.predictedDisplayTime);
+
         XrFrameEndInfo endInfo{ XR_TYPE_FRAME_END_INFO };
         endInfo.displayTime = frameState.predictedDisplayTime;
         endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -3274,6 +3405,10 @@ void DestroySession()
     g_xrSessionRunning = false;
     g_xrShouldRender.store(false, std::memory_order_release);
     ResetDashboardCompensation();
+    g_pendingSystemRecenter = false;
+    g_pendingSystemRecenterTime = 0;
+    g_pendingSystemRecenterMs = 0;
+    g_pendingSystemRecenterDelayFrames = 0;
     if (g_xrFrameTickEvent)
         SetEvent(g_xrFrameTickEvent);
     D3D12AddonBridge_Shutdown();
@@ -3883,4 +4018,13 @@ void VRBridge_WaitForNextFrameTick()
         : 25u;
     WaitForSingleObject(g_xrFrameTickEvent, timeoutMs);
     s_lastSeenSeq = g_xrFrameSeq.load(std::memory_order_acquire);
+}
+
+void VRBridge_ApplyDashboardStageComp(float posMeters[3], float rotMat3[9])
+{
+    DashCompState snap{};
+    AcquireSRWLockShared(&g_dashCompLock);
+    snap = g_dashCompPublished;
+    ReleaseSRWLockShared(&g_dashCompLock);
+    ApplyDashCompTransform(snap, posMeters, rotMat3);
 }

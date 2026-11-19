@@ -1239,8 +1239,11 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         XrSpaceLocation location = { XR_TYPE_SPACE_LOCATION };
         if (XR_SUCCEEDED(xrLocateSpace(g_aimSpace[gunHand], baseSpace, displayTime, &location))
             && (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
-            float f[3];
-            PoseForward(location.pose.orientation, f);
+            Mat3 aimMat = QuaternionToMat3(
+                location.pose.orientation.x, location.pose.orientation.y,
+                location.pose.orientation.z, location.pose.orientation.w);
+            VRBridge_ApplyDashboardStageComp(nullptr, aimMat.m);
+            const float* f = aimMat.m + 6;
             const float flat = std::sqrt(f[0] * f[0] + f[2] * f[2]);
             constexpr float kPi = 3.14159265358979f;
             gunPitchDeg = std::atan2(f[1], flat) * 180.0f / kPi;
@@ -1256,6 +1259,14 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // Both hands' poses, for arm IK. Located every sync whether or not
     // anything is using them: the cost is two xrLocateSpace calls, and having
     // them stale by a frame is exactly the kind of lag a hand shows up as.
+    XRBridgeEyeView curEyeL = {}, curEyeR = {};
+    const bool haveCurEyes = VRBridge_GetEyeViews(curEyeL, curEyeR);
+    const float curHeadMid[3] = {
+        (curEyeL.positionMeters[0] + curEyeR.positionMeters[0]) * 0.5f,
+        (curEyeL.positionMeters[1] + curEyeR.positionMeters[1]) * 0.5f,
+        (curEyeL.positionMeters[2] + curEyeR.positionMeters[2]) * 0.5f
+    };
+
     XrHandPose handPose[2] = {};
     for (int i = 0; i < 2 && baseSpace != XR_NULL_HANDLE; ++i) {
         if (g_aimSpace[i] == XR_NULL_HANDLE)
@@ -1267,12 +1278,26 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         const bool havePos = (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
         if (!haveRot || !havePos)
             continue;
-        handPose[i].tracked = true;
-        handPose[i].posMeters[0] = loc.pose.position.x;
-        handPose[i].posMeters[1] = loc.pose.position.y;
-        handPose[i].posMeters[2] = loc.pose.position.z;
+        float pos[3] = { loc.pose.position.x, loc.pose.position.y, loc.pose.position.z };
         const XrQuaternionf& q = loc.pose.orientation;
-        const Mat3 m = QuaternionToMat3(q.x, q.y, q.z, q.w);
+        Mat3 m = QuaternionToMat3(q.x, q.y, q.z, q.w);
+        VRBridge_ApplyDashboardStageComp(pos, m.m);
+        if (r == XR_SESSION_NOT_FOCUSED) {
+            const bool posTracked = (loc.locationFlags & XR_SPACE_LOCATION_POSITION_TRACKED_BIT) != 0;
+            if (!posTracked)
+                continue;
+            if (haveCurEyes) {
+                const float dx = pos[0] - curHeadMid[0];
+                const float dy = pos[1] - curHeadMid[1];
+                const float dz = pos[2] - curHeadMid[2];
+                if (dx * dx + dy * dy + dz * dz > 1.5f * 1.5f)
+                    continue;
+            }
+        }
+        handPose[i].tracked = true;
+        handPose[i].posMeters[0] = pos[0];
+        handPose[i].posMeters[1] = pos[1];
+        handPose[i].posMeters[2] = pos[2];
         for (int k = 0; k < 9; ++k)
             handPose[i].rot[k] = m.m[k];
         handPose[i].ms = GetTickCount64();
@@ -1292,12 +1317,14 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         trackerPose[i].posMeters[0] = loc.pose.position.x;
         trackerPose[i].posMeters[1] = loc.pose.position.y;
         trackerPose[i].posMeters[2] = loc.pose.position.z;
-        if ((loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
+        const bool haveRot = (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0;
+        if (haveRot) {
             const XrQuaternionf& q = loc.pose.orientation;
             const Mat3 m = QuaternionToMat3(q.x, q.y, q.z, q.w);
             for (int k = 0; k < 9; ++k)
                 trackerPose[i].rot[k] = m.m[k];
         }
+        VRBridge_ApplyDashboardStageComp(trackerPose[i].posMeters, haveRot ? trackerPose[i].rot : nullptr);
         trackerPose[i].ms = GetTickCount64();
     }
 

@@ -27,10 +27,14 @@
 #include <cstring>
 
 std::atomic<bool> g_recenterRoomscale{ false };
+std::atomic<bool> g_recenterHeading{ false };
+std::atomic<bool> g_resetStandingRig{ false };
 
 void CameraRigHook_RecenterRoomscale()
 {
     g_recenterRoomscale.store(true, std::memory_order_release);
+    g_recenterHeading.store(true, std::memory_order_release);
+    g_resetStandingRig.store(true, std::memory_order_release);
 }
 
 namespace {
@@ -1951,28 +1955,60 @@ inline bool CameraRigHook_IsPlayerAiming(const void* controller_in) {
     return inEngineAim || CameraRigHook_IsVrAimHeld();
 }
 
+inline bool IsUprightStandingActionName(const char* actName) {
+    if (!actName || !actName[0])
+        return false;
+    return std::strstr(actName, "pl_act_wait") != nullptr
+        || std::strstr(actName, "pl_act_relax") != nullptr
+        || std::strstr(actName, "pl_act_walk") != nullptr
+        || std::strstr(actName, "pl_act_run") != nullptr
+        || std::strstr(actName, "pl_act_turn_") != nullptr;
+}
+
+inline bool IsLowStanceActionName(const char* actName) {
+    if (!actName || !actName[0])
+        return false;
+    return std::strstr(actName, "coop_treat") != nullptr
+        || std::strstr(actName, "cover") != nullptr
+        || std::strstr(actName, "crawl") != nullptr
+        || std::strstr(actName, "dying") != nullptr
+        || std::strstr(actName, "down") != nullptr
+        || std::strstr(actName, "ladder") != nullptr
+        || std::strstr(actName, "damage_") != nullptr
+        || std::strstr(actName, "die_") != nullptr;
+}
+
 inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld[3], unsigned long long now) {
     const unsigned char* controller = static_cast<const unsigned char*>(controller_in);
     if (!controller) controller = g_playerController;
     if (!controller) return;
 
+    static unsigned long long s_lastLowOrAttackedMs = 0;
+
     unsigned char* character = nullptr;
     TryRead(&character, controller + kOffControllerCharacter, sizeof(character));
-    if (character && IsPlayerAttackedImpl(character))
+    if (character && IsPlayerAttackedImpl(character)) {
+        s_lastLowOrAttackedMs = now;
         return;
+    }
 
     pivotWorld[1] += ArmIk_GetCurrentDuckDrop();
 
-    if (controller != g_lastRigController) {
+    if (controller != g_lastRigController || g_resetStandingRig.exchange(false, std::memory_order_acquire)) {
         g_lastRigController = controller;
         g_haveStandingRig = false;
         g_lastWeaponOrAimNeckMs = 0;
+        s_lastLowOrAttackedMs = 0;
     }
 
     const bool isAiming = CameraRigHook_IsPlayerAiming(controller);
     char actName[96] = {};
     const bool haveActName = character
         && ReadPlayerActionName(character, actName, sizeof(actName));
+    if (haveActName && IsLowStanceActionName(actName)) {
+        s_lastLowOrAttackedMs = now;
+        return;
+    }
     const bool inWeaponAnim = haveActName && IsWeaponStanceActionName(actName);
     const bool inPickupAnim = haveActName && IsPickupActionName(actName);
 
@@ -1985,15 +2021,37 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
     float rigNow[3] = {};
     WorldToRig(controller, kOffNormalTransform, pivotWorld, rigNow);
 
-    if (holdFullStanding) {
-        RigToWorld(controller, kOffNormalTransform, g_standingRigNeck, pivotWorld);
-    } else if (!inPickupAnim && (!g_haveStandingRig || std::fabs(rigNow[1] - g_standingRigNeck[1]) >= 15.0f)) {
-        if (rigNow[1] >= 80.0f && rigNow[1] <= 250.0f) {
+    const bool inStandingRange = (rigNow[1] >= 120.0f && rigNow[1] <= 220.0f);
+    const bool uprightNeutral = (!haveActName || IsUprightStandingActionName(actName))
+        && !isAiming && !inWeaponAnim && !inPickupAnim && !inRecovery;
+    const bool settledUpright = uprightNeutral && inStandingRange
+        && (s_lastLowOrAttackedMs == 0 || now - s_lastLowOrAttackedMs >= 450ull);
+
+    if (!g_haveStandingRig) {
+        if (settledUpright) {
             std::memcpy(g_standingRigNeck, rigNow, sizeof(g_standingRigNeck));
             g_haveStandingRig = true;
         }
+        return;
+    }
+
+    if (holdFullStanding) {
+        RigToWorld(controller, kOffNormalTransform, g_standingRigNeck, pivotWorld);
+    } else if (!uprightNeutral && rigNow[1] < g_standingRigNeck[1] - 12.0f) {
+        // Non-standing animation (e.g. vault/crouch/climb): follow animation height without overwriting standing rig.
+        return;
     } else {
-        // Keep natural horizontal rig position while holding neck vertical offset steady on flat ground.
+        // If initial capture happened slightly low while finishing a rise, allow g_standingRigNeck[1]
+        // to climb back up to full upright standing height -- never drop/strand it low.
+        const bool stillWait = haveActName
+            && (std::strstr(actName, "pl_act_wait") != nullptr || std::strstr(actName, "pl_act_relax") != nullptr);
+        if (settledUpright && rigNow[1] > g_standingRigNeck[1] + (stillWait ? 0.5f : 2.5f)) {
+            g_standingRigNeck[1] = rigNow[1];
+            if (stillWait) {
+                g_standingRigNeck[0] = rigNow[0];
+                g_standingRigNeck[2] = rigNow[2];
+            }
+        }
         rigNow[1] = g_standingRigNeck[1];
         RigToWorld(controller, kOffNormalTransform, rigNow, pivotWorld);
     }
@@ -3834,6 +3892,14 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
     if (follow) {
         if (!s_wasFollow)
             s_heading = WrapDeg180(theta - s_overlay);
+        if (g_recenterHeading.exchange(false, std::memory_order_acquire)) {
+            if (s_wasFollow)
+                s_heading = WrapDeg180(s_heading + s_overlay);
+            else
+                s_heading = theta;
+            s_overlay = 0.0f;
+            s_lastTarget = theta;
+        }
         // The room turns with the right stick.
         if (!InputBlock_IsBlocking()) {
             s_heading = WrapDeg180(s_heading - g_lookTurnAsk.load(std::memory_order_relaxed)

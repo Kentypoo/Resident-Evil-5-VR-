@@ -209,3 +209,9 @@ void VRBridge_GetStatus(VRBridgeStatus& out);
 bool VRBridge_IsSessionRunning();
 float VRBridge_GetNominalDisplayPeriodMs();
 void VRBridge_WaitForNextFrameTick();
+
+// If SteamVR dashboard STAGE-shift compensation is active, transforms a raw
+// STAGE-space position (in meters) and optional row-major 3x3 basis
+// (Right/Up/Forward rows) into the compensated gameplay STAGE space so HMD,
+// controllers, and trackers stay in one consistent coordinate frame.
+void VRBridge_ApplyDashboardStageComp(float posMeters[3], float rotMat3[9]);

@@ -1531,8 +1531,10 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
         d = minD;
 
     if (wanted > baseSpan) {
-        // Equal 3-way stretch across shoulder, bicep, and forearm:
-        const float deltaTotal = wanted - baseSpan;
+        // Equal 3-way stretch across shoulder, bicep, and forearm, capped so a
+        // tracking/origin discontinuity can never rubber-band the arms across the map.
+        constexpr float kMaxExtraStretchUnits = 35.0f;
+        const float deltaTotal = (std::min)(wanted - baseSpan, kMaxExtraStretchUnits);
         const float deltaEach = deltaTotal / 3.0f;
         const float deltaClav[3] = { dir[0] * deltaEach, dir[1] * deltaEach, dir[2] * deltaEach };
 
@@ -4274,6 +4276,8 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             };
             const float raw[3] = { wristMeters[0] - headXr[0], wristMeters[1] - headXr[1],
                 wristMeters[2] - headXr[2] };
+            if (Length3(raw) > 1.5f)
+                continue;
             // Project into recentred reference space:
             const float refVec[3] = { raw[0] * frame[0] + raw[1] * frame[1] + raw[2] * frame[2],
                 raw[0] * frame[3] + raw[1] * frame[4] + raw[2] * frame[5],
