@@ -68,6 +68,7 @@ XrSpace g_xrLocalSpace = XR_NULL_HANDLE;
 // extension entry points aren't guaranteed to be statically linkable.
 bool g_displayRefreshRateExtSupported = false;
 PFN_xrEnumerateDisplayRefreshRatesFB g_xrEnumerateDisplayRefreshRatesFB = nullptr;
+PFN_xrGetDisplayRefreshRateFB g_xrGetDisplayRefreshRateFB = nullptr;
 PFN_xrRequestDisplayRefreshRateFB g_xrRequestDisplayRefreshRateFB = nullptr;
 
 // XR_EXT_performance_settings: 2026-07-29 adb logcat capture caught
@@ -426,6 +427,48 @@ Mat3 g_eyeReference[2] = { Mat3Identity(), Mat3Identity() };
 // Note this is NOT Mat3Identity(): with Forward along -Z the rows form a
 // determinant -1 basis, exactly as QuaternionToMat3 produces for a real pose -
 // which is what makes delta = now * transpose(reference) a proper rotation.
+// Dynamic frame-pacing sync between the XR submit thread and game render thread.
+std::atomic<int> g_xrSessionState{ XR_SESSION_STATE_UNKNOWN };
+HANDLE g_xrFrameTickEvent = nullptr;
+std::atomic<uint64_t> g_xrFrameSeq{ 0 };
+std::atomic<bool> g_xrShouldRender{ false };
+std::atomic<float> g_nominalPeriodMs{ 0.0f };
+float g_periodRing[9] = {};
+int g_periodRingPos = 0;
+int g_periodRingCount = 0;
+
+// SteamVR dashboard / OVRAS STAGE-offset compensation state (submit thread only).
+bool g_haveLastFocusedRaw = false;
+Mat3 g_lastFocusedYawRef = Mat3Identity();
+float g_lastFocusedPos[3] = {};
+bool g_dashCompActive = false;
+Mat3 g_dashCompQ = Mat3Identity();
+float g_dashVisPosOrigin[3] = {};
+float g_dashFocusPosOrigin[3] = {};
+Mat3 g_lastCompYawRef = Mat3Identity();
+ULONGLONG g_dashReturnFocusedMs = 0;
+
+float YawAngleDiffDeg(const Mat3& a, const Mat3& b)
+{
+    float d = a.m[6] * b.m[6] + a.m[8] * b.m[8];
+    if (d > 1.0f) d = 1.0f;
+    if (d < -1.0f) d = -1.0f;
+    return std::acos(d) * 57.2957795f;
+}
+
+void ResetDashboardCompensation()
+{
+    g_haveLastFocusedRaw = false;
+    g_lastFocusedYawRef = Mat3Identity();
+    std::memset(g_lastFocusedPos, 0, sizeof(g_lastFocusedPos));
+    g_dashCompActive = false;
+    g_dashCompQ = Mat3Identity();
+    std::memset(g_dashVisPosOrigin, 0, sizeof(g_dashVisPosOrigin));
+    std::memset(g_dashFocusPosOrigin, 0, sizeof(g_dashFocusPosOrigin));
+    g_lastCompYawRef = Mat3Identity();
+    g_dashReturnFocusedMs = 0;
+}
+
 std::atomic<bool> g_recenterRequested{ false };
 
 Mat3 YawOnlyReference(const Mat3& head)
@@ -1272,6 +1315,8 @@ bool InitOpenXRInstanceAndSystem()
     if (haveDisplayRefreshRateExt) {
         xrGetInstanceProcAddr(g_xrInstance, "xrEnumerateDisplayRefreshRatesFB",
             reinterpret_cast<PFN_xrVoidFunction*>(&g_xrEnumerateDisplayRefreshRatesFB));
+        xrGetInstanceProcAddr(g_xrInstance, "xrGetDisplayRefreshRateFB",
+            reinterpret_cast<PFN_xrVoidFunction*>(&g_xrGetDisplayRefreshRateFB));
         xrGetInstanceProcAddr(g_xrInstance, "xrRequestDisplayRefreshRateFB",
             reinterpret_cast<PFN_xrVoidFunction*>(&g_xrRequestDisplayRefreshRateFB));
         g_displayRefreshRateExtSupported = g_xrEnumerateDisplayRefreshRatesFB && g_xrRequestDisplayRefreshRateFB;
@@ -1809,6 +1854,7 @@ void PumpXrEvents()
     while (xrPollEvent(g_xrInstance, &event) == XR_SUCCESS) {
         if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             const auto& stateEvent = reinterpret_cast<const XrEventDataSessionStateChanged&>(event);
+            g_xrSessionState.store(static_cast<int>(stateEvent.state), std::memory_order_relaxed);
             Log_Printf("XRBridge: session state -> %d", static_cast<int>(stateEvent.state));
             if (stateEvent.state == XR_SESSION_STATE_READY && !g_xrSessionRunning) {
                 XrSessionBeginInfo beginInfo{ XR_TYPE_SESSION_BEGIN_INFO };
@@ -1821,23 +1867,21 @@ void PumpXrEvents()
                     uint32_t rateCount = 0;
                     g_xrEnumerateDisplayRefreshRatesFB(g_xrSession, 0, &rateCount, nullptr);
                     std::vector<float> rates(rateCount);
-                    g_xrEnumerateDisplayRefreshRatesFB(g_xrSession, rateCount, &rateCount, rates.data());
-                    float maxRate = 0.0f;
+                    if (rateCount > 0)
+                        g_xrEnumerateDisplayRefreshRatesFB(g_xrSession, rateCount, &rateCount, rates.data());
                     std::string rateList;
                     char rateBuf[32];
                     for (float rate : rates) {
                         _snprintf_s(rateBuf, sizeof(rateBuf), _TRUNCATE, "%.1f ", rate);
                         rateList += rateBuf;
-                        if (rate > maxRate) maxRate = rate;
                     }
                     Log_Printf("XRBridge: available display refresh rates: %s", rateList.c_str());
 
-                    if (maxRate > 0.0f) {
-                        XrResult rr = g_xrRequestDisplayRefreshRateFB(g_xrSession, maxRate);
-                        Log_Printf("XRBridge: xrRequestDisplayRefreshRateFB(%.1f) -> %s",
-                            maxRate, XR_SUCCEEDED(rr) ? "OK" : XrResultName(rr));
-                        if (XR_SUCCEEDED(rr))
-                            g_requestedRefreshHz.store(maxRate, std::memory_order_relaxed);
+                    float activeRate = 0.0f;
+                    if (g_xrGetDisplayRefreshRateFB && XR_SUCCEEDED(g_xrGetDisplayRefreshRateFB(g_xrSession, &activeRate))
+                        && activeRate > 0.0f) {
+                        g_requestedRefreshHz.store(activeRate, std::memory_order_relaxed);
+                        Log_Printf("XRBridge: keeping headset refresh rate at %.1f Hz", activeRate);
                     }
                 }
 
@@ -1862,7 +1906,20 @@ void PumpXrEvents()
             } else if (stateEvent.state == XR_SESSION_STATE_STOPPING && g_xrSessionRunning) {
                 xrEndSession(g_xrSession);
                 g_xrSessionRunning = false;
+                g_xrShouldRender.store(false, std::memory_order_release);
+                if (g_xrFrameTickEvent)
+                    SetEvent(g_xrFrameTickEvent);
                 Log_Printf("XRBridge: xrEndSession called (STOPPING)");
+            }
+        } else if (event.type == XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
+            const auto& rrEvent = reinterpret_cast<const XrEventDataDisplayRefreshRateChangedFB&>(event);
+            if (rrEvent.toDisplayRefreshRate > 0.0f) {
+                g_requestedRefreshHz.store(rrEvent.toDisplayRefreshRate, std::memory_order_relaxed);
+                g_periodRingPos = 0;
+                g_periodRingCount = 0;
+                g_nominalPeriodMs.store(1000.0f / rrEvent.toDisplayRefreshRate, std::memory_order_relaxed);
+                Log_Printf("XRBridge: headset refresh rate changed %.1f -> %.1f Hz",
+                    rrEvent.fromDisplayRefreshRate, rrEvent.toDisplayRefreshRate);
             }
         } else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
             const auto& spaceEvent = reinterpret_cast<const XrEventDataReferenceSpaceChangePending&>(event);
@@ -1923,8 +1980,20 @@ void XrSubmitOneFrame()
         StallWatch sw("waiting for the runtime frame");
         r = xrWaitFrame(g_xrSession, &waitInfo, &frameState);
         if (XR_SUCCEEDED(r)) {
-            g_statusPredictedPeriodMs.store(static_cast<float>(frameState.predictedDisplayPeriod) / 1000000.0f,
-                std::memory_order_relaxed);
+            const float periodMs = static_cast<float>(frameState.predictedDisplayPeriod) / 1000000.0f;
+            g_statusPredictedPeriodMs.store(periodMs, std::memory_order_relaxed);
+            g_xrShouldRender.store(frameState.shouldRender != XR_FALSE, std::memory_order_release);
+            if (periodMs >= 5.0f && periodMs <= 25.0f) {
+                g_periodRing[g_periodRingPos] = periodMs;
+                g_periodRingPos = (g_periodRingPos + 1) % 9;
+                if (g_periodRingCount < 9)
+                    ++g_periodRingCount;
+                float sorted[9];
+                for (int k = 0; k < g_periodRingCount; ++k)
+                    sorted[k] = g_periodRing[k];
+                std::sort(sorted, sorted + g_periodRingCount);
+                g_nominalPeriodMs.store(sorted[g_periodRingCount / 3], std::memory_order_relaxed);
+            }
             static ULONGLONG s_rateStartMs = 0;
             static unsigned s_rateFrames = 0;
             const ULONGLONG rateNowMs = GetTickCount64();
@@ -2029,6 +2098,7 @@ void XrSubmitOneFrame()
                 if (g_recenterRequested.exchange(false, std::memory_order_acquire)) {
                     g_haveEyeReference[0] = false;
                     g_haveEyeReference[1] = false;
+                    ResetDashboardCompensation();
                     StereoTest_RecentreLean();
                     CameraRigHook_RecenterRoomscale();
                     StereoTest_RecenterTheatre();
@@ -2038,11 +2108,103 @@ void XrSubmitOneFrame()
                     (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0 &&
                     (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_TRACKED_BIT) != 0;
 
+                const int rightIdx = (viewCount >= 2) ? 1 : 0;
+                float eyePos[2][3] = {
+                    { views[0].pose.position.x, views[0].pose.position.y, views[0].pose.position.z },
+                    { views[rightIdx].pose.position.x, views[rightIdx].pose.position.y, views[rightIdx].pose.position.z }
+                };
+                Mat3 eyeMat[2] = { Mat3Identity(), Mat3Identity() };
+                bool eyePoseUsable[2] = { false, false };
+                for (int eye = 0; eye < static_cast<int>(viewCount) && eye < 2; ++eye) {
+                    const XrQuaternionf& eq = views[eye].pose.orientation;
+                    const float qLenSq = eq.x * eq.x + eq.y * eq.y + eq.z * eq.z + eq.w * eq.w;
+                    eyePoseUsable[eye] = orientationValid && qLenSq > 0.5f && g_framesSincePoseLock >= kPoseSettleFrames;
+                    if (eyePoseUsable[eye])
+                        eyeMat[eye] = QuaternionToMat3(eq.x, eq.y, eq.z, eq.w);
+                }
+
+                // Compensate temporary OVRAS / SteamVR STAGE rotation and origin shifts when
+                // opening the SteamVR dashboard (XR_SESSION_STATE_VISIBLE) so gameplay views
+                // never snap to a different angle while the overlay is up. Raw views[eye].pose
+                // stays untouched for xrEndFrame compositor reprojection.
+                if (eyePoseUsable[0] && g_haveEyeReference[0]) {
+                    const Mat3 curYawRef = YawOnlyReference(eyeMat[0]);
+                    const float curMidPos[3] = {
+                        (eyePos[0][0] + eyePos[rightIdx][0]) * 0.5f,
+                        (eyePos[0][1] + eyePos[rightIdx][1]) * 0.5f,
+                        (eyePos[0][2] + eyePos[rightIdx][2]) * 0.5f
+                    };
+                    const int curState = g_xrSessionState.load(std::memory_order_relaxed);
+                    if (curState != XR_SESSION_STATE_FOCUSED) {
+                        g_dashReturnFocusedMs = 0;
+                        if (!g_dashCompActive && g_haveLastFocusedRaw) {
+                            const float dYaw = YawAngleDiffDeg(curYawRef, g_lastFocusedYawRef);
+                            const float dPos = std::sqrt(
+                                (curMidPos[0] - g_lastFocusedPos[0]) * (curMidPos[0] - g_lastFocusedPos[0])
+                                + (curMidPos[2] - g_lastFocusedPos[2]) * (curMidPos[2] - g_lastFocusedPos[2]));
+                            if (dYaw > 8.0f || dPos > 0.25f) {
+                                g_dashCompQ = Mat3Multiply(Mat3Transpose(curYawRef), g_lastFocusedYawRef);
+                                std::memcpy(g_dashVisPosOrigin, curMidPos, sizeof(g_dashVisPosOrigin));
+                                std::memcpy(g_dashFocusPosOrigin, g_lastFocusedPos, sizeof(g_dashFocusPosOrigin));
+                                g_dashCompActive = true;
+                                Log_Printf("XRBridge: dashboard STAGE shift detected (dYaw=%.1f deg, dPos=%.2f m) - "
+                                           "holding gameplay orientation",
+                                    dYaw, dPos);
+                            } else {
+                                g_lastFocusedYawRef = curYawRef;
+                                if (positionValid)
+                                    std::memcpy(g_lastFocusedPos, curMidPos, sizeof(g_lastFocusedPos));
+                            }
+                        }
+                    } else {
+                        if (g_dashCompActive) {
+                            const Mat3 compYawRef = Mat3Multiply(curYawRef, g_dashCompQ);
+                            const float errRaw = YawAngleDiffDeg(curYawRef, g_lastCompYawRef);
+                            const float errComp = YawAngleDiffDeg(compYawRef, g_lastCompYawRef);
+                            const ULONGLONG nowDash = GetTickCount64();
+                            if (!g_dashReturnFocusedMs)
+                                g_dashReturnFocusedMs = nowDash;
+                            if (errRaw + 2.0f < errComp || (nowDash - g_dashReturnFocusedMs > 500)) {
+                                g_dashCompActive = false;
+                                g_dashReturnFocusedMs = 0;
+                                Log_Printf("XRBridge: dashboard closed and STAGE restored - resumed native pose");
+                            }
+                        }
+                        if (!g_dashCompActive) {
+                            g_lastFocusedYawRef = curYawRef;
+                            if (positionValid)
+                                std::memcpy(g_lastFocusedPos, curMidPos, sizeof(g_lastFocusedPos));
+                            g_haveLastFocusedRaw = true;
+                        }
+                    }
+
+                    if (g_dashCompActive) {
+                        for (int eye = 0; eye < static_cast<int>(viewCount) && eye < 2; ++eye) {
+                            if (eyePoseUsable[eye])
+                                eyeMat[eye] = Mat3Multiply(eyeMat[eye], g_dashCompQ);
+                            if (positionValid) {
+                                const float dp[3] = {
+                                    eyePos[eye][0] - g_dashVisPosOrigin[0],
+                                    eyePos[eye][1] - g_dashVisPosOrigin[1],
+                                    eyePos[eye][2] - g_dashVisPosOrigin[2]
+                                };
+                                for (int c = 0; c < 3; ++c) {
+                                    eyePos[eye][c] = g_dashFocusPosOrigin[c]
+                                        + dp[0] * g_dashCompQ.m[0 * 3 + c]
+                                        + dp[1] * g_dashCompQ.m[1 * 3 + c]
+                                        + dp[2] * g_dashCompQ.m[2 * 3 + c];
+                                }
+                            }
+                        }
+                        g_lastCompYawRef = YawOnlyReference(eyeMat[0]);
+                    }
+                }
+
                 for (int eye = 0; eye < static_cast<int>(viewCount); ++eye) {
                     if (positionValid) {
-                        const float px = views[eye].pose.position.x;
-                        const float py = views[eye].pose.position.y;
-                        const float pz = views[eye].pose.position.z;
+                        const float px = eyePos[eye][0];
+                        const float py = eyePos[eye][1];
+                        const float pz = eyePos[eye][2];
                         const bool isZero = (std::fabs(px) < 1e-4f && std::fabs(py) < 1e-4f && std::fabs(pz) < 1e-4f);
                         if (!isZero || g_framesSincePoseLock < kPoseSettleFrames) {
                             next[eye].positionMeters[0] = px;
@@ -2052,35 +2214,10 @@ void XrSubmitOneFrame()
                     }
 
                     const XrQuaternionf& q = views[eye].pose.orientation;
-                    // Belt-and-suspenders on top of orientationValid: this
-                    // runtime (VirtualDesktopXR) has been observed to
-                    // report viewStateFlags claiming BOTH
-                    // ORIENTATION_VALID and ORIENTATION_TRACKED on the very
-                    // first xrLocateViews call after xrBeginSession while
-                    // still handing back an all-zero quaternion (0,0,0,0) -
-                    // not a real rotation at all (a genuine unit quaternion
-                    // always has length 1; QuaternionToMat3 of an all-zero
-                    // input produces a REFLECTION matrix, determinant -1,
-                    // not a rotation). Capturing that as a reference
-                    // permanently corrupts every subsequent frame's delta
-                    // for that eye - confirmed as the real root cause of
-                    // the observed "one eye cockeyed" bug (requiring the
-                    // TRACKED bit alone, tried first, did NOT catch this -
-                    // the flags themselves lie in this specific case).
-                    // Don't trust the flags alone; sanity-check the data.
-                    const float qLenSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-                    const bool poseUsable = orientationValid && qLenSq > 0.5f && g_framesSincePoseLock >= kPoseSettleFrames;
+                    const bool poseUsable = eyePoseUsable[eye];
 
                     if (poseUsable) {
-                        // Recenter-on-enable, per eye - see
-                        // g_haveEyeReference's declaration. Mirrors the old
-                        // OpenVR bridge's single shared head-delta
-                        // computation (hmdNow * transpose(reference)), just
-                        // done twice, once per eye, so any real per-eye
-                        // toe-in the runtime reports survives into the
-                        // delta instead of being cancelled out by a shared
-                        // reference.
-                        const Mat3 nowMat = QuaternionToMat3(q.x, q.y, q.z, q.w);
+                        const Mat3 nowMat = eyeMat[eye];
                         if (!g_haveEyeReference[eye]) {
                             g_eyeReference[eye] = YawOnlyReference(nowMat);
                             g_haveEyeReference[eye] = true;
@@ -2296,12 +2433,11 @@ void XrSubmitOneFrame()
                 {
                     const int rightEyeIdx = (viewCount >= 2) ? 1 : 0;
                     const float headPos[3] = {
-                        (views[0].pose.position.x + views[rightEyeIdx].pose.position.x) * 0.5f,
-                        (views[0].pose.position.y + views[rightEyeIdx].pose.position.y) * 0.5f,
-                        (views[0].pose.position.z + views[rightEyeIdx].pose.position.z) * 0.5f
+                        (eyePos[0][0] + eyePos[rightEyeIdx][0]) * 0.5f,
+                        (eyePos[0][1] + eyePos[rightEyeIdx][1]) * 0.5f,
+                        (eyePos[0][2] + eyePos[rightEyeIdx][2]) * 0.5f
                     };
-                    const XrQuaternionf& hq = views[0].pose.orientation;
-                    const Mat3 headMat = QuaternionToMat3(hq.x, hq.y, hq.z, hq.w);
+                    const Mat3& headMat = eyeMat[0];
                     const float headRight[3] = { headMat.m[0], headMat.m[1], headMat.m[2] };
                     const float headUp[3] = { headMat.m[3], headMat.m[4], headMat.m[5] };
                     const float headFwd[3] = { headMat.m[6], headMat.m[7], headMat.m[8] };
@@ -2600,6 +2736,9 @@ void XrSubmitOneFrame()
                 }
                 ReleaseSRWLockExclusive(&g_eyeViewsLock);
                 g_currentPoseId.store(poseId, std::memory_order_release);
+                g_xrFrameSeq.fetch_add(1, std::memory_order_release);
+                if (g_xrFrameTickEvent)
+                    SetEvent(g_xrFrameTickEvent);
             }
 
             // Read whichever slot the producer most recently published as
@@ -3133,6 +3272,10 @@ void DestroySession()
         g_xrSession = XR_NULL_HANDLE;
     }
     g_xrSessionRunning = false;
+    g_xrShouldRender.store(false, std::memory_order_release);
+    ResetDashboardCompensation();
+    if (g_xrFrameTickEvent)
+        SetEvent(g_xrFrameTickEvent);
     D3D12AddonBridge_Shutdown();
     g_usingD3D12AddonPath = false;
     g_bridgeReady = false;
@@ -3183,6 +3326,8 @@ void EnsureXrThreadStarted()
     if (g_xrThreadStarted)
         return;
     g_xrThreadStarted = true;
+    if (!g_xrFrameTickEvent)
+        g_xrFrameTickEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     MMRESULT tpResult = timeBeginPeriod(1);
     Log_Printf("XRBridge: timeBeginPeriod(1) -> %d", static_cast<int>(tpResult));
     g_xrThread = CreateThread(nullptr, 0, XrSubmitThreadProc, nullptr, 0, nullptr);
@@ -3628,6 +3773,9 @@ void VRBridge_Shutdown(const char* why)
         return;
     g_shuttingDown.store(true, std::memory_order_release);
     g_xrOutputOn.store(false, std::memory_order_release);
+    g_xrShouldRender.store(false, std::memory_order_release);
+    if (g_xrFrameTickEvent)
+        SetEvent(g_xrFrameTickEvent);
     if (!g_xrInitialized && !g_d3d11Device)
         return; // VR never started this run: nothing to shut down
     Log_Printf("XRBridge: shutting down (%s)", why ? why : "?");
@@ -3644,6 +3792,10 @@ void VRBridge_Shutdown(const char* why)
         Log_Printf("XRBridge: submit thread %s", waited == WAIT_OBJECT_0 ? "stopped" : "did NOT stop within 2 s");
         CloseHandle(g_xrThread);
         g_xrThread = nullptr;
+    }
+    if (g_xrFrameTickEvent) {
+        CloseHandle(g_xrFrameTickEvent);
+        g_xrFrameTickEvent = nullptr;
     }
     if (g_xrSession != XR_NULL_HANDLE)
         DestroySession();
@@ -3693,4 +3845,42 @@ void VRBridge_GetStatus(VRBridgeStatus& out)
     out.requestedRefreshHz = g_requestedRefreshHz.load(std::memory_order_relaxed);
     out.runtimeHalvingUs = g_xrSessionRunning && g_runtimeHalvingUs.load(std::memory_order_relaxed);
     out.imageAgeMs = g_statusImageAgeMs.load(std::memory_order_relaxed);
+}
+
+bool VRBridge_IsSessionRunning()
+{
+    return g_xrSessionRunning && g_xrOutputOn.load(std::memory_order_acquire)
+        && !g_shuttingDown.load(std::memory_order_acquire);
+}
+
+float VRBridge_GetNominalDisplayPeriodMs()
+{
+    float p = g_nominalPeriodMs.load(std::memory_order_relaxed);
+    if (p >= 5.0f && p <= 25.0f)
+        return p;
+    p = g_statusPredictedPeriodMs.load(std::memory_order_relaxed);
+    if (p >= 5.0f && p <= 25.0f)
+        return p;
+    return 0.0f;
+}
+
+void VRBridge_WaitForNextFrameTick()
+{
+    static uint64_t s_lastSeenSeq = 0;
+    if (!VRBridge_IsSessionRunning() || !g_xrShouldRender.load(std::memory_order_acquire)
+        || !g_xrFrameTickEvent) {
+        s_lastSeenSeq = g_xrFrameSeq.load(std::memory_order_acquire);
+        return;
+    }
+    const uint64_t cur = g_xrFrameSeq.load(std::memory_order_acquire);
+    if (cur != s_lastSeenSeq) {
+        s_lastSeenSeq = cur;
+        return;
+    }
+    const float periodMs = VRBridge_GetNominalDisplayPeriodMs();
+    const DWORD timeoutMs = (periodMs >= 5.0f && periodMs <= 25.0f)
+        ? static_cast<DWORD>(periodMs * 1.5f + 2.0f)
+        : 25u;
+    WaitForSingleObject(g_xrFrameTickEvent, timeoutMs);
+    s_lastSeenSeq = g_xrFrameSeq.load(std::memory_order_acquire);
 }

@@ -204,3 +204,8 @@ struct VRBridgeStatus {
     bool runtimeHalvingUs = false;   // it is pacing us well under that and inventing the rest
 };
 void VRBridge_GetStatus(VRBridgeStatus& out);
+
+// Dynamic headset refresh-rate pacing helpers (72/80/90/120/144 Hz).
+bool VRBridge_IsSessionRunning();
+float VRBridge_GetNominalDisplayPeriodMs();
+void VRBridge_WaitForNextFrameTick();

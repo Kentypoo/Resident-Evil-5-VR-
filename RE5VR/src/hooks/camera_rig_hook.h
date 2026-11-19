@@ -56,6 +56,9 @@ bool CameraRigHook_IsVrAimHeld();
 bool CameraRigHook_GetPlayerActionName(const unsigned char* character, char* out, size_t outSize);
 // True while the player is taking damage, grabbed, held, staggered, or dying.
 bool CameraRigHook_IsPlayerAttacked(const unsigned char* character);
+// True while the player is executing an item pickup / drop / hand-to-partner animation.
+bool CameraRigHook_IsPlayerInPickupAction(const unsigned char* character);
+bool CameraRigHook_IsCurrentPlayerInPickupAction();
 
 // Copies out the struct bases a live hook hit recorded within the last
 // 250ms (see the lifetime notes in camera_rig_hook.cpp). Returns the count.

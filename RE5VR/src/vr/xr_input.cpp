@@ -1929,8 +1929,16 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             pad.bLeftTrigger = 0;
         if (nowHol < s_pressUntil)
             pad.wButtons |= s_pressButton;
-        if (g_knifeLatched)
-            pad.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+        {
+            static ULONGLONG s_knifePickupPauseUntil = 0;
+            const bool inPickup = CameraRigHook_IsCurrentPlayerInPickupAction();
+            const bool interactAsk = (pad.bLeftTrigger <= 128)
+                && ((pad.wButtons & (XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_A)) != 0);
+            if (g_knifeLatched && (inPickup || interactAsk))
+                s_knifePickupPauseUntil = nowHol + 450ull;
+            if (g_knifeLatched && !inPickup && nowHol >= s_knifePickupPauseUntil)
+                pad.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+        }
         s_wasGrip = gripNow;
 
         // ---- The wrist tap -------------------------------------------------
@@ -2294,8 +2302,10 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         static ULONGLONG s_lastSwing = 0;
 
         const ULONGLONG nowMelee = GetTickCount64();
-        const bool bothTracked = handPose[kLeft].tracked && handPose[kRight].tracked;
+        const bool xrFocused = (r != XR_SESSION_NOT_FOCUSED);
+        const bool bothTracked = xrFocused && handPose[kLeft].tracked && handPose[kRight].tracked;
         const double dt = s_have ? static_cast<double>(displayTime - s_prevTime) * 1e-9 : 0.0;
+        bool teleported = false;
         if (bothTracked && s_have && dt > 0.002 && dt < 0.1) {
             float v[2][3];
             for (int i = 0; i < 2; ++i)
@@ -2305,39 +2315,49 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             for (int k = 0; k < 3; ++k)
                 rel[k] = v[kRight][k] - v[kLeft][k];
             const float relSpeed = std::sqrt(rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]);
-            // A third of the old value. It was half, which is a frame of lag,
-            // and a frame of lag is the one thing this cannot afford: behind
-            // the grip a noisy reading costs a spare swing, while a late one
-            // costs a hit (2026-09-19).
-            const float wasSpeed = s_speed;
-            s_speed = s_speed * 0.35f + relSpeed * 0.65f;
-            // Fire on where the swing is GOING, not where it is. By the time a
-            // hand is fast enough to cross the line it is already mid-stroke,
-            // and RE5's own knife wind-up runs after that, so the blade arrives
-            // behind the target: "there's a few swings where I make it all the
-            // way through the character". Projecting the speed forward by a
-            // wind-up's worth fires at the start of the stroke instead, and a
-            // hand that is SLOWING projects downward, so the tail of a swing
-            // cannot start another one.
-            // Trimmed hard (2026-09-19): the swing became "overly sensitive".
-            // Two things had stacked up. A cap of 2.5 against a threshold of
-            // 3.0 let a hand at barely 1.5 project its way over the line, so
-            // the projection had stopped assisting the measurement and had
-            // become it. And the holster latch made it worse in a way that has
-            // nothing to do with this arithmetic: the knife now stays out on
-            // its own, so the gesture is armed the whole time instead of only
-            // while a grip is physically held.
-            constexpr float kLeadSec = 0.07f;
-            constexpr float kLeadCap = 1.0f; // metres a second; accel is noisy
-            float accel = static_cast<float>((s_speed - wasSpeed) / dt);
-            float lead = accel * kLeadSec;
-            if (lead > kLeadCap)
-                lead = kLeadCap;
-            if (lead < -kLeadCap)
-                lead = -kLeadCap;
-            s_lead = s_speed + lead;
+            float ownSpeed[2] = {};
             for (int i = 0; i < 2; ++i)
-                s_own[i] = std::sqrt(v[i][0] * v[i][0] + v[i][1] * v[i][1] + v[i][2] * v[i][2]);
+                ownSpeed[i] = std::sqrt(v[i][0] * v[i][0] + v[i][1] * v[i][1] + v[i][2] * v[i][2]);
+            if (relSpeed > 12.0f || ownSpeed[kLeft] > 12.0f || ownSpeed[kRight] > 12.0f) {
+                // Single-frame coordinate jump (e.g. SteamVR dashboard / STAGE space jump), not a swing.
+                teleported = true;
+                s_speed = 0.0f;
+                s_lead = 0.0f;
+            } else {
+                // A third of the old value. It was half, which is a frame of lag,
+                // and a frame of lag is the one thing this cannot afford: behind
+                // the grip a noisy reading costs a spare swing, while a late one
+                // costs a hit (2026-09-19).
+                const float wasSpeed = s_speed;
+                s_speed = s_speed * 0.35f + relSpeed * 0.65f;
+                // Fire on where the swing is GOING, not where it is. By the time a
+                // hand is fast enough to cross the line it is already mid-stroke,
+                // and RE5's own knife wind-up runs after that, so the blade arrives
+                // behind the target: "there's a few swings where I make it all the
+                // way through the character". Projecting the speed forward by a
+                // wind-up's worth fires at the start of the stroke instead, and a
+                // hand that is SLOWING projects downward, so the tail of a swing
+                // cannot start another one.
+                // Trimmed hard (2026-09-19): the swing became "overly sensitive".
+                // Two things had stacked up. A cap of 2.5 against a threshold of
+                // 3.0 let a hand at barely 1.5 project its way over the line, so
+                // the projection had stopped assisting the measurement and had
+                // become it. And the holster latch made it worse in a way that has
+                // nothing to do with this arithmetic: the knife now stays out on
+                // its own, so the gesture is armed the whole time instead of only
+                // while a grip is physically held.
+                constexpr float kLeadSec = 0.07f;
+                constexpr float kLeadCap = 1.0f; // metres a second; accel is noisy
+                float accel = static_cast<float>((s_speed - wasSpeed) / dt);
+                float lead = accel * kLeadSec;
+                if (lead > kLeadCap)
+                    lead = kLeadCap;
+                if (lead < -kLeadCap)
+                    lead = -kLeadCap;
+                s_lead = s_speed + lead;
+                s_own[kLeft] = ownSpeed[kLeft];
+                s_own[kRight] = ownSpeed[kRight];
+            }
         } else if (!bothTracked) {
             s_speed = 0.0f;
             s_lead = 0.0f;
@@ -2356,13 +2376,14 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         // the button rather than the player, and the swing cannot tell the
         // difference - but this gate could, and would have silently refused
         // every swing off a shoulder draw.
-        const bool knifeUp = (off.squeeze > 0.5f && !settings.holsters)
-            || (isFrameController && hand[kLeft].bumper) || g_knifeLatched;
+        const bool knifeUp = ((off.squeeze > 0.5f && !settings.holsters)
+            || (isFrameController && hand[kLeft].bumper)
+            || (pad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0);
         if (!knifeUp)
             s_gripSince = 0;
         else if (!s_gripSince)
             s_gripSince = nowMelee;
-        const bool ready = s_gripSince && nowMelee - s_gripSince > 150;
+        const bool ready = xrFocused && !teleported && s_gripSince && nowMelee - s_gripSince > 150;
 
         const bool aiming = gun.squeeze > 0.5f;
         const bool swinging = nowMelee < s_strikeUntil;

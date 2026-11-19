@@ -3115,7 +3115,8 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     const bool haveFbtWaist = haveUb && ub.hardwareTracked && ub.haveHips;
     const bool haveFbtFeet = haveUb && ub.hardwareTracked && (ub.haveFoot[0] || ub.haveFoot[1]);
     const float duckDrop = g_currentDuckDrop.load(std::memory_order_relaxed);
-    const bool wantLowerBody = duckDrop > 0.5f || haveFbtFeet || haveFbtWaist;
+    const bool inPickupAct = body.character && CameraRigHook_IsPlayerInPickupAction(body.character);
+    const bool wantLowerBody = duckDrop > 0.5f || haveFbtFeet || haveFbtWaist || inPickupAct;
 
     if (!wantLowerBody) {
         if (g_lowerBodyDriven) {
@@ -4064,7 +4065,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         // The slider applies to the measured scale too (2026-09-19). It was only
         // ever folded into the fallback, so the moment you calibrated, "Arm reach"
         // stopped doing anything at all - which is exactly what the user found.
-        float upm = 100.0f / (settings.armIkScale > 0.05f ? settings.armIkScale : 1.0f);
+        float upm = 91.5f / (settings.armIkScale > 0.05f ? settings.armIkScale : 1.0f);
 
         float target[3];
         float trackedPoleWorld[3] = {};
@@ -4855,7 +4856,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
     // own character, and the status readout has one set of numbers in it, so
     // letting the partner's solve write it would overwrite yours every frame.
     if (!remote) {
-        const float lowerUpm = 100.0f / (settings.armIkScale > 0.05f ? settings.armIkScale : 1.0f);
+        const float lowerUpm = 91.5f / (settings.armIkScale > 0.05f ? settings.armIkScale : 1.0f);
         FindLowerBody(body.joints, body.character, parents, count, right);
         SolveLowerBody(body, parents, count, right, up, forward, eyeAnchor, lowerUpm);
         PokeJoint(body, parents, count, up);
@@ -11882,17 +11883,19 @@ void ArmIk_UntwistTorso()
 
     const unsigned long long nowMs = GetTickCount64();
     char actName[96] = {};
-    const bool inWeaponAct = g_body.character
-        && CameraRigHook_GetPlayerActionName(g_body.character, actName, sizeof(actName))
+    const bool haveAct = g_body.character
+        && CameraRigHook_GetPlayerActionName(g_body.character, actName, sizeof(actName));
+    const bool inWeaponAct = haveAct
         && (std::strstr(actName, "weapon_ready") != nullptr
             || std::strstr(actName, "weapon_change") != nullptr
             || std::strstr(actName, "weapon_fire") != nullptr
             || std::strstr(actName, "weapon_reload") != nullptr
             || std::strstr(actName, "knife_ready") != nullptr);
+    const bool inPickupAct = g_body.character && CameraRigHook_IsPlayerInPickupAction(g_body.character);
     static unsigned long long s_lastWeaponOrAimUntwistMs = 0;
     if (g_body.aiming || inWeaponAct)
         s_lastWeaponOrAimUntwistMs = nowMs;
-    const bool inAim = g_body.aiming || inWeaponAct
+    const bool inAim = g_body.aiming || inWeaponAct || inPickupAct
         || (s_lastWeaponOrAimUntwistMs != 0 && (nowMs - s_lastWeaponOrAimUntwistMs <= 900ull));
 
     constexpr float kMaxDuckCm = 55.0f;
@@ -11986,8 +11989,8 @@ void ArmIk_UntwistTorso()
 
         // Smooth lock weight: 0.0 = completely free walking, 1.0 = fully locked standing posture.
         static float s_lockWeight = 0.0f;
-        const bool wantLock = inAim || !s_isLocomoting || (duckDrop > 0.5f);
-        if (duckDrop > 0.5f) {
+        const bool wantLock = inAim || inPickupAct || !s_isLocomoting || (duckDrop > 0.5f);
+        if (duckDrop > 0.5f || inPickupAct) {
             s_lockWeight = 1.0f;
         } else if (wantLock) {
             s_lockWeight = (std::min)(1.0f, s_lockWeight + 0.1f); // smooth blend in over ~150ms
@@ -11995,13 +11998,13 @@ void ArmIk_UntwistTorso()
             s_lockWeight = (std::max)(0.0f, s_lockWeight - 0.1f); // smooth blend out over ~150ms
         }
 
-        // Only capture standing reference when fully stationary, NOT aiming,
+        // Only capture standing reference when fully stationary, NOT aiming or picking up,
         // and only if actually at standing height (never capture a crouch or dip!):
-        const bool canCapture = !inAim && !s_isLocomoting && (s_stillFrames > 10) && duckDrop < 1.0f;
+        const bool canCapture = !inAim && !inPickupAct && !s_isLocomoting && (s_stillFrames > 10) && duckDrop < 1.0f;
 
         if (g_lowerBody.joints != g_body.joints)
             g_lowerBody.haveStandingRoot = false;
-        if (!g_lowerBody.haveStandingRoot && !inAim && !s_isLocomoting && duckDrop < 1.0f) {
+        if (!g_lowerBody.haveStandingRoot && !inAim && !inPickupAct && !s_isLocomoting && duckDrop < 1.0f) {
             float rootL[3] = {};
             if (TryRead(rootL, g_body.joints + 0 * kJointStride + kOffJointLocalPos, sizeof(rootL))
                 && rootL[1] > 60.0f && rootL[1] < 160.0f) {
@@ -12012,7 +12015,7 @@ void ArmIk_UntwistTorso()
                 g_lowerBody.haveStandingRoot = true;
             }
         }
-        if (duckDrop > 0.5f && g_lowerBody.valid && g_lowerBody.haveStandingRoot) {
+        if ((duckDrop > 0.5f || inPickupAct) && g_lowerBody.valid && g_lowerBody.haveStandingRoot) {
             const float rootLpos[3] = {
                 g_lowerBody.standingRootX,
                 g_lowerBody.standingRootY - hipDrop,

@@ -1802,6 +1802,19 @@ bool IsWeaponStanceActionName(const char* actName)
         || std::strstr(actName, "ready_wait") != nullptr;
 }
 
+bool IsPickupActionName(const char* actName)
+{
+    if (!actName || !actName[0])
+        return false;
+    return std::strstr(actName, "item_get") != nullptr
+        || std::strstr(actName, "item_put") != nullptr
+        || std::strstr(actName, "item_dump") != nullptr
+        || std::strstr(actName, "item_use") != nullptr
+        || std::strstr(actName, "item_load") != nullptr
+        || std::strstr(actName, "item_hand_partner") != nullptr
+        || std::strstr(actName, "coop_item_") != nullptr;
+}
+
 bool IsTraversalOrScriptedActionName(const char* actName)
 {
     if (!actName || !actName[0])
@@ -1818,8 +1831,7 @@ bool IsTraversalOrScriptedActionName(const char* actName)
         || std::strstr(actName, "turn_180") != nullptr
         || std::strstr(actName, "wall_") != nullptr
         || std::strstr(actName, "gunemp_") != nullptr
-        || std::strstr(actName, "boatair") != nullptr
-        || std::strstr(actName, "item_") != nullptr;
+        || std::strstr(actName, "boatair") != nullptr;
 }
 
 bool IsAttackedActionName(const char* actName)
@@ -1833,7 +1845,36 @@ bool IsAttackedActionName(const char* actName)
         || std::strstr(actName, "Catch") != nullptr
         || std::strstr(actName, "Hold") != nullptr
         || std::strstr(actName, "Grab") != nullptr
-        || std::strstr(actName, "setEventAct") != nullptr;
+        || std::strstr(actName, "setEventAct") != nullptr
+        || std::strstr(actName, "cActRanOver") != nullptr
+        || std::strstr(actName, "Stagger") != nullptr
+        || std::strstr(actName, "Clutched") != nullptr
+        || std::strstr(actName, "Clutch") != nullptr
+        || std::strstr(actName, "Dead") != nullptr
+        || std::strstr(actName, "Die") != nullptr
+        || std::strstr(actName, "Dmg") != nullptr
+        || std::strstr(actName, "Down") != nullptr
+        || std::strstr(actName, "Fallen") != nullptr
+        || std::strstr(actName, "Kicked") != nullptr
+        || std::strstr(actName, "Stamped") != nullptr
+        || std::strstr(actName, "Burnt") != nullptr
+        || std::strstr(actName, "Burning") != nullptr
+        || std::strstr(actName, "PlHit") != nullptr;
+}
+
+bool IsNormalRecoverableActionName(const char* actName)
+{
+    if (!actName || !actName[0])
+        return false;
+    return std::strstr(actName, "pl_act_wait") != nullptr
+        || std::strstr(actName, "pl_act_relax") != nullptr
+        || std::strstr(actName, "pl_act_walk") != nullptr
+        || std::strstr(actName, "pl_act_run") != nullptr
+        || std::strstr(actName, "pl_act_turn_") != nullptr
+        || std::strstr(actName, "pl_act_weapon_") != nullptr
+        || std::strstr(actName, "pl_act_knife_") != nullptr
+        || std::strstr(actName, "pl_act_item_") != nullptr
+        || std::strstr(actName, "pl_act_ready_wait") != nullptr;
 }
 
 bool IsPlayerAttackedImpl(const unsigned char* character)
@@ -1862,11 +1903,10 @@ bool IsPlayerAttackedImpl(const unsigned char* character)
     char actName[96] = {};
     ReadPlayerActionName(character, actName, sizeof(actName));
     const bool actionAttacked = IsAttackedActionName(actName);
+    const bool normalAction = IsNormalRecoverableActionName(actName);
     const bool hpCritical = haveHp && maxHp > 0 && maxHp <= 10000 && curHp <= 1;
-    const bool timersActive = (dmgTimer > 0.001f && dmgTimer < 30.0f)
-        || (bleedTimer > 0.001f && bleedTimer < 300.0f);
     const bool scriptedAction = (actionCamFlag != 0 && CameraRigHook_InScriptedCamera());
-    const bool attackedNow = actionAttacked || hpCritical || timersActive || scriptedAction;
+    const bool attackedNow = actionAttacked || hpCritical || scriptedAction;
 
     const unsigned long long now = GetTickCount64();
 
@@ -1876,18 +1916,15 @@ bool IsPlayerAttackedImpl(const unsigned char* character)
         s_prevHp = (haveHp && maxHp > 0 && maxHp <= 10000) ? curHp : 0;
         s_attackedUntilMs = 0;
     } else if (haveHp && maxHp > 0 && maxHp <= 10000) {
-        if (s_prevHp > 0 && curHp < s_prevHp) {
-            const unsigned long long until = now + 1500ull;
+        if (s_prevHp > 0 && curHp < s_prevHp && !normalAction) {
+            const unsigned long long until = now + 350ull;
             if (until > s_attackedUntilMs)
                 s_attackedUntilMs = until;
         }
         s_prevHp = curHp;
     }
-    if (actionAttacked) {
-        const unsigned long long until = now + 250ull;
-        if (until > s_attackedUntilMs)
-            s_attackedUntilMs = until;
-    }
+    if (!attackedNow && normalAction)
+        s_attackedUntilMs = 0;
 
     const bool result = attackedNow || (now < s_attackedUntilMs);
     if (result != s_wasAttacked) {
@@ -1934,22 +1971,23 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
 
     const bool isAiming = CameraRigHook_IsPlayerAiming(controller);
     char actName[96] = {};
-    const bool inWeaponAnim = character
-        && ReadPlayerActionName(character, actName, sizeof(actName))
-        && IsWeaponStanceActionName(actName);
+    const bool haveActName = character
+        && ReadPlayerActionName(character, actName, sizeof(actName));
+    const bool inWeaponAnim = haveActName && IsWeaponStanceActionName(actName);
+    const bool inPickupAnim = haveActName && IsPickupActionName(actName);
 
-    if (isAiming || inWeaponAnim)
+    if (isAiming || inWeaponAnim || inPickupAnim)
         g_lastWeaponOrAimNeckMs = now;
-    const bool inRecovery = !(isAiming || inWeaponAnim)
+    const bool inRecovery = !(isAiming || inWeaponAnim || inPickupAnim)
         && (g_lastWeaponOrAimNeckMs != 0 && now - g_lastWeaponOrAimNeckMs < 900ull);
-    const bool holdFullStanding = g_haveStandingRig && (isAiming || inWeaponAnim || inRecovery);
+    const bool holdFullStanding = g_haveStandingRig && (isAiming || inWeaponAnim || inPickupAnim || inRecovery);
 
     float rigNow[3] = {};
     WorldToRig(controller, kOffNormalTransform, pivotWorld, rigNow);
 
     if (holdFullStanding) {
         RigToWorld(controller, kOffNormalTransform, g_standingRigNeck, pivotWorld);
-    } else if (!g_haveStandingRig || std::fabs(rigNow[1] - g_standingRigNeck[1]) >= 15.0f) {
+    } else if (!inPickupAnim && (!g_haveStandingRig || std::fabs(rigNow[1] - g_standingRigNeck[1]) >= 15.0f)) {
         if (rigNow[1] >= 80.0f && rigNow[1] <= 250.0f) {
             std::memcpy(g_standingRigNeck, rigNow, sizeof(g_standingRigNeck));
             g_haveStandingRig = true;
@@ -3700,15 +3738,12 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
 
     unsigned char* character = nullptr;
     float theta = 0.0f;
-    const bool usable = g_enabled && controller && XrInput_GetSettings().bodyFollowsHead
-        && !CameraRigHook_InScriptedCamera()
+    const bool haveBody = g_enabled && controller && XrInput_GetSettings().bodyFollowsHead
         && TryRead(&character, controller + kOffControllerCharacter, sizeof(character)) && character
         && BodyFacingDegrees(character, &theta);
 
-    // Anything that takes the body away from us - a cutscene, a menu, the
-    // setting being switched off - hands it back as it was, once, and the
-    // view goes back to the game's own camera.
-    if (!usable) {
+    // No valid character or body-follow disabled: release body and invalidate heading.
+    if (!haveBody) {
         if (s_wasFollow && character && std::fabs(WrapDeg180(theta - s_lastTarget)) < 20.0f)
             TurnBodyBy(character, WrapDeg180(s_heading - theta));
         s_have = false;
@@ -3718,12 +3753,33 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         g_playspaceValid.store(false, std::memory_order_relaxed);
         return;
     }
-    // A long silence means the game was somewhere else (a load, a cutscene
-    // that never flagged itself) and everything remembered is out of date.
-    if (s_have && nowMs - s_lastMs > kBodyFollowQuietMs) {
+
+    // While paused or in a brief scripted gap, preserve the active playspace heading
+    // for the same character so pausing does not snap camera yaw to the body's yaw.
+    if (CameraRigHook_InScriptedCamera()) {
+        if (s_have && character == s_char) {
+            g_playspaceThetaDeg.store(s_heading, std::memory_order_relaxed);
+            g_playspaceMs.store(nowMs, std::memory_order_relaxed);
+            g_playspaceValid.store(true, std::memory_order_relaxed);
+            g_followActive.store(false, std::memory_order_relaxed);
+            return;
+        }
         s_have = false;
         s_wasFollow = false;
         s_overlay = 0.0f;
+        g_followActive.store(false, std::memory_order_relaxed);
+        g_playspaceValid.store(false, std::memory_order_relaxed);
+        return;
+    }
+
+    // A genuine cutscene or level teleport changes character or turns the body far away
+    // during a quiet gap; a simple pause keeps the same character and facing.
+    if (s_have && nowMs - s_lastMs > kBodyFollowQuietMs) {
+        if (character != s_char || std::fabs(WrapDeg180(theta - s_lastTarget)) > 45.0f) {
+            s_have = false;
+            s_wasFollow = false;
+            s_overlay = 0.0f;
+        }
     }
     s_lastMs = nowMs;
     if (character != s_char) {
@@ -3738,6 +3794,17 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         s_lastTarget = theta;
         s_have = true;
         s_wasFollow = false;
+    }
+
+    // Downed, dying, dead, or grabbed: keep playspace heading steady for VR camera view
+    // without turning Chris's downed/dead body when the player turns their head.
+    if (IsPlayerAttackedImpl(character)) {
+        s_lastTarget = theta;
+        g_playspaceThetaDeg.store(s_heading, std::memory_order_relaxed);
+        g_playspaceMs.store(nowMs, std::memory_order_relaxed);
+        g_playspaceValid.store(true, std::memory_order_relaxed);
+        g_followActive.store(false, std::memory_order_relaxed);
+        return;
     }
 
     // The headset's yaw against the room, from both eyes so the toe-in of the
@@ -3784,8 +3851,11 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         const float deadzone = haveUbPose ? 0.5f : 10.0f;
         if (std::fabs(delta) > deadzone) {
             const float excess = (delta > 0.0f) ? (delta - deadzone) : (delta + deadzone);
-            TurnBodyBy(character, excess * 0.35f);
-            s_lastTarget = WrapDeg180(theta + excess * 0.35f);
+            float turnAlpha = 1.0f - std::exp(-50.0f * dt);
+            if (turnAlpha < 0.05f) turnAlpha = 0.05f;
+            if (turnAlpha > 0.85f) turnAlpha = 0.85f;
+            TurnBodyBy(character, excess * turnAlpha);
+            s_lastTarget = WrapDeg180(theta + excess * turnAlpha);
         } else {
             s_lastTarget = theta;
         }
@@ -9260,6 +9330,40 @@ void Set(int which, bool on);
 bool Ready(int which);
 }
 
+static bool g_knifePickupPatched = false;
+
+void InstallKnifePickupPatch(uintptr_t moduleBase)
+{
+    if (g_knifePickupPatched || !moduleBase)
+        return;
+    // exe+364960: when uPlayer+0x2d8c bit 14 (0x4000) is set during knife_ready, RE5 only permits
+    // action types 0x10/2/1 unless bit 4 (0x10) is set, hiding ITEM_GET prompts until broken out
+    // of knife_ready. Treat knife_ready bit 22 (0x400000) the same as bit 4 so item prompts stay active.
+    constexpr uintptr_t kKnifePromptRva = 0x364960;
+    static const unsigned char kWas[10] = { 0x8B, 0xCE, 0xC1, 0xE9, 0x04, 0xF6, 0xC1, 0x01, 0x75, 0x12 };
+    static const unsigned char kNow[10] = { 0xF7, 0xC6, 0x10, 0x00, 0x40, 0x00, 0x75, 0x14, 0x90, 0x90 };
+    unsigned char* at = reinterpret_cast<unsigned char*>(moduleBase + kKnifePromptRva);
+    unsigned char seen[sizeof(kWas)] = {};
+    if (!TryRead(seen, at, sizeof(seen)))
+        return;
+    if (std::memcmp(seen, kNow, sizeof(kNow)) == 0) {
+        g_knifePickupPatched = true;
+        Log_Printf("CameraRigHook: knife pickup prompt patch at exe+364960 already active");
+        return;
+    }
+    if (std::memcmp(seen, kWas, sizeof(kWas)) != 0)
+        return;
+    DWORD oldProt = 0;
+    if (VirtualProtect(at, sizeof(kNow), PAGE_EXECUTE_READWRITE, &oldProt)) {
+        std::memcpy(at, kNow, sizeof(kNow));
+        DWORD restoreProt = 0;
+        VirtualProtect(at, sizeof(kNow), oldProt, &restoreProt);
+        FlushInstructionCache(GetCurrentProcess(), at, sizeof(kNow));
+        g_knifePickupPatched = true;
+        Log_Printf("CameraRigHook: knife pickup prompt patch applied at exe+364960");
+    }
+}
+
 void CameraRigHook_Install()
 {
     MH_STATUS initSt = MH_Initialize();
@@ -9501,6 +9605,7 @@ void CameraRigHook_Install()
     // buys nothing. The finding is worth keeping written down; the patch is
     // not worth applying to a running game.
     meleecam::Install(g_holdViewInMelee.load(std::memory_order_relaxed));
+    InstallKnifePickupPatch(moduleBase);
 
     {
         // The camera's own movement, so the pin has nothing to fight. Checked
@@ -10861,13 +10966,10 @@ bool CameraRigHook_IsVrActive()
 
 bool CameraRigHook_GetPlayspaceYawDeg(float* outDeg)
 {
-    if (!outDeg || !g_playspaceValid.load(std::memory_order_relaxed))
+    if (!outDeg || !g_playspaceValid.load(std::memory_order_relaxed) || !g_playerController)
         return false;
-    // Only while the rig is still ticking: when the game has the camera
-    // (a cutscene, a load) the heading is stale and the view goes back to the
-    // game's own camera.
     const unsigned long long when = g_playspaceMs.load(std::memory_order_relaxed);
-    if (!when || GetTickCount64() - when > 250)
+    if (!when)
         return false;
     *outDeg = g_playspaceThetaDeg.load(std::memory_order_relaxed);
     return true;
@@ -11387,6 +11489,21 @@ bool CameraRigHook_GetPlayerActionName(const unsigned char* character, char* out
 bool CameraRigHook_IsPlayerAttacked(const unsigned char* character)
 {
     return IsPlayerAttackedImpl(character);
+}
+
+bool CameraRigHook_IsPlayerInPickupAction(const unsigned char* character)
+{
+    char actName[96] = {};
+    return ReadPlayerActionName(character, actName, sizeof(actName)) && IsPickupActionName(actName);
+}
+
+bool CameraRigHook_IsCurrentPlayerInPickupAction()
+{
+    const unsigned char* controller = g_playerController;
+    unsigned char* character = nullptr;
+    if (!controller || !TryRead(&character, controller + kOffControllerCharacter, sizeof(character)) || !character)
+        return false;
+    return CameraRigHook_IsPlayerInPickupAction(character);
 }
 
 bool CameraRigHook_GameIsDrivingCamera()

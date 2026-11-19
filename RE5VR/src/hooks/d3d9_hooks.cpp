@@ -32,6 +32,8 @@
 #include <MinHook.h>
 #include <windows.h>
 
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -237,9 +239,126 @@ typedef HRESULT(WINAPI* Present_t)(IDirect3DDevice9* This, const RECT* pSourceRe
     HWND hDestWindowOverride, const RGNDATA* pDirtyRegion);
 Present_t oPresent = nullptr;
 
+// ---- Dynamic headset refresh-rate pacing & RE5 sMain delta-time lock ----
+typedef void(__fastcall* SMainUpdateTimer_t)(void* sMain, void* edx);
+SMainUpdateTimer_t oSMainUpdateTimer = nullptr;
+bool g_smainTimerHooked = false;
+int g_smainTimerAttempts = 0;
+
+bool ReadBytesSafe(const void* addr, void* out, size_t len)
+{
+    __try {
+        std::memcpy(out, addr, len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void __fastcall hkSMainUpdateTimer(void* sMain, void* edx)
+{
+    static bool s_savedOrig = false;
+    static float s_origMaxFps = 120.0f;
+    static uint8_t s_origFixedTime = 0;
+    static float s_loggedPeriodMs = 0.0f;
+
+    unsigned char* base = static_cast<unsigned char*>(sMain);
+    const bool vrActive = VRBridge_IsSessionRunning();
+    const float periodMs = vrActive ? VRBridge_GetNominalDisplayPeriodMs() : 0.0f;
+    const bool lockActive = vrActive && base && periodMs >= 5.0f && periodMs <= 25.0f;
+
+    if (lockActive) {
+        if (!s_savedOrig) {
+            s_origMaxFps = *reinterpret_cast<const float*>(base + 0x3C);
+            s_origFixedTime = *reinterpret_cast<const uint8_t*>(base + 0x40);
+            s_savedOrig = true;
+        }
+        // Unlock above 120 Hz and enforce variable timestep so RE5's internal
+        // sleep loop never fights our phase-locked OpenXR xrWaitFrame cadence.
+        *reinterpret_cast<float*>(base + 0x3C) = 240.0f;
+        *reinterpret_cast<uint8_t*>(base + 0x40) = 0;
+    } else if (base && s_savedOrig) {
+        *reinterpret_cast<float*>(base + 0x3C) = s_origMaxFps;
+        *reinterpret_cast<uint8_t*>(base + 0x40) = s_origFixedTime;
+        s_savedOrig = false;
+    }
+
+    oSMainUpdateTimer(sMain, edx);
+
+    if (lockActive) {
+        const float nomFps = *reinterpret_cast<const float*>(base + 0x38);
+        const float timeScale = *reinterpret_cast<const float*>(base + 0x74);
+        float* pDt = reinterpret_cast<float*>(base + 0x68);
+        const float rawDt = *pDt;
+        const float idealDt = (nomFps > 1.0f ? nomFps : 60.0f) * (periodMs / 1000.0f) * timeScale;
+
+        if (timeScale > 0.01f && rawDt > 0.0f && idealDt > 0.0f) {
+            float snappedDt = rawDt;
+            bool snapped = false;
+            if (rawDt >= idealDt * 0.55f && rawDt <= idealDt * 1.45f) {
+                snappedDt = idealDt;
+                snapped = true;
+            } else if (rawDt >= idealDt * 1.65f && rawDt <= idealDt * 2.35f) {
+                snappedDt = idealDt * 2.0f;
+                snapped = true;
+            }
+            if (snapped) {
+                *pDt = snappedDt;
+                // Keep sMain's QPC accumulator phase-aligned so sub-ms scheduling
+                // jitter does not accumulate into periodic double/half steps.
+                *reinterpret_cast<int64_t*>(base + 0x50) = *reinterpret_cast<const int64_t*>(base + 0x48);
+            }
+        }
+        if (std::fabs(periodMs - s_loggedPeriodMs) > 0.25f) {
+            s_loggedPeriodMs = periodMs;
+            Log_Printf("FramePacer: synced to %.1f Hz (period %.2f ms, base step %.4f)",
+                1000.0f / periodMs, periodMs, (nomFps > 1.0f ? nomFps : 60.0f) * (periodMs / 1000.0f));
+        }
+    }
+}
+
+void EnsureTimingHookInstalled()
+{
+    if (g_smainTimerHooked || g_smainTimerAttempts >= 60)
+        return;
+    static ULONGLONG s_lastTryMs = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (s_lastTryMs && now - s_lastTryMs < 500)
+        return;
+    s_lastTryMs = now;
+    ++g_smainTimerAttempts;
+
+    const uintptr_t exeBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (!exeBase)
+        return;
+    void* target = reinterpret_cast<void*>(exeBase + 0x26E60);
+    static const unsigned char kExpected[10] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x30, 0x53 };
+    unsigned char seen[sizeof(kExpected)] = {};
+    if (!ReadBytesSafe(target, seen, sizeof(seen)))
+        return;
+    if (std::memcmp(seen, kExpected, sizeof(kExpected)) != 0) {
+        if (g_smainTimerAttempts == 1 || g_smainTimerAttempts == 60) {
+            Log_Printf("FramePacer: exe+26E60 bytes %02X %02X %02X %02X - waiting for unpacker (attempt %d)",
+                seen[0], seen[1], seen[2], seen[3], g_smainTimerAttempts);
+        }
+        return;
+    }
+
+    MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&hkSMainUpdateTimer),
+        reinterpret_cast<void**>(&oSMainUpdateTimer));
+    if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+        st = MH_EnableHook(target);
+    if (st == MH_OK) {
+        g_smainTimerHooked = true;
+        Log_Printf("FramePacer: sMain::updateTimer hook at exe+26E60 enabled (attempt %d)", g_smainTimerAttempts);
+    }
+}
+
 HRESULT WINAPI hkPresent(IDirect3DDevice9* This, const RECT* pSourceRect, const RECT* pDestRect,
     HWND hDestWindowOverride, const RGNDATA* pDirtyRegion)
 {
+    EnsureTimingHookInstalled();
+
     // How many frames a second this machine is actually drawing (2026-09-24,
     // user: "I bet my game is getting 62fps vs his 120"). Worth settling with a
     // number rather than an inference: two machines sharing arms run the same
@@ -280,6 +399,7 @@ HRESULT WINAPI hkPresent(IDirect3DDevice9* This, const RECT* pSourceRect, const 
     }
     StereoTest_PrePresent();
     const HRESULT hr = oPresent(This, pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion);
+    VRBridge_WaitForNextFrameTick();
     LARGE_INTEGER afterPresent;
     QueryPerformanceCounter(&afterPresent);
     CameraRigHook_OnPresent();
@@ -439,6 +559,7 @@ void Hooks_OnDeviceCreated(IDirect3DDevice9* pDevice)
     StereoTest_Install(pDevice);
     VRBridge_Install();
     CameraRigHook_Install();
+    EnsureTimingHookInstalled();
     FadePatch_Install();
     CullingPatch_Install();
     PartnerCollisionPatch_Install();
