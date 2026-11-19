@@ -1,4 +1,6 @@
 #include "partner_collision_patch.h"
+#include "arm_ik.h"
+#include "camera_rig_hook.h"
 #include "../util/log.h"
 
 #include <MinHook.h>
@@ -35,16 +37,63 @@
 
 namespace {
 
-constexpr uintptr_t kOffRegisterContact = 0x00868ac0; // RVA: 0x00c68ac0 - 0x00400000
-constexpr uintptr_t kOffObjAdjApply     = 0x00867640; // RVA: 0x00c67640 - 0x00400000
-constexpr uintptr_t kOffPlayerVtable0   = 0x0077fdf0; // RVA: 0x00b7fdf0 - 0x00400000
+constexpr uintptr_t kOffRegisterContact        = 0x00868ac0; // RVA: 0x00c68ac0 - 0x00400000
+constexpr uintptr_t kOffObjAdjApply            = 0x00867640; // RVA: 0x00c67640 - 0x00400000
+constexpr uintptr_t kOffPlayerVtable0          = 0x0077fdf0; // RVA: 0x00b7fdf0 - 0x00400000
+constexpr uintptr_t kOffHavokUpdate            = 0x00908060; // sHavok::update (ret 0)
+constexpr uintptr_t kOffBioHavokAddPushSphere  = 0x00377ac0; // sBioHavok::AddPushSphere (ret 12)
+constexpr uintptr_t kOffHavokTlsSlot           = 0x00e0c7c4; // Havok TLS index slot
 
 typedef void(__fastcall* RegisterContact_t)(void* thisNode, void* edxUnused, void* otherNode, void* contactData);
 typedef unsigned char(__fastcall* ObjAdjApply_t)(void* thisObjAdj, void* edxUnused, float* pos,
     const float* prevPos, unsigned char useDelta, unsigned char allowY);
+typedef void(__fastcall* HavokUpdate_t)(void* sHavok, void* edxUnused);
+typedef void(__fastcall* BioHavokAddPushSphere_t)(void* sHavok, void* edxUnused,
+    const float pos[3], float radius, void* owner);
 
 static RegisterContact_t g_origRegisterContact = nullptr;
 static ObjAdjApply_t g_origObjAdjApply = nullptr;
+static HavokUpdate_t g_origHavokUpdate = nullptr;
+static BioHavokAddPushSphere_t g_addPushSphere = nullptr;
+static const DWORD* g_pHavokTlsIndex = nullptr;
+
+bool ReadHavokWorldAndTls(void* sHavok, void** outWorld, DWORD* outTlsIdx)
+{
+    __try {
+        *outWorld = *reinterpret_cast<void* const*>(static_cast<const unsigned char*>(sHavok) + 0x24);
+        *outTlsIdx = g_pHavokTlsIndex ? *g_pHavokTlsIndex : TLS_OUT_OF_INDEXES;
+        return (*outWorld != nullptr) && (*outTlsIdx != TLS_OUT_OF_INDEXES);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
+{
+    static ULONGLONG s_lastPushMs = 0;
+    if (sHavok && g_addPushSphere && CameraRigHook_IsVrActive()
+        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
+        const ULONGLONG now = GetTickCount64();
+        if (now - s_lastPushMs >= 33ull) {
+            void* hkpWorld = nullptr;
+            DWORD tlsIdx = TLS_OUT_OF_INDEXES;
+            if (ReadHavokWorldAndTls(sHavok, &hkpWorld, &tlsIdx) && TlsGetValue(tlsIdx) != nullptr) {
+                float handPos[2][3] = {};
+                float handSpeed[2] = {};
+                bool handValid[2] = {};
+                if (ArmIk_GetHandWorldPositions(handPos, handSpeed, handValid)) {
+                    for (int i = 0; i < 2; ++i) {
+                        if (handValid[i] && handSpeed[i] > 8.0f) {
+                            g_addPushSphere(sHavok, nullptr, handPos[i], 15.0f, nullptr);
+                        }
+                    }
+                    s_lastPushMs = now;
+                }
+            }
+        }
+    }
+    g_origHavokUpdate(sHavok, edxUnused);
+}
 
 static std::atomic<bool> g_disablePartnerCollision{true};
 static std::atomic<unsigned long long> s_suppressedCount{0};
@@ -256,5 +305,28 @@ void PartnerCollisionPatch_Install()
                     applyTarget);
             }
         }
+    }
+
+    // sBioHavok hand push spheres for dynamic rigid bodies (loose crates/boxes) in VR
+    void* havokUpdateTarget = reinterpret_cast<void*>(base + kOffHavokUpdate);
+    void* addPushTarget = reinterpret_cast<void*>(base + kOffBioHavokAddPushSphere);
+    static const unsigned char kHavokUpdatePrologue[] = {
+        0x56, 0x8B, 0xF1, 0x83, 0x7E, 0x24, 0x00, 0x74, 0x53
+    };
+    static const unsigned char kAddPushPrologue[] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x28, 0x8B, 0x45, 0x08
+    };
+    if (std::memcmp(havokUpdateTarget, kHavokUpdatePrologue, sizeof(kHavokUpdatePrologue)) != 0
+        || std::memcmp(addPushTarget, kAddPushPrologue, sizeof(kAddPushPrologue)) != 0) {
+        Log_Printf("PartnerCollisionPatch_Install: sHavok::update or sBioHavok::AddPushSphere prologue mismatch");
+    } else {
+        g_pHavokTlsIndex = reinterpret_cast<const DWORD*>(base + kOffHavokTlsSlot);
+        g_addPushSphere = reinterpret_cast<BioHavokAddPushSphere_t>(addPushTarget);
+        MH_STATUS st = MH_CreateHook(havokUpdateTarget, reinterpret_cast<void*>(&hkHavokUpdate),
+            reinterpret_cast<void**>(&g_origHavokUpdate));
+        if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+            st = MH_EnableHook(havokUpdateTarget);
+        Log_Printf("PartnerCollisionPatch_Install: hooked sHavok::update for VR hand box collision -> %d",
+            static_cast<int>(st));
     }
 }

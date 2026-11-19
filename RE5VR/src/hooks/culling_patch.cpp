@@ -45,6 +45,8 @@ constexpr uintptr_t kOffSCameraSphereVisible = 0x042190;
 constexpr uintptr_t kOffSCameraAABBVisible = 0x042300;
 constexpr uintptr_t kOffSCameraUpdateViewportsTail = 0x041F8C;
 constexpr uintptr_t kOffSRenderSetCameraMatricesTail = 0x1F2C72;
+constexpr uintptr_t kOffBioModelCullFrustum = 0x430DA0;
+constexpr uintptr_t kOffShadowDraw = 0x22D230;
 
 typedef bool(__fastcall* SphereVisible_t)(void* camera, void* edxUnused, const float* sphere);
 SphereVisible_t g_origSphereVisible = nullptr;
@@ -54,6 +56,124 @@ SCameraSphereVisible_t g_origSCameraSphereVisible = nullptr;
 
 typedef bool(__fastcall* SCameraAABBVisible_t)(void* sCam, void* edxUnused, int viewportIdx, const void* aabb);
 SCameraAABBVisible_t g_origSCameraAABBVisible = nullptr;
+
+typedef int(__fastcall* BioModelCullFrustum_t)(void* model, void* edxUnused, void* renderCtx);
+BioModelCullFrustum_t g_origBioModelCullFrustum = nullptr;
+
+typedef void(__fastcall* ShadowDraw_t)(void* shadow, void* edxUnused, void* renderCtx);
+ShadowDraw_t g_origShadowDraw = nullptr;
+
+struct RenderViewLodEntry {
+    const void* renderView;
+    float origLodScale;
+};
+constexpr int kMaxRenderViewLodEntries = 8;
+SRWLOCK g_lodScaleLock = SRWLOCK_INIT;
+RenderViewLodEntry g_lodScaleEntries[kMaxRenderViewLodEntries] = {};
+int g_lodScaleNextSlot = 0;
+
+void RecordOrigLodScale(const void* renderView, float origLodScale)
+{
+    if (!renderView || !(origLodScale > 0.0f && origLodScale < 1e6f))
+        return;
+    AcquireSRWLockExclusive(&g_lodScaleLock);
+    for (int i = 0; i < kMaxRenderViewLodEntries; ++i) {
+        if (g_lodScaleEntries[i].renderView == renderView) {
+            g_lodScaleEntries[i].origLodScale = origLodScale;
+            ReleaseSRWLockExclusive(&g_lodScaleLock);
+            return;
+        }
+    }
+    g_lodScaleEntries[g_lodScaleNextSlot].renderView = renderView;
+    g_lodScaleEntries[g_lodScaleNextSlot].origLodScale = origLodScale;
+    g_lodScaleNextSlot = (g_lodScaleNextSlot + 1) % kMaxRenderViewLodEntries;
+    ReleaseSRWLockExclusive(&g_lodScaleLock);
+}
+
+bool LookupOrigLodScale(const void* renderView, float* outOrig)
+{
+    if (!renderView || !outOrig)
+        return false;
+    bool found = false;
+    AcquireSRWLockShared(&g_lodScaleLock);
+    for (int i = 0; i < kMaxRenderViewLodEntries; ++i) {
+        if (g_lodScaleEntries[i].renderView == renderView) {
+            *outOrig = g_lodScaleEntries[i].origLodScale;
+            found = true;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_lodScaleLock);
+    return found;
+}
+
+unsigned char* ReadRenderViewSafe(void* renderCtx, unsigned char* outViewType)
+{
+    __try {
+        unsigned char* rv = *reinterpret_cast<unsigned char**>(static_cast<unsigned char*>(renderCtx) + 8);
+        if (rv && outViewType)
+            *outViewType = *reinterpret_cast<const unsigned char*>(rv + 0x1FC);
+        return rv;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+bool WriteLodScaleSafe(unsigned char* renderView, float val, float* outPrev)
+{
+    __try {
+        float* pLodScale = reinterpret_cast<float*>(renderView + 0x1F0);
+        if (outPrev)
+            *outPrev = *pLodScale;
+        *pLodScale = val;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+int __fastcall hkBioModelCullFrustum(void* model, void* edxUnused, void* renderCtx)
+{
+    if (CameraRigHook_IsVrActive())
+        return 0x3F;
+    return g_origBioModelCullFrustum(model, edxUnused, renderCtx);
+}
+
+void __fastcall hkShadowDraw(void* shadow, void* edxUnused, void* renderCtx)
+{
+    if (!CameraRigHook_IsVrActive() || !renderCtx) {
+        g_origShadowDraw(shadow, edxUnused, renderCtx);
+        return;
+    }
+
+    unsigned char viewType = 0;
+    unsigned char* renderView = ReadRenderViewSafe(renderCtx, &viewType);
+    float savedLodScale = 0.0f;
+    bool restored = false;
+
+    if (renderView && viewType == 1) {
+        float origLodScale = 0.0f;
+        if (!LookupOrigLodScale(renderView, &origLodScale)) {
+            const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+            __try {
+                unsigned char* sRender = base ? *reinterpret_cast<unsigned char**>(base + 0xE345D4) : nullptr;
+                if (sRender) {
+                    const float baseLodDist = *reinterpret_cast<const float*>(sRender + 0x28);
+                    if (baseLodDist > 1.0f && baseLodDist < 1e7f)
+                        origLodScale = 1.0f / (baseLodDist * 1.92f);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+        if (origLodScale > 0.0f && origLodScale < 1e6f)
+            restored = WriteLodScaleSafe(renderView, origLodScale, &savedLodScale);
+    }
+
+    g_origShadowDraw(shadow, edxUnused, renderCtx);
+
+    if (restored && renderView)
+        WriteLodScaleSafe(renderView, savedLodScale, nullptr);
+}
 
 volatile LONG g_calls = 0;
 volatile LONG g_wouldCull = 0;
@@ -510,25 +630,29 @@ extern "C" void __cdecl RenderViewBuilt(void* renderCtx)
         if (!renderView)
             return;
 
-        // Skip shadow-map and Z-prepass auxiliary views (viewType == 2 or 0x10) so shadow frustums stay tight
+        // Widen all 6 sRender submesh/skybox/shadow frustum planes at renderView + 0x180.
+        // Auxiliary shadow and Z views (viewType == 2, 4, 0x10) widen in place without
+        // translating by the eye offset, and only viewType == 1 overrides mLodScale.
         const unsigned char viewType = *reinterpret_cast<unsigned char*>(renderView + 0x1FC);
-        if (viewType == 2 || viewType == 0x10)
-            return;
-
-        // 1. Widen all 6 sRender submesh/skybox frustum planes at renderView + 0x180
-        MoveAndWidenPlanes(reinterpret_cast<float(*)[4]>(renderView + 0x180), delta, kPlanePushOut);
+        const bool isAuxView = (viewType == 2 || viewType == 4 || viewType == 0x10);
+        const float zeroDelta[3] = { 0.0f, 0.0f, 0.0f };
+        MoveAndWidenPlanes(reinterpret_cast<float(*)[4]>(renderView + 0x180),
+            isAuxView ? zeroDelta : delta, kPlanePushOut);
         InterlockedIncrement(&g_widened);
 
-        // 2. Fix premature low-poly LODs in VR
+        // Fix premature low-poly LODs in VR for main scene viewType == 1 only.
         unsigned char* sRender = base ? *reinterpret_cast<unsigned char**>(base + 0xE345D4) : nullptr;
         if (sRender) {
             *reinterpret_cast<int*>(sRender + 0x17550) = 0; // force mLodOffset = 0 (highest quality LOD table)
-            const float baseLodDist = *reinterpret_cast<float*>(sRender + 0x28);
-            float* pLodScale = reinterpret_cast<float*>(renderView + 0x1F0);
-            if (baseLodDist > 1.0f && baseLodDist < 1e7f) {
-                *pLodScale = 1.0f / (baseLodDist * 10.0f);
-            } else if (*pLodScale > 0.0f && *pLodScale < 1e6f) {
-                *pLodScale *= 0.08f;
+            if (viewType == 1) {
+                const float baseLodDist = *reinterpret_cast<float*>(sRender + 0x28);
+                float* pLodScale = reinterpret_cast<float*>(renderView + 0x1F0);
+                RecordOrigLodScale(renderView, *pLodScale);
+                if (baseLodDist > 1.0f && baseLodDist < 1e7f) {
+                    *pLodScale = 1.0f / (baseLodDist * 10.0f);
+                } else if (*pLodScale > 0.0f && *pLodScale < 1e6f) {
+                    *pLodScale *= 0.08f;
+                }
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -645,6 +769,36 @@ void CullingPatch_Install()
             g_sRenderMatricesHooked ? "OK" : "FAILED", static_cast<int>(rst));
     } else {
         Log_Printf("CullingPatch_Install: sRender::SetCameraMatrices tail at exe+1F2C72 doesn't match");
+    }
+
+    // uBioModel::CullFrustum (exe+0x430DA0): keep character & weapon meshes from culling against un-widened shadow frustums
+    void* bioCullTarget = reinterpret_cast<void*>(base + kOffBioModelCullFrustum);
+    static const unsigned char kBioCullPrologue[] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x24, 0x8B, 0xD1
+    };
+    if (std::memcmp(bioCullTarget, kBioCullPrologue, sizeof(kBioCullPrologue)) == 0) {
+        MH_STATUS bst = MH_CreateHook(bioCullTarget, reinterpret_cast<void*>(&hkBioModelCullFrustum),
+            reinterpret_cast<void**>(&g_origBioModelCullFrustum));
+        if (bst == MH_OK || bst == MH_ERROR_ALREADY_CREATED)
+            bst = MH_EnableHook(bioCullTarget);
+        Log_Printf("CullingPatch_Install: uBioModel::CullFrustum hook at exe+430DA0 -> %d", static_cast<int>(bst));
+    } else {
+        Log_Printf("CullingPatch_Install: uBioModel::CullFrustum prologue at exe+430DA0 doesn't match");
+    }
+
+    // uShadow::draw (exe+0x22D230): restore original mLodScale while shadow maps compute cascade depth
+    void* shadowDrawTarget = reinterpret_cast<void*>(base + kOffShadowDraw);
+    static const unsigned char kShadowDrawPrologue[] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x0C, 0x53, 0x56
+    };
+    if (std::memcmp(shadowDrawTarget, kShadowDrawPrologue, sizeof(kShadowDrawPrologue)) == 0) {
+        MH_STATUS sst = MH_CreateHook(shadowDrawTarget, reinterpret_cast<void*>(&hkShadowDraw),
+            reinterpret_cast<void**>(&g_origShadowDraw));
+        if (sst == MH_OK || sst == MH_ERROR_ALREADY_CREATED)
+            sst = MH_EnableHook(shadowDrawTarget);
+        Log_Printf("CullingPatch_Install: uShadow::draw hook at exe+22D230 -> %d", static_cast<int>(sst));
+    } else {
+        Log_Printf("CullingPatch_Install: uShadow::draw prologue at exe+22D230 doesn't match");
     }
 }
 

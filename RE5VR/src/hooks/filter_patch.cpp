@@ -1,8 +1,10 @@
 #include "filter_patch.h"
 #include "../util/log.h"
 
+#include <MinHook.h>
 #include <windows.h>
 
+#include <atomic>
 #include <cstring>
 
 // ---- Why (2026-09-12) --------------------------------------------------
@@ -33,6 +35,74 @@ namespace {
 
 constexpr DWORD kRva = 0x3C2FF3;                              // "cmp byte ptr [edx+44h],0 / je"
 constexpr BYTE kOriginal[6] = { 0x80, 0x7A, 0x44, 0x00, 0x74, 0x0D };
+
+constexpr DWORD kRvaBioHazeDraw = 0x42C4C0;                   // uBioHazeFilter::draw (ret 4)
+constexpr BYTE kBioHazePrologue[11] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x54, 0x53, 0x56 };
+constexpr DWORD kRvaHazeDraw = 0x078010;                      // uHazeFilter::draw (ret 4)
+constexpr BYTE kHazePrologue[11] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x64, 0x53, 0x56 };
+
+using HazeDrawFn = void(__fastcall*)(void* self, void* edxUnused, void* arg);
+HazeDrawFn g_origBioHazeDraw = nullptr;
+HazeDrawFn g_origHazeDraw = nullptr;
+bool g_hazeAvailable = false;
+std::atomic<bool> g_hazeOff{ true };
+
+void __fastcall hkBioHazeDraw(void* self, void* edxUnused, void* arg)
+{
+    if (g_hazeOff.load(std::memory_order_relaxed))
+        return;
+    if (g_origBioHazeDraw)
+        g_origBioHazeDraw(self, edxUnused, arg);
+}
+
+void __fastcall hkHazeDraw(void* self, void* edxUnused, void* arg)
+{
+    if (g_hazeOff.load(std::memory_order_relaxed))
+        return;
+    if (g_origHazeDraw)
+        g_origHazeDraw(self, edxUnused, arg);
+}
+
+bool TryHookHazeFn(uintptr_t base, DWORD rva, const BYTE* expected, size_t expectedLen,
+    void* detour, HazeDrawFn* outOrig, const char* name)
+{
+    void* target = reinterpret_cast<void*>(base + rva);
+    if (std::memcmp(target, expected, expectedLen) != 0) {
+        Log_Printf("FilterPatch: %s prologue mismatch at exe+%lX", name, rva);
+        return false;
+    }
+    const MH_STATUS stCreate = MH_CreateHook(target, detour, reinterpret_cast<void**>(outOrig));
+    if (stCreate != MH_OK && stCreate != MH_ERROR_ALREADY_CREATED) {
+        Log_Printf("FilterPatch: MH_CreateHook(%s) failed -> %d", name, static_cast<int>(stCreate));
+        return false;
+    }
+    const MH_STATUS stEnable = MH_EnableHook(target);
+    if (stEnable != MH_OK && stEnable != MH_ERROR_ENABLED) {
+        Log_Printf("FilterPatch: MH_EnableHook(%s) failed -> %d", name, static_cast<int>(stEnable));
+        return false;
+    }
+    Log_Printf("FilterPatch: %s hooked at exe+%lX", name, rva);
+    return true;
+}
+
+void InstallHazeHooks()
+{
+    if (g_hazeAvailable)
+        return;
+    const MH_STATUS stInit = MH_Initialize();
+    if (stInit != MH_OK && stInit != MH_ERROR_ALREADY_INITIALIZED) {
+        Log_Printf("FilterPatch: MH_Initialize failed for haze hooks -> %d", static_cast<int>(stInit));
+        return;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (!base)
+        return;
+    const bool okBio = TryHookHazeFn(base, kRvaBioHazeDraw, kBioHazePrologue, sizeof(kBioHazePrologue),
+        reinterpret_cast<void*>(&hkBioHazeDraw), &g_origBioHazeDraw, "uBioHazeFilter::draw");
+    const bool okHaze = TryHookHazeFn(base, kRvaHazeDraw, kHazePrologue, sizeof(kHazePrologue),
+        reinterpret_cast<void*>(&hkHazeDraw), &g_origHazeDraw, "uHazeFilter::draw");
+    g_hazeAvailable = okBio || okHaze;
+}
 constexpr int kJumpOffset = 4;                                // the je opcode within kOriginal
 constexpr BYTE kJmpShort = 0xEB;
 
@@ -58,6 +128,8 @@ void WriteJumpOpcode(BYTE value)
 
 void FilterPatch_Install()
 {
+    InstallHazeHooks();
+
     const BYTE* at = Site();
     BYTE patched[sizeof(kOriginal)];
     std::memcpy(patched, kOriginal, sizeof(patched));
@@ -96,4 +168,23 @@ void FilterPatch_SetFilterRemoved(bool removed)
     g_filterOff = removed;
     WriteJumpOpcode(g_filterOff ? kJmpShort : kOriginal[kJumpOffset]);
     Log_Printf("FilterPatch: RE5's colour filter now %s", g_filterOff ? "OFF" : "ON");
+}
+
+bool FilterPatch_IsHazeAvailable()
+{
+    return g_hazeAvailable;
+}
+
+bool FilterPatch_IsHazeRemoved()
+{
+    return g_hazeAvailable && g_hazeOff.load(std::memory_order_relaxed);
+}
+
+void FilterPatch_SetHazeRemoved(bool removed)
+{
+    if (!g_hazeAvailable)
+        return;
+    const bool prev = g_hazeOff.exchange(removed, std::memory_order_relaxed);
+    if (prev != removed)
+        Log_Printf("FilterPatch: heat haze now %s", removed ? "OFF" : "ON");
 }

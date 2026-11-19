@@ -724,6 +724,13 @@ bool g_posePosValid[kArmBodies][kMaxJoints] = {};
 
 std::atomic<float> g_currentDuckDrop{ 0.0f };
 std::atomic<bool> g_playerAttacked{ false };
+std::atomic<bool> g_playerTpAction{ false };
+SRWLOCK g_handWorldLock = SRWLOCK_INIT;
+float g_handWorldPos[2][3] = {};
+float g_handWorldPrevPos[2][3] = {};
+float g_handWorldSpeed[2] = {};
+bool g_handWorldValid[2] = {};
+ULONGLONG g_handWorldMs = 0;
 float g_currentHipDrop = 0.0f;
 float g_currentHipBack = 0.0f;
 float g_currentTorsoPitchRad = 0.0f;
@@ -4865,6 +4872,37 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         SolveLowerBody(body, parents, count, right, up, forward, eyeAnchor, lowerUpm);
         PokeJoint(body, parents, count, up);
         PublishStatus(status);
+
+        float lwWorld[3] = {}, rwWorld[3] = {};
+        const bool okL = body.left.valid && JointWorldPos(body.joints, body.left.wrist, lwWorld);
+        const bool okR = body.right.valid && JointWorldPos(body.joints, body.right.wrist, rwWorld);
+        const ULONGLONG nowHand = GetTickCount64();
+        AcquireSRWLockExclusive(&g_handWorldLock);
+        const double dtSec = g_handWorldMs ? static_cast<double>(nowHand - g_handWorldMs) * 0.001 : 0.0;
+        const bool validDt = (dtSec >= 0.004 && dtSec <= 0.2);
+        const auto updateHand = [&](int idx, bool ok, const float cur[3]) {
+            if (!ok) {
+                g_handWorldValid[idx] = false;
+                g_handWorldSpeed[idx] = 0.0f;
+                return;
+            }
+            float spd = 0.0f;
+            if (validDt && g_handWorldValid[idx]) {
+                const float dx = cur[0] - g_handWorldPrevPos[idx][0];
+                const float dy = cur[1] - g_handWorldPrevPos[idx][1];
+                const float dz = cur[2] - g_handWorldPrevPos[idx][2];
+                const float rawSpd = static_cast<float>(std::sqrt(dx * dx + dy * dy + dz * dz) / dtSec);
+                spd = (rawSpd <= 4000.0f) ? rawSpd : 0.0f;
+            }
+            std::memcpy(g_handWorldPrevPos[idx], cur, sizeof(float) * 3);
+            std::memcpy(g_handWorldPos[idx], cur, sizeof(float) * 3);
+            g_handWorldSpeed[idx] = spd;
+            g_handWorldValid[idx] = true;
+        };
+        updateHand(0, okL, lwWorld);
+        updateHand(1, okR, rwWorld);
+        g_handWorldMs = nowHand;
+        ReleaseSRWLockExclusive(&g_handWorldLock);
     }
 
 #if RE5VR_DIAGNOSTICS
@@ -7129,8 +7167,11 @@ void ArmIk_SetBody(const ArmIkBody& body)
     // player watching a VR partner drives nobody's arms but theirs, so every
     // register goes to the partner - which until today got none at all.
     const bool attacked = body.character && CameraRigHook_IsPlayerAttacked(body.character);
+    const bool tpAction = body.character && CameraRigHook_IsThirdPersonAction(body.character);
     const bool wasAttacked = g_playerAttacked.exchange(attacked, std::memory_order_relaxed);
-    if (attacked) {
+    const bool wasTpAction = g_playerTpAction.exchange(tpAction, std::memory_order_relaxed);
+    const bool yieldAnim = attacked || tpAction;
+    if (yieldAnim) {
         std::memset(g_poseQuatValid[kPlayerBody], 0, sizeof(g_poseQuatValid[kPlayerBody]));
         std::memset(g_posePosValid[kPlayerBody], 0, sizeof(g_posePosValid[kPlayerBody]));
         g_poseQuatMs[kPlayerBody] = 0;
@@ -7139,12 +7180,12 @@ void ArmIk_SetBody(const ArmIkBody& body)
         g_currentHipBack = 0.0f;
         g_currentTorsoPitchRad = 0.0f;
         g_lowerBodyDriven = false;
-    } else if (wasAttacked) {
+    } else if (wasAttacked || wasTpAction) {
         g_untwistedThisFrame = false;
     }
 
     {
-        const bool driveMine = !attacked && settings.armIk && settings.armIkWriteLocal && body.joints
+        const bool driveMine = !yieldAnim && settings.armIk && settings.armIkWriteLocal && body.joints
             && body.left.valid && body.right.valid;
         const bool driveTheirs = g_havePartnerBody && g_partnerBody.joints && g_partnerBody.left.valid
             && g_partnerBody.right.valid && g_poseQuatMs[kPartnerBody]
@@ -7532,7 +7573,7 @@ void ArmIk_SetBody(const ArmIkBody& body)
     // Driving the pose: solve here, every frame, on a skeleton that has
     // finished being built. The quaternions are cached and go in later, when the
     // animation has set its own and nothing has composed from them yet.
-    if (attacked) {
+    if (yieldAnim) {
         SolvePartner();
         return;
     }
@@ -7641,7 +7682,8 @@ void ArmIk_OnJointBuilt(unsigned char* joint)
                         g_poseQuatJoints[kPlayerBody], g_body.joints);
                 }
 #endif
-            } else if (g_playerAttacked.load(std::memory_order_relaxed)) {
+            } else if (g_playerAttacked.load(std::memory_order_relaxed)
+                || g_playerTpAction.load(std::memory_order_relaxed)) {
                 std::memset(g_poseQuatValid[kPlayerBody], 0, sizeof(g_poseQuatValid[kPlayerBody]));
                 std::memset(g_posePosValid[kPlayerBody], 0, sizeof(g_posePosValid[kPlayerBody]));
                 g_poseQuatMs[kPlayerBody] = 0;
@@ -7834,7 +7876,8 @@ void ArmIk_OnPoseComplete(unsigned char* joint)
         return;
     }
 
-    if (whose == kPlayerBody && g_playerAttacked.load(std::memory_order_relaxed)) {
+    if (whose == kPlayerBody && (g_playerAttacked.load(std::memory_order_relaxed)
+        || g_playerTpAction.load(std::memory_order_relaxed))) {
         std::memset(g_poseQuatValid[kPlayerBody], 0, sizeof(g_poseQuatValid[kPlayerBody]));
         std::memset(g_posePosValid[kPlayerBody], 0, sizeof(g_posePosValid[kPlayerBody]));
         g_poseQuatMs[kPlayerBody] = 0;
@@ -9612,7 +9655,8 @@ void SteadyGunNow()
     static bool s_lagHaveWrote = false;
     static bool s_lagWatchPoor = true; // nothing better than the first match yet
     static unsigned long long s_lagSaidMs = 0;
-    const bool scripted = CameraRigHook_InScriptedCamera();
+    const bool scripted = CameraRigHook_InScriptedCamera()
+        || g_playerTpAction.load(std::memory_order_relaxed);
     if (s_wasScripted && !scripted) {
         s_forgetGrip = true;
         s_dropPrevWrist = true;
@@ -10695,7 +10739,7 @@ int g_hideNext = 0;
 
 void HideTheBody(const XrInputSettings& settings)
 {
-    const int mode = settings.bodyVisible;
+    const int mode = g_playerTpAction.load(std::memory_order_relaxed) ? 0 : settings.bodyVisible;
     static int s_told = -1;
     if (mode <= 0) {
         PutItAllBack();
@@ -11810,7 +11854,9 @@ void ArmIk_UntwistTorso()
     if (!settings.untwistTorso || !g_haveBody || !g_body.joints || !g_body.character
         || !g_body.left.valid || !g_body.right.valid)
         return;
-    if (g_playerAttacked.load(std::memory_order_relaxed) || CameraRigHook_IsPlayerAttacked(g_body.character))
+    if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed)
+        || CameraRigHook_IsPlayerAttacked(g_body.character)
+        || CameraRigHook_IsThirdPersonAction(g_body.character))
         return;
     // Once per frame only: the second call (the camera hook's, after the solve)
     // would rotate the neck again and move the hands the solve just placed.
@@ -12330,8 +12376,9 @@ void ArmIk_LeanSpine()
     const XrInputSettings settings = XrInput_GetSettings();
     if (!settings.spineLean || !settings.armIk || !g_haveBody || !g_body.joints || g_body.head < 0)
         return;
-    if (g_playerAttacked.load(std::memory_order_relaxed)
-        || (g_body.character && CameraRigHook_IsPlayerAttacked(g_body.character)))
+    if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed)
+        || (g_body.character && (CameraRigHook_IsPlayerAttacked(g_body.character)
+            || CameraRigHook_IsThirdPersonAction(g_body.character))))
         return;
     const float upm = g_solvedUpm > 1.0f ? g_solvedUpm : 85.8f;
     float lean[3] = {};
@@ -12866,4 +12913,26 @@ bool ArmIk_TransformWeaponEffectPos(const void* weapon, const float inPos[4], fl
     }
     outPos[3] = origPos[3];
     return true;
+}
+
+bool ArmIk_GetHandWorldPositions(float outPos[2][3], float outSpeed[2], bool outValid[2])
+{
+    if (!outPos || !outSpeed || !outValid)
+        return false;
+    outValid[0] = outValid[1] = false;
+    outSpeed[0] = outSpeed[1] = 0.0f;
+    if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed))
+        return false;
+    const ULONGLONG now = GetTickCount64();
+    AcquireSRWLockShared(&g_handWorldLock);
+    const bool fresh = (g_handWorldMs != 0 && now - g_handWorldMs < 250ull);
+    if (fresh) {
+        std::memcpy(outPos, g_handWorldPos, sizeof(g_handWorldPos));
+        outSpeed[0] = g_handWorldSpeed[0];
+        outSpeed[1] = g_handWorldSpeed[1];
+        outValid[0] = g_handWorldValid[0];
+        outValid[1] = g_handWorldValid[1];
+    }
+    ReleaseSRWLockShared(&g_handWorldLock);
+    return fresh && (outValid[0] || outValid[1]);
 }

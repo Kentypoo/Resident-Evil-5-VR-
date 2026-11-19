@@ -59,6 +59,9 @@ bool CameraRigHook_IsPlayerAttacked(const unsigned char* character);
 // True while the player is executing an item pickup / drop / hand-to-partner animation.
 bool CameraRigHook_IsPlayerInPickupAction(const unsigned char* character);
 bool CameraRigHook_IsCurrentPlayerInPickupAction();
+// True while the player is in an action that should temporarily yield to 3rd-person camera & animation.
+bool CameraRigHook_IsThirdPersonAction(const unsigned char* character);
+bool CameraRigHook_IsCurrentPlayerInThirdPersonAction();
 
 // Copies out the struct bases a live hook hit recorded within the last
 // 250ms (see the lifetime notes in camera_rig_hook.cpp). Returns the count.
@@ -276,6 +279,12 @@ struct CameraRigSettings {
     // actually aim it. Off by default because it changes how those weapons
     // handle on a flat screen too.
     bool scopeThirdPerson = false;
+    // Automatically yield to 3rd-person camera & native animations during enabled actions.
+    bool thirdPersonActions = true;
+    bool tpActionSequences = true;
+    bool tpLadders = true;
+    bool tpPickups = true;
+    bool tpJumping = true;
     // Developer: how an aim-walk step is committed so a co-op partner sees it.
     // An AimWalkCommit, kept as an int. See the enum in camera_rig_hook.cpp -
     // this was a bool, and being a bool is why the co-op fault has gone

@@ -171,6 +171,7 @@ struct AllSettings {
     RenderSizeSettings res;
     XrInputSettings xrInput;
     bool filterRemoved = true;
+    bool hazeRemoved = true;
     bool laserSight = true; // force RE5's laser sight on, even without a pad
     // On by default: the shake exists to make a gamepad crosshair drift, and
     // in a headset it only fights your hand and the arm IK. See
@@ -193,6 +194,7 @@ AllSettings CaptureSettings()
     s.xrInput.disableGameMouse = InputBlock_GetDisableGameMouse();
     s.ikSync = IkSync_GetSettings();
     s.filterRemoved = FilterPatch_IsFilterRemoved();
+    s.hazeRemoved = FilterPatch_IsHazeRemoved();
     s.laserSight = LaserPatch_IsForcedOn();
     s.steadyHands = TremorPatch_IsOn();
     s.menu = g_prefs;
@@ -216,6 +218,8 @@ void ApplySettings(const AllSettings& in)
     IkSync_Update();
     if (FilterPatch_IsAvailable())
         FilterPatch_SetFilterRemoved(in.filterRemoved);
+    if (FilterPatch_IsHazeAvailable())
+        FilterPatch_SetHazeRemoved(in.hazeRemoved);
         Sound_SetVolume(in.xrInput.reloadSounds ? in.xrInput.reloadSoundVolume : 0.0f);
         LaserPatch_SetForcedOn(in.laserSight);
     if (TremorPatch_IsAvailable())
@@ -283,6 +287,11 @@ void ApplySettings(const AllSettings& in)
     X("Camera", "RefuseMeleeCamera", cam.holdViewInMelee)            \
     X("Camera", "PartnerLocateNoCamera", cam.partnerNoCamera)        \
     X("Camera", "ScopeThirdPerson", cam.scopeThirdPerson)            \
+    X("Camera", "ThirdPersonActions", cam.thirdPersonActions)        \
+    X("Camera", "ThirdPersonActionSequences", cam.tpActionSequences) \
+    X("Camera", "ThirdPersonLadders", cam.tpLadders)                 \
+    X("Camera", "ThirdPersonPickups", cam.tpPickups)                 \
+    X("Camera", "ThirdPersonJumping", cam.tpJumping)                 \
     X("Camera", "FlatFov", cam.flatFovDeg)                           \
     X("Camera", "FlatEyeHeight", cam.flatEyeUp)                      \
     X("Camera", "FlatEyeForward", cam.flatEyeAhead)                  \
@@ -291,6 +300,7 @@ void ApplySettings(const AllSettings& in)
     X("Camera", "HeadLockDirection", cam.headLockDirection)          \
     X("Camera", "ViewTurnLimit", cam.viewTurnLimitDeg)               \
     X("Graphics", "RemoveColourFilter", filterRemoved)               \
+    X("Graphics", "RemoveHeatHaze", hazeRemoved)                     \
     X("Graphics", "ForceLaserSight", laserSight)                     \
     X("Graphics", "SteadyHands", steadyHands)                        \
     X("VR", "StartInVR", menu.autoStartVr)                           \
@@ -1309,6 +1319,12 @@ void DrawCameraTab(AllSettings& s, bool& changed)
     ImGui::EndDisabled();
     HelpMarker(FilterPatch_IsAvailable() ? "The heavy yellow grade over everything. Untick for the original look."
                                          : "This game executable doesn't match the one the patch was made for.");
+    ImGui::BeginDisabled(!FilterPatch_IsHazeAvailable());
+    changed |= ImGui::Checkbox("Remove heat haze / mirage effect", &s.hazeRemoved);
+    ImGui::EndDisabled();
+    HelpMarker(FilterPatch_IsHazeAvailable()
+            ? "Removes the screen-space heat distortion mirage shimmer that causes double-vision ghosting in VR."
+            : "This game executable doesn't match the one the haze patch was made for.");
 }
 
 void DrawVrTab(AllSettings& s, bool& changed)
@@ -1769,6 +1785,19 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "lower it and raise it again to recentre after you turn your chair.");
         ImGui::EndDisabled();
     }
+
+    ImGui::SeparatorText("3rd-person actions");
+    changed |= ImGui::Checkbox("Enable 3rd-person actions", &s.cam.thirdPersonActions);
+    HelpMarker("Automatically switches to 3rd-person camera, full body visibility, and native animations for the "
+               "checked action categories below, then smoothly returns to 1st-person VR.");
+    ImGui::BeginDisabled(!s.cam.thirdPersonActions);
+    ImGui::Indent();
+    changed |= ImGui::Checkbox("Action sequences (melee, QTE, co-op)", &s.cam.tpActionSequences);
+    changed |= ImGui::Checkbox("Ladders", &s.cam.tpLadders);
+    changed |= ImGui::Checkbox("Picking up items", &s.cam.tpPickups);
+    changed |= ImGui::Checkbox("Jumping / climbing", &s.cam.tpJumping);
+    ImGui::Unindent();
+    ImGui::EndDisabled();
 
     ImGui::SeparatorText("Resolution");
     {

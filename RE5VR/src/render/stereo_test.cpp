@@ -835,7 +835,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             s_headingFrameCount = g_presentCount;
             s_haveFrameHeading = CameraRigHook_GetPlayspaceYawDeg(&s_frameHeadingDeg);
         }
-        if (flatLen > 1e-4f && rgtLen > 1e-4f && s_haveFrameHeading) {
+        if (flatLen > 1e-4f && rgtLen > 1e-4f && s_haveFrameHeading
+            && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
             constexpr float kPiF = 3.14159265358979f;
             const float want = (s_frameHeadingDeg - 90.0f) * kPiF / 180.0f;
             const float have = std::atan2(baseBasis.forward[0], baseBasis.forward[2]);
@@ -972,7 +973,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             s_haveFrameBodyEye = false;
         }
     }
-    bool haveBodyEye = s_haveFrameBodyEye;
+    const bool tpAction = CameraRigHook_IsCurrentPlayerInThirdPersonAction();
+    bool haveBodyEye = !tpAction && s_haveFrameBodyEye;
     float bodyEye[3] = { s_frameBodyEye[0], s_frameBodyEye[1], s_frameBodyEye[2] };
     float awayUnits = 0.0f;
     if (haveBodyEye) {
@@ -1500,9 +1502,12 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const float neckDx = dx - neckOffX;
             const float neckDz = dz - neckOffZ;
 
-            const bool roomscaleCapsuleActive = haveBodyEye && XrInput_GetSettings().roomStep;
+            const bool tpActionShift = CameraRigHook_IsCurrentPlayerInThirdPersonAction();
+            const bool roomscaleCapsuleActive = !tpActionShift && haveBodyEye && XrInput_GetSettings().roomStep;
             float eyeShiftWorld[3] = { 0.0f, 0.0f, 0.0f };
-            if (roomscaleCapsuleActive) {
+            if (tpActionShift) {
+                // During 3rd-person actions, leave baseBasis.camPos at Capcom's 3rd-person camera.
+            } else if (roomscaleCapsuleActive) {
                 // Capsule position incorporates the neck roomscale offset (neckDx, neckDz).
                 // Add the eye-to-neck delta (dx - neckDx, dz - neckDz) directly to basis.camPos
                 // so the headset visual camera and pivot point remain 100% rock-solid with zero world sliding.
@@ -2061,7 +2066,7 @@ bool TheatreNow()
             return true;
         }
     }
-    if (!g_theatre || !g_enabled || g_suppressed) {
+    if (!g_theatre || !g_enabled || g_suppressed || CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
         s_on = false;
         s_quietSince = 0;
         g_haveScreenAnchor = false;

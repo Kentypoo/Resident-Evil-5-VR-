@@ -291,3 +291,7 @@ bool ArmIk_TransformWeaponMatrix(const float* inMat, float outMat[16]);
 bool ArmIk_TransformWeaponEffectPos(const void* weapon, const float inPos[4], float outPos[4]);
 bool ArmIk_TransformWeaponEffectMatrix(const void* weapon, const float inMat[16], float outMat[16]);
 
+// Latest world-space positions (RE5 units) and speeds (units/sec) of the player's
+// VR-driven left (0) and right (1) hands, for Havok loose-object push spheres.
+bool ArmIk_GetHandWorldPositions(float outPos[2][3], float outSpeed[2], bool outValid[2]);
+

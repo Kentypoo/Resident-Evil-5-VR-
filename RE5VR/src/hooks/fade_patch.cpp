@@ -67,6 +67,7 @@ namespace {
 
 constexpr uintptr_t kOffSetVisibility = 0x7576C0;
 constexpr uintptr_t kOffApplyVisibility = 0x755410;
+constexpr uintptr_t kOffUpdateCameraProximityFade = 0x757710;
 
 // Return addresses (module-relative) of the camera's own fade writes:
 //   +43D2C3  1 - ([cam+30DCh]/k) * (1 - x)      proximity fade, character
@@ -76,9 +77,9 @@ constexpr uintptr_t kOffApplyVisibility = 0x755410;
 // CURRENT visibility onto its attachments. With the camera fades blocked they
 // copy 1.0 anyway - and if a script hides the character (0.0), the gun must
 // hide with it rather than float in mid-air.
-//   +757B90  the proximity fade's instant branch: clamp((dist - near) /
+//   +757B95  the proximity fade's instant branch: clamp((dist - near) /
 //            (far - near), 0, 1), applied to the model itself.
-constexpr uintptr_t kCameraCallers[] = { 0x43D2C8, 0x43D4AC, 0x43D4F1, 0x757B90 };
+constexpr uintptr_t kCameraCallers[] = { 0x43D2C8, 0x43D4AC, 0x43D4F1, 0x757B95 };
 
 // Return addresses of the proximity fade's animated writes, which go direct
 // to ApplyVisibility. +757A24 is deliberately absent: that is state 0 and it
@@ -89,8 +90,10 @@ constexpr uintptr_t kCameraCallers[] = { 0x43D2C8, 0x43D4AC, 0x43D4F1, 0x757B90 
 constexpr uintptr_t kFadeStateCallers[] = { 0x757A89, 0x757AC4, 0x757B1B };
 
 typedef void(__fastcall* SetVisibility_t)(void* model, void* edxUnused, int view, float value);
+typedef void(__fastcall* UpdateProxFade_t)(void* model, void* edxUnused);
 SetVisibility_t g_origSetVisibility = nullptr;
 SetVisibility_t g_origApplyVisibility = nullptr;
+UpdateProxFade_t g_origUpdateCameraProximityFade = nullptr;
 
 uintptr_t g_moduleBase = 0;
 volatile bool g_enabled = false;
@@ -209,6 +212,19 @@ void WatchDimming(uintptr_t ret, float value, bool overridden, const char* which
 }
 #endif
 
+void ClearProximityFadeState(void* model, int view)
+{
+    if (!model || view < 0 || view >= 4)
+        return;
+    __try {
+        unsigned char* m = static_cast<unsigned char*>(model);
+        *reinterpret_cast<float*>(m + 0x1724 + view * 4) = 1.0f;
+        *reinterpret_cast<int*>(m + 0x1714 + view * 4) = 0;
+        m[0x1799 + view] = 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 void __fastcall hkSetVisibility(void* model, void* edxUnused, int view, float value)
 {
     const uintptr_t ret = reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_moduleBase;
@@ -220,6 +236,8 @@ void __fastcall hkSetVisibility(void* model, void* edxUnused, int view, float va
     if (overridden)
         value = 1.0f;
     g_origSetVisibility(model, edxUnused, view, value);
+    if (overridden)
+        ClearProximityFadeState(model, view);
 }
 
 // The proximity fade animates the alpha itself and writes it here, bypassing
@@ -234,9 +252,57 @@ void __fastcall hkApplyVisibility(void* model, void* edxUnused, int view, float 
 #if RE5VR_DIAGNOSTICS
     WatchDimming(ret, value, overridden, "ApplyVisibility");
 #endif
-    if (overridden)
+    if (overridden) {
         value = 1.0f;
+        ClearProximityFadeState(model, view);
+    }
     g_origApplyVisibility(model, edxUnused, view, value);
+    if (overridden)
+        ClearProximityFadeState(model, view);
+}
+
+void __fastcall hkUpdateCameraProximityFade(void* model, void* edxUnused)
+{
+    unsigned char beforeHide[2] = {};
+    if (g_enabled && model) {
+        __try {
+            const unsigned char* m = static_cast<const unsigned char*>(model);
+            beforeHide[0] = m[0x1799];
+            beforeHide[1] = m[0x179A];
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    g_origUpdateCameraProximityFade(model, edxUnused);
+
+    if (!g_enabled || !model)
+        return;
+
+    bool applyClear[2] = {};
+    __try {
+        unsigned char* m = static_cast<unsigned char*>(model);
+        const bool isRoot = (*reinterpret_cast<void* const*>(m + 0x18) == nullptr)
+            && (*reinterpret_cast<void* const*>(m + 0xFDC) == nullptr);
+        for (int v = 0; v < 2; ++v) {
+            if (m[0x1799 + v] != beforeHide[v] && beforeHide[v] == 0)
+                m[0x1799 + v] = 0;
+            if (isRoot && (*reinterpret_cast<const float*>(m + 0x1724 + v * 4) < 0.999f || m[0x1799 + v] != 0)) {
+                m[0x1799 + v] = 0;
+                *reinterpret_cast<float*>(m + 0x1724 + v * 4) = 1.0f;
+                *reinterpret_cast<int*>(m + 0x1714 + v * 4) = 0;
+                if (*reinterpret_cast<const float*>(m + 0x1734 + v * 4) < 0.999f)
+                    applyClear[v] = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+
+    if (g_origApplyVisibility) {
+        for (int v = 0; v < 2; ++v) {
+            if (applyClear[v])
+                g_origApplyVisibility(model, nullptr, v, 1.0f);
+        }
+    }
 }
 
 } // namespace
@@ -285,6 +351,27 @@ void FadePatch_Install()
     }
     st = MH_EnableHook(applyTarget);
     Log_Printf("FadePatch_Install: ApplyVisibility hook enabled -> %d (target=%p)", static_cast<int>(st), applyTarget);
+
+    void* proxTarget = reinterpret_cast<void*>(g_moduleBase + kOffUpdateCameraProximityFade);
+    static const unsigned char kProxPrologue[] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x44, 0x53, 0x56, 0x8B, 0xF1
+    };
+    if (std::memcmp(proxTarget, kProxPrologue, sizeof(kProxPrologue)) != 0) {
+        const unsigned char* p = static_cast<const unsigned char*>(proxTarget);
+        Log_Printf("FadePatch_Install: UpdateCameraProximityFade prologue mismatch %02X %02X %02X %02X - skipping",
+            p[0], p[1], p[2], p[3]);
+        return;
+    }
+
+    st = MH_CreateHook(proxTarget, reinterpret_cast<void*>(&hkUpdateCameraProximityFade),
+        reinterpret_cast<void**>(&g_origUpdateCameraProximityFade));
+    if (st != MH_OK && st != MH_ERROR_ALREADY_CREATED) {
+        Log_Printf("FadePatch_Install: MH_CreateHook(UpdateCameraProximityFade) failed -> %d", static_cast<int>(st));
+        return;
+    }
+    st = MH_EnableHook(proxTarget);
+    Log_Printf("FadePatch_Install: UpdateCameraProximityFade hook enabled -> %d (target=%p)", static_cast<int>(st),
+        proxTarget);
 }
 
 void FadePatch_SetEnabled(bool enabled)

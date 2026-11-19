@@ -1076,9 +1076,10 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         if (hand[kLeft].dpadRight)
             pad.wButtons |= XINPUT_GAMEPAD_DPAD_RIGHT;
 
-        if (hand[kLeft].bumper || (off.squeeze > 0.5f && !settings.holsters))
+        // R1 (right bumper) = machete/knife (LB in RE5), L1 (left bumper) = map (RB in RE5).
+        if (hand[kRight].bumper || (off.squeeze > 0.5f && !settings.holsters))
             pad.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
-        if (hand[kRight].bumper)
+        if (hand[kLeft].bumper)
             pad.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
 
         if (hand[kLeft].view)
@@ -2404,7 +2405,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         // difference - but this gate could, and would have silently refused
         // every swing off a shoulder draw.
         const bool knifeUp = ((off.squeeze > 0.5f && !settings.holsters)
-            || (isFrameController && hand[kLeft].bumper)
+            || (isFrameController && hand[kRight].bumper)
             || (pad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0);
         if (!knifeUp)
             s_gripSince = 0;

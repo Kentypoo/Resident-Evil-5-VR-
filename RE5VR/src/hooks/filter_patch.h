@@ -10,3 +10,9 @@ void FilterPatch_OnEndScene();
 bool FilterPatch_IsAvailable();
 bool FilterPatch_IsFilterRemoved();
 void FilterPatch_SetFilterRemoved(bool removed);
+
+// RE5's heat haze / mirage distortion pass (uBioHazeFilter & uHazeFilter) on/off.
+// Default: removed (off in VR, where screen-space refraction causes double-vision ghosting).
+bool FilterPatch_IsHazeAvailable();
+bool FilterPatch_IsHazeRemoved();
+void FilterPatch_SetHazeRemoved(bool removed);

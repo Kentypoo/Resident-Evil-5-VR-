@@ -1013,6 +1013,7 @@ constexpr DWORD kOffAimTransform = 0x1E0;    // rig space -> world, aim mode
 // every frame at +0x60 and +0xA0. Declared here because the arm search needs
 // the character's right axis; see TurnBodyBy for how it was found.
 constexpr DWORD kOffBodyTransform[2] = { 0x60, 0xA0 };
+constexpr DWORD kOffCharacterPos = 0x30;
 constexpr DWORD kOffBodyQuaternion = 0x40;
 constexpr DWORD kOffCharacterJoints = 0x318;
 constexpr int kJointStride = 0x90;
@@ -1819,6 +1820,54 @@ bool IsPickupActionName(const char* actName)
         || std::strstr(actName, "coop_item_") != nullptr;
 }
 
+bool IsLadderActionName(const char* actName)
+{
+    return actName && actName[0] && std::strstr(actName, "ladder") != nullptr;
+}
+
+bool IsJumpingActionName(const char* actName)
+{
+    if (!actName || !actName[0])
+        return false;
+    return std::strstr(actName, "jump_") != nullptr
+        || std::strstr(actName, "bump_") != nullptr
+        || std::strstr(actName, "fence") != nullptr
+        || std::strstr(actName, "climb_") != nullptr;
+}
+
+bool IsActionSequenceName(const char* actName)
+{
+    if (!actName || !actName[0])
+        return false;
+    if (std::strstr(actName, "coop_") != nullptr && std::strstr(actName, "coop_item_") == nullptr)
+        return true;
+    return std::strstr(actName, "attack_") != nullptr
+        || std::strstr(actName, "grasp_") != nullptr
+        || std::strstr(actName, "avoid_") != nullptr
+        || std::strstr(actName, "wall_") != nullptr
+        || std::strstr(actName, "gunemp_") != nullptr
+        || std::strstr(actName, "boatair") != nullptr
+        || std::strstr(actName, "door_") != nullptr
+        || std::strstr(actName, "lever_") != nullptr
+        || std::strstr(actName, "switch_") != nullptr
+        || std::strstr(actName, "valve_") != nullptr
+        || std::strstr(actName, "crank_") != nullptr
+        || std::strstr(actName, "kick_") != nullptr
+        || std::strstr(actName, "open_") != nullptr
+        || std::strstr(actName, "push_") != nullptr
+        || std::strstr(actName, "pull_") != nullptr
+        || std::strstr(actName, "carry_") != nullptr
+        || std::strstr(actName, "lift_") != nullptr
+        || std::strstr(actName, "assist_") != nullptr
+        || std::strstr(actName, "partner_") != nullptr
+        || std::strstr(actName, "rescue_") != nullptr
+        || std::strstr(actName, "heal_") != nullptr
+        || std::strstr(actName, "revive_") != nullptr
+        || std::strstr(actName, "qte") != nullptr
+        || std::strstr(actName, "EvAct") != nullptr
+        || std::strstr(actName, "PlEvent") != nullptr;
+}
+
 bool IsTraversalOrScriptedActionName(const char* actName)
 {
     if (!actName || !actName[0])
@@ -2005,7 +2054,10 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
     char actName[96] = {};
     const bool haveActName = character
         && ReadPlayerActionName(character, actName, sizeof(actName));
-    if (haveActName && IsLowStanceActionName(actName)) {
+    const bool isLowStance = haveActName && IsLowStanceActionName(actName);
+    const bool isTraversal = haveActName && IsTraversalOrScriptedActionName(actName);
+    const bool isTp = character && CameraRigHook_IsThirdPersonAction(character);
+    if (isLowStance || isTraversal || isTp) {
         s_lastLowOrAttackedMs = now;
         return;
     }
@@ -2021,11 +2073,20 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
     float rigNow[3] = {};
     WorldToRig(controller, kOffNormalTransform, pivotWorld, rigNow);
 
-    const bool inStandingRange = (rigNow[1] >= 120.0f && rigNow[1] <= 220.0f);
+    float charPos[3] = {};
+    const bool haveCharY = character && TryRead(charPos, character + kOffCharacterPos, sizeof(charPos));
+    float rigOriginY = 0.0f;
+    const bool haveRigOriginY = TryRead(&rigOriginY, controller + kOffNormalTransform + 13 * sizeof(float), sizeof(rigOriginY));
+    const bool rigAlignedWithFeet = !haveCharY || !haveRigOriginY || std::fabs(rigOriginY - charPos[1]) < 12.0f;
+
+    const bool inStandingRange = (rigNow[1] >= 125.0f && rigNow[1] <= 178.0f);
     const bool uprightNeutral = (!haveActName || IsUprightStandingActionName(actName))
         && !isAiming && !inWeaponAnim && !inPickupAnim && !inRecovery;
-    const bool settledUpright = uprightNeutral && inStandingRange
-        && (s_lastLowOrAttackedMs == 0 || now - s_lastLowOrAttackedMs >= 450ull);
+    const bool settledUpright = uprightNeutral && inStandingRange && rigAlignedWithFeet
+        && (s_lastLowOrAttackedMs == 0 || now - s_lastLowOrAttackedMs >= 900ull);
+
+    if (g_haveStandingRig && (g_standingRigNeck[1] < 125.0f || g_standingRigNeck[1] > 178.0f))
+        g_haveStandingRig = false;
 
     if (!g_haveStandingRig) {
         if (settledUpright) {
@@ -2041,15 +2102,17 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         // Non-standing animation (e.g. vault/crouch/climb): follow animation height without overwriting standing rig.
         return;
     } else {
-        // If initial capture happened slightly low while finishing a rise, allow g_standingRigNeck[1]
-        // to climb back up to full upright standing height -- never drop/strand it low.
+        // Converge standing neck height toward true settled upright neck height (both up and down)
+        // so post-ladder/post-jump transitions never lock Chris too tall or too low.
         const bool stillWait = haveActName
             && (std::strstr(actName, "pl_act_wait") != nullptr || std::strstr(actName, "pl_act_relax") != nullptr);
-        if (settledUpright && rigNow[1] > g_standingRigNeck[1] + (stillWait ? 0.5f : 2.5f)) {
-            g_standingRigNeck[1] = rigNow[1];
-            if (stillWait) {
+        if (settledUpright) {
+            if (stillWait && std::fabs(rigNow[1] - g_standingRigNeck[1]) > 0.5f) {
+                g_standingRigNeck[1] += (rigNow[1] - g_standingRigNeck[1]) * 0.25f;
                 g_standingRigNeck[0] = rigNow[0];
                 g_standingRigNeck[2] = rigNow[2];
+            } else if (!stillWait && rigNow[1] > g_standingRigNeck[1] + 2.5f) {
+                g_standingRigNeck[1] = rigNow[1];
             }
         }
         rigNow[1] = g_standingRigNeck[1];
@@ -2153,6 +2216,12 @@ std::atomic<bool> g_showHeadDuringActions{ true };
 std::atomic<bool> g_holdViewInMelee{ true };
 std::atomic<bool> g_partnerNoCamera{ true };
 std::atomic<bool> g_scopeThirdPerson{ false };
+std::atomic<bool> g_thirdPersonActions{ true };
+std::atomic<bool> g_tpActionSequences{ true };
+std::atomic<bool> g_tpLadders{ true };
+std::atomic<bool> g_tpPickups{ true };
+std::atomic<bool> g_tpJumping{ true };
+std::atomic<bool> g_playerInThirdPersonAction{ false };
 constexpr float kHeadHideDistance = 25.0f;             // and back inside this...
 constexpr unsigned long long kHeadHideDwellMs = 100;   // ...for this long -> hide it again
 
@@ -2628,7 +2697,7 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     // runs on a real measurement: an unmeasured frame (an odd pose failing
     // the plausibility check) is no evidence either way.
     if (controller == g_playerController && track->distance < 1e8f) {
-        if (track->distance <= kPlayerKeepDistance)
+        if (track->distance <= kPlayerKeepDistance || CameraRigHook_IsCurrentPlayerInThirdPersonAction())
             g_playerFarSinceMs = 0;
         else if (!g_playerFarSinceMs)
             g_playerFarSinceMs = now;
@@ -2787,6 +2856,14 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     }
 
     if (nearest) {
+        unsigned char* headChar = nullptr;
+        if (TryRead(&headChar, controller + kOffControllerCharacter, sizeof(headChar))
+            && headChar && CameraRigHook_IsThirdPersonAction(headChar)) {
+            track->headShown = true;
+            track->histDistance = track->distance;
+            track->histMs = now;
+            track->headNearSinceMs = 0;
+        }
         // The watchdog needs to know who to fall back to, and that this frame
         // happened at all - its whole job is noticing that these stop.
         g_lastPlayerHead = head;
@@ -2956,7 +3033,6 @@ bool GameIsDrivingTheCamera()
         return false;
     return true;
 }
-constexpr DWORD kOffCharacterPos = 0x30;
 constexpr float kAimWalkSpeed = 100.0f; // render units per second - first guess, tune by feel
 // After each step, do what the game's movement code does (see the end of
 // AimWalk): set the character's "moved" bit and run its step handler.
@@ -4064,12 +4140,23 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         Log_Printf("CameraRigHook: roomscale recentered at neck (%.1f, %.1f) - anchor updated", g_rsAnchorX, g_rsAnchorZ);
     }
 
-    // Detect cutscene / scripted sequence / loading screen:
-    // When the game takes the camera for a cutscene, vault, stomp, or level transition,
-    // the character is scripted by the game engine and must NOT be moved by roomscale capsule:
+    // Detect cutscene / scripted sequence / traversal / 3rd-person action:
+    // During cutscenes, ladders, jumps, pickups, or 3rd-person sequences, the engine owns
+    // root motion, so re-anchor to Capcom's animated position without dragging Chris back.
+    char actName[96] = {};
+    ReadPlayerActionName(character, actName, sizeof(actName));
+    const bool isAttacked = IsPlayerAttackedImpl(character);
+    const bool isTraversal = IsTraversalOrScriptedActionName(actName);
+    const bool isTp = CameraRigHook_IsThirdPersonAction(character);
+
     const unsigned long long nowHook = GetTickCount64();
+    static unsigned long long s_postTraversalUntil = 0;
+    if (isTraversal || isTp || isAttacked)
+        s_postTraversalUntil = nowHook + 600ull;
+
     const bool inCutscene = (nowHook - g_lastPlayerHeadMs >= kHookQuietMs)
-        || !g_keepCameraOnHead.load(std::memory_order_relaxed);
+        || !g_keepCameraOnHead.load(std::memory_order_relaxed)
+        || isTraversal || isTp || isAttacked || (nowHook < s_postTraversalUntil);
     if (inCutscene) {
         g_rsAnchorX = pos[0] + neckOffsetX - curLeanX;
         g_rsAnchorZ = pos[2] + neckOffsetZ - curLeanZ;
@@ -4083,8 +4170,6 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     }
 
     const bool aimingNow = CameraRigHook_IsPlayerAiming(g_playerController);
-    char actName[96] = {};
-    ReadPlayerActionName(character, actName, sizeof(actName));
     const bool inWeaponAnim = IsWeaponStanceActionName(actName);
     if (aimingNow || inWeaponAnim)
         s_lastWeaponOrAimMs = nowHook;
@@ -4098,8 +4183,6 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     const bool stickActive = analogStickActive || wasdActive;
     if (stickActive)
         s_lastStickMs = nowHook;
-    const bool isAttacked = IsPlayerAttackedImpl(character);
-    const bool isTraversal = IsTraversalOrScriptedActionName(actName);
 
     // Detect game locomotion / level load / teleport:
     const float gameMovedX = pos[0] - g_rsLastWrittenX;
@@ -6149,7 +6232,8 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                 unsigned char aimEarly = 0;
                 const bool aimingEarly = TryRead(&aimEarly, controller + kOffControllerAimFlag, sizeof(aimEarly))
                     && aimEarly == 1;
-                UpdateBodyFollowsHead(controller, aimingEarly);
+                if (!capChar || !CameraRigHook_IsThirdPersonAction(capChar))
+                    UpdateBodyFollowsHead(controller, aimingEarly);
             }
             if (haveBody && s_arms.valid && s_arms.head >= 0 && s_reported == character
                 && s_reportedJoints == joints) {
@@ -6183,8 +6267,11 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
     // makes happens here rather than on a worker, so two threads are never in
     // that interface at once.
     IkSync_Pump();
-    if (!g_enabled)
+    if (!g_enabled) {
+        if (controller == g_playerController)
+            g_playerInThirdPersonAction.store(false, std::memory_order_release);
         return;
+    }
     // Compositor only needs the wide cone whatever the checkbox says: with the
     // camera no longer following the head, the game's own FOV hides everything
     // to the side the moment you look at it.
@@ -6218,6 +6305,11 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
     // g_headFollowDriving was overwritten by whichever controller ran last.
     // Not yet proven to be the jitter; wrong regardless.
     const bool isPlayer = IsPlayerController(controller);
+    unsigned char* overrideChar = nullptr;
+    TryRead(&overrideChar, controller + kOffControllerCharacter, sizeof(overrideChar));
+    const bool tpActionNow = vrActive && isPlayer && overrideChar && CameraRigHook_IsThirdPersonAction(overrideChar);
+    if (isPlayer)
+        g_playerInThirdPersonAction.store(tpActionNow, std::memory_order_release);
     if (isPlayer) {
         // Separating the gun from the view only makes sense when something
         // other than the stick is aiming (user, 2026-09-16). With a pad the
@@ -6337,7 +6429,7 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
     }
 
     if (controller == g_playerController && vrActive) {
-        if (aiming) {
+        if (aiming && !tpActionNow) {
             AimFromController(controller);
         } else {
             // The gun being down is itself a reason for nothing happening,
@@ -6373,7 +6465,7 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
     // Picture turning 4 (compositor only) is the one mode where the camera must
     // NOT follow the head: the whole point is a single rotation source, so the
     // runtime's reprojection has nothing to disagree with. See g_pictureTurnMode.
-    const bool headWanted = vrActive && isPlayer && g_headFollow.load(std::memory_order_relaxed) &&
+    const bool headWanted = vrActive && isPlayer && !tpActionNow && g_headFollow.load(std::memory_order_relaxed) &&
         !CameraRigHook_BodyFollowActive() &&
         StereoTest_GetPictureTurnMode() != kPictureTurnModeCompositorOnly;
     const bool aimViewTest = false;
@@ -6453,6 +6545,12 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
     }
     for (int i = 0; i < 3; ++i) {
         unsigned char* normalRig = controller + kOffNormalRigs + i * kRigStride;
+        unsigned char* aimRig = controller + kOffAimRigs + i * kRigStride;
+        if (tpActionNow) {
+            reinterpret_cast<float*>(normalRig)[9] = fov;
+            reinterpret_cast<float*>(aimRig)[9] = fov;
+            continue;
+        }
         float baseDy = 0.0f, baseDz = 1.0f;
         if (kNormalUsesAimPitchRange && aimOk[i]) {
             baseDy = aimDy[i];
@@ -8360,6 +8458,8 @@ void HeadWatchdog_Tick()
     // the watchdog would happily join in the strobing.
     if (HeadLockedHidden(now) || !g_showHeadDuringActions.load(std::memory_order_relaxed))
         wantVisible = false;
+    if (CameraRigHook_IsCurrentPlayerInThirdPersonAction())
+        wantVisible = true;
 
     if (wantVisible == g_watchdogRestored)
         return; // already in the state we want
@@ -8459,7 +8559,8 @@ void __fastcall SetLookAtHook(void* self, void* edx, const float* eye, const flo
 
     bool mine = false;
     float newEye[3] = {}, newTarget[3] = {}, asked[3] = {};
-    if (ours && eye && target && g_enabled && g_holdViewInMelee.load(std::memory_order_relaxed)) {
+    if (ours && eye && target && g_enabled && g_holdViewInMelee.load(std::memory_order_relaxed)
+        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
         __try {
             const float* was = reinterpret_cast<const float*>(static_cast<unsigned char*>(self) + 0x30);
             const float* wasAt = reinterpret_cast<const float*>(static_cast<unsigned char*>(self) + 0x50);
@@ -8713,7 +8814,8 @@ void __cdecl LookAtSeen(void* self, const float* firstArg, const float* secondAr
 
     bool held = false;
     float kept[3] = {};
-    if (ours && firstArg && secondArg && g_enabled && g_holdViewInMelee.load(std::memory_order_relaxed)) {
+    if (ours && firstArg && secondArg && g_enabled && g_holdViewInMelee.load(std::memory_order_relaxed)
+        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
         unsigned char* block = static_cast<unsigned char*>(self);
         float was[3] = {}, wasAt[3] = {};
         if (TryRead(was, block + 0x30, sizeof(was)) && TryRead(wasAt, block + 0x50, sizeof(wasAt))) {
@@ -9100,7 +9202,8 @@ void __cdecl NoteMeleeBlend()
     // The stub has already established that this is our camera. The only
     // question left is whether the game is driving it, and this is the one
     // place and moment where asking is both cheap and exactly timed.
-    const bool driving = g_refuseBlend != 0 && g_enabled && GameIsDrivingTheCamera();
+    const bool driving = g_refuseBlend != 0 && g_enabled && GameIsDrivingTheCamera()
+        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction();
     g_refuseNow = driving ? 1u : 0u;
     if (driving) {
         g_refusedAtMs = now;
@@ -11181,6 +11284,11 @@ void FindTheRotation(unsigned char* camera)
 
 void PinCameraToBody()
 {
+    if (CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
+        g_killDelta = 0u;
+        return;
+    }
+
     // AND SAY WHY IF NOT (2026-09-26: not one line in a whole session).
     //
     // Five conditions have to hold and the routine reported none of them, so
@@ -11572,6 +11680,37 @@ bool CameraRigHook_IsCurrentPlayerInPickupAction()
     return CameraRigHook_IsPlayerInPickupAction(character);
 }
 
+bool CameraRigHook_IsThirdPersonAction(const unsigned char* character)
+{
+    if (!g_thirdPersonActions.load(std::memory_order_relaxed) || !character)
+        return false;
+    char actName[96] = {};
+    if (!ReadPlayerActionName(character, actName, sizeof(actName)))
+        return false;
+    if (g_tpLadders.load(std::memory_order_relaxed) && IsLadderActionName(actName))
+        return true;
+    if (g_tpPickups.load(std::memory_order_relaxed) && IsPickupActionName(actName))
+        return true;
+    if (g_tpJumping.load(std::memory_order_relaxed) && IsJumpingActionName(actName))
+        return true;
+    if (g_tpActionSequences.load(std::memory_order_relaxed)
+        && (IsActionSequenceName(actName) || IsAttackedActionName(actName)))
+        return true;
+    return false;
+}
+
+bool CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+{
+    if (!g_enabled || !g_vrActive.load(std::memory_order_relaxed)
+        || !g_thirdPersonActions.load(std::memory_order_relaxed))
+        return false;
+    const unsigned char* controller = g_playerController;
+    unsigned char* character = nullptr;
+    if (controller && TryRead(&character, controller + kOffControllerCharacter, sizeof(character)) && character)
+        return CameraRigHook_IsThirdPersonAction(character);
+    return g_playerInThirdPersonAction.load(std::memory_order_relaxed);
+}
+
 bool CameraRigHook_GameIsDrivingCamera()
 {
     return GameIsDrivingTheCamera();
@@ -11780,6 +11919,11 @@ CameraRigSettings CameraRigHook_GetSettings()
     s.holdViewInMelee = g_holdViewInMelee.load(std::memory_order_relaxed);
     s.partnerNoCamera = g_partnerNoCamera.load(std::memory_order_relaxed);
     s.scopeThirdPerson = g_scopeThirdPerson.load(std::memory_order_relaxed);
+    s.thirdPersonActions = g_thirdPersonActions.load(std::memory_order_relaxed);
+    s.tpActionSequences = g_tpActionSequences.load(std::memory_order_relaxed);
+    s.tpLadders = g_tpLadders.load(std::memory_order_relaxed);
+    s.tpPickups = g_tpPickups.load(std::memory_order_relaxed);
+    s.tpJumping = g_tpJumping.load(std::memory_order_relaxed);
     s.headLock = g_keepCameraOnHead.load(std::memory_order_relaxed);
     s.headLockReach = g_headLockMaxDistance.load(std::memory_order_relaxed);
     s.headLockDirection = g_headLockDirection.load(std::memory_order_relaxed);
@@ -11821,8 +11965,14 @@ void CameraRigHook_ApplySettings(const CameraRigSettings& in)
     flag(g_holdViewInMelee, s.holdViewInMelee, old.holdViewInMelee, "refusing the melee and jump cameras");
     flag(g_partnerNoCamera, s.partnerNoCamera, old.partnerNoCamera, "partner locate leaving the camera alone");
     flag(g_scopeThirdPerson, s.scopeThirdPerson, old.scopeThirdPerson, "scoped weapons in third person");
-    meleecam::SetOn(s.holdViewInMelee);
-    actioncam::Set(0, s.holdViewInMelee);
+    flag(g_thirdPersonActions, s.thirdPersonActions, old.thirdPersonActions, "3rd-person action override");
+    flag(g_tpActionSequences, s.tpActionSequences, old.tpActionSequences, "3rd-person action sequences");
+    flag(g_tpLadders, s.tpLadders, old.tpLadders, "3rd-person ladders");
+    flag(g_tpPickups, s.tpPickups, old.tpPickups, "3rd-person item pickups");
+    flag(g_tpJumping, s.tpJumping, old.tpJumping, "3rd-person jumping / climbing");
+    const bool refuseMelee = s.holdViewInMelee && !(s.thirdPersonActions && s.tpActionSequences);
+    meleecam::SetOn(refuseMelee);
+    actioncam::Set(0, refuseMelee);
     actioncam::Set(1, s.partnerNoCamera);
     actioncam::Set(2, s.scopeThirdPerson);
     flag(g_keepCameraOnHead, s.headLock, old.headLock, "keeping the view on your head during action cameras");
