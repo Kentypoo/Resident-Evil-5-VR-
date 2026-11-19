@@ -182,6 +182,7 @@ float g_leanRefHeadFwd[2] = { 0.0f, 1.0f };
 // The same movement in the game's units and axes, for the spine.
 float g_leanWorld[3] = {};
 bool g_haveLeanWorld = false;
+float g_eyeShiftWorld[3] = {};
 // What is left for his legs to do, in metres along the view's right and
 // forward.
 float g_roomStep[2] = {};
@@ -1488,6 +1489,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const float neckDz = dz - hz * (kNeckAheadMeters * scale);
 
             const bool roomscaleCapsuleActive = haveBodyEye && XrInput_GetSettings().roomStep;
+            float eyeShiftWorld[3] = { 0.0f, 0.0f, 0.0f };
             if (roomscaleCapsuleActive) {
                 // Capsule position incorporates the neck roomscale offset (neckDx, neckDz).
                 // Add the eye-to-neck delta (dx - neckDx, dz - neckDz) directly to basis.camPos
@@ -1495,21 +1497,27 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 const float eyeDiffX = dx - neckDx;
                 const float eyeDiffZ = dz - neckDz;
                 for (int i = 0; i < 3; ++i)
-                    basis.camPos[i] += baseBasis.right[i] * eyeDiffX + baseBasis.forward[i] * eyeDiffZ;
-                basis.camPos[1] += dy;
+                    eyeShiftWorld[i] = baseBasis.right[i] * eyeDiffX + baseBasis.forward[i] * eyeDiffZ;
+                eyeShiftWorld[1] += dy;
+                for (int i = 0; i < 3; ++i)
+                    basis.camPos[i] += eyeShiftWorld[i];
             } else if (!XrInput_GetSettings().roomStep) {
                 // Legacy lean-and-peek (roomscale capsule disabled):
-                for (int i = 0; i < 3; ++i)
-                    basis.camPos[i] += baseBasis.right[i] * dx + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
+                for (int i = 0; i < 3; ++i) {
+                    eyeShiftWorld[i] = baseBasis.right[i] * dx + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
+                    basis.camPos[i] += eyeShiftWorld[i];
+                }
             } else {
                 // roomStep is enabled: Chris is already physically moved in room tracking space.
                 // Never add raw dx/dz room displacement to basis.camPos!
+                eyeShiftWorld[1] = dy;
                 basis.camPos[1] += dy;
             }
             if (leftEye) {
                 AcquireSRWLockExclusive(&s_leanLock);
                 for (int i = 0; i < 3; ++i)
                     g_leanWorld[i] = baseBasis.right[i] * neckDx + baseBasis.up[i] * dy + baseBasis.forward[i] * neckDz;
+                std::memcpy(g_eyeShiftWorld, eyeShiftWorld, sizeof(g_eyeShiftWorld));
                 g_leanRoomDx = neckDx;
                 g_leanRoomDz = neckDz;
                 std::memcpy(g_leanRight, baseBasis.right, sizeof(g_leanRight));
@@ -3304,6 +3312,20 @@ bool StereoTest_GetLeanWorld(float out[3])
     return StereoTest_GetLeanData(out, nullptr, nullptr, nullptr, nullptr);
 }
 
+bool StereoTest_GetEyeShiftWorld(float out[3])
+{
+    if (!out || !g_headPositionTracking || !g_haveLeanWorld)
+        return false;
+    AcquireSRWLockShared(&s_leanLock);
+    if (!g_haveLeanWorld) {
+        ReleaseSRWLockShared(&s_leanLock);
+        return false;
+    }
+    std::memcpy(out, g_eyeShiftWorld, sizeof(g_eyeShiftWorld));
+    ReleaseSRWLockShared(&s_leanLock);
+    return true;
+}
+
 
 
 
@@ -3320,6 +3342,7 @@ void StereoTest_RecentreLean()
     AcquireSRWLockExclusive(&s_leanLock);
     g_leanReferenceSet = false;
     g_haveLeanWorld = false;
+    std::memset(g_eyeShiftWorld, 0, sizeof(g_eyeShiftWorld));
     ReleaseSRWLockExclusive(&s_leanLock);
 }
 

@@ -3367,7 +3367,16 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         headPivot[1] + up[1] * kEyeAbovePivot + forward[1] * kEyeAheadOfPivot,
         headPivot[2] + up[2] * kEyeAbovePivot + forward[2] * kEyeAheadOfPivot };
     float eyeAnchor[3] = { eye[0], eye[1], eye[2] };
-    if (body.head >= 0 && body.head < count) {
+    bool haveBodyEyeAnchor = false;
+    if (!remote) {
+        float bodyEyePos[3] = {};
+        if (CameraRigHook_GetBodyEye(forward, eye, bodyEyePos)
+            && std::isfinite(bodyEyePos[0]) && std::isfinite(bodyEyePos[1]) && std::isfinite(bodyEyePos[2])) {
+            std::memcpy(eyeAnchor, bodyEyePos, sizeof(eyeAnchor));
+            haveBodyEyeAnchor = true;
+        }
+    }
+    if (!haveBodyEyeAnchor && body.head >= 0 && body.head < count) {
         const int neckJoint = parents[body.head];
         float neckPos[3];
         if (neckJoint >= 0 && neckJoint < count && neckJoint != body.head
@@ -3378,9 +3387,16 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         }
     }
     if (!remote) {
-        float leanWorld[3] = {};
-        if (StereoTest_GetLeanWorld(leanWorld))
-            eyeAnchor[1] += leanWorld[1];
+        float eyeShift[3] = {};
+        if (StereoTest_GetEyeShiftWorld(eyeShift)) {
+            eyeAnchor[0] += eyeShift[0];
+            eyeAnchor[1] += eyeShift[1];
+            eyeAnchor[2] += eyeShift[2];
+        } else {
+            float leanWorld[3] = {};
+            if (StereoTest_GetLeanWorld(leanWorld))
+                eyeAnchor[1] += leanWorld[1];
+        }
     }
 
 #if RE5VR_DIAGNOSTICS
@@ -3814,7 +3830,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             // pivots cleanly around the wrist instead of swinging the hand through a 4-5 inch arc.
             const float offRightM = settings.handOffsetXCm * 0.01f;
             const float offUpM = (-3.32f + settings.handOffsetYCm) * 0.01f;
-            const float offFwdM = (-9.96f + settings.handOffsetZCm) * 0.01f;
+            const float offFwdM = (-13.54f + settings.handOffsetZCm) * 0.01f;
             const float wristMeters[3] = {
                 pose.posMeters[0] + pose.rot[0] * offRightM + pose.rot[3] * offUpM + pose.rot[6] * offFwdM,
                 pose.posMeters[1] + pose.rot[1] * offRightM + pose.rot[4] * offUpM + pose.rot[7] * offFwdM,

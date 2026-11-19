@@ -134,6 +134,11 @@ void StereoTest_RecentreLean();
 // leaning the man. False when leaning is off or no reference has been taken.
 bool StereoTest_GetLeanWorld(float out[3]);
 
+// World-space offset added on top of bodyEye to reach the rendered VR eye midpoint
+// (eye-to-neck orbit + vertical lean when roomscale capsule is active, or full lean
+// when roomStep is disabled). Keeps arm IK anchored to the exact rendered eyes.
+bool StereoTest_GetEyeShiftWorld(float out[3]);
+
 // Advances the room reference by the player's physical capsule movement in game units,
 // so that moving the character capsule in the world does not double-translate the camera.
 void StereoTest_AdvanceRoomReference(float worldDx, float worldDz);

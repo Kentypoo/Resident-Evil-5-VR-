@@ -266,7 +266,7 @@ struct XrInputSettings {
     // Hand & Controller Alignment Tuning:
     float handOffsetXCm = 0.0f; // Left/Right trim in cm (on top of 0.00 cm base)
     float handOffsetYCm = 0.0f; // Up/Down trim in cm (on top of -3.32 cm base)
-    float handOffsetZCm = 0.0f; // Forward/Back trim in cm (on top of -9.96 cm base)
+    float handOffsetZCm = 0.0f; // Forward/Back trim in cm (on top of -13.54 cm base)
     float handPitchDeg = 0.0f;  // Hand pitch in deg
     float handYawDeg = 0.0f;    // Hand yaw in deg
     float handRollDeg = 0.0f;   // Hand roll in deg
