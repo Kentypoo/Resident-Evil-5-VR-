@@ -302,6 +302,10 @@ void SuggestEveryProfile()
             { g_trackerPose, "/user/vive_tracker_htcx/role/right_shoulder/input/grip/pose" },
             { g_trackerPose, "/user/vive_tracker_htcx/role/left_elbow/input/grip/pose" },
             { g_trackerPose, "/user/vive_tracker_htcx/role/right_elbow/input/grip/pose" },
+            { g_trackerPose, "/user/vive_tracker_htcx/role/left_foot/input/grip/pose" },
+            { g_trackerPose, "/user/vive_tracker_htcx/role/right_foot/input/grip/pose" },
+            { g_trackerPose, "/user/vive_tracker_htcx/role/left_knee/input/grip/pose" },
+            { g_trackerPose, "/user/vive_tracker_htcx/role/right_knee/input/grip/pose" },
         };
         Suggest("/interaction_profiles/htc/vive_tracker_htcx", b, _countof(b));
     }
@@ -774,6 +778,10 @@ void XrInput_OnInstanceCreated(XrInstance instance, bool viveTrackersSupported)
         g_trackerPath[kTrackerRightShoulder] = Path("/user/vive_tracker_htcx/role/right_shoulder");
         g_trackerPath[kTrackerLeftElbow] = Path("/user/vive_tracker_htcx/role/left_elbow");
         g_trackerPath[kTrackerRightElbow] = Path("/user/vive_tracker_htcx/role/right_elbow");
+        g_trackerPath[kTrackerLeftFoot] = Path("/user/vive_tracker_htcx/role/left_foot");
+        g_trackerPath[kTrackerRightFoot] = Path("/user/vive_tracker_htcx/role/right_foot");
+        g_trackerPath[kTrackerLeftKnee] = Path("/user/vive_tracker_htcx/role/left_knee");
+        g_trackerPath[kTrackerRightKnee] = Path("/user/vive_tracker_htcx/role/right_knee");
 
         XrActionCreateInfo trInfo = { XR_TYPE_ACTION_CREATE_INFO };
         trInfo.actionType = XR_ACTION_TYPE_POSE_INPUT;

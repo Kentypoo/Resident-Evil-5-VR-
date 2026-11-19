@@ -622,7 +622,11 @@ enum XrTrackerRole {
     kTrackerRightShoulder = 3,
     kTrackerLeftElbow = 4,
     kTrackerRightElbow = 5,
-    kTrackerRoleCount = 6
+    kTrackerLeftFoot = 6,
+    kTrackerRightFoot = 7,
+    kTrackerLeftKnee = 8,
+    kTrackerRightKnee = 9,
+    kTrackerRoleCount = 10
 };
 bool XrInput_GetTrackerPose(int role /* XrTrackerRole */, XrHandPose& out);
 

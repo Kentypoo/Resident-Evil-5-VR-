@@ -159,6 +159,11 @@ bool ArmIk_GetBarrelInController(float out[3]);
 // weapon model's own firing animation.
 void ArmIk_OnEndScene();
 
+// Current downward vertical drop (RE5 units >= 0) applied to the character's hips/spine by
+// lower-body duck/crouch IK. Added back to the neck pivot before stereo_test applies dy so
+// ducking moves the rendered VR eye 1:1 instead of double-dropping.
+float ArmIk_GetCurrentDuckDrop();
+
 // After the arm is posed each frame: puts the weapon's attach transforms back
 // toward where they sit on the hand between shots, letting only the chosen
 // share of the firing kick through.

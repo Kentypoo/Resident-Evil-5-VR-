@@ -2245,13 +2245,21 @@ void XrSubmitOneFrame()
                 // OpenXR Vive Trackers (XR_HTCX_vive_tracker_interaction):
                 // Works seamlessly across SteamLink, SteamVR (physical Vive Trackers), and Virtual Desktop ("Emulate Vive Trackers").
                 {
-                    auto readViveTracker = [&](XrTrackerRole role, bool& haveOut, float outPos[3]) {
+                    auto readViveTracker = [&](XrTrackerRole role, bool& haveOut, float outPos[3],
+                        bool* haveRotOut = nullptr, float outRot[9] = nullptr) {
                         XrHandPose tp = {};
                         if (XrInput_GetTrackerPose(role, tp)) {
                             outPos[0] = tp.posMeters[0];
                             outPos[1] = tp.posMeters[1];
                             outPos[2] = tp.posMeters[2];
                             haveOut = true;
+                            if (haveRotOut && outRot) {
+                                const float rLen = tp.rot[0] * tp.rot[0] + tp.rot[1] * tp.rot[1] + tp.rot[2] * tp.rot[2];
+                                if (rLen > 0.5f) {
+                                    std::memcpy(outRot, tp.rot, sizeof(float) * 9);
+                                    *haveRotOut = true;
+                                }
+                            }
                             nextUb.active = true;
                             nextUb.hardwareTracked = true;
                             if (nextUb.confidence < 1.0f)
@@ -2259,11 +2267,15 @@ void XrSubmitOneFrame()
                         }
                     };
                     readViveTracker(kTrackerChest, nextUb.haveChest, nextUb.chestMeters);
-                    readViveTracker(kTrackerWaist, nextUb.haveHips, nextUb.hipsMeters);
+                    readViveTracker(kTrackerWaist, nextUb.haveHips, nextUb.hipsMeters, &nextUb.haveHipsRot, nextUb.hipsRot);
                     readViveTracker(kTrackerLeftShoulder, nextUb.haveShoulder[0], nextUb.shoulderMeters[0]);
                     readViveTracker(kTrackerRightShoulder, nextUb.haveShoulder[1], nextUb.shoulderMeters[1]);
                     readViveTracker(kTrackerLeftElbow, nextUb.haveElbow[0], nextUb.elbowMeters[0]);
                     readViveTracker(kTrackerRightElbow, nextUb.haveElbow[1], nextUb.elbowMeters[1]);
+                    readViveTracker(kTrackerLeftFoot, nextUb.haveFoot[0], nextUb.footMeters[0], nullptr, nextUb.footRot[0]);
+                    readViveTracker(kTrackerRightFoot, nextUb.haveFoot[1], nextUb.footMeters[1], nullptr, nextUb.footRot[1]);
+                    readViveTracker(kTrackerLeftKnee, nextUb.haveKnee[0], nextUb.kneeMeters[0]);
+                    readViveTracker(kTrackerRightKnee, nextUb.haveKnee[1], nextUb.kneeMeters[1]);
                 }
 
                 // Synthesize / complete upper-body joints with Quest 3 inside-out biomechanical estimator:

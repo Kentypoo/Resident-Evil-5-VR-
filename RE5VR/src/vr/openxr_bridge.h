@@ -125,6 +125,13 @@ struct XRBridgeUpperBodyPose {
     float elbowMeters[2][3] = {};   // Left(0)/Right(1) elbow in g_xrLocalSpace
     bool haveWrist[2] = {};
     float wristMeters[2][3] = {};   // Left(0)/Right(1) wrist in g_xrLocalSpace
+    bool haveHipsRot = false;
+    float hipsRot[9] = {};          // Hardware waist/pelvis orientation in g_xrLocalSpace
+    bool haveFoot[2] = {};
+    float footMeters[2][3] = {};    // Left(0)/Right(1) foot tracker in g_xrLocalSpace
+    float footRot[2][9] = {};       // Left(0)/Right(1) foot tracker orientation
+    bool haveKnee[2] = {};
+    float kneeMeters[2][3] = {};    // Left(0)/Right(1) knee tracker in g_xrLocalSpace
 };
 bool VRBridge_GetUpperBodyPose(XRBridgeUpperBodyPose& out);
 

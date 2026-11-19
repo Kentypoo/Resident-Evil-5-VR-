@@ -1484,9 +1484,21 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             // CRITICAL: Keeping basis.camPos (stereo shader camera) 100% locked to baseBasis.camPos (game camera)
             // ensures RE5's Z-prepass/shadow pass and main color pass never diverge horizontally,
             // completely eliminating the black flickering / doubled-up untextured mesh!
+            // 3D cervical neck pivot (C7/T1) offset in room tracking space:
+            // Eyes sit ~0.09 m forward (headFwd) and ~0.15 m above (headUp) the base of the neck.
+            // Subtracting the horizontal projection of the full 3D rotated head-to-neck vector keeps
+            // Chris's capsule/chest stationary on 360 deg yaw turns, looking down at his chest,
+            // looking up, and head tilt, while eyeDiff = d - neckD keeps rendered eyes and arm IK 1:1.
             constexpr float kNeckAheadMeters = 0.09f;
-            const float neckDx = dx - hx * (kNeckAheadMeters * scale);
-            const float neckDz = dz - hz * (kNeckAheadMeters * scale);
+            constexpr float kNeckAboveMeters = 0.15f;
+            const float hfX = (leftView.rotationDelta[6] + rightView.rotationDelta[6]) * 0.5f;
+            const float hfZ = (leftView.rotationDelta[8] + rightView.rotationDelta[8]) * 0.5f;
+            const float huX = (leftView.rotationDelta[3] + rightView.rotationDelta[3]) * 0.5f;
+            const float huZ = (leftView.rotationDelta[5] + rightView.rotationDelta[5]) * 0.5f;
+            const float neckOffX = (hfX * kNeckAheadMeters + huX * kNeckAboveMeters) * scale;
+            const float neckOffZ = (hfZ * kNeckAheadMeters + huZ * kNeckAboveMeters) * scale;
+            const float neckDx = dx - neckOffX;
+            const float neckDz = dz - neckOffZ;
 
             const bool roomscaleCapsuleActive = haveBodyEye && XrInput_GetSettings().roomStep;
             float eyeShiftWorld[3] = { 0.0f, 0.0f, 0.0f };

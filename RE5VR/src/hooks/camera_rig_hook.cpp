@@ -1761,6 +1761,8 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
     if (!controller) controller = g_playerController;
     if (!controller) return;
 
+    pivotWorld[1] += ArmIk_GetCurrentDuckDrop();
+
     const bool isAiming = CameraRigHook_IsPlayerAiming(controller);
     if (g_wasAimingShared && !isAiming) {
         g_aimReleaseMsShared = now;

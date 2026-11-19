@@ -16,7 +16,8 @@
 namespace {
 
 constexpr int kSlots = 4;  // debug registers, and there are only four
-constexpr int kHeld = 32;  // joints whose pose we put back, which can be more
+constexpr int kHeld = 48;  // joints whose pose we put back, which can be more
+constexpr int kHeldPos = 8; // joints whose local translation we hold (e.g. J0 root height)
 
 struct Slot {
     volatile LONG active;   // 0 = unused
@@ -42,8 +43,19 @@ struct Held {
     unsigned int sig[2];
 };
 
+struct HeldPos {
+    volatile LONG valid;
+    int index;
+    int posOffset;
+    unsigned char* joints;
+    unsigned char* pos;
+    float xyz[3];
+    unsigned int sig[2];
+};
+
 Slot g_slots[kSlots];
 Held g_held[kHeld];
+HeldPos g_heldPos[kHeldPos];
 PVOID g_handler = nullptr;
 std::atomic<bool> g_armed{ false };
 std::atomic<unsigned long> g_saves{ 0 };
@@ -96,6 +108,21 @@ LONG CALLBACK GuardHandler(EXCEPTION_POINTERS* ep)
             g_saves.fetch_add(1, std::memory_order_relaxed);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             // The character went away underneath us; the next Set fixes it.
+        }
+    }
+    for (int i = 0; i < kHeldPos; ++i) {
+        HeldPos& hp = g_heldPos[i];
+        if (!hp.valid || !hp.pos)
+            continue;
+        __try {
+            const unsigned int* base = reinterpret_cast<const unsigned int*>(hp.pos - hp.posOffset);
+            if ((base[1] & 0xFF00FF00u) != (hp.sig[1] & 0xFF00FF00u)) {
+                InterlockedExchange(&hp.valid, 0);
+                continue;
+            }
+            std::memcpy(hp.pos, hp.xyz, sizeof(hp.xyz));
+            g_saves.fetch_add(1, std::memory_order_relaxed);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
     --t_inHandler;
@@ -244,6 +271,13 @@ void PoseGuard_Set(const PoseGuardSlot* slots, int count, int jointStride, int r
         g_held[i].joints = nullptr;
         g_held[i].rotation = nullptr;
     }
+    for (int i = 0; i < kHeldPos; ++i) {
+        InterlockedExchange(&g_heldPos[i].valid, 0);
+        g_heldPos[i].index = -1;
+        g_heldPos[i].posOffset = 0;
+        g_heldPos[i].joints = nullptr;
+        g_heldPos[i].pos = nullptr;
+    }
 
     if (!g_handler) {
         g_handler = AddVectoredExceptionHandler(1, GuardHandler);
@@ -286,6 +320,68 @@ void PoseGuard_Hold(unsigned char* joints, int index, const float quat[4])
     InterlockedExchange(&g_held[free].valid, 1);
 }
 
+void PoseGuard_Release(unsigned char* joints, int index)
+{
+    if (!joints || index < 0)
+        return;
+    for (int i = 0; i < kHeld; ++i) {
+        if (g_held[i].valid && g_held[i].index == index && g_held[i].joints == joints) {
+            InterlockedExchange(&g_held[i].valid, 0);
+            g_held[i].rotation = nullptr;
+            g_held[i].joints = nullptr;
+            g_held[i].index = -1;
+        }
+    }
+}
+
+void PoseGuard_HoldPos(unsigned char* joints, int index, int posOffset, const float pos[3])
+{
+    if (!pos || !joints || index < 0 || posOffset < 0)
+        return;
+    const int stride = g_stride > 0 ? g_stride : 0x90;
+    int free = -1;
+    for (int i = 0; i < kHeldPos; ++i) {
+        if (g_heldPos[i].valid && g_heldPos[i].index == index && g_heldPos[i].joints == joints) {
+            g_heldPos[i].posOffset = posOffset;
+            g_heldPos[i].pos = joints + index * stride + posOffset;
+            std::memcpy(g_heldPos[i].xyz, pos, sizeof(g_heldPos[i].xyz));
+            return;
+        }
+        if (!g_heldPos[i].valid && free < 0)
+            free = i;
+    }
+    if (free < 0)
+        return;
+    g_heldPos[free].index = index;
+    g_heldPos[free].posOffset = posOffset;
+    g_heldPos[free].joints = joints;
+    g_heldPos[free].pos = joints + index * stride + posOffset;
+    __try {
+        const unsigned int* base = reinterpret_cast<const unsigned int*>(joints + index * stride);
+        g_heldPos[free].sig[0] = base[0];
+        g_heldPos[free].sig[1] = base[1];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    std::memcpy(g_heldPos[free].xyz, pos, sizeof(g_heldPos[free].xyz));
+    InterlockedExchange(&g_heldPos[free].valid, 1);
+}
+
+void PoseGuard_ReleasePos(unsigned char* joints, int index)
+{
+    if (!joints || index < 0)
+        return;
+    for (int i = 0; i < kHeldPos; ++i) {
+        if (g_heldPos[i].valid && g_heldPos[i].index == index && g_heldPos[i].joints == joints) {
+            InterlockedExchange(&g_heldPos[i].valid, 0);
+            g_heldPos[i].pos = nullptr;
+            g_heldPos[i].joints = nullptr;
+            g_heldPos[i].index = -1;
+            g_heldPos[i].posOffset = 0;
+        }
+    }
+}
+
 void PoseGuard_Clear()
 {
     if (!g_armed.exchange(false, std::memory_order_acq_rel))
@@ -297,7 +393,15 @@ void PoseGuard_Clear()
     for (int i = 0; i < kHeld; ++i) {
         InterlockedExchange(&g_held[i].valid, 0);
         g_held[i].rotation = nullptr;
+        g_held[i].joints = nullptr;
         g_held[i].index = -1;
+    }
+    for (int i = 0; i < kHeldPos; ++i) {
+        InterlockedExchange(&g_heldPos[i].valid, 0);
+        g_heldPos[i].pos = nullptr;
+        g_heldPos[i].joints = nullptr;
+        g_heldPos[i].index = -1;
+        g_heldPos[i].posOffset = 0;
     }
     for (int i = 0; i < kSlots; ++i)
         g_slotJoints[i] = nullptr;
