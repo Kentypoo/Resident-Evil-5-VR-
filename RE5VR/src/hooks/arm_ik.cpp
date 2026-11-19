@@ -3828,7 +3828,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             // Shift from OpenXR controller aim point to the physical wrist joint in controller-local axes
             // (pose.rot row 0 = Right, row 1 = Up, row 2 = Forward) so twisting/rotating the controller
             // pivots cleanly around the wrist instead of swinging the hand through a 4-5 inch arc.
-            const float offRightM = settings.handOffsetXCm * 0.01f;
+            const float offRightM = (outward * 2.54f + settings.handOffsetXCm) * 0.01f;
             const float offUpM = (-3.32f + settings.handOffsetYCm) * 0.01f;
             const float offFwdM = (-13.54f + settings.handOffsetZCm) * 0.01f;
             const float wristMeters[3] = {
