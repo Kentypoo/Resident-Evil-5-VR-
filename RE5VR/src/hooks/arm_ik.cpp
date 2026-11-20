@@ -234,14 +234,8 @@ void RotateJointWorld(unsigned char* joints, int index, const Rot3& r, const flo
 
 void TranslateJointWorld(unsigned char* joints, int index, const float delta[3])
 {
-    unsigned char* m = joints + index * kJointStride + kOffJointWorldMatrix;
-    float rows[16];
-    if (TryRead(rows, m, sizeof(rows))) {
-        rows[12] += delta[0];
-        rows[13] += delta[1];
-        rows[14] += delta[2];
-        TryWrite(m, rows, sizeof(rows));
-    }
+    static_assert(kOffJointWorldPos == kOffJointWorldMatrix + 12 * static_cast<int>(sizeof(float)),
+        "kOffJointWorldPos must alias row 3 of kOffJointWorldMatrix");
     float pos[3];
     if (JointWorldPos(joints, index, pos)) {
         pos[0] += delta[0];
@@ -1340,11 +1334,12 @@ void PublishStatus(const ArmIkStatus& s)
 // under control even on the frames the animation wins the pose, and both come
 // from the same solve so they cannot disagree.
 void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, int count, const ArmIkArm& arm,
-    const Rot3& r1, const Rot3& r2, const float liveShoulder[3], const float newElbow[3], const float target[3])
+    const Rot3& r1, const Rot3& r2, const float liveShoulder[3], const float newElbow[3], const float newWrist[3],
+    float restL1, float restL2)
 {
     int subtree[kMaxJoints];
 
-    // 1. Align shoulder subtree to liveShoulder without double-adding FK stretch:
+    // 1. Align shoulder subtree and clavicle-sibling deltoid caps to liveShoulder:
     float curSh[3];
     if (JointWorldPos(joints, arm.shoulder, curSh)) {
         const float shDelta[3] = {
@@ -1357,6 +1352,35 @@ void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, in
             for (int i = 0; i < nSh; ++i)
                 TranslateJointWorld(joints, subtree[i], shDelta);
         }
+
+        const int clav = (arm.shoulder >= 0 && arm.shoulder < count) ? parents[arm.shoulder] : -1;
+        float shBind[4] = {};
+        if (clav >= 0 && clav < count && clav != arm.shoulder
+            && TryRead(shBind, joints + arm.shoulder * kJointStride + kOffJointBindOffset, sizeof(shBind))) {
+            for (int c = 0; c < count; ++c) {
+                if (c == arm.shoulder || c == clav || parents[c] != clav)
+                    continue;
+                float cBind[4] = {};
+                if (!TryRead(cBind, joints + c * kJointStride + kOffJointBindOffset, sizeof(cBind)))
+                    continue;
+                const float sd[3] = { cBind[0] - shBind[0], cBind[1] - shBind[1], cBind[2] - shBind[2] };
+                if (Length3(sd) >= 0.5f)
+                    continue;
+                float curSib[3];
+                if (!JointWorldPos(joints, c, curSib))
+                    continue;
+                const float sibDelta[3] = {
+                    liveShoulder[0] - curSib[0],
+                    liveShoulder[1] - curSib[1],
+                    liveShoulder[2] - curSib[2]
+                };
+                if (sibDelta[0] != 0.0f || sibDelta[1] != 0.0f || sibDelta[2] != 0.0f) {
+                    const int nSib = Subtree(parents, count, c, subtree);
+                    for (int i = 0; i < nSib; ++i)
+                        TranslateJointWorld(joints, subtree[i], sibDelta);
+                }
+            }
+        }
     }
 
     // 2. Rotate upper arm subtree around liveShoulder:
@@ -1366,7 +1390,7 @@ void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, in
             RotateJointWorld(joints, subtree[i], r1, liveShoulder);
     }
 
-    // 3. Align elbow subtree and bicep helper bones to newElbow:
+    // 3. Align elbow subtree and proportional bicep helper bones to newElbow:
     float curEl[3];
     if (JointWorldPos(joints, arm.elbow, curEl)) {
         const float elDelta[3] = {
@@ -1379,18 +1403,33 @@ void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, in
             for (int i = 0; i < nElbow; ++i)
                 TranslateJointWorld(joints, subtree[i], elDelta);
 
-            const int distalBicep = (arm.wrist == 54) ? 49 : ((arm.wrist == 81) ? 78 : -1);
-            if (distalBicep >= 0 && distalBicep < count)
-                TranslateJointWorld(joints, distalBicep, elDelta);
-
-            const float halfDelta[3] = { elDelta[0] * 0.5f, elDelta[1] * 0.5f, elDelta[2] * 0.5f };
-            const int midBicep[2] = {
-                (arm.wrist == 54) ? 47 : ((arm.wrist == 81) ? 101 : -1),
-                (arm.wrist == 54) ? 48 : ((arm.wrist == 81) ? 102 : -1)
-            };
-            for (int m : midBicep) {
-                if (m >= 0 && m < count)
-                    TranslateJointWorld(joints, m, halfDelta);
+            for (int c = 0; c < count; ++c) {
+                if (parents[c] != arm.shoulder || c == arm.elbow)
+                    continue;
+                bool isElbowAncestor = false;
+                for (int j = arm.elbow, g = 0; g < 8 && j >= 0 && j < count; ++g) {
+                    if (j == c) {
+                        isElbowAncestor = true;
+                        break;
+                    }
+                    const int p = parents[j];
+                    if (p >= count || p == j)
+                        break;
+                    j = p;
+                }
+                if (isElbowAncestor)
+                    continue;
+                float cBind[4] = {};
+                if (!TryRead(cBind, joints + c * kJointStride + kOffJointBindOffset, sizeof(cBind)))
+                    continue;
+                const float cLen = Length3(cBind);
+                const float ratio = (restL1 > 1.0f) ? std::clamp(cLen / restL1, 0.0f, 1.0f) : 0.0f;
+                if (ratio <= 0.01f)
+                    continue;
+                const float scaled[3] = { elDelta[0] * ratio, elDelta[1] * ratio, elDelta[2] * ratio };
+                const int nHelp = Subtree(parents, count, c, subtree);
+                for (int i = 0; i < nHelp; ++i)
+                    TranslateJointWorld(joints, subtree[i], scaled);
             }
         }
     }
@@ -1402,26 +1441,44 @@ void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, in
             RotateJointWorld(joints, subtree[i], r2, newElbow);
     }
 
-    // 5. Align wrist subtree, distal forearm roll parent, and distal twist bone directly to target:
+    // 5. Align wrist chain and proportional forearm helper bones to newWrist:
     float curWrist[3];
     if (JointWorldPos(joints, arm.wrist, curWrist)) {
         const float snapDelta[3] = {
-            target[0] - curWrist[0],
-            target[1] - curWrist[1],
-            target[2] - curWrist[2]
+            newWrist[0] - curWrist[0],
+            newWrist[1] - curWrist[1],
+            newWrist[2] - curWrist[2]
         };
         if (snapDelta[0] != 0.0f || snapDelta[1] != 0.0f || snapDelta[2] != 0.0f) {
-            const int nWrist = Subtree(parents, count, arm.wrist, subtree);
-            for (int i = 0; i < nWrist; ++i)
-                TranslateJointWorld(joints, subtree[i], snapDelta);
+            int foreChild = arm.wrist;
+            for (int guard = 0; guard < 8 && foreChild >= 0 && foreChild < count && parents[foreChild] != arm.elbow; ++guard)
+                foreChild = parents[foreChild];
 
-            const int rollParent = (arm.wrist >= 0 && arm.wrist < count) ? parents[arm.wrist] : -1;
-            if (rollParent >= 0 && rollParent < count && rollParent != arm.elbow)
-                TranslateJointWorld(joints, rollParent, snapDelta);
+            if (foreChild >= 0 && foreChild < count && parents[foreChild] == arm.elbow) {
+                const int nFore = Subtree(parents, count, foreChild, subtree);
+                for (int i = 0; i < nFore; ++i)
+                    TranslateJointWorld(joints, subtree[i], snapDelta);
+            } else {
+                const int nWrist = Subtree(parents, count, arm.wrist, subtree);
+                for (int i = 0; i < nWrist; ++i)
+                    TranslateJointWorld(joints, subtree[i], snapDelta);
+            }
 
-            const int twistBone = (arm.wrist == 54) ? 51 : ((arm.wrist == 81) ? 99 : -1);
-            if (twistBone >= 0 && twistBone < count)
-                TranslateJointWorld(joints, twistBone, snapDelta);
+            for (int c = 0; c < count; ++c) {
+                if (parents[c] != arm.elbow || c == foreChild)
+                    continue;
+                float cBind[4] = {};
+                if (!TryRead(cBind, joints + c * kJointStride + kOffJointBindOffset, sizeof(cBind)))
+                    continue;
+                const float cLen = Length3(cBind);
+                const float ratio = (restL2 > 1.0f) ? std::clamp(cLen / restL2, 0.0f, 1.0f) : 0.0f;
+                if (ratio <= 0.01f)
+                    continue;
+                const float scaled[3] = { snapDelta[0] * ratio, snapDelta[1] * ratio, snapDelta[2] * ratio };
+                const int nHelp = Subtree(parents, count, c, subtree);
+                for (int i = 0; i < nHelp; ++i)
+                    TranslateJointWorld(joints, subtree[i], scaled);
+            }
         }
     }
 }
@@ -1456,53 +1513,31 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     Sub3(elbow, shoulder, upperV);
     Sub3(wrist, elbow, foreV);
 
-    const int bodyIdx = (g_solvingBody >= 0 && g_solvingBody < kArmBodies) ? g_solvingBody : 0;
-    static unsigned char* s_origBindJoints[kArmBodies] = {};
-    static float s_origBind[kArmBodies][kMaxJoints][4] = {};
-    static bool s_haveOrigBind[kArmBodies][kMaxJoints] = {};
-    if (s_origBindJoints[bodyIdx] != joints) {
-        std::memset(s_haveOrigBind[bodyIdx], 0, sizeof(s_haveOrigBind[bodyIdx]));
-        s_origBindJoints[bodyIdx] = joints;
-    }
-
     const int clav = (arm.shoulder >= 0 && arm.shoulder < count) ? parents[arm.shoulder] : -1;
-    for (int c = 0; c < count; ++c) {
-        if (s_haveOrigBind[bodyIdx][c])
-            continue;
-        const bool wantCache = (c == arm.shoulder)
-            || (clav >= 0 && clav < count && parents[c] == clav)
-            || (parents[c] == arm.shoulder)
-            || (parents[c] == arm.elbow);
-        if (wantCache && TryRead(s_origBind[bodyIdx][c], joints + c * kJointStride + kOffJointBindOffset, sizeof(s_origBind[bodyIdx][c])))
-            s_haveOrigBind[bodyIdx][c] = true;
-    }
 
     int foreChild = arm.wrist;
     for (int guard = 0; guard < 8 && foreChild >= 0 && foreChild < count && parents[foreChild] != arm.elbow; ++guard)
         foreChild = parents[foreChild];
 
     float l1 = Length3(upperV);
-    bool haveRestL1 = false;
-    if (arm.elbow >= 0 && arm.elbow < count && parents[arm.elbow] == arm.shoulder && s_haveOrigBind[bodyIdx][arm.elbow]) {
-        const float restL1 = Length3(s_origBind[bodyIdx][arm.elbow]);
-        if (restL1 > 1.0f) {
+    float elbowBind[4] = {};
+    if (arm.elbow >= 0 && arm.elbow < count && parents[arm.elbow] == arm.shoulder
+        && TryRead(elbowBind, joints + arm.elbow * kJointStride + kOffJointBindOffset, sizeof(elbowBind))) {
+        const float restL1 = Length3(elbowBind);
+        if (restL1 > 1.0f)
             l1 = restL1;
-            haveRestL1 = true;
-        }
     }
     float l2 = Length3(foreV);
-    if (foreChild >= 0 && foreChild < count && parents[foreChild] == arm.elbow && s_haveOrigBind[bodyIdx][foreChild]) {
-        const float restL2 = Length3(s_origBind[bodyIdx][foreChild]);
+    float foreBind[4] = {};
+    if (foreChild >= 0 && foreChild < count && parents[foreChild] == arm.elbow
+        && TryRead(foreBind, joints + foreChild * kJointStride + kOffJointBindOffset, sizeof(foreBind))) {
+        const float restL2 = Length3(foreBind);
         if (restL2 > 1.0f)
             l2 = restL2;
     }
     if (!(l1 > 1.0f) || !(l2 > 1.0f))
         return false;
-    constexpr float kExtraBicepUnits = 7.62f; // 3 inches (3 * 2.54 cm) longer biceps for player
-    const float origL1 = l1;
-    const float baseL1 = (bodyIdx == kPlayerBody && haveRestL1) ? (origL1 + kExtraBicepUnits) : origL1;
-    l1 = baseL1;
-    const float baseSpan = baseL1 + l2;
+    const float baseSpan = l1 + l2;
     if (outReach)
         *outReach = baseSpan;
 
@@ -1519,12 +1554,13 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     }
 
     float baseShoulder[3] = { shoulder[0], shoulder[1], shoulder[2] };
-    if (haveClavBasis && arm.shoulder >= 0 && arm.shoulder < count && s_haveOrigBind[bodyIdx][arm.shoulder]) {
-        const float* off = s_origBind[bodyIdx][arm.shoulder];
+    float shoulderBind[4] = {};
+    if (haveClavBasis && arm.shoulder >= 0 && arm.shoulder < count
+        && TryRead(shoulderBind, joints + arm.shoulder * kJointStride + kOffJointBindOffset, sizeof(shoulderBind))) {
         for (int i = 0; i < 3; ++i) {
             const float wOff = (g_boneInRow != 0)
-                ? (off[0] * clavRot[i] + off[1] * clavRot[3 + i] + off[2] * clavRot[6 + i])
-                : (off[0] * clavRot[i * 3] + off[1] * clavRot[i * 3 + 1] + off[2] * clavRot[i * 3 + 2]);
+                ? (shoulderBind[0] * clavRot[i] + shoulderBind[1] * clavRot[3 + i] + shoulderBind[2] * clavRot[6 + i])
+                : (shoulderBind[0] * clavRot[i * 3] + shoulderBind[1] * clavRot[i * 3 + 1] + shoulderBind[2] * clavRot[i * 3 + 2]);
             baseShoulder[i] = clavPos[i] + wOff;
         }
     }
@@ -1537,8 +1573,8 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
         return false;
     const float wanted = Length3(toTarget);
 
-    const float minD = std::fabs(baseL1 - l2) + 0.2f;
-    float effL1 = baseL1;
+    const float minD = std::fabs(l1 - l2) + 0.2f;
+    float effL1 = l1;
     float effL2 = l2;
     float d = wanted;
     if (d < minD)
@@ -1550,87 +1586,14 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
         constexpr float kMaxExtraStretchUnits = 35.0f;
         const float deltaTotal = (std::min)(wanted - baseSpan, kMaxExtraStretchUnits);
         const float deltaEach = deltaTotal / 3.0f;
-        const float deltaClav[3] = { dir[0] * deltaEach, dir[1] * deltaEach, dir[2] * deltaEach };
 
-        liveShoulder[0] = baseShoulder[0] + deltaClav[0];
-        liveShoulder[1] = baseShoulder[1] + deltaClav[1];
-        liveShoulder[2] = baseShoulder[2] + deltaClav[2];
+        liveShoulder[0] = baseShoulder[0] + dir[0] * deltaEach;
+        liveShoulder[1] = baseShoulder[1] + dir[1] * deltaEach;
+        liveShoulder[2] = baseShoulder[2] + dir[2] * deltaEach;
 
-        effL1 = baseL1 + deltaEach;
+        effL1 = l1 + deltaEach;
         effL2 = l2 + deltaEach;
         d = effL1 + effL2;
-
-        // Write proportional stretch to +0x10 bind offsets so FK recomposition matches:
-        if (haveClavBasis && arm.shoulder >= 0 && arm.shoulder < count && s_haveOrigBind[bodyIdx][arm.shoulder]) {
-            float localDelta[3];
-            for (int k = 0; k < 3; ++k) {
-                localDelta[k] = (g_boneInRow != 0)
-                    ? (deltaClav[0] * clavRot[k * 3] + deltaClav[1] * clavRot[k * 3 + 1] + deltaClav[2] * clavRot[k * 3 + 2])
-                    : (deltaClav[0] * clavRot[k] + deltaClav[1] * clavRot[3 + k] + deltaClav[2] * clavRot[6 + k]);
-            }
-            for (int c = 0; c < count; ++c) {
-                if (parents[c] != clav || !s_haveOrigBind[bodyIdx][c])
-                    continue;
-                const float sd[3] = {
-                    s_origBind[bodyIdx][c][0] - s_origBind[bodyIdx][arm.shoulder][0],
-                    s_origBind[bodyIdx][c][1] - s_origBind[bodyIdx][arm.shoulder][1],
-                    s_origBind[bodyIdx][c][2] - s_origBind[bodyIdx][arm.shoulder][2]
-                };
-                if (c == arm.shoulder || Length3(sd) < 0.5f) {
-                    const float b[4] = {
-                        s_origBind[bodyIdx][c][0] + localDelta[0],
-                        s_origBind[bodyIdx][c][1] + localDelta[1],
-                        s_origBind[bodyIdx][c][2] + localDelta[2],
-                        s_origBind[bodyIdx][c][3]
-                    };
-                    TryWrite(joints + c * kJointStride + kOffJointBindOffset, b, sizeof(b));
-                }
-            }
-        }
-        const float sUpper = effL1 / origL1;
-        const float sFore = effL2 / l2;
-        for (int c = 0; c < count; ++c) {
-            if (!s_haveOrigBind[bodyIdx][c])
-                continue;
-            if (parents[c] == arm.shoulder) {
-                const float b[4] = {
-                    s_origBind[bodyIdx][c][0] * sUpper,
-                    s_origBind[bodyIdx][c][1] * sUpper,
-                    s_origBind[bodyIdx][c][2] * sUpper,
-                    s_origBind[bodyIdx][c][3]
-                };
-                TryWrite(joints + c * kJointStride + kOffJointBindOffset, b, sizeof(b));
-            } else if (parents[c] == arm.elbow) {
-                const float b[4] = {
-                    s_origBind[bodyIdx][c][0] * sFore,
-                    s_origBind[bodyIdx][c][1] * sFore,
-                    s_origBind[bodyIdx][c][2] * sFore,
-                    s_origBind[bodyIdx][c][3]
-                };
-                TryWrite(joints + c * kJointStride + kOffJointBindOffset, b, sizeof(b));
-            }
-        }
-    } else {
-        // Restore original forearm & clavicle bind offsets (+0x10), while keeping player
-        // biceps lengthened by kExtraBicepUnits when within normal reach:
-        const float sUpper = effL1 / origL1;
-        for (int c = 0; c < count; ++c) {
-            if (!s_haveOrigBind[bodyIdx][c])
-                continue;
-            if (parents[c] == arm.shoulder && std::fabs(sUpper - 1.0f) > 1e-4f) {
-                const float b[4] = {
-                    s_origBind[bodyIdx][c][0] * sUpper,
-                    s_origBind[bodyIdx][c][1] * sUpper,
-                    s_origBind[bodyIdx][c][2] * sUpper,
-                    s_origBind[bodyIdx][c][3]
-                };
-                TryWrite(joints + c * kJointStride + kOffJointBindOffset, b, sizeof(b));
-            } else if ((clav >= 0 && clav < count && parents[c] == clav)
-                || parents[c] == arm.shoulder
-                || parents[c] == arm.elbow) {
-                TryWrite(joints + c * kJointStride + kOffJointBindOffset, s_origBind[bodyIdx][c], sizeof(s_origBind[bodyIdx][c]));
-            }
-        }
     }
     if (outMiss)
         *outMiss = 0.0f;
@@ -2707,7 +2670,7 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                     }
 
 
-                    ApplyWorldRotations(joints, parents, count, arm, r1, r2, liveShoulder, newElbow, target);
+                    ApplyWorldRotations(joints, parents, count, arm, r1, r2, liveShoulder, newElbow, newWrist, l1, l2);
                     return true;
                 }
             }
@@ -2757,7 +2720,7 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
 
     // Or the result, for when the pose cannot be reached in time: moves the arm
     // on screen and nothing else, because everything else recomposes.
-    ApplyWorldRotations(joints, parents, count, arm, r1, r2, liveShoulder, newElbow, target);
+    ApplyWorldRotations(joints, parents, count, arm, r1, r2, liveShoulder, newElbow, newWrist, l1, l2);
     return true;
 }
 
