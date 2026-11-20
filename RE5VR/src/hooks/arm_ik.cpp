@@ -1482,10 +1482,13 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
         foreChild = parents[foreChild];
 
     float l1 = Length3(upperV);
+    bool haveRestL1 = false;
     if (arm.elbow >= 0 && arm.elbow < count && parents[arm.elbow] == arm.shoulder && s_haveOrigBind[bodyIdx][arm.elbow]) {
         const float restL1 = Length3(s_origBind[bodyIdx][arm.elbow]);
-        if (restL1 > 1.0f)
+        if (restL1 > 1.0f) {
             l1 = restL1;
+            haveRestL1 = true;
+        }
     }
     float l2 = Length3(foreV);
     if (foreChild >= 0 && foreChild < count && parents[foreChild] == arm.elbow && s_haveOrigBind[bodyIdx][foreChild]) {
@@ -1495,7 +1498,11 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     }
     if (!(l1 > 1.0f) || !(l2 > 1.0f))
         return false;
-    const float baseSpan = l1 + l2;
+    constexpr float kExtraBicepUnits = 7.62f; // 3 inches (3 * 2.54 cm) longer biceps for player
+    const float origL1 = l1;
+    const float baseL1 = (bodyIdx == kPlayerBody && haveRestL1) ? (origL1 + kExtraBicepUnits) : origL1;
+    l1 = baseL1;
+    const float baseSpan = baseL1 + l2;
     if (outReach)
         *outReach = baseSpan;
 
@@ -1530,8 +1537,8 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
         return false;
     const float wanted = Length3(toTarget);
 
-    const float minD = std::fabs(l1 - l2) + 0.2f;
-    float effL1 = l1;
+    const float minD = std::fabs(baseL1 - l2) + 0.2f;
+    float effL1 = baseL1;
     float effL2 = l2;
     float d = wanted;
     if (d < minD)
@@ -1549,7 +1556,7 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
         liveShoulder[1] = baseShoulder[1] + deltaClav[1];
         liveShoulder[2] = baseShoulder[2] + deltaClav[2];
 
-        effL1 = l1 + deltaEach;
+        effL1 = baseL1 + deltaEach;
         effL2 = l2 + deltaEach;
         d = effL1 + effL2;
 
@@ -1580,7 +1587,7 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                 }
             }
         }
-        const float sUpper = effL1 / l1;
+        const float sUpper = effL1 / origL1;
         const float sFore = effL2 / l2;
         for (int c = 0; c < count; ++c) {
             if (!s_haveOrigBind[bodyIdx][c])
@@ -1604,11 +1611,21 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
             }
         }
     } else {
-        // Restore original unstretched bind offsets (+0x10) when within normal reach:
+        // Restore original forearm & clavicle bind offsets (+0x10), while keeping player
+        // biceps lengthened by kExtraBicepUnits when within normal reach:
+        const float sUpper = effL1 / origL1;
         for (int c = 0; c < count; ++c) {
             if (!s_haveOrigBind[bodyIdx][c])
                 continue;
-            if ((clav >= 0 && clav < count && parents[c] == clav)
+            if (parents[c] == arm.shoulder && std::fabs(sUpper - 1.0f) > 1e-4f) {
+                const float b[4] = {
+                    s_origBind[bodyIdx][c][0] * sUpper,
+                    s_origBind[bodyIdx][c][1] * sUpper,
+                    s_origBind[bodyIdx][c][2] * sUpper,
+                    s_origBind[bodyIdx][c][3]
+                };
+                TryWrite(joints + c * kJointStride + kOffJointBindOffset, b, sizeof(b));
+            } else if ((clav >= 0 && clav < count && parents[c] == clav)
                 || parents[c] == arm.shoulder
                 || parents[c] == arm.elbow) {
                 TryWrite(joints + c * kJointStride + kOffJointBindOffset, s_origBind[bodyIdx][c], sizeof(s_origBind[bodyIdx][c]));
