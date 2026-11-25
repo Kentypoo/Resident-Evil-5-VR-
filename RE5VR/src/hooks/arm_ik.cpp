@@ -3298,11 +3298,11 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         float wideFwd[2] = {};
         if (std::fabs(curDiff) < 2.0f * kDefaultHalfStaggerCm) {
             const float midFwd = 0.5f * (baseFwd[0] + baseFwd[1]);
-            wideFwd[0] = std::clamp(midFwd + frontSign * kDefaultHalfStaggerCm, -22.0f, 22.0f);
-            wideFwd[1] = std::clamp(midFwd - frontSign * kDefaultHalfStaggerCm, -22.0f, 22.0f);
+            wideFwd[0] = std::clamp(midFwd + frontSign * kDefaultHalfStaggerCm, -28.0f, 32.0f);
+            wideFwd[1] = std::clamp(midFwd - frontSign * kDefaultHalfStaggerCm, -28.0f, 32.0f);
         } else {
-            wideFwd[0] = std::clamp(baseFwd[0], -22.0f, 22.0f);
-            wideFwd[1] = std::clamp(baseFwd[1], -22.0f, 22.0f);
+            wideFwd[0] = std::clamp(baseFwd[0], -28.0f, 32.0f);
+            wideFwd[1] = std::clamp(baseFwd[1], -28.0f, 32.0f);
         }
 
         const float widenAlpha = std::clamp((duckDrop - 0.5f) / 10.0f, 0.0f, 1.0f);
@@ -12038,8 +12038,8 @@ void ArmIk_UntwistTorso()
         || (s_lastWeaponOrAimUntwistMs != 0 && (nowMs - s_lastWeaponOrAimUntwistMs <= 900ull));
 
     constexpr float kMaxDuckCm = 55.0f;
-    constexpr float kDuckEngageCm = 14.0f;
-    constexpr float kDuckReleaseCm = 11.0f;
+    constexpr float kDuckEngageCm = 7.0f;
+    constexpr float kDuckReleaseCm = 5.5f;
     float targetDuck = 0.0f;
     float leanW[3] = {};
     if (StereoTest_GetLeanWorld(leanW)) {

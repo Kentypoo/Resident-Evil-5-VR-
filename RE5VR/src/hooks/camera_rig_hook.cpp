@@ -6806,6 +6806,10 @@ bool IsRenderViewCaller(DWORD exeOffset)
     case 0x3A1FB3:
     case 0x05FB34:
     case 0x22D530:
+    case 0x22EBC6:
+    case 0x2301E7:
+    case 0x23023C:
+    case 0x23850E:
     case 0x2396E7:
     case 0x2397FC:
     case 0x2398D9:

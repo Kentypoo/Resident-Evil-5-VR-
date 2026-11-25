@@ -48,6 +48,7 @@ constexpr uintptr_t kOffSRenderSetCameraMatricesTail = 0x1F2C72;
 constexpr uintptr_t kOffBioModelCullFrustum = 0x430DA0;
 constexpr uintptr_t kOffPlayerVtable0 = 0x0077FDF0;
 constexpr uintptr_t kOffShadowDraw = 0x22D230;
+constexpr uintptr_t kOffShadowRecvPrepared = 0x237E51;
 
 typedef bool(__fastcall* SphereVisible_t)(void* camera, void* edxUnused, const float* sphere);
 SphereVisible_t g_origSphereVisible = nullptr;
@@ -194,21 +195,21 @@ void __fastcall hkShadowDraw(void* shadow, void* edxUnused, void* renderCtx)
     bool restored = false;
 
     if (renderView && viewType == 1) {
-        float origLodScale = 0.0f;
-        if (!LookupOrigLodScale(renderView, &origLodScale)) {
-            const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
-            __try {
-                unsigned char* sRender = base ? *reinterpret_cast<unsigned char**>(base + 0xE345D4) : nullptr;
-                if (sRender) {
-                    const float baseLodDist = *reinterpret_cast<const float*>(sRender + 0x28);
-                    if (baseLodDist > 1.0f && baseLodDist < 1e7f)
-                        origLodScale = 1.0f / (baseLodDist * 0.75f);
-                }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
+        float shadowLodScale = 0.0f;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+        __try {
+            unsigned char* sRender = base ? *reinterpret_cast<unsigned char**>(base + 0xE345D4) : nullptr;
+            if (sRender) {
+                const float baseLodDist = *reinterpret_cast<const float*>(sRender + 0x28);
+                if (baseLodDist > 1.0f && baseLodDist < 1e7f)
+                    shadowLodScale = 1.0f / (baseLodDist * 1.05f);
             }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
-        if (origLodScale > 0.0f && origLodScale < 1e6f)
-            restored = WriteLodScaleSafe(renderView, origLodScale, &savedLodScale);
+        if (!(shadowLodScale > 0.0f && shadowLodScale < 1e6f))
+            LookupOrigLodScale(renderView, &shadowLodScale);
+        if (shadowLodScale > 0.0f && shadowLodScale < 1e6f)
+            restored = WriteLodScaleSafe(renderView, shadowLodScale, &savedLodScale);
     }
 
     g_origShadowDraw(shadow, edxUnused, renderCtx);
@@ -277,9 +278,9 @@ constexpr float kPlanePushOut = 100000.0f;
 // on every plane: the new frustum CONTAINS the old one, whatever the hook was
 // called for and however far the eye has wandered. Eye-centred where that
 // helps, and never less than the game asked for anywhere else.
-void MoveAndWidenPlanes(float (*planes)[4], const float delta[3], float by)
+void AdjustPlanes(float (*planes)[4], const float delta[3], float totalBy)
 {
-    if (!planes)
+    if (!planes || !(totalBy >= 0.0f && totalBy < 1e6f))
         return;
     for (int i = 0; i < 6; ++i) {
         const float nx = planes[i][0], ny = planes[i][1], nz = planes[i][2];
@@ -288,17 +289,13 @@ void MoveAndWidenPlanes(float (*planes)[4], const float delta[3], float by)
             return;
     }
     float move[3] = {};
-    float reach = 0.0f;
     if (delta) {
         for (int k = 0; k < 3; ++k) {
             if (!(delta[k] > -1e6f && delta[k] < 1e6f))
                 return;
             move[k] = delta[k];
         }
-        reach = std::sqrt(move[0] * move[0] + move[1] * move[1] + move[2] * move[2]);
     }
-    if (!(by >= 0.0f && by < 1e6f))
-        return;
     for (int i = 0; i < 6; ++i) {
         float* plane = planes[i];
         const float len2 = plane[0] * plane[0] + plane[1] * plane[1] + plane[2] * plane[2];
@@ -310,11 +307,33 @@ void MoveAndWidenPlanes(float (*planes)[4], const float delta[3], float by)
             plane[3] *= invLen;
         }
         plane[3] -= plane[0] * move[0] + plane[1] * move[1] + plane[2] * move[2];
-        // Push all 6 frustum planes outward by 200,000 units (2 km) in addition to `by + reach`
-        // so skyboxes, high crates/roofs, low ground, and peripheral geometry never get culled
-        // and always pass the "completely inside frustum" bitmask test in sRender::CullSubmesh.
-        plane[3] += by + reach + 200000.0f;
+        plane[3] += totalBy;
     }
+}
+
+void ExpandPlanesInPlace(float (*planes)[4], float by)
+{
+    if (!(by >= 0.0f && by < 1e5f))
+        return;
+    AdjustPlanes(planes, nullptr, by);
+}
+
+void MoveAndWidenPlanes(float (*planes)[4], const float delta[3], float by)
+{
+    if (!(by >= 0.0f && by < 1e6f))
+        return;
+    float reach = 0.0f;
+    if (delta) {
+        for (int k = 0; k < 3; ++k) {
+            if (!(delta[k] > -1e6f && delta[k] < 1e6f))
+                return;
+        }
+        reach = std::sqrt(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
+    }
+    // Push all 6 frustum planes outward by 200,000 units (2 km) in addition to `by + reach`
+    // so skyboxes, high crates/roofs, low ground, and peripheral geometry never get culled
+    // and always pass the "completely inside frustum" bitmask test in sRender::CullSubmesh.
+    AdjustPlanes(planes, delta, by + reach + 200000.0f);
 }
 
 void MoveAndWidenFrustum(void* camera, const float delta[3], float by)
@@ -567,6 +586,9 @@ bool g_sCameraViewportsHooked = false;
 void* g_sRenderMatricesTrampoline = nullptr;
 bool g_sRenderMatricesHooked = false;
 
+void* g_shadowRecvTrampoline = nullptr;
+bool g_shadowRecvHooked = false;
+
 volatile LONG g_widened = 0;
 volatile LONG g_frustumBuilds = 0;
 
@@ -672,24 +694,29 @@ extern "C" void __cdecl RenderViewBuilt(void* renderCtx)
         if (!renderView)
             return;
 
-        // Only widen frustum planes and override mLodScale for the main scene view (viewType == 1).
-        // Water/env passes (2), shadow receiver (4), shadow-map caster passes ShadowCast (8) and
-        // ShadowBlock (0x80), and aux views (0x10) must keep their own frustums and mLodScale.
+        // Only widen frustum planes on main scene view (viewType == 1).
+        // ShadowCast (8) and ShadowBlock (0x80) keep tight light frustums, while receiving the
+        // main-scene mLodScale override so shadow casters draw at crisp LOD 0 matching receivers.
         const unsigned char viewType = *reinterpret_cast<unsigned char*>(renderView + 0x1FC);
-        if (viewType != 1)
+        const bool isMainScene = (viewType == 1);
+        const bool isShadowCaster = (viewType == 8 || viewType == 0x80);
+        if (!isMainScene && !isShadowCaster)
             return;
 
-        // 1. Widen all 6 sRender submesh/skybox frustum planes at renderView + 0x180
-        MoveAndWidenPlanes(reinterpret_cast<float(*)[4]>(renderView + 0x180), delta, kPlanePushOut);
-        InterlockedIncrement(&g_widened);
+        // 1. Widen all 6 sRender submesh/skybox frustum planes at renderView + 0x180 for main scene only
+        if (isMainScene) {
+            MoveAndWidenPlanes(reinterpret_cast<float(*)[4]>(renderView + 0x180), delta, kPlanePushOut);
+            InterlockedIncrement(&g_widened);
+        }
 
-        // 2. Fix premature low-poly LODs in VR
+        // 2. Keep LOD0 consistent across main scene and shadow casters (0x595AD0 / 0x597220)
         unsigned char* sRender = base ? *reinterpret_cast<unsigned char**>(base + 0xE345D4) : nullptr;
         if (sRender) {
             *reinterpret_cast<int*>(sRender + 0x17550) = 0; // force mLodOffset = 0 (highest quality LOD table)
             const float baseLodDist = *reinterpret_cast<float*>(sRender + 0x28);
             float* pLodScale = reinterpret_cast<float*>(renderView + 0x1F0);
-            RecordOrigLodScale(renderView, *pLodScale);
+            if (isMainScene)
+                RecordOrigLodScale(renderView, *pLodScale);
             if (baseLodDist > 1.0f && baseLodDist < 1e7f) {
                 *pLodScale = 1.0f / (baseLodDist * 10.0f);
             } else if (*pLodScale > 0.0f && *pLodScale < 1e6f) {
@@ -714,6 +741,50 @@ __declspec(naked) void RenderViewBuiltHook_Stub()
         popfd
         popad
         jmp g_sRenderMatricesTrampoline
+    }
+}
+
+extern "C" void __cdecl ShadowRecvPrepared(void* renderCtx)
+{
+    if (!renderCtx || !CameraRigHook_IsVrActive())
+        return;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    __try {
+        unsigned char* renderView = *reinterpret_cast<unsigned char**>(static_cast<unsigned char*>(renderCtx) + 8);
+        if (!renderView)
+            return;
+
+        // Restore VR main-scene mLodScale before DrawShadowRecv (viewType == 4) runs so shadow
+        // receiver meshes use the exact same LOD 0 geometry as Z-prepass, eliminating black
+        // LOD-mismatch Z-fighting triangles across floors, walls, and characters.
+        unsigned char* sRender = base ? *reinterpret_cast<unsigned char**>(base + 0xE345D4) : nullptr;
+        if (sRender) {
+            const float baseLodDist = *reinterpret_cast<const float*>(sRender + 0x28);
+            if (baseLodDist > 1.0f && baseLodDist < 1e7f)
+                *reinterpret_cast<float*>(renderView + 0x1F0) = 1.0f / (baseLodDist * 10.0f);
+        }
+
+        // Gently pad the 6 tight shadow-receiver planes by 3m so floor under Chris never culls
+        // when looking down in VR, without adding 200 km bloat.
+        ExpandPlanesInPlace(reinterpret_cast<float(*)[4]>(renderView + 0x180), 300.0f);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+typedef void(__cdecl* CallShadowRecvPrepared_t)(void*);
+CallShadowRecvPrepared_t g_callShadowRecvPrepared = &ShadowRecvPrepared;
+
+__declspec(naked) void ShadowRecvPreparedHook_Stub()
+{
+    __asm {
+        pushad
+        pushfd
+        push dword ptr [ebp + 0x0C]
+        call g_callShadowRecvPrepared
+        add esp, 4
+        popfd
+        popad
+        jmp g_shadowRecvTrampoline
     }
 }
 
@@ -828,7 +899,7 @@ void CullingPatch_Install()
         Log_Printf("CullingPatch_Install: uBioModel::CullFrustum prologue at exe+430DA0 doesn't match");
     }
 
-    // uShadow::draw (exe+0x22D230): restore original mLodScale while shadow maps compute cascade depth
+    // uShadow::draw (exe+0x22D230): set clean shadow-cascade mLodScale before cascade splits compute
     void* shadowDrawTarget = reinterpret_cast<void*>(base + kOffShadowDraw);
     static const unsigned char kShadowDrawPrologue[] = {
         0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x0C, 0x53, 0x56
@@ -841,6 +912,23 @@ void CullingPatch_Install()
         Log_Printf("CullingPatch_Install: uShadow::draw hook at exe+22D230 -> %d", static_cast<int>(sst));
     } else {
         Log_Printf("CullingPatch_Install: uShadow::draw prologue at exe+22D230 doesn't match");
+    }
+
+    // uShadow::RenderShadowMap pre-draw boundary (exe+0x237E51): restore LOD0 mLodScale & pad planes 3m
+    void* shadowRecvTarget = reinterpret_cast<void*>(base + kOffShadowRecvPrepared);
+    static const unsigned char kShadowRecvBytes[] = {
+        0x83, 0xBB, 0x94, 0x01, 0x00, 0x00, 0x00
+    };
+    if (std::memcmp(shadowRecvTarget, kShadowRecvBytes, sizeof(kShadowRecvBytes)) == 0) {
+        MH_STATUS srt = MH_CreateHook(shadowRecvTarget, reinterpret_cast<void*>(&ShadowRecvPreparedHook_Stub),
+            &g_shadowRecvTrampoline);
+        if (srt == MH_OK || srt == MH_ERROR_ALREADY_CREATED)
+            srt = MH_EnableHook(shadowRecvTarget);
+        g_shadowRecvHooked = (srt == MH_OK);
+        Log_Printf("CullingPatch_Install: uShadow::RenderShadowMap hook at exe+237E51 -> %s (%d)",
+            g_shadowRecvHooked ? "OK" : "FAILED", static_cast<int>(srt));
+    } else {
+        Log_Printf("CullingPatch_Install: uShadow::RenderShadowMap bytes at exe+237E51 don't match");
     }
 }
 
