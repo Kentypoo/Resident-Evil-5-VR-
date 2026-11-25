@@ -11738,7 +11738,8 @@ void ArmIk_UntwistTorso()
             || std::strstr(actName, "weapon_change") != nullptr
             || std::strstr(actName, "weapon_fire") != nullptr
             || std::strstr(actName, "weapon_reload") != nullptr
-            || std::strstr(actName, "knife_ready") != nullptr);
+            || std::strstr(actName, "knife_ready") != nullptr
+            || std::strstr(actName, "ready_wait") != nullptr);
     const bool inPickupAct = g_body.character && CameraRigHook_IsPlayerInPickupAction(g_body.character);
     static unsigned long long s_lastWeaponOrAimUntwistMs = 0;
     if (g_body.aiming || inWeaponAct)
