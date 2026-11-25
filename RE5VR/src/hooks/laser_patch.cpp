@@ -40,16 +40,16 @@ int __fastcall LaserTrace_Hook(void* thisPtr, void* dummyEdx)
         if (capcomOrig[0] == 0.0f && capcomOrig[1] == 0.0f && capcomOrig[2] == 0.0f)
             std::memcpy(capcomOrig, c + 0x26f0, sizeof(capcomOrig));
 
-        float finalOrig[3], finalDir[3];
-        if (ArmIk_TransformLaserRay(thisPtr, capcomOrig, dummyDir, finalOrig, finalDir)) {
+        float finalOrig[3], finalDir[3], finalBack[3];
+        if (ArmIk_TransformLaserRayEx(thisPtr, capcomOrig, dummyDir, finalOrig, finalDir, finalBack)) {
             float targ[3] = {
                 finalOrig[0] + finalDir[0] * 10000.0f,
                 finalOrig[1] + finalDir[1] * 10000.0f,
                 finalOrig[2] + finalDir[2] * 10000.0f
             };
 
-            // Raycast origin AND visual laser renderer origin:
-            std::memcpy(c + 0x26f0, finalOrig, sizeof(finalOrig));
+            // Raycast back-start (rear of weapon along bore line) AND visual laser emitter origin:
+            std::memcpy(c + 0x26f0, finalBack, sizeof(finalBack));
             std::memcpy(c + 0x2710, finalOrig, sizeof(finalOrig));
 
             // Raycast target AND previous/interpolated target coordinates:

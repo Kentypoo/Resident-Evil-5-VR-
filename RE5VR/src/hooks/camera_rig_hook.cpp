@@ -8348,9 +8348,15 @@ __declspec(naked) void PoseDoneHook0_Stub()
     __asm {
         pushad
         pushfd
+        mov ebp, esp
+        sub esp, 512
+        and esp, 0FFFFFFF0h
+        fxsave [esp]
         push esi
         call g_callPoseComplete
         add esp, 4
+        fxrstor [esp]
+        mov esp, ebp
         popfd
         popad
         jmp g_poseDoneTrampoline[0]
@@ -9742,19 +9748,25 @@ void CameraRigHook_Install()
             }
         }
 
-        // The three places the animation finishes an arm rotation.
+        // After the animation finishes writing a joint's local rotation AND local position.
         if (!g_poseDoneHooked) {
-            // One site (2026-09-18). The inner routine cannot be patched at all:
-            // hooking exe+1A1A1C crashed the game on level start, and so did
-            // exe+1A1893 on its own - same fault address, same return into
-            // exe+1A059D, despite being a nine-byte movss with room to spare. So
-            // it is not the instruction's shape; something in that routine cannot
-            // survive a detour. exe+189E91, the outermost, has never crashed.
-            const DWORD rvas[1] = { 0x189E91 };
+            // Prefer exe+189EC0 (movss xmm0, [esp+0xB0], 9 bytes: F3 0F 10 84 24 B0 00 00 00):
+            // exe+189E91 fires BEFORE movss [esi+0x24], xmm7 (localRot.y) and BEFORE
+            // localPos (+0x40..+0x48) are stored, so hooking 189E91 let Capcom immediately
+            // overwrite localRot.y and localPos! Hooking 189EC0 runs strictly after ALL 4
+            // quaternion floats and ALL 3 position floats have landed.
+            DWORD targetRva = 0x189E91;
+            unsigned char check189EC0[9] = {};
+            const unsigned char kExpectedEC0[9] = { 0xF3, 0x0F, 0x10, 0x84, 0x24, 0xB0, 0x00, 0x00, 0x00 };
+            if (TryRead(check189EC0, reinterpret_cast<unsigned char*>(moduleBase + 0x189EC0), sizeof(check189EC0))
+                && std::memcmp(check189EC0, kExpectedEC0, sizeof(kExpectedEC0)) == 0) {
+                targetRva = 0x189EC0;
+            }
+            const DWORD rvas[1] = { targetRva };
             void* stubs[1] = { reinterpret_cast<void*>(&PoseDoneHook0_Stub) };
             for (int i = 0; i < 1; ++i) {
                 unsigned char* at = reinterpret_cast<unsigned char*>(moduleBase + rvas[i]);
-                unsigned char sig[6] = {};
+                unsigned char sig[9] = {};
                 TryRead(sig, at, sizeof(sig));
                 MH_STATUS st = MH_CreateHook(at, stubs[i], &g_poseDoneTrampoline[i]);
                 if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
@@ -9762,9 +9774,10 @@ void CameraRigHook_Install()
                 g_poseDoneHooked = st == MH_OK;
                 if (g_poseDoneHooked || sayIt)
                     Log_Printf("CameraRigHook_Install: arm pose hook at exe+%lX -> %s (%d), bytes "
-                               "%02X %02X %02X %02X %02X %02X",
+                               "%02X %02X %02X %02X %02X %02X %02X %02X %02X",
                         static_cast<unsigned long>(rvas[i]), st == MH_OK ? "OK" : "FAILED",
-                        static_cast<int>(st), sig[0], sig[1], sig[2], sig[3], sig[4], sig[5]);
+                        static_cast<int>(st), sig[0], sig[1], sig[2], sig[3], sig[4], sig[5],
+                        sig[6], sig[7], sig[8]);
             }
         }
 
