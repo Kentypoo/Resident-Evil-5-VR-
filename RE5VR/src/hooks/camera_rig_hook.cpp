@@ -2033,6 +2033,7 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
     if (!controller) return;
 
     static unsigned long long s_lastLowOrAttackedMs = 0;
+    static unsigned long long s_lastDuckMs = 0;
 
     unsigned char* character = nullptr;
     TryRead(&character, controller + kOffControllerCharacter, sizeof(character));
@@ -2041,13 +2042,17 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         return;
     }
 
-    pivotWorld[1] += ArmIk_GetCurrentDuckDrop();
+    const float duckDropNow = ArmIk_GetCurrentDuckDrop();
+    if (duckDropNow > 0.05f)
+        s_lastDuckMs = now;
+    pivotWorld[1] += duckDropNow;
 
     if (controller != g_lastRigController || g_resetStandingRig.exchange(false, std::memory_order_acquire)) {
         g_lastRigController = controller;
         g_haveStandingRig = false;
         g_lastWeaponOrAimNeckMs = 0;
         s_lastLowOrAttackedMs = 0;
+        s_lastDuckMs = 0;
     }
 
     const bool isAiming = CameraRigHook_IsPlayerAiming(controller);
@@ -2083,6 +2088,8 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
     const bool uprightNeutral = (!haveActName || IsUprightStandingActionName(actName))
         && !isAiming && !inWeaponAnim && !inPickupAnim && !inRecovery;
     const bool settledUpright = uprightNeutral && inStandingRange && rigAlignedWithFeet
+        && duckDropNow <= 0.05f
+        && (s_lastDuckMs == 0 || now - s_lastDuckMs >= 500ull)
         && (s_lastLowOrAttackedMs == 0 || now - s_lastLowOrAttackedMs >= 900ull);
 
     if (g_haveStandingRig && (g_standingRigNeck[1] < 125.0f || g_standingRigNeck[1] > 178.0f))

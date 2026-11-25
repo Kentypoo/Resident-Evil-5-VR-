@@ -717,6 +717,8 @@ float g_posePos[kArmBodies][kMaxJoints][3] = {};
 bool g_posePosValid[kArmBodies][kMaxJoints] = {};
 
 std::atomic<float> g_currentDuckDrop{ 0.0f };
+bool g_duckEngaged = false;
+float g_smoothDuckDrop = 0.0f;
 std::atomic<bool> g_playerAttacked{ false };
 std::atomic<bool> g_playerTpAction{ false };
 SRWLOCK g_handWorldLock = SRWLOCK_INIT;
@@ -7156,6 +7158,8 @@ void ArmIk_SetBody(const ArmIkBody& body)
         std::memset(g_posePosValid[kPlayerBody], 0, sizeof(g_posePosValid[kPlayerBody]));
         g_poseQuatMs[kPlayerBody] = 0;
         g_currentDuckDrop.store(0.0f, std::memory_order_relaxed);
+        g_duckEngaged = false;
+        g_smoothDuckDrop = 0.0f;
         g_currentHipDrop = 0.0f;
         g_currentHipBack = 0.0f;
         g_currentTorsoPitchRad = 0.0f;
@@ -11929,7 +11933,9 @@ void ArmIk_UntwistTorso()
         || (s_lastWeaponOrAimUntwistMs != 0 && (nowMs - s_lastWeaponOrAimUntwistMs <= 900ull));
 
     constexpr float kMaxDuckCm = 55.0f;
-    float duckDrop = 0.0f;
+    constexpr float kDuckEngageCm = 14.0f;
+    constexpr float kDuckReleaseCm = 11.0f;
+    float targetDuck = 0.0f;
     float leanW[3] = {};
     if (StereoTest_GetLeanWorld(leanW)) {
         XRBridgeUpperBodyPose ubDuck = {};
@@ -11944,9 +11950,21 @@ void ArmIk_UntwistTorso()
                 rawDy -= nodDeltaY;
             }
         }
-        if (rawDy < -3.0f)
-            duckDrop = (std::min)(kMaxDuckCm, -rawDy - 3.0f);
+        if (!g_duckEngaged) {
+            if (rawDy < -kDuckEngageCm)
+                g_duckEngaged = true;
+        } else if (rawDy > -kDuckReleaseCm) {
+            g_duckEngaged = false;
+        }
+        if (g_duckEngaged && rawDy < -kDuckEngageCm)
+            targetDuck = (std::min)(kMaxDuckCm, -rawDy - kDuckEngageCm);
+    } else {
+        g_duckEngaged = false;
     }
+    g_smoothDuckDrop += (targetDuck - g_smoothDuckDrop) * 0.25f;
+    if (!g_duckEngaged && g_smoothDuckDrop < 0.05f)
+        g_smoothDuckDrop = 0.0f;
+    const float duckDrop = g_smoothDuckDrop;
     const float hipBack = (std::min)(duckDrop * 0.22f, 12.0f);
     const float torsoPitchRad = std::asin(std::clamp(hipBack / 42.0f, 0.0f, 0.37f));
     const float spineDrop = 41.0f * (1.0f - std::cos(torsoPitchRad));
@@ -12020,13 +12038,19 @@ void ArmIk_UntwistTorso()
         // Smooth lock weight: 0.0 = completely free walking, 1.0 = fully locked standing posture.
         static float s_lockWeight = 0.0f;
         const bool wantLock = inAim || inPickupAct || !s_isLocomoting || (duckDrop > 0.5f);
-        if (duckDrop > 0.5f || inPickupAct) {
+        if (inPickupAct) {
             s_lockWeight = 1.0f;
         } else if (wantLock) {
             s_lockWeight = (std::min)(1.0f, s_lockWeight + 0.1f); // smooth blend in over ~150ms
         } else {
             s_lockWeight = (std::max)(0.0f, s_lockWeight - 0.1f); // smooth blend out over ~150ms
         }
+
+        const float effHipDrop = hipDrop * s_lockWeight;
+        const float effHipBack = hipBack * s_lockWeight;
+        g_currentHipDrop = effHipDrop;
+        g_currentHipBack = effHipBack;
+        g_currentDuckDrop.store(duckDrop * s_lockWeight, std::memory_order_relaxed);
 
         // Only capture standing reference when fully stationary, NOT aiming or picking up,
         // and only if actually at standing height (never capture a crouch or dip!):
@@ -12048,8 +12072,8 @@ void ArmIk_UntwistTorso()
         if ((duckDrop > 0.5f || inPickupAct) && g_lowerBody.valid && g_lowerBody.haveStandingRoot) {
             const float rootLpos[3] = {
                 g_lowerBody.standingRootX,
-                g_lowerBody.standingRootY - hipDrop,
-                g_lowerBody.standingRootZ - hipBack
+                g_lowerBody.standingRootY - effHipDrop,
+                g_lowerBody.standingRootZ - effHipBack
             };
             const int prevSolvingBody = g_solvingBody;
             unsigned char* const prevSolvingJoints = g_solvingJoints;
@@ -12649,6 +12673,8 @@ void ArmIk_ForgetSkeleton()
     g_neededFor = nullptr; // the next body rebuilds the needed set and clears the index-keyed caches
     g_lowerBody = {};
     g_currentDuckDrop.store(0.0f, std::memory_order_relaxed);
+    g_duckEngaged = false;
+    g_smoothDuckDrop = 0.0f;
     g_currentHipDrop = 0.0f;
     g_currentHipBack = 0.0f;
     g_currentTorsoPitchRad = 0.0f;
