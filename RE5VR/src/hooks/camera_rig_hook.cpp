@@ -1794,6 +1794,41 @@ bool ReadPlayerActionName(const unsigned char* character, char* out, size_t outS
     return out[0] != '\0';
 }
 
+inline char ToLowerAscii(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool ContainsCaseInsensitive(const char* haystack, const char* needle)
+{
+    if (!haystack || !needle || !needle[0])
+        return false;
+    for (const char* h = haystack; *h; ++h) {
+        const char* p = h;
+        const char* q = needle;
+        while (*p && *q && ToLowerAscii(*p) == ToLowerAscii(*q)) {
+            ++p;
+            ++q;
+        }
+        if (!*q)
+            return true;
+    }
+    return false;
+}
+
+bool StartsWithCaseInsensitive(const char* str, const char* prefix)
+{
+    if (!str || !prefix || !prefix[0])
+        return false;
+    while (*prefix) {
+        if (!*str || ToLowerAscii(*str) != ToLowerAscii(*prefix))
+            return false;
+        ++str;
+        ++prefix;
+    }
+    return true;
+}
+
 bool IsWeaponStanceActionName(const char* actName)
 {
     if (!actName || !actName[0])
@@ -1822,69 +1857,80 @@ bool IsPickupActionName(const char* actName)
 
 bool IsLadderActionName(const char* actName)
 {
-    return actName && actName[0] && std::strstr(actName, "ladder") != nullptr;
+    return ContainsCaseInsensitive(actName, "ladder");
 }
 
 bool IsJumpingActionName(const char* actName)
 {
     if (!actName || !actName[0])
         return false;
-    return std::strstr(actName, "jump_") != nullptr
-        || std::strstr(actName, "bump_") != nullptr
-        || std::strstr(actName, "fence") != nullptr
-        || std::strstr(actName, "climb_") != nullptr;
+    return ContainsCaseInsensitive(actName, "jump_")
+        || ContainsCaseInsensitive(actName, "bump_")
+        || ContainsCaseInsensitive(actName, "fence")
+        || ContainsCaseInsensitive(actName, "climb")
+        || ContainsCaseInsensitive(actName, "windowaction_dive")
+        || ContainsCaseInsensitive(actName, "windowevent_dive");
 }
 
 bool IsActionSequenceName(const char* actName)
 {
     if (!actName || !actName[0])
         return false;
-    if (std::strstr(actName, "coop_") != nullptr && std::strstr(actName, "coop_item_") == nullptr)
+    if (ContainsCaseInsensitive(actName, "coop_") && !ContainsCaseInsensitive(actName, "coop_item_"))
         return true;
-    return std::strstr(actName, "attack_") != nullptr
-        || std::strstr(actName, "grasp_") != nullptr
-        || std::strstr(actName, "avoid_") != nullptr
-        || std::strstr(actName, "wall_") != nullptr
-        || std::strstr(actName, "gunemp_") != nullptr
-        || std::strstr(actName, "boatair") != nullptr
-        || std::strstr(actName, "door_") != nullptr
-        || std::strstr(actName, "lever_") != nullptr
-        || std::strstr(actName, "switch_") != nullptr
-        || std::strstr(actName, "valve_") != nullptr
-        || std::strstr(actName, "crank_") != nullptr
-        || std::strstr(actName, "kick_") != nullptr
-        || std::strstr(actName, "open_") != nullptr
-        || std::strstr(actName, "push_") != nullptr
-        || std::strstr(actName, "pull_") != nullptr
-        || std::strstr(actName, "carry_") != nullptr
-        || std::strstr(actName, "lift_") != nullptr
-        || std::strstr(actName, "assist_") != nullptr
-        || std::strstr(actName, "partner_") != nullptr
-        || std::strstr(actName, "rescue_") != nullptr
-        || std::strstr(actName, "heal_") != nullptr
-        || std::strstr(actName, "revive_") != nullptr
-        || std::strstr(actName, "qte") != nullptr
-        || std::strstr(actName, "EvAct") != nullptr
-        || std::strstr(actName, "PlEvent") != nullptr;
+    if (StartsWithCaseInsensitive(actName, "cOm")
+        && !IsLadderActionName(actName)
+        && !IsPickupActionName(actName)
+        && !IsJumpingActionName(actName))
+        return true;
+    return ContainsCaseInsensitive(actName, "attack_")
+        || ContainsCaseInsensitive(actName, "grasp_")
+        || ContainsCaseInsensitive(actName, "avoid_")
+        || ContainsCaseInsensitive(actName, "wall_")
+        || ContainsCaseInsensitive(actName, "gunemp_")
+        || ContainsCaseInsensitive(actName, "boatair")
+        || ContainsCaseInsensitive(actName, "door_")
+        || ContainsCaseInsensitive(actName, "lever_")
+        || ContainsCaseInsensitive(actName, "switch_")
+        || ContainsCaseInsensitive(actName, "valve_")
+        || ContainsCaseInsensitive(actName, "crank_")
+        || ContainsCaseInsensitive(actName, "kick_")
+        || ContainsCaseInsensitive(actName, "open_")
+        || ContainsCaseInsensitive(actName, "push_")
+        || ContainsCaseInsensitive(actName, "pull_")
+        || ContainsCaseInsensitive(actName, "carry_")
+        || ContainsCaseInsensitive(actName, "lift_")
+        || ContainsCaseInsensitive(actName, "assist_")
+        || ContainsCaseInsensitive(actName, "partner_")
+        || ContainsCaseInsensitive(actName, "rescue_")
+        || ContainsCaseInsensitive(actName, "heal_")
+        || ContainsCaseInsensitive(actName, "revive_")
+        || ContainsCaseInsensitive(actName, "qte")
+        || ContainsCaseInsensitive(actName, "evact")
+        || ContainsCaseInsensitive(actName, "plevent");
 }
 
 bool IsTraversalOrScriptedActionName(const char* actName)
 {
     if (!actName || !actName[0])
         return false;
-    return std::strstr(actName, "jump_") != nullptr
-        || std::strstr(actName, "bump_") != nullptr
-        || std::strstr(actName, "fence") != nullptr
-        || std::strstr(actName, "ladder") != nullptr
-        || std::strstr(actName, "coop_") != nullptr
-        || std::strstr(actName, "climb_") != nullptr
-        || std::strstr(actName, "grasp_") != nullptr
-        || std::strstr(actName, "avoid_") != nullptr
-        || std::strstr(actName, "attack_") != nullptr
-        || std::strstr(actName, "turn_180") != nullptr
-        || std::strstr(actName, "wall_") != nullptr
-        || std::strstr(actName, "gunemp_") != nullptr
-        || std::strstr(actName, "boatair") != nullptr;
+    if (StartsWithCaseInsensitive(actName, "cOm"))
+        return true;
+    return ContainsCaseInsensitive(actName, "jump")
+        || ContainsCaseInsensitive(actName, "bump_")
+        || ContainsCaseInsensitive(actName, "fence")
+        || ContainsCaseInsensitive(actName, "ladder")
+        || ContainsCaseInsensitive(actName, "coop")
+        || ContainsCaseInsensitive(actName, "climb")
+        || ContainsCaseInsensitive(actName, "grasp_")
+        || ContainsCaseInsensitive(actName, "avoid_")
+        || ContainsCaseInsensitive(actName, "attack_")
+        || ContainsCaseInsensitive(actName, "turn_180")
+        || ContainsCaseInsensitive(actName, "wall_")
+        || ContainsCaseInsensitive(actName, "gunemp_")
+        || ContainsCaseInsensitive(actName, "boatair")
+        || ContainsCaseInsensitive(actName, "evact")
+        || ContainsCaseInsensitive(actName, "plevent");
 }
 
 bool IsAttackedActionName(const char* actName)
@@ -2017,14 +2063,14 @@ inline bool IsUprightStandingActionName(const char* actName) {
 inline bool IsLowStanceActionName(const char* actName) {
     if (!actName || !actName[0])
         return false;
-    return std::strstr(actName, "coop_treat") != nullptr
-        || std::strstr(actName, "cover") != nullptr
-        || std::strstr(actName, "crawl") != nullptr
-        || std::strstr(actName, "dying") != nullptr
-        || std::strstr(actName, "down") != nullptr
-        || std::strstr(actName, "ladder") != nullptr
-        || std::strstr(actName, "damage_") != nullptr
-        || std::strstr(actName, "die_") != nullptr;
+    return ContainsCaseInsensitive(actName, "coop_treat")
+        || ContainsCaseInsensitive(actName, "cover")
+        || ContainsCaseInsensitive(actName, "crawl")
+        || ContainsCaseInsensitive(actName, "dying")
+        || ContainsCaseInsensitive(actName, "down")
+        || ContainsCaseInsensitive(actName, "ladder")
+        || ContainsCaseInsensitive(actName, "damage_")
+        || ContainsCaseInsensitive(actName, "die_");
 }
 
 inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld[3], unsigned long long now) {
@@ -3937,9 +3983,14 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         s_wasFollow = false;
     }
 
-    // Downed, dying, dead, or grabbed: keep playspace heading steady for VR camera view
-    // without turning Chris's downed/dead body when the player turns their head.
-    if (IsPlayerAttackedImpl(character)) {
+    char actName[96] = {};
+    ReadPlayerActionName(character, actName, sizeof(actName));
+    const bool inTraversalAnim = IsTraversalOrScriptedActionName(actName)
+        || CameraRigHook_IsThirdPersonAction(character);
+
+    // Downed, dying, dead, grabbed, or in ladder/traversal: keep playspace heading steady for VR camera view
+    // without turning Chris's body when the player turns their head.
+    if (IsPlayerAttackedImpl(character) || inTraversalAnim) {
         s_lastTarget = theta;
         g_playspaceThetaDeg.store(s_heading, std::memory_order_relaxed);
         g_playspaceMs.store(nowMs, std::memory_order_relaxed);
@@ -4076,6 +4127,9 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     static bool s_prevLeanValid = false;
     static unsigned long long s_lastWeaponOrAimMs = 0;
     static unsigned long long s_lastStickMs = 0;
+    static float s_prevPosY = 0.0f;
+    static bool s_havePrevPosY = false;
+    static unsigned long long s_lastVertMoveMs = 0;
 
     float* pos = reinterpret_cast<float*>(character + kOffCharacterPos);
 
@@ -4125,6 +4179,8 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         s_prevLeanValid = false;
         s_lastWeaponOrAimMs = 0;
         s_lastStickMs = 0;
+        s_havePrevPosY = false;
+        s_lastVertMoveMs = 0;
         g_playerWorldX = g_rsAnchorX + curLeanX;
         g_playerWorldZ = g_rsAnchorZ + curLeanZ;
         g_havePlayerWorld = true;
@@ -4157,9 +4213,23 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     const bool isTp = CameraRigHook_IsThirdPersonAction(character);
 
     const unsigned long long nowHook = GetTickCount64();
+    const bool vertMovingNow = s_havePrevPosY && std::fabs(pos[1] - s_prevPosY) > 1.0f;
+    s_prevPosY = pos[1];
+    s_havePrevPosY = true;
+    if (vertMovingNow)
+        s_lastVertMoveMs = nowHook;
+
     static unsigned long long s_postTraversalUntil = 0;
-    if (isTraversal || isTp || isAttacked)
-        s_postTraversalUntil = nowHook + 600ull;
+    const bool isLadder = IsLadderActionName(actName);
+    if (isLadder) {
+        const unsigned long long until = nowHook + 1500ull;
+        if (until > s_postTraversalUntil)
+            s_postTraversalUntil = until;
+    } else if (isTraversal || isTp || isAttacked) {
+        const unsigned long long until = nowHook + 1000ull;
+        if (until > s_postTraversalUntil)
+            s_postTraversalUntil = until;
+    }
 
     const bool inCutscene = (nowHook - g_lastPlayerHeadMs >= kHookQuietMs)
         || !g_keepCameraOnHead.load(std::memory_order_relaxed)
@@ -4195,6 +4265,9 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     const float gameMovedX = pos[0] - g_rsLastWrittenX;
     const float gameMovedZ = pos[2] - g_rsLastWrittenZ;
     if (std::fabs(gameMovedX) > 1e-4f || std::fabs(gameMovedZ) > 1e-4f) {
+        const bool isIdleWait = ContainsCaseInsensitive(actName, "pl_act_wait")
+            || ContainsCaseInsensitive(actName, "pl_act_relax");
+        const bool recentVertMove = (s_lastVertMoveMs != 0 && nowHook - s_lastVertMoveMs < 1000ull);
         if (gameMovedX * gameMovedX + gameMovedZ * gameMovedZ > 120.0f * 120.0f) {
             // Discontinuity, spawn, or level load (> 1.2m in one frame): re-anchor cleanly at new position!
             g_rsAnchorX = pos[0] + neckOffsetX - curLeanX;
@@ -4208,7 +4281,8 @@ void UpdateRoomscaleCapsule(unsigned char* character)
                 g_rsAnchorZ += gameMovedZ;
             }
         } else if (stickActive || (s_lastStickMs != 0 && nowHook - s_lastStickMs < 250ull)
-            || isAttacked || isTraversal) {
+            || isAttacked || isTraversal || recentVertMove
+            || (actName[0] != '\0' && !isIdleWait)) {
             g_rsAnchorX += gameMovedX;
             g_rsAnchorZ += gameMovedZ;
         } else {

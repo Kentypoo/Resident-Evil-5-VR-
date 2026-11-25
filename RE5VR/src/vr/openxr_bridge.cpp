@@ -491,6 +491,14 @@ float HorizDist2D(const float a[3], const float b[3])
     return std::sqrt(dx * dx + dz * dz);
 }
 
+float Dist3D(const float a[3], const float b[3])
+{
+    const float dx = a[0] - b[0];
+    const float dy = a[1] - b[1];
+    const float dz = a[2] - b[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
 void ApplyDashCompTransform(const DashCompState& s, float pos[3], float rot[9])
 {
     if (!s.active)
@@ -2221,8 +2229,8 @@ void XrSubmitOneFrame()
 
                         const float errYawRaw = YawAngleDiffDeg(curYawRef, g_lastCompYawRef);
                         const float errYawComp = YawAngleDiffDeg(compYawRef, g_lastCompYawRef);
-                        const float errPosRaw = HorizDist2D(curMidPos, g_lastCompPos);
-                        const float errPosComp = HorizDist2D(compMidPos, g_lastCompPos);
+                        const float errPosRaw = Dist3D(curMidPos, g_lastCompPos);
+                        const float errPosComp = Dist3D(compMidPos, g_lastCompPos);
 
                         const bool yawCloserRaw = (errYawRaw + 5.0f < errYawComp);
                         const bool posCloserRaw = positionValid && g_havePrevRawPos && (errPosRaw + 0.25f < errPosComp);
@@ -2247,30 +2255,29 @@ void XrSubmitOneFrame()
                         }
                     } else {
                         g_dashReturnFocusedMs = 0;
-                    }
-
-                    if (!g_dashCompActive && g_havePrevRaw && curState != XR_SESSION_STATE_FOCUSED) {
-                        const float dYaw = YawAngleDiffDeg(curYawRef, g_prevRawYawRef);
-                        const float dPos = (positionValid && g_havePrevRawPos)
-                            ? HorizDist2D(curMidPos, g_prevRawPos)
-                            : 0.0f;
-                        if (dYaw > 8.0f || dPos > 0.25f) {
-                            g_dashCompQ = Mat3Multiply(Mat3Transpose(curYawRef), g_prevRawYawRef);
-                            if (positionValid && g_havePrevRawPos) {
-                                std::memcpy(g_dashVisPosOrigin, curMidPos, sizeof(g_dashVisPosOrigin));
-                                std::memcpy(g_dashFocusPosOrigin, g_prevRawPos, sizeof(g_dashFocusPosOrigin));
-                                std::memcpy(g_lastCompPos, g_prevRawPos, sizeof(g_lastCompPos));
-                            } else {
-                                std::memset(g_dashVisPosOrigin, 0, sizeof(g_dashVisPosOrigin));
-                                std::memset(g_dashFocusPosOrigin, 0, sizeof(g_dashFocusPosOrigin));
-                                std::memset(g_lastCompPos, 0, sizeof(g_lastCompPos));
+                        if (g_havePrevRaw && curState != XR_SESSION_STATE_FOCUSED) {
+                            const float dYaw = YawAngleDiffDeg(curYawRef, g_prevRawYawRef);
+                            const float dPos = (positionValid && g_havePrevRawPos)
+                                ? Dist3D(curMidPos, g_prevRawPos)
+                                : 0.0f;
+                            if (dYaw > 8.0f || dPos > 0.25f) {
+                                g_dashCompQ = Mat3Multiply(Mat3Transpose(curYawRef), g_prevRawYawRef);
+                                if (positionValid && g_havePrevRawPos) {
+                                    std::memcpy(g_dashVisPosOrigin, curMidPos, sizeof(g_dashVisPosOrigin));
+                                    std::memcpy(g_dashFocusPosOrigin, g_prevRawPos, sizeof(g_dashFocusPosOrigin));
+                                    std::memcpy(g_lastCompPos, g_prevRawPos, sizeof(g_lastCompPos));
+                                } else {
+                                    std::memset(g_dashVisPosOrigin, 0, sizeof(g_dashVisPosOrigin));
+                                    std::memset(g_dashFocusPosOrigin, 0, sizeof(g_dashFocusPosOrigin));
+                                    std::memset(g_lastCompPos, 0, sizeof(g_lastCompPos));
+                                }
+                                g_lastCompYawRef = g_prevRawYawRef;
+                                g_dashCompActive = true;
+                                g_dashReturnFocusedMs = 0;
+                                Log_Printf("XRBridge: dashboard STAGE shift detected (dYaw=%.1f deg, dPos=%.2f m) - "
+                                           "holding gameplay orientation",
+                                    dYaw, dPos);
                             }
-                            g_lastCompYawRef = g_prevRawYawRef;
-                            g_dashCompActive = true;
-                            g_dashReturnFocusedMs = 0;
-                            Log_Printf("XRBridge: dashboard STAGE shift detected (dYaw=%.1f deg, dPos=%.2f m) - "
-                                       "holding gameplay orientation",
-                                dYaw, dPos);
                         }
                     }
 

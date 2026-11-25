@@ -1077,7 +1077,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             pad.wButtons |= XINPUT_GAMEPAD_DPAD_RIGHT;
 
         // R1 (right bumper) = machete/knife (LB in RE5), L1 (left bumper) = map (RB in RE5).
-        if (hand[kRight].bumper || (off.squeeze > 0.5f && !settings.holsters))
+        // Off-hand grip is reserved for two-handed weapon gripping (not knife) on Steam Frame controllers.
+        if (hand[kRight].bumper)
             pad.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
         if (hand[kLeft].bumper)
             pad.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
@@ -1411,6 +1412,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         }
         s_wasGrip = gripNow;
         g_twoHandHeld = s_held;
+        if (s_held && !g_knifeLatched && !(isFrameController && hand[kRight].bumper))
+            pad.wButtons &= ~static_cast<WORD>(XINPUT_GAMEPAD_LEFT_SHOULDER);
 
         if (s_held && !g_twoHandCupped && dist > 0.05f) {
             // Where the held direction points now if only the gun hand moved,
@@ -2404,7 +2407,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         // the button rather than the player, and the swing cannot tell the
         // difference - but this gate could, and would have silently refused
         // every swing off a shoulder draw.
-        const bool knifeUp = ((off.squeeze > 0.5f && !settings.holsters)
+        const bool knifeUp = ((!isFrameController && off.squeeze > 0.5f && !settings.holsters && !g_twoHandHeld)
             || (isFrameController && hand[kRight].bumper)
             || (pad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0);
         if (!knifeUp)
