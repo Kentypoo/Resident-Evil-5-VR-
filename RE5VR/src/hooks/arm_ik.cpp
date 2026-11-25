@@ -740,6 +740,10 @@ struct ArmIkLeg {
     int upperAxis = 1, lowerAxis = 1;
     float upperSign = -1.0f, lowerSign = -1.0f;
     float bindFromPelvis[3] = {};
+    float standingRight = 0.0f;
+    float standingFwd = 0.0f;
+    float standingYawRad = 0.0f;
+    bool haveStandingFoot = false;
     bool valid = false;
 };
 
@@ -750,6 +754,7 @@ struct ArmIkLowerBody {
     int watchJoint = -1;
     float standingRootX = 0.0f, standingRootY = 0.0f, standingRootZ = 0.0f;
     bool haveStandingRoot = false;
+    bool haveLoggedStandingFeet = false;
     bool valid = false;
 };
 ArmIkLowerBody g_lowerBody = {};
@@ -3094,6 +3099,69 @@ void FindLowerBody(unsigned char* joints, unsigned char* character, const unsign
         g_lowerBody.watchJoint);
 }
 
+void UpdateStandingFeetCapture(const ArmIkBody& body, const float right[3], const float up[3], const float forward[3])
+{
+    if (!body.character || !g_lowerBody.left.valid || !g_lowerBody.right.valid)
+        return;
+    float charPos[4] = {};
+    float lAnkle[3] = {}, rAnkle[3] = {};
+    if (!TryRead(charPos, body.character + kOffBodyTransform + 0x30, sizeof(charPos))
+        || !JointWorldPos(body.joints, g_lowerBody.left.ankle, lAnkle)
+        || !JointWorldPos(body.joints, g_lowerBody.right.ankle, rAnkle)) {
+        return;
+    }
+
+    ArmIkLeg* mutLegs[2] = { &g_lowerBody.left, &g_lowerBody.right };
+    const float* anklePosPtrs[2] = { lAnkle, rAnkle };
+    float capR[2] = {}, capUp[2] = {}, capF[2] = {}, capYaw[2] = {};
+    for (int s = 0; s < 2; ++s) {
+        float d[3] = {};
+        Sub3(anklePosPtrs[s], charPos, d);
+        capR[s] = Dot3(d, right);
+        capUp[s] = Dot3(d, up);
+        capF[s] = Dot3(d, forward);
+        if (capUp[s] < 6.0f || capUp[s] > 24.0f
+            || std::fabs(capR[s]) > 45.0f || std::fabs(capF[s]) > 45.0f) {
+            return;
+        }
+        float yaw = 0.0f;
+        float toePos[3] = {};
+        if (mutLegs[s]->toe >= 0 && JointWorldPos(body.joints, mutLegs[s]->toe, toePos)) {
+            float dt[3] = {};
+            Sub3(toePos, anklePosPtrs[s], dt);
+            const float fwdProj = Dot3(dt, forward);
+            const float rgtProj = Dot3(dt, right);
+            if (fwdProj * fwdProj + rgtProj * rgtProj > 1.0f)
+                yaw = std::clamp(std::atan2(rgtProj, fwdProj), -0.65f, 0.65f);
+        }
+        capYaw[s] = yaw;
+    }
+
+    for (int s = 0; s < 2; ++s) {
+        ArmIkLeg& dst = *mutLegs[s];
+        const float above = std::clamp(capUp[s], 8.0f, 22.0f);
+        if (!dst.haveStandingFoot) {
+            dst.standingRight = capR[s];
+            dst.standingFwd = capF[s];
+            dst.standingYawRad = capYaw[s];
+            dst.ankleAboveFloor = above;
+            dst.haveStandingFoot = true;
+        } else {
+            dst.standingRight += (capR[s] - dst.standingRight) * 0.15f;
+            dst.standingFwd += (capF[s] - dst.standingFwd) * 0.15f;
+            dst.standingYawRad += (capYaw[s] - dst.standingYawRad) * 0.15f;
+            dst.ankleAboveFloor += (above - dst.ankleAboveFloor) * 0.15f;
+        }
+    }
+    if (!g_lowerBody.haveLoggedStandingFeet) {
+        g_lowerBody.haveLoggedStandingFeet = true;
+        constexpr float kRadToDeg = 180.0f / 3.1415926535f;
+        Log_Printf("LowerBodyIk: captured standing feet L(R=%.1f F=%.1f yaw=%.1fdeg up=%.1f) R(R=%.1f F=%.1f yaw=%.1fdeg up=%.1f)",
+            g_lowerBody.left.standingRight, g_lowerBody.left.standingFwd, g_lowerBody.left.standingYawRad * kRadToDeg, g_lowerBody.left.ankleAboveFloor,
+            g_lowerBody.right.standingRight, g_lowerBody.right.standingFwd, g_lowerBody.right.standingYawRad * kRadToDeg, g_lowerBody.right.ankleAboveFloor);
+    }
+}
+
 void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int count,
     const float right[3], const float up[3], const float forward[3],
     const float eyeAnchor[3], float upm)
@@ -3110,6 +3178,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     const bool wantLowerBody = duckDrop > 0.5f || haveFbtFeet || haveFbtWaist || inPickupAct;
 
     if (!wantLowerBody) {
+        const bool wasDriven = g_lowerBodyDriven;
         if (g_lowerBodyDriven) {
             ReleaseJointPos(body.joints, 0);
             ReleaseJointPose(body.joints, g_lowerBody.pelvis);
@@ -3121,6 +3190,8 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             }
             g_lowerBodyDriven = false;
         }
+        if (!wasDriven && !g_lowerBodyLocomoting && duckDrop < 0.1f && !inPickupAct && !body.aiming)
+            UpdateStandingFeetCapture(body, right, up, forward);
         return;
     }
 
@@ -3207,6 +3278,41 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     if (g_lowerBodyLocomoting)
         s_walkPhase += g_lowerBodyMoveDist * 0.055f;
 
+    constexpr float kDefaultOutwardCm = 19.0f;
+    constexpr float kDefaultHalfStaggerCm = 10.0f;
+    constexpr float kDefaultToeOutRad = 14.0f * (3.1415926535f / 180.0f);
+    float targetRight[2] = { -kDefaultOutwardCm, kDefaultOutwardCm };
+    float targetFwd[2] = { kDefaultHalfStaggerCm, -kDefaultHalfStaggerCm };
+    float targetYaw[2] = { -kDefaultToeOutRad, kDefaultToeOutRad };
+    if (g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot) {
+        const float baseRight[2] = { g_lowerBody.left.standingRight, g_lowerBody.right.standingRight };
+        const float baseFwd[2] = { g_lowerBody.left.standingFwd, g_lowerBody.right.standingFwd };
+        const float baseYaw[2] = { g_lowerBody.left.standingYawRad, g_lowerBody.right.standingYawRad };
+
+        float wideRight[2] = {
+            std::clamp((std::min)(baseRight[0], -kDefaultOutwardCm), -26.0f, -kDefaultOutwardCm),
+            std::clamp((std::max)(baseRight[1], kDefaultOutwardCm), kDefaultOutwardCm, 26.0f)
+        };
+        const float curDiff = baseFwd[0] - baseFwd[1];
+        const float frontSign = (curDiff >= -1.0f) ? 1.0f : -1.0f;
+        float wideFwd[2] = {};
+        if (std::fabs(curDiff) < 2.0f * kDefaultHalfStaggerCm) {
+            const float midFwd = 0.5f * (baseFwd[0] + baseFwd[1]);
+            wideFwd[0] = std::clamp(midFwd + frontSign * kDefaultHalfStaggerCm, -22.0f, 22.0f);
+            wideFwd[1] = std::clamp(midFwd - frontSign * kDefaultHalfStaggerCm, -22.0f, 22.0f);
+        } else {
+            wideFwd[0] = std::clamp(baseFwd[0], -22.0f, 22.0f);
+            wideFwd[1] = std::clamp(baseFwd[1], -22.0f, 22.0f);
+        }
+
+        const float widenAlpha = std::clamp((duckDrop - 0.5f) / 10.0f, 0.0f, 1.0f);
+        for (int s = 0; s < 2; ++s) {
+            targetRight[s] = baseRight[s] + (wideRight[s] - baseRight[s]) * widenAlpha;
+            targetFwd[s] = baseFwd[s] + (wideFwd[s] - baseFwd[s]) * widenAlpha;
+            targetYaw[s] = std::clamp(baseYaw[s], -0.60f, 0.60f);
+        }
+    }
+
     const ArmIkLeg* legs[2] = { &g_lowerBody.left, &g_lowerBody.right };
     for (int side = 0; side < 2; ++side) {
         const ArmIkLeg& leg = *legs[side];
@@ -3227,7 +3333,6 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             if (ankleTarget[1] < floorAnkleY)
                 ankleTarget[1] = floorAnkleY;
         } else {
-            const float stanceFwd = (side == 0) ? 3.0f : -3.0f;
             float strideFwd = 0.0f;
             float liftY = 0.0f;
             if (g_lowerBodyLocomoting) {
@@ -3235,11 +3340,11 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                 strideFwd = std::sin(phase) * std::clamp(g_lowerBodyMoveDist * 2.5f, 0.0f, 18.0f);
                 liftY = (std::max)(0.0f, std::cos(phase)) * std::clamp(g_lowerBodyMoveDist * 1.4f, 0.0f, 10.0f);
             }
-            const float footFwd = stanceFwd + strideFwd;
+            const float footFwd = targetFwd[side] + strideFwd;
             const float footUp = leg.ankleAboveFloor + liftY;
             for (int i = 0; i < 3; ++i) {
                 ankleTarget[i] = charPos[i]
-                    + right[i] * (sideOutward * 13.5f)
+                    + right[i] * targetRight[side]
                     + forward[i] * footFwd
                     + up[i] * footUp;
             }
@@ -3262,17 +3367,18 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         const float h = std::sqrt(hSq);
 
         float pole[3] = {};
+        bool havePole = false;
         if (haveRoomXform && ub.haveKnee[side]) {
             float trackedKnee[3] = {};
             xrPointToWorld(ub.kneeMeters[side], trackedKnee);
             Sub3(trackedKnee, hipPos, pole);
-            if (!Normalise3(pole)) {
-                for (int i = 0; i < 3; ++i)
-                    pole[i] = forward[i] + right[i] * (sideOutward * 0.25f);
-            }
-        } else {
+            havePole = Normalise3(pole);
+        }
+        if (!havePole) {
+            const float poleYaw = std::clamp(targetYaw[side], -0.50f, 0.50f);
+            const float pc = std::cos(poleYaw), ps = std::sin(poleYaw);
             for (int i = 0; i < 3; ++i)
-                pole[i] = forward[i] + right[i] * (sideOutward * 0.25f);
+                pole[i] = forward[i] * pc + right[i] * (ps + sideOutward * 0.15f);
         }
         const float along = Dot3(pole, dir);
         float perp[3] = { pole[0] - dir[0] * along, pole[1] - dir[1] * along, pole[2] - dir[2] * along };
@@ -3303,9 +3409,8 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         BasisForBone(leg.upperAxis, leg.upperSign, thighDir, perp, nullptr, handed, wantThigh);
         BasisForBone(leg.lowerAxis, leg.lowerSign, shinDir, perp, nullptr, handed, wantKnee);
 
-        constexpr float kToeOutRad = 8.0f * (3.1415926535f / 180.0f);
-        const float c = std::cos(kToeOutRad);
-        const float s = std::sin(kToeOutRad) * sideOutward;
+        const float c = std::cos(targetYaw[side]);
+        const float s = std::sin(targetYaw[side]);
         for (int i = 0; i < 3; ++i) {
             wantAnkle[0 * 3 + i] = -right[i] * c + forward[i] * s;
             wantAnkle[1 * 3 + i] = up[i];
