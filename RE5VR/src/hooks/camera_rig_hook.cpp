@@ -10131,7 +10131,6 @@ const Mine kMine[] = {
     { 0x440325, 5, "our melee blend call" },
     { 0x43C14E, 5, "our SetLookAt call redirect" },
     { 0x4426F1, 5, "our SetLookAt call redirect" },
-    { 0x20DB47, 2, "our steady hands" },
     { 0x76E78D, 6, "our steady hands" },
     { 0x76E80E, 6, "our steady hands" },
     { 0x787227, 8, "our steady hands" },

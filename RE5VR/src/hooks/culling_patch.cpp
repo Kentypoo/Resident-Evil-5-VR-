@@ -7,6 +7,7 @@
 
 #include <MinHook.h>
 #include <windows.h>
+#include <intrin.h>
 
 #include <atomic>
 #include <cmath>
@@ -49,6 +50,12 @@ constexpr uintptr_t kOffBioModelCullFrustum = 0x430DA0;
 constexpr uintptr_t kOffPlayerVtable0 = 0x0077FDF0;
 constexpr uintptr_t kOffShadowDraw = 0x22D230;
 constexpr uintptr_t kOffShadowRecvPrepared = 0x237E51;
+constexpr uintptr_t kOffCameraGetProjectionMatrix = 0x435C50;
+constexpr uintptr_t kRetOffShadowBuildCascadeProj = 0x2398C6;
+
+constexpr float kVrMainEffectiveProj22 = 10.0f;
+constexpr float kShadowCascadeEffectiveProj22 = 1.50f;
+constexpr float kShadowCascadeMaxFovDeg = 80.0f;
 
 typedef bool(__fastcall* SphereVisible_t)(void* camera, void* edxUnused, const float* sphere);
 SphereVisible_t g_origSphereVisible = nullptr;
@@ -66,48 +73,28 @@ uintptr_t g_playerVtable0 = 0;
 typedef void(__fastcall* ShadowDraw_t)(void* shadow, void* edxUnused, void* renderCtx);
 ShadowDraw_t g_origShadowDraw = nullptr;
 
-struct RenderViewLodEntry {
-    const void* renderView;
-    float origLodScale;
-};
-constexpr int kMaxRenderViewLodEntries = 8;
-SRWLOCK g_lodScaleLock = SRWLOCK_INIT;
-RenderViewLodEntry g_lodScaleEntries[kMaxRenderViewLodEntries] = {};
-int g_lodScaleNextSlot = 0;
+typedef void*(__fastcall* CameraGetProj_t)(void* camera, void* edxUnused, float* outMatrix);
+CameraGetProj_t g_origCameraGetProj = nullptr;
 
-void RecordOrigLodScale(const void* renderView, float origLodScale)
-{
-    if (!renderView || !(origLodScale > 0.0f && origLodScale < 1e6f))
-        return;
-    AcquireSRWLockExclusive(&g_lodScaleLock);
-    for (int i = 0; i < kMaxRenderViewLodEntries; ++i) {
-        if (g_lodScaleEntries[i].renderView == renderView) {
-            g_lodScaleEntries[i].origLodScale = origLodScale;
-            ReleaseSRWLockExclusive(&g_lodScaleLock);
-            return;
-        }
-    }
-    g_lodScaleEntries[g_lodScaleNextSlot].renderView = renderView;
-    g_lodScaleEntries[g_lodScaleNextSlot].origLodScale = origLodScale;
-    g_lodScaleNextSlot = (g_lodScaleNextSlot + 1) % kMaxRenderViewLodEntries;
-    ReleaseSRWLockExclusive(&g_lodScaleLock);
-}
+uintptr_t g_exeBase = 0;
+std::atomic<float> g_lastVrMainLodScale{ 0.0f };
 
-bool LookupOrigLodScale(const void* renderView, float* outOrig)
+bool ComputeLodScaleFromSRender(uintptr_t base, float effectiveProj22, float* outLodScale)
 {
-    if (!renderView || !outOrig)
+    if (!base || !(effectiveProj22 > 0.0f) || !outLodScale)
         return false;
-    bool found = false;
-    AcquireSRWLockShared(&g_lodScaleLock);
-    for (int i = 0; i < kMaxRenderViewLodEntries; ++i) {
-        if (g_lodScaleEntries[i].renderView == renderView) {
-            *outOrig = g_lodScaleEntries[i].origLodScale;
-            found = true;
-            break;
-        }
+    __try {
+        unsigned char* sRender = *reinterpret_cast<unsigned char**>(base + 0xE345D4);
+        if (!sRender)
+            return false;
+        const float baseLodDist = *reinterpret_cast<const float*>(sRender + 0x28);
+        if (!(baseLodDist > 0.01f && baseLodDist < 1e6f))
+            return false;
+        *outLodScale = 1.0f / (baseLodDist * effectiveProj22);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
-    ReleaseSRWLockShared(&g_lodScaleLock);
-    return found;
 }
 
 unsigned char* ReadRenderViewSafe(void* renderCtx, unsigned char* outViewType)
@@ -133,6 +120,24 @@ bool WriteLodScaleSafe(unsigned char* renderView, float val, float* outPrev)
         if (outPrev)
             *outPrev = *pLodScale;
         *pLodScale = val;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SwapCameraFovSafe(void* camera, float newFov, bool clampIfGreater, float* outSavedFov)
+{
+    if (!camera)
+        return false;
+    __try {
+        float* pFov = reinterpret_cast<float*>(static_cast<unsigned char*>(camera) + 0x24);
+        const float curFov = *pFov;
+        if (clampIfGreater && !(curFov > newFov && curFov < 179.9f))
+            return false;
+        if (outSavedFov)
+            *outSavedFov = curFov;
+        *pFov = newFov;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -195,27 +200,33 @@ void __fastcall hkShadowDraw(void* shadow, void* edxUnused, void* renderCtx)
     bool restored = false;
 
     if (renderView && viewType == 1) {
+        const uintptr_t base = g_exeBase ? g_exeBase : reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
         float shadowLodScale = 0.0f;
-        const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
-        __try {
-            unsigned char* sRender = base ? *reinterpret_cast<unsigned char**>(base + 0xE345D4) : nullptr;
-            if (sRender) {
-                const float baseLodDist = *reinterpret_cast<const float*>(sRender + 0x28);
-                if (baseLodDist > 1.0f && baseLodDist < 1e7f)
-                    shadowLodScale = 1.0f / (baseLodDist * 1.05f);
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-        }
-        if (!(shadowLodScale > 0.0f && shadowLodScale < 1e6f))
-            LookupOrigLodScale(renderView, &shadowLodScale);
-        if (shadowLodScale > 0.0f && shadowLodScale < 1e6f)
-            restored = WriteLodScaleSafe(renderView, shadowLodScale, &savedLodScale);
+        if (!ComputeLodScaleFromSRender(base, kShadowCascadeEffectiveProj22, &shadowLodScale))
+            shadowLodScale = 1.0f / (0.5f * kShadowCascadeEffectiveProj22);
+        restored = WriteLodScaleSafe(renderView, shadowLodScale, &savedLodScale);
     }
 
     g_origShadowDraw(shadow, edxUnused, renderCtx);
 
     if (restored && renderView)
         WriteLodScaleSafe(renderView, savedLodScale, nullptr);
+}
+
+void* __fastcall hkCameraGetProjectionMatrix(void* camera, void* edxUnused, float* outMatrix)
+{
+    if (CameraRigHook_IsVrActive() && camera && g_exeBase != 0) {
+        const uintptr_t retOff = reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_exeBase;
+        if (retOff == kRetOffShadowBuildCascadeProj) {
+            float savedFov = 0.0f;
+            const bool swapped = SwapCameraFovSafe(camera, kShadowCascadeMaxFovDeg, true, &savedFov);
+            void* result = g_origCameraGetProj(camera, edxUnused, outMatrix);
+            if (swapped)
+                SwapCameraFovSafe(camera, savedFov, false, nullptr);
+            return result;
+        }
+    }
+    return g_origCameraGetProj(camera, edxUnused, outMatrix);
 }
 
 volatile LONG g_calls = 0;
@@ -713,15 +724,17 @@ extern "C" void __cdecl RenderViewBuilt(void* renderCtx)
         unsigned char* sRender = base ? *reinterpret_cast<unsigned char**>(base + 0xE345D4) : nullptr;
         if (sRender) {
             *reinterpret_cast<int*>(sRender + 0x17550) = 0; // force mLodOffset = 0 (highest quality LOD table)
-            const float baseLodDist = *reinterpret_cast<float*>(sRender + 0x28);
-            float* pLodScale = reinterpret_cast<float*>(renderView + 0x1F0);
-            if (isMainScene)
-                RecordOrigLodScale(renderView, *pLodScale);
-            if (baseLodDist > 1.0f && baseLodDist < 1e7f) {
-                *pLodScale = 1.0f / (baseLodDist * 10.0f);
-            } else if (*pLodScale > 0.0f && *pLodScale < 1e6f) {
-                *pLodScale *= 0.08f;
-            }
+        }
+        float* pLodScale = reinterpret_cast<float*>(renderView + 0x1F0);
+        float vrLodScale = 0.0f;
+        if (ComputeLodScaleFromSRender(base, kVrMainEffectiveProj22, &vrLodScale)) {
+            *pLodScale = vrLodScale;
+        } else if (*pLodScale > 0.0f && *pLodScale < 1e6f) {
+            *pLodScale *= 0.08f;
+            vrLodScale = *pLodScale;
+        }
+        if (isMainScene && vrLodScale > 0.0f && vrLodScale < 1e6f) {
+            g_lastVrMainLodScale.store(vrLodScale, std::memory_order_relaxed);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -748,7 +761,7 @@ extern "C" void __cdecl ShadowRecvPrepared(void* renderCtx)
 {
     if (!renderCtx || !CameraRigHook_IsVrActive())
         return;
-    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    const uintptr_t base = g_exeBase ? g_exeBase : reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
     __try {
         unsigned char* renderView = *reinterpret_cast<unsigned char**>(static_cast<unsigned char*>(renderCtx) + 8);
         if (!renderView)
@@ -757,12 +770,13 @@ extern "C" void __cdecl ShadowRecvPrepared(void* renderCtx)
         // Restore VR main-scene mLodScale before DrawShadowRecv (viewType == 4) runs so shadow
         // receiver meshes use the exact same LOD 0 geometry as Z-prepass, eliminating black
         // LOD-mismatch Z-fighting triangles across floors, walls, and characters.
-        unsigned char* sRender = base ? *reinterpret_cast<unsigned char**>(base + 0xE345D4) : nullptr;
-        if (sRender) {
-            const float baseLodDist = *reinterpret_cast<const float*>(sRender + 0x28);
-            if (baseLodDist > 1.0f && baseLodDist < 1e7f)
-                *reinterpret_cast<float*>(renderView + 0x1F0) = 1.0f / (baseLodDist * 10.0f);
+        float vrLodScale = 0.0f;
+        if (!ComputeLodScaleFromSRender(base, kVrMainEffectiveProj22, &vrLodScale)) {
+            vrLodScale = g_lastVrMainLodScale.load(std::memory_order_relaxed);
+            if (!(vrLodScale > 0.0f && vrLodScale < 1e6f))
+                vrLodScale = 1.0f / (0.5f * kVrMainEffectiveProj22);
         }
+        *reinterpret_cast<float*>(renderView + 0x1F0) = vrLodScale;
 
         // Gently pad the 6 tight shadow-receiver planes by 3m so floor under Chris never culls
         // when looking down in VR, without adding 200 km bloat.
@@ -798,6 +812,7 @@ void CullingPatch_NoteMainCamera(void* camera)
 void CullingPatch_Install()
 {
     const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    g_exeBase = base;
     void* target = reinterpret_cast<void*>(base + kOffSphereVisible);
 
     // push ebp / mov ebp,esp / and esp,-16 / mov eax,[ebp+8]
@@ -929,6 +944,22 @@ void CullingPatch_Install()
             g_shadowRecvHooked ? "OK" : "FAILED", static_cast<int>(srt));
     } else {
         Log_Printf("CullingPatch_Install: uShadow::RenderShadowMap bytes at exe+237E51 don't match");
+    }
+
+    // cCamera::GetProjectionMatrix (exe+0x435C50): clamp dynamic wide-FOV to steady shadow cascade FOV
+    void* getProjTarget = reinterpret_cast<void*>(base + kOffCameraGetProjectionMatrix);
+    static const unsigned char kGetProjPrologue[] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0xD9, 0x41, 0x20, 0xF3, 0x0F, 0x10, 0x41, 0x24
+    };
+    if (std::memcmp(getProjTarget, kGetProjPrologue, sizeof(kGetProjPrologue)) == 0) {
+        MH_STATUS gpt = MH_CreateHook(getProjTarget, reinterpret_cast<void*>(&hkCameraGetProjectionMatrix),
+            reinterpret_cast<void**>(&g_origCameraGetProj));
+        if (gpt == MH_OK || gpt == MH_ERROR_ALREADY_CREATED)
+            gpt = MH_EnableHook(getProjTarget);
+        Log_Printf("CullingPatch_Install: cCamera::GetProjectionMatrix shadow-FOV hook at exe+435C50 -> %d",
+            static_cast<int>(gpt));
+    } else {
+        Log_Printf("CullingPatch_Install: cCamera::GetProjectionMatrix prologue at exe+435C50 doesn't match");
     }
 }
 
