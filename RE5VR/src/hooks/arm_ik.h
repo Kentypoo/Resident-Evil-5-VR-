@@ -154,6 +154,22 @@ bool ArmIk_GetUnitsPerMetre(int hand, float* out);
 // are not being driven.
 bool ArmIk_GetBarrelInController(float out[3]);
 
+enum class ArmIkWeaponGrip {
+    Unknown = 0, // fallback if equipped weapon ID cannot be read
+    None,        // 1-handed non-guns (knives, grenades, mines, bow, stun rod, eggs, empty)
+    Cupped,      // pistols & magnums ONLY
+    Forward,     // SMGs, shotguns, rifles, grenade launcher, RPG, flamethrower ONLY
+    TopHandle,   // Gatling Gun (WP15) ONLY
+};
+
+struct ArmIkWeaponGripInfo {
+    ArmIkWeaponGrip kind = ArmIkWeaponGrip::Unknown;
+    int weaponId = -1;
+    float barrelLenCm = 0.0f;
+};
+
+ArmIkWeaponGripInfo ArmIk_GetWeaponGripInfo();
+
 // Developer, from EndScene: whether anything moved the gun wrist after the
 // solve posed it, which tells a recoil layer overriding us apart from the
 // weapon model's own firing animation.

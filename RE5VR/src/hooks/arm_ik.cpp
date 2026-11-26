@@ -716,6 +716,27 @@ unsigned char* g_poseQuatJoints[kArmBodies] = {};
 float g_posePos[kArmBodies][kMaxJoints][3] = {};
 bool g_posePosValid[kArmBodies][kMaxJoints] = {};
 
+constexpr DWORD kOffModelJoints = 0x318;
+constexpr int kMaxGunJoints = 64;
+
+struct RawPoseSlot {
+    unsigned char* joints;
+    volatile LONG seq;
+    float quat[4];
+};
+RawPoseSlot g_rawPose[kMaxJoints] = {};
+
+float g_gunRecoilMat[16] = {
+    1.0f, 0.0f, 0.0f, 0.0f,
+    0.0f, 1.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 1.0f, 0.0f,
+    0.0f, 0.0f, 0.0f, 1.0f
+};
+bool g_gunRecoilActive = false;
+
+SRWLOCK g_weaponGripLock = SRWLOCK_INIT;
+ArmIkWeaponGripInfo g_weaponGripInfo = {};
+
 std::atomic<float> g_currentDuckDrop{ 0.0f };
 bool g_duckEngaged = false;
 float g_smoothDuckDrop = 0.0f;
@@ -1357,6 +1378,477 @@ bool OrientJointWorldByDelta(unsigned char* joints, int idx, const float M[9], c
         return false;
     TryWrite(jp + kOffJointWorldPos, pos, sizeof(pos));
     return true;
+}
+
+void BlendRot(const float a[9], const float b[9], float t, float out[9]);
+
+int ReadEquippedWeaponId(unsigned char* character)
+{
+    if (!character || reinterpret_cast<uintptr_t>(character) < 0x10000)
+        return -1;
+    // Matches Capcom's 0x00C4B700(0xE) + 0x00B699B1 equipped weapon lookup in [character + 0x21A0].
+    for (int i = 0; i < 24; ++i) {
+        unsigned char slot[0x30] = {};
+        if (!TryRead(slot, character + 0x21A0 + 4 + i * 0x30, sizeof(slot)))
+            break;
+        unsigned int eq = 0;
+        std::memcpy(&eq, slot + 0x1C, sizeof(eq));
+        if (slot[0x29] != 1 || eq != 1)
+            continue;
+        unsigned int itemId = 0;
+        std::memcpy(&itemId, slot + 0x04, sizeof(itemId));
+        if ((itemId & 0xFF00u) == 0x0100u)
+            return static_cast<int>(itemId & 0xFFu);
+    }
+    return -1;
+}
+
+ArmIkWeaponGrip ClassifyWeaponId(int wid)
+{
+    switch (wid) {
+    // Handguns & Magnums -> Cupped ONLY
+    case 0x02: case 0x0B: case 0x10: case 0x11: case 0x12: case 0x18:
+    case 0x1A: case 0x1B: case 0x1E: case 0x1F: case 0x28: case 0x29:
+        return ArmIkWeaponGrip::Cupped;
+    // SMGs, Shotguns, Rifles, Grenade Launchers, RPG, Flamethrower -> Forward under-barrel ONLY
+    case 0x03: case 0x04: case 0x05: case 0x09: case 0x0C: case 0x0D:
+    case 0x13: case 0x16: case 0x17: case 0x19: case 0x1C: case 0x1D:
+    case 0x20: case 0x21: case 0x25: case 0x26: case 0x27: case 0x2A:
+    case 0x34: case 0x35: case 0x38: case 0x39: case 0x3A: case 0x3B:
+        return ArmIkWeaponGrip::Forward;
+    // Gatling Gun -> Top carry handle ONLY
+    case 0x15:
+        return ArmIkWeaponGrip::TopHandle;
+    // Knives, Grenades, Mines, Bow, Stun Rod, Utility, Vehicle turrets -> 1-handed / No two-hand grip
+    case 0x00: case 0x01: case 0x06: case 0x07: case 0x08: case 0x0A:
+    case 0x0E: case 0x0F: case 0x14: case 0x22: case 0x23: case 0x24:
+    case 0x2B: case 0x2C: case 0x2D: case 0x2E: case 0x2F: case 0x30:
+    case 0x31: case 0x32: case 0x33: case 0x36: case 0x37:
+        return ArmIkWeaponGrip::None;
+    default:
+        return ArmIkWeaponGrip::Unknown;
+    }
+}
+
+const char* WeaponGripName(ArmIkWeaponGrip kind)
+{
+    switch (kind) {
+    case ArmIkWeaponGrip::None: return "none (1-handed)";
+    case ArmIkWeaponGrip::Cupped: return "cupped pistol";
+    case ArmIkWeaponGrip::Forward: return "under-barrel foregrip";
+    case ArmIkWeaponGrip::TopHandle: return "top carry handle";
+    default: return "unknown";
+    }
+}
+
+bool MeasureWeaponForegripRef(unsigned char* character, const float gunWristPos[3], const float gunWristRot[9],
+    float cmPerUnit, float* outBarrelLenCm, float* outUnderZCm, float* outBarrelYCm)
+{
+    if (outBarrelLenCm) *outBarrelLenCm = 0.0f;
+    if (outUnderZCm) *outUnderZCm = 0.0f;
+    if (outBarrelYCm) *outBarrelYCm = -2.4f;
+    if (!character || reinterpret_cast<uintptr_t>(character) < 0x10000 || !(cmPerUnit > 0.01f))
+        return false;
+
+    unsigned char* activeWeapon = nullptr;
+    if (!TryRead(&activeWeapon, character + 0x2634, sizeof(activeWeapon))
+        || reinterpret_cast<uintptr_t>(activeWeapon) < 0x10000)
+        return false;
+    unsigned char* wJoints = nullptr;
+    unsigned char* wRemap = nullptr;
+    if (!TryRead(&wJoints, activeWeapon + kOffModelJoints, sizeof(wJoints))
+        || reinterpret_cast<uintptr_t>(wJoints) < 0x10000
+        || !TryRead(&wRemap, activeWeapon + 0x31C, sizeof(wRemap))
+        || reinterpret_cast<uintptr_t>(wRemap) < 0x10000)
+        return false;
+
+    auto readBoneRel = [&](int remapOff, float outRel[3]) -> bool {
+        unsigned char idx = 0xFF;
+        if (!TryRead(&idx, wRemap + remapOff, 1) || idx == 0xFF || idx >= kMaxGunJoints)
+            return false;
+        float m[16] = {};
+        if (!TryRead(m, wJoints + idx * kJointStride + kOffJointWorldMatrix, sizeof(m))
+            || std::fabs(m[15] - 1.0f) > 1e-2f
+            || !std::isfinite(m[12]) || !std::isfinite(m[13]) || !std::isfinite(m[14]))
+            return false;
+        const float d[3] = { m[12] - gunWristPos[0], m[13] - gunWristPos[1], m[14] - gunWristPos[2] };
+        for (int r = 0; r < 3; ++r)
+            outRel[r] = Dot3(gunWristRot + r * 3, d) * cmPerUnit;
+        return true;
+    };
+
+    float r64[3] = {}, r65[3] = {};
+    const bool have64 = readBoneRel(0x64, r64);
+    const bool have65 = readBoneRel(0x65, r65);
+    if (!have64 && !have65)
+        return false;
+
+    const float barrelLenCm = (std::max)(have65 ? -r65[0] : 0.0f, have64 ? -r64[0] : 0.0f);
+    if (!(barrelLenCm > 5.0f))
+        return false;
+
+    const float underZCm = (have64 && have65) ? (std::min)(r64[2], r65[2]) : (have64 ? r64[2] : r65[2]);
+    const float barrelYCm = have64 ? r64[1] : r65[1];
+    if (outBarrelLenCm) *outBarrelLenCm = barrelLenCm;
+    if (outUnderZCm) *outUnderZCm = underZCm;
+    if (outBarrelYCm) *outBarrelYCm = barrelYCm;
+    return true;
+}
+
+void PublishWeaponGripInfo(unsigned char* character, const float gunWristPos[3], const float gunWristRot[9],
+    float cmPerUnit)
+{
+    ArmIkWeaponGripInfo info = {};
+    unsigned char* activeWeapon = nullptr;
+    const bool haveActive = character && reinterpret_cast<uintptr_t>(character) >= 0x10000
+        && TryRead(&activeWeapon, character + 0x2634, sizeof(activeWeapon))
+        && reinterpret_cast<uintptr_t>(activeWeapon) >= 0x10000;
+
+    if (!haveActive) {
+        info.kind = ArmIkWeaponGrip::None;
+        info.weaponId = -1;
+        info.barrelLenCm = 0.0f;
+    } else {
+        char actName[96] = {};
+        if (CameraRigHook_GetPlayerActionName(character, actName, sizeof(actName))
+            && std::strstr(actName, "knife") != nullptr) {
+            info.kind = ArmIkWeaponGrip::None;
+            info.weaponId = 0x01;
+            info.barrelLenCm = 0.0f;
+        } else {
+            info.weaponId = ReadEquippedWeaponId(character);
+            info.kind = ClassifyWeaponId(info.weaponId);
+            float barrelLenCm = 0.0f;
+            if (MeasureWeaponForegripRef(character, gunWristPos, gunWristRot, cmPerUnit, &barrelLenCm, nullptr, nullptr))
+                info.barrelLenCm = barrelLenCm;
+            if (info.kind == ArmIkWeaponGrip::Unknown && info.barrelLenCm > 5.0f) {
+                info.kind = (info.barrelLenCm < 24.0f) ? ArmIkWeaponGrip::Cupped : ArmIkWeaponGrip::Forward;
+            }
+        }
+    }
+
+    AcquireSRWLockExclusive(&g_weaponGripLock);
+    g_weaponGripInfo = info;
+    ReleaseSRWLockExclusive(&g_weaponGripLock);
+
+    static ArmIkWeaponGrip s_loggedKind = ArmIkWeaponGrip::Unknown;
+    static int s_loggedWid = -999;
+    if (info.kind != s_loggedKind || info.weaponId != s_loggedWid) {
+        s_loggedKind = info.kind;
+        s_loggedWid = info.weaponId;
+        if (info.weaponId >= 0 || info.kind != ArmIkWeaponGrip::Unknown) {
+            Log_Printf("TwoHand: active weapon wid=0x%02X -> %s (barrel %.1f cm)",
+                info.weaponId >= 0 ? (info.weaponId & 0xFF) : 0xFF, WeaponGripName(info.kind), info.barrelLenCm);
+        }
+    }
+}
+
+unsigned char* g_recoilJoints = nullptr;
+unsigned char* g_recoilWeapon = nullptr;
+bool g_recoilHaveBase = false;
+float g_recoilBaseRot[9] = {};
+float g_recoilBasePos[3] = {};
+unsigned long long g_recoilLastFireMs = 0;
+float g_recoilAimEnv = 0.0f;
+unsigned long g_recoilLastPgSeq[kMaxJoints] = {};
+unsigned long g_recoilLastOpSeq[kMaxJoints] = {};
+bool g_recoilLastPickGuard[kMaxJoints] = {};
+
+void SetIdentityRecoilMat()
+{
+    g_gunRecoilMat[0] = 1.0f;  g_gunRecoilMat[1] = 0.0f;  g_gunRecoilMat[2] = 0.0f;  g_gunRecoilMat[3] = 0.0f;
+    g_gunRecoilMat[4] = 0.0f;  g_gunRecoilMat[5] = 1.0f;  g_gunRecoilMat[6] = 0.0f;  g_gunRecoilMat[7] = 0.0f;
+    g_gunRecoilMat[8] = 0.0f;  g_gunRecoilMat[9] = 0.0f;  g_gunRecoilMat[10] = 1.0f; g_gunRecoilMat[11] = 0.0f;
+    g_gunRecoilMat[12] = 0.0f; g_gunRecoilMat[13] = 0.0f; g_gunRecoilMat[14] = 0.0f; g_gunRecoilMat[15] = 1.0f;
+    g_gunRecoilActive = false;
+}
+
+void ResetGunRecoil()
+{
+    SetIdentityRecoilMat();
+    g_recoilHaveBase = false;
+    g_recoilLastFireMs = 0;
+    g_recoilAimEnv = 0.0f;
+}
+
+void UpdateGunRecoil(const ArmIkBody& body, const unsigned char* parents, int count, const XrInputSettings& settings)
+{
+    if (!body.joints || !body.character || !body.left.valid || !body.right.valid
+        || g_quatConvention < 0 || g_boneInRow < 0
+        || g_playerAttacked.load(std::memory_order_relaxed)
+        || g_playerTpAction.load(std::memory_order_relaxed)) {
+        ResetGunRecoil();
+        return;
+    }
+
+    unsigned char* activeWeapon = nullptr;
+    if (!TryRead(&activeWeapon, body.character + 0x2634, sizeof(activeWeapon))
+        || reinterpret_cast<uintptr_t>(activeWeapon) < 0x10000) {
+        ResetGunRecoil();
+        g_recoilWeapon = nullptr;
+        return;
+    }
+
+    char actName[96] = {};
+    const bool haveAct = CameraRigHook_GetPlayerActionName(body.character, actName, sizeof(actName));
+    const bool suppressAct = CameraRigHook_IsPlayerInPickupAction(body.character)
+        || (haveAct && (std::strstr(actName, "weapon_reload") != nullptr
+            || std::strstr(actName, "weapon_change") != nullptr
+            || std::strstr(actName, "knife") != nullptr));
+    if (suppressAct) {
+        ResetGunRecoil();
+        return;
+    }
+
+    if (g_recoilJoints != body.joints) {
+        std::memset(g_recoilLastPgSeq, 0, sizeof(g_recoilLastPgSeq));
+        std::memset(g_recoilLastOpSeq, 0, sizeof(g_recoilLastOpSeq));
+        std::memset(g_recoilLastPickGuard, 0, sizeof(g_recoilLastPickGuard));
+        g_recoilJoints = body.joints;
+        g_recoilWeapon = activeWeapon;
+        ResetGunRecoil();
+    } else if (g_recoilWeapon != activeWeapon) {
+        g_recoilWeapon = activeWeapon;
+        ResetGunRecoil();
+    }
+
+    const ArmIkArm& gArm = settings.characterLeftHanded ? body.left : body.right;
+    if (!gArm.valid || gArm.wrist < 0 || gArm.wrist >= count) {
+        ResetGunRecoil();
+        return;
+    }
+
+    int attachIdx = gArm.wrist;
+    {
+        unsigned char wLinks[4] = {};
+        float wBind[4] = {};
+        if (TryRead(wLinks, body.joints + attachIdx * kJointStride + kOffJointLinks, sizeof(wLinks))
+            && TryRead(wBind, body.joints + attachIdx * kJointStride + kOffJointBindOffset, sizeof(wBind))
+            && Length3(wBind) < 1.0f) {
+            const int p = wLinks[1];
+            if (p >= 0 && p < count && p != gArm.elbow && p != attachIdx)
+                attachIdx = p;
+        }
+    }
+
+    bool isLeftAnc[kMaxJoints] = {};
+    for (int j = body.left.shoulder; j >= 0 && j < count; ) {
+        isLeftAnc[j] = true;
+        const int up = parents[j];
+        if (up == 0xFF || up == j || up >= count)
+            break;
+        j = up;
+    }
+    int chestPivot = -1;
+    for (int j = body.right.shoulder; j >= 0 && j < count; ) {
+        if (isLeftAnc[j]) {
+            chestPivot = j;
+            break;
+        }
+        const int up = parents[j];
+        if (up == 0xFF || up == j || up >= count)
+            break;
+        j = up;
+    }
+    if (chestPivot < 0) {
+        ResetGunRecoil();
+        return;
+    }
+
+    int chain[16] = {};
+    int chainLen = 0;
+    bool hitChest = false;
+    for (int j = attachIdx; j >= 0 && j < count && chainLen < 16; ) {
+        if (j == chestPivot) {
+            hitChest = true;
+            break;
+        }
+        chain[chainLen++] = j;
+        const int up = parents[j];
+        if (up == 0xFF || up == j || up >= count)
+            break;
+        j = up;
+    }
+    if (!hitChest || chainLen <= 0) {
+        ResetGunRecoil();
+        return;
+    }
+
+    auto readRawQuat = [&](int j, float outQ[4]) -> bool {
+        if (j < 0 || j >= kMaxJoints)
+            return false;
+        unsigned long pgSeq = 0;
+        float pgQ[4] = {};
+        const bool havePg = PoseGuard_GetRawQuat(body.joints, j, pgQ, &pgSeq);
+
+        unsigned long opSeq = 0;
+        float opQ[4] = {};
+        bool haveOp = false;
+        const RawPoseSlot& rp = g_rawPose[j];
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const LONG s1 = InterlockedCompareExchange(const_cast<volatile LONG*>(&rp.seq), 0, 0);
+            if (s1 <= 0 || (s1 & 1) != 0)
+                continue;
+            if (rp.joints != body.joints)
+                break;
+            std::memcpy(opQ, rp.quat, sizeof(opQ));
+            const LONG s2 = InterlockedCompareExchange(const_cast<volatile LONG*>(&rp.seq), 0, 0);
+            if (s1 == s2) {
+                const float ql2 = opQ[0] * opQ[0] + opQ[1] * opQ[1] + opQ[2] * opQ[2] + opQ[3] * opQ[3];
+                if (ql2 > 0.85f && ql2 < 1.15f) {
+                    opSeq = static_cast<unsigned long>(s2);
+                    haveOp = true;
+                }
+                break;
+            }
+        }
+
+        if (havePg && pgSeq != g_recoilLastPgSeq[j]) {
+            g_recoilLastPgSeq[j] = pgSeq;
+            g_recoilLastPickGuard[j] = true;
+            std::memcpy(outQ, pgQ, sizeof(pgQ));
+        } else if (haveOp && opSeq != g_recoilLastOpSeq[j]) {
+            g_recoilLastOpSeq[j] = opSeq;
+            g_recoilLastPickGuard[j] = false;
+            std::memcpy(outQ, opQ, sizeof(opQ));
+        } else if (havePg && (g_recoilLastPickGuard[j] || !haveOp)) {
+            std::memcpy(outQ, pgQ, sizeof(pgQ));
+        } else if (haveOp) {
+            std::memcpy(outQ, opQ, sizeof(opQ));
+        } else if (!g_poseQuatValid[kPlayerBody][j]
+            && TryRead(outQ, body.joints + j * kJointStride + kOffJointLocalRot, sizeof(float) * 4)) {
+            const float ql2 = outQ[0] * outQ[0] + outQ[1] * outQ[1] + outQ[2] * outQ[2] + outQ[3] * outQ[3];
+            if (!(ql2 > 0.85f && ql2 < 1.15f))
+                return false;
+        } else {
+            return false;
+        }
+
+        const float len = std::sqrt(outQ[0] * outQ[0] + outQ[1] * outQ[1] + outQ[2] * outQ[2] + outQ[3] * outQ[3]);
+        if (!(len > 0.5f))
+            return false;
+        for (int k = 0; k < 4; ++k)
+            outQ[k] /= len;
+        return true;
+    };
+
+    float R[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+    float P[3] = { 0.0f, 0.0f, 0.0f };
+    for (int ci = chainLen - 1; ci >= 0; --ci) {
+        const int j = chain[ci];
+        float bind[4] = {};
+        if (!TryRead(bind, body.joints + j * kJointStride + kOffJointBindOffset, sizeof(bind))) {
+            ResetGunRecoil();
+            return;
+        }
+        for (int k = 0; k < 3; ++k) {
+            P[k] += g_boneInRow
+                ? (bind[0] * R[k] + bind[1] * R[3 + k] + bind[2] * R[6 + k])
+                : (bind[0] * R[k * 3] + bind[1] * R[k * 3 + 1] + bind[2] * R[k * 3 + 2]);
+        }
+        float q[4] = {}, localR[9] = {}, nextR[9] = {};
+        if (!readRawQuat(j, q)) {
+            SetIdentityRecoilMat();
+            return;
+        }
+        QuatToMat3(q, g_quatConvention == 1, localR);
+        Mul3(localR, R, nextR);
+        std::memcpy(R, nextR, sizeof(R));
+    }
+
+    const unsigned long long nowMs = GetTickCount64();
+    const unsigned long long shotMs = XrInput_LastShotMs();
+    const bool inFireAct = haveAct && std::strstr(actName, "weapon_fire") != nullptr;
+    if (inFireAct || (shotMs && nowMs >= shotMs && (nowMs - shotMs) < 250ull))
+        g_recoilLastFireMs = nowMs;
+
+    const unsigned long long ageMs = (g_recoilLastFireMs && nowMs >= g_recoilLastFireMs)
+        ? (nowMs - g_recoilLastFireMs) : 9999ull;
+    const bool firingWindow = ageMs < 750ull;
+
+    if (!firingWindow) {
+        SetIdentityRecoilMat();
+        const bool inWeaponReady = haveAct
+            && (std::strstr(actName, "weapon_ready") != nullptr
+                || std::strstr(actName, "ready_wait") != nullptr);
+        if (body.aiming || inWeaponReady) {
+            std::memcpy(g_recoilBaseRot, R, sizeof(g_recoilBaseRot));
+            std::memcpy(g_recoilBasePos, P, sizeof(g_recoilBasePos));
+            g_recoilHaveBase = true;
+            g_recoilAimEnv = 1.0f;
+        } else {
+            g_recoilHaveBase = false;
+            g_recoilAimEnv = 0.0f;
+        }
+        return;
+    }
+
+    if (!g_recoilHaveBase) {
+        std::memcpy(g_recoilBaseRot, R, sizeof(g_recoilBaseRot));
+        std::memcpy(g_recoilBasePos, P, sizeof(g_recoilBasePos));
+        g_recoilHaveBase = true;
+        SetIdentityRecoilMat();
+        return;
+    }
+
+    g_recoilAimEnv = body.aiming ? 1.0f : (std::max)(0.0f, g_recoilAimEnv - 0.20f);
+    const float decayEnv = ageMs <= 550ull ? 1.0f : (std::max)(0.0f, (750.0f - static_cast<float>(ageMs)) / 200.0f);
+
+    float baseT[9] = {}, R_local[9] = {};
+    Transpose3(g_recoilBaseRot, baseT);
+    Mul3(R, baseT, R_local);
+    float dP[3] = {}, P_local[3] = {};
+    Sub3(P, g_recoilBasePos, dP);
+    for (int r = 0; r < 3; ++r)
+        P_local[r] = Dot3(g_recoilBaseRot + r * 3, dP);
+
+    static const float kIdent3[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+    const float cosA = std::clamp((R_local[0] + R_local[4] + R_local[8] - 1.0f) * 0.5f, -1.0f, 1.0f);
+    float ang = std::acos(cosA);
+    constexpr float kMaxKickRad = 0.488692f; // 28 deg
+    if (ang > kMaxKickRad && ang > 1e-4f) {
+        BlendRot(kIdent3, R_local, kMaxKickRad / ang, R_local);
+        ang = kMaxKickRad;
+    }
+    float tLen = Length3(P_local);
+    constexpr float kMaxKickUnits = 6.0f;
+    if (tLen > kMaxKickUnits && tLen > 1e-4f) {
+        const float sc = kMaxKickUnits / tLen;
+        for (int k = 0; k < 3; ++k)
+            P_local[k] *= sc;
+        tLen = kMaxKickUnits;
+    }
+
+    float share = settings.gunLock
+        ? (XrInput_GetTwoHand(nullptr) ? settings.kickTwoHanded : settings.kickOneHanded)
+        : 1.0f;
+    share = std::clamp(share, 0.0f, 1.0f);
+    const float eff = share * g_recoilAimEnv * decayEnv;
+    if (eff <= 0.001f) {
+        SetIdentityRecoilMat();
+        return;
+    }
+
+    float R_scaled[9] = {};
+    BlendRot(kIdent3, R_local, eff, R_scaled);
+    float P_scaled[3] = { P_local[0] * eff, P_local[1] * eff, P_local[2] * eff };
+
+    g_gunRecoilMat[0] = R_scaled[0];  g_gunRecoilMat[1] = R_scaled[1];  g_gunRecoilMat[2] = R_scaled[2];  g_gunRecoilMat[3] = 0.0f;
+    g_gunRecoilMat[4] = R_scaled[3];  g_gunRecoilMat[5] = R_scaled[4];  g_gunRecoilMat[6] = R_scaled[5];  g_gunRecoilMat[7] = 0.0f;
+    g_gunRecoilMat[8] = R_scaled[6];  g_gunRecoilMat[9] = R_scaled[7];  g_gunRecoilMat[10] = R_scaled[8]; g_gunRecoilMat[11] = 0.0f;
+    g_gunRecoilMat[12] = P_scaled[0]; g_gunRecoilMat[13] = P_scaled[1]; g_gunRecoilMat[14] = P_scaled[2]; g_gunRecoilMat[15] = 1.0f;
+    g_gunRecoilActive = ((ang * eff) > 0.001f) || ((tLen * eff) > 0.01f);
+
+#if RE5VR_DIAGNOSTICS
+    if (g_gunRecoilActive) {
+        static unsigned long long s_lastRecoilLog = 0;
+        if (nowMs - s_lastRecoilLog >= 1000ull) {
+            s_lastRecoilLog = nowMs;
+            Log_Printf("GunRecoil: %.1f deg, %.1f cm (share=%.2f)",
+                ang * eff * 57.2957795f, tLen * eff, eff);
+        }
+    }
+#endif
 }
 
 // ---- What the last update managed ---------------------------------------
@@ -4176,6 +4668,9 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         const bool firingNow = shotT && GetTickCount64() - shotT < 300;
         HoldBodyWhileFiring(body, count, firingNow);
     }
+    if (!remote)
+        UpdateGunRecoil(body, parents, count, settings);
+
     // The gun arm goes first for the player (2026-09-22): a hand holding the
     // gun is placed on the gun, and the gun is wherever this frame's solve put
     // the gun arm, not last frame's.
@@ -4755,11 +5250,12 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             // gun and nothing else.
             static float s_relRot[9] = {};
             static bool s_haveRelRot = false;
-            // Long guns only: how much higher than an ordinary hold this grab
-            // was. Shotgun and SMG grabs land 0 to 1 cm up, the minigun's top
-            // handle 8.5, so a high grab is a high handle.
             static float s_grabLift = 0.0f;
             static bool s_longHold = false;
+            static float s_baseHoldZ = 0.5f;
+            static int s_holdWid = -999;
+            static ArmIkWeaponGrip s_holdKind = ArmIkWeaponGrip::Unknown;
+            const ArmIkWeaponGripInfo gripInfo = remote ? ArmIkWeaponGripInfo{} : ArmIk_GetWeaponGripInfo();
             bool cupped = false;
             bool held = XrInput_GetTwoHand(&cupped);
             if (remote) {
@@ -4768,9 +5264,20 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 // centimetres of hand placement, not a wrong pose.
                 held = holdingTwoHanded;
                 cupped = false;
+            } else {
+                if (gripInfo.kind == ArmIkWeaponGrip::None)
+                    held = false;
+                if (held && s_wasHeld && (gripInfo.weaponId != s_holdWid || gripInfo.kind != s_holdKind))
+                    s_wasHeld = false;
             }
             const float cmPerUnit = 100.0f / upm;
             if (held && !s_wasHeld) {
+                if (!remote) {
+                    if (gripInfo.kind == ArmIkWeaponGrip::Cupped)
+                        cupped = true;
+                    else if (gripInfo.kind == ArmIkWeaponGrip::Forward || gripInfo.kind == ArmIkWeaponGrip::TopHandle)
+                        cupped = false;
+                }
                 float d[3];
                 Sub3(target, gunWristPos, d);
                 float rel[3];
@@ -4778,24 +5285,45 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     rel[r] = Dot3(gunWristRot + r * 3, d) * cmPerUnit;
                 if (settings.characterLeftHanded) {
                     std::memcpy(s_hold, rel, sizeof(s_hold));
+                    s_baseHoldZ = rel[2];
+                    s_grabLift = 0.0f;
+                    s_longHold = false;
                 } else if (cupped) {
                     s_hold[0] = 0.5f;
                     s_hold[1] = -8.0f;
                     s_hold[2] = -4.3f;
-                } else {
-                    float x = rel[0];
-                    if (x > -20.0f)
-                        x = -20.0f;
-                    if (x < -70.0f)
-                        x = -70.0f;
-                    s_hold[0] = x;
+                    s_baseHoldZ = -4.3f;
+                    s_grabLift = 0.0f;
+                    s_longHold = false;
+                } else if (!remote && gripInfo.kind == ArmIkWeaponGrip::TopHandle) {
+                    s_hold[0] = std::clamp(rel[0], -55.0f, -18.0f);
                     s_hold[1] = -8.5f;
-                    s_hold[2] = 2.0f;
+                    s_baseHoldZ = 10.5f;
+                    s_grabLift = std::clamp(rel[2] - 10.0f, 0.0f, 8.0f);
+                    s_hold[2] = s_baseHoldZ + settings.twoHandRaiseCm + s_grabLift;
+                    s_longHold = true;
+                } else {
+                    float barrelLenCm = 0.0f, underZCm = 0.0f, barrelYCm = -2.4f;
+                    const bool haveRef = !remote
+                        && MeasureWeaponForegripRef(body.character, gunWristPos, gunWristRot, cmPerUnit,
+                            &barrelLenCm, &underZCm, &barrelYCm);
+                    float minX = -55.0f;
+                    float maxX = -16.0f;
+                    if (haveRef && barrelLenCm > 18.0f) {
+                        minX = -(std::min)(barrelLenCm - 4.0f, 65.0f);
+                        maxX = -(std::min)(14.0f, barrelLenCm * 0.45f);
+                        if (minX > maxX)
+                            minX = maxX;
+                    }
+                    s_hold[0] = std::clamp(rel[0], minX, maxX);
+                    s_hold[1] = haveRef ? std::clamp(barrelYCm - 6.1f, -10.5f, -6.5f) : -8.5f;
+                    s_baseHoldZ = haveRef ? std::clamp(underZCm - 5.5f, -2.5f, 3.5f) : 0.5f;
+                    s_grabLift = 0.0f;
+                    s_hold[2] = s_baseHoldZ + settings.twoHandRaiseCm;
+                    s_longHold = true;
                 }
-                s_longHold = !settings.characterLeftHanded && !cupped;
-                s_grabLift = rel[2] > 3.0f ? rel[2] - 3.0f : 0.0f;
-                if (s_grabLift > 12.0f)
-                    s_grabLift = 12.0f;
+                s_holdWid = gripInfo.weaponId;
+                s_holdKind = gripInfo.kind;
                 s_haveRelRot = false;
                 if (g_haveCtrl[slot]) {
                     float gunT[9];
@@ -4809,10 +5337,26 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             }
             s_wasHeld = held;
             if (held && s_longHold)
-                s_hold[2] = 2.0f + settings.twoHandRaiseCm + s_grabLift;
+                s_hold[2] = s_baseHoldZ + settings.twoHandRaiseCm + s_grabLift;
             if (held) {
+                float effPos[3] = { gunWristPos[0], gunWristPos[1], gunWristPos[2] };
+                float effRot[9];
+                std::memcpy(effRot, gunWristRot, sizeof(effRot));
+                if (!remote && g_gunRecoilActive) {
+                    const float rRec[9] = {
+                        g_gunRecoilMat[0], g_gunRecoilMat[1], g_gunRecoilMat[2],
+                        g_gunRecoilMat[4], g_gunRecoilMat[5], g_gunRecoilMat[6],
+                        g_gunRecoilMat[8], g_gunRecoilMat[9], g_gunRecoilMat[10]
+                    };
+                    Mul3(rRec, gunWristRot, effRot);
+                    for (int i = 0; i < 3; ++i) {
+                        effPos[i] += g_gunRecoilMat[12] * gunWristRot[i]
+                            + g_gunRecoilMat[13] * gunWristRot[3 + i]
+                            + g_gunRecoilMat[14] * gunWristRot[6 + i];
+                    }
+                }
                 if (s_haveRelRot) {
-                    Mul3(s_relRot, gunWristRot, g_ctrlWorld[slot]);
+                    Mul3(s_relRot, effRot, g_ctrlWorld[slot]);
                     // And the twist the gun did not take (2026-09-23). Locked
                     // to the gun, this hand keeps none of its own turn, while
                     // the gun keeps a share of it - so the arm is asked for a
@@ -4833,8 +5377,8 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     }
                 }
                 for (int i = 0; i < 3; ++i)
-                    target[i] = gunWristPos[i]
-                        + (gunWristRot[i] * s_hold[0] + gunWristRot[3 + i] * s_hold[1] + gunWristRot[6 + i] * s_hold[2])
+                    target[i] = effPos[i]
+                        + (effRot[i] * s_hold[0] + effRot[3 + i] * s_hold[1] + effRot[6 + i] * s_hold[2])
                             / cmPerUnit;
             }
         }
@@ -4963,6 +5507,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         if (!remote && hand == gunArm && JointWorldPos(body.joints, arm.wrist, gunWristPos)
             && WorldRot(body.joints, arm.wrist, gunWristRot)) {
             haveGunWrist = true;
+            PublishWeaponGripInfo(body.character, gunWristPos, gunWristRot, 100.0f / upm);
             std::memcpy(g_solvedGunPos, gunWristPos, sizeof(g_solvedGunPos));
             std::memcpy(g_solvedGunRot, gunWristRot, sizeof(g_solvedGunRot));
             g_solvedGunJoint = arm.wrist;
@@ -6710,9 +7255,7 @@ void MeasureWeapon(const ArmIkBody& body, const XrInputSettings& settings)
 // hand, added up frame to frame, split by whether a shot went off in the last
 // 0.3 s. The root kick and the slide should come out on top, and differently.
 namespace {
-constexpr DWORD kOffModelJoints = 0x318;
 constexpr int kMaxGunSkeletons = 16;
-constexpr int kMaxGunJoints = 64;
 struct GunSkeleton {
     unsigned char* object;
     unsigned char* joints;
@@ -7299,6 +7842,7 @@ void ArmIk_SetBody(const ArmIkBody& body)
     const bool yieldAnim = attacked || tpAction;
     if (yieldAnim) {
         ClearVrHandAttachState();
+        ResetGunRecoil();
         std::memset(g_poseQuatValid[kPlayerBody], 0, sizeof(g_poseQuatValid[kPlayerBody]));
         std::memset(g_posePosValid[kPlayerBody], 0, sizeof(g_posePosValid[kPlayerBody]));
         g_poseQuatMs[kPlayerBody] = 0;
@@ -7979,6 +8523,30 @@ void ArmIk_OnPoseComplete(unsigned char* joint)
     if (whose < 0 || index < 0 || index >= kMaxJoints) {
         ++g_poseNotOurs;
         return;
+    }
+    if (whose == kPlayerBody && bodies[kPlayerBody].joints
+        && g_poseQuatJoints[kPlayerBody] == bodies[kPlayerBody].joints) {
+        float rawQ[4] = {};
+        if (TryRead(rawQ, joint + kOffJointLocalRot, sizeof(rawQ))) {
+            const float qLen2 = rawQ[0] * rawQ[0] + rawQ[1] * rawQ[1] + rawQ[2] * rawQ[2] + rawQ[3] * rawQ[3];
+            bool differsFromOurs = !g_poseQuatValid[kPlayerBody][index];
+            if (!differsFromOurs) {
+                const float* ours = g_poseQuat[kPlayerBody][index];
+                const float diff =
+                    (rawQ[0] - ours[0]) * (rawQ[0] - ours[0]) +
+                    (rawQ[1] - ours[1]) * (rawQ[1] - ours[1]) +
+                    (rawQ[2] - ours[2]) * (rawQ[2] - ours[2]) +
+                    (rawQ[3] - ours[3]) * (rawQ[3] - ours[3]);
+                differsFromOurs = (diff > 1e-9f);
+            }
+            if (qLen2 > 0.85f && qLen2 < 1.15f && differsFromOurs) {
+                RawPoseSlot& rp = g_rawPose[index];
+                InterlockedIncrement(&rp.seq);
+                rp.joints = bodies[kPlayerBody].joints;
+                std::memcpy(rp.quat, rawQ, sizeof(rawQ));
+                InterlockedIncrement(&rp.seq);
+            }
+        }
     }
     if (!g_poseQuatValid[whose][index] && !g_posePosValid[whose][index]) {
         ++g_poseNoCache;
@@ -8694,7 +9262,8 @@ struct VrHandAttachSlot {
     int attachJointIdx; // e.g. 53 (right) or 80 (left)
     int attachJointId;  // remap ID in links[3], e.g. 8 (right) or 13 (left)
     int wristJointId;   // remap ID of arm.wrist, e.g. 9 (right) or 14 (left)
-    float worldMat[16]; // orthonormal 4x4 row-major world matrix
+    float worldMat[16];       // orthonormal 4x4 row-major VR hand world matrix
+    float kickedWorldMat[16]; // worldMat with weapon-local firing kick applied
     bool valid;
 };
 
@@ -8710,6 +9279,19 @@ SRWLOCK g_vrAttachLock = SRWLOCK_INIT;
 VrHandAttachSnap g_vrAttachSnap = {};
 std::atomic<void*> g_vrAttachCharFast { nullptr };
 
+void Mul4x4RowMajor(const float a[16], const float b[16], float out[16])
+{
+    for (int r = 0; r < 4; ++r) {
+        const float a0 = a[r * 4 + 0];
+        const float a1 = a[r * 4 + 1];
+        const float a2 = a[r * 4 + 2];
+        const float a3 = a[r * 4 + 3];
+        for (int c = 0; c < 4; ++c) {
+            out[r * 4 + c] = a0 * b[0 + c] + a1 * b[4 + c] + a2 * b[8 + c] + a3 * b[12 + c];
+        }
+    }
+}
+
 void ClearVrHandAttachState()
 {
     g_vrAttachCharFast.store(nullptr, std::memory_order_release);
@@ -8717,6 +9299,9 @@ void ClearVrHandAttachState()
     g_vrAttachSnap.active = false;
     g_vrAttachSnap.character = nullptr;
     ReleaseSRWLockExclusive(&g_vrAttachLock);
+    AcquireSRWLockExclusive(&g_weaponGripLock);
+    g_weaponGripInfo = {};
+    ReleaseSRWLockExclusive(&g_weaponGripLock);
 }
 
 void PublishVrHandAttachState()
@@ -8768,6 +9353,11 @@ void PublishVrHandAttachState()
         dst.worldMat[4] = rot[3];  dst.worldMat[5] = rot[4];  dst.worldMat[6] = rot[5];  dst.worldMat[7] = 0.0f;
         dst.worldMat[8] = rot[6];  dst.worldMat[9] = rot[7];  dst.worldMat[10] = rot[8]; dst.worldMat[11] = 0.0f;
         dst.worldMat[12] = pos[0]; dst.worldMat[13] = pos[1]; dst.worldMat[14] = pos[2]; dst.worldMat[15] = 1.0f;
+        if (h == snap.gunHandIdx && g_gunRecoilActive) {
+            Mul4x4RowMajor(g_gunRecoilMat, dst.worldMat, dst.kickedWorldMat);
+        } else {
+            std::memcpy(dst.kickedWorldMat, dst.worldMat, sizeof(dst.kickedWorldMat));
+        }
         dst.valid = true;
         anyValid = true;
     }
@@ -8785,19 +9375,6 @@ bool GetVrHandAttachSnap(VrHandAttachSnap& out)
     out = g_vrAttachSnap;
     ReleaseSRWLockShared(&g_vrAttachLock);
     return out.active && out.character != nullptr && (GetTickCount64() - out.ms) < 250ull;
-}
-
-void Mul4x4RowMajor(const float a[16], const float b[16], float out[16])
-{
-    for (int r = 0; r < 4; ++r) {
-        const float a0 = a[r * 4 + 0];
-        const float a1 = a[r * 4 + 1];
-        const float a2 = a[r * 4 + 2];
-        const float a3 = a[r * 4 + 3];
-        for (int c = 0; c < 4; ++c) {
-            out[r * 4 + c] = a0 * b[0 + c] + a1 * b[4 + c] + a2 * b[8 + c] + a3 * b[12 + c];
-        }
-    }
 }
 
 // Reads the exact laser emitter origin, forward bore direction, and collinear rear back-start
@@ -8968,7 +9545,7 @@ void __cdecl GunWriteAfter(unsigned char* object)
         return;
 
     float worldMat[16];
-    Mul4x4RowMajor(localMat, snap.hand[matchedHand].worldMat, worldMat);
+    Mul4x4RowMajor(localMat, snap.hand[matchedHand].kickedWorldMat, worldMat);
 
     // Apply user GunScale slider cleanly on top of Capcom's native item scale:
     if (matchedHand == snap.gunHandIdx && std::fabs(g_gunScaleWanted - 1.0f) > 0.005f) {
@@ -10132,7 +10709,6 @@ void SteadyGunNow()
     for (int s = 0; s < g_gunSkCount && s < kMaxGunSkeletons; ++s)
         addUniqueObj(g_gunSk[s].object);
 
-    static const float kIdent3[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
     for (int oi = 0; oi < objCount; ++oi) {
         unsigned char* object = objects[oi];
         unsigned char* parent = nullptr;
@@ -10169,9 +10745,9 @@ void SteadyGunNow()
         }
         const float extraScale = (matchedHand == snap.gunHandIdx) ? g_gunScaleWanted : 1.0f;
 
-        // Exact authored target world matrix: [obj+0x60] * handWorldMat * nativeScale * extraScale.
+        // Exact authored target world matrix: [obj+0x60] * handKickedWorldMat * nativeScale * extraScale.
         float targetWorld[16];
-        Mul4x4RowMajor(localMat, snap.hand[matchedHand].worldMat, targetWorld);
+        Mul4x4RowMajor(localMat, snap.hand[matchedHand].kickedWorldMat, targetWorld);
         for (int r = 0; r < 3; ++r) {
             const float sc = nativeSc[r] * extraScale;
             targetWorld[r * 4 + 0] *= sc;
@@ -10235,33 +10811,6 @@ void SteadyGunNow()
             }
 
             if (boneCount > 0 && boneCount < kMaxGunJoints) {
-                // Optional firing kick damping on weapon body bone (B1/B0) when GunLock is on and share < 1.0:
-                if (settings.gunLock && kicking && share < 0.99f && object == activeWeapon) {
-                    const int kickBone = (boneCount >= 2) ? 1 : 0;
-                    float bm[16];
-                    if (TryRead(bm, wJoints + kickBone * kJointStride + kOffJointWorldMatrix, sizeof(bm))
-                        && std::fabs(bm[15] - 1.0f) < 1e-2f) {
-                        float bR[9];
-                        bool bOk = true;
-                        for (int r = 0; r < 3 && bOk; ++r) {
-                            float v[3] = { bm[r * 4], bm[r * 4 + 1], bm[r * 4 + 2] };
-                            bOk = Length3(v) > 0.01f && Normalise3(v);
-                            std::memcpy(bR + r * 3, v, sizeof(v));
-                        }
-                        if (bOk) {
-                            float bRel[9], keptRel[9], wantBR[9], bRT[9];
-                            Mul3(bR, curRT, bRel);
-                            BlendRot(kIdent3, bRel, share, keptRel);
-                            Mul3(keptRel, wantR, wantBR);
-                            Transpose3(bR, bRT);
-                            Mul3(bRT, wantBR, move);
-                            pivotFrom[0] = bm[12];
-                            pivotFrom[1] = bm[13];
-                            pivotFrom[2] = bm[14];
-                        }
-                    }
-                }
-
                 for (int i = 0; i < boneCount; ++i) {
                     float w[16];
                     if (!TryRead(w, wJoints + i * kJointStride + kOffJointWorldMatrix, sizeof(w))
@@ -12488,6 +13037,7 @@ void ArmIk_LeanSpine()
 void ArmIk_ForgetSkeleton()
 {
     ClearVrHandAttachState();
+    ResetGunRecoil();
     g_neededFor = nullptr; // the next body rebuilds the needed set and clears the index-keyed caches
     g_lowerBody = {};
     g_currentDuckDrop.store(0.0f, std::memory_order_relaxed);
@@ -12533,6 +13083,14 @@ bool ArmIk_GetStatus(ArmIkStatus& out)
         out = g_status;
     ReleaseSRWLockShared(&g_statusLock);
     return fresh;
+}
+
+ArmIkWeaponGripInfo ArmIk_GetWeaponGripInfo()
+{
+    AcquireSRWLockShared(&g_weaponGripLock);
+    const ArmIkWeaponGripInfo info = g_weaponGripInfo;
+    ReleaseSRWLockShared(&g_weaponGripLock);
+    return info;
 }
 
 bool ArmIk_GetGunLaserRay(const void* character, float outOrig[3], float outDir[3])

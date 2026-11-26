@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <openxr/openxr.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -1363,7 +1364,13 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         // A hand bringing a magazine up to the weapon ends in exactly the
         // place a supporting hand does, holding exactly the same button, so
         // the reload has to be able to say so.
-        if (!settings.twoHanded || !gripNow || !tracked || g_reloadCarrying) {
+        const ArmIkWeaponGripInfo gripInfo = ArmIk_GetWeaponGripInfo();
+        const bool mismatchCupped = s_held && (gripInfo.kind == ArmIkWeaponGrip::Cupped && !g_twoHandCupped);
+        const bool mismatchLong = s_held
+            && ((gripInfo.kind == ArmIkWeaponGrip::Forward || gripInfo.kind == ArmIkWeaponGrip::TopHandle)
+                && g_twoHandCupped);
+        if (!settings.twoHanded || !gripNow || !tracked || g_reloadCarrying || g_knifeLatched
+            || gripInfo.kind == ArmIkWeaponGrip::None || mismatchCupped || mismatchLong) {
             if (s_held)
                 Log_Printf("TwoHand: let go");
             s_held = false;
@@ -1387,27 +1394,44 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 perp[r] = l[r] - b[r] * along;
             const float lateral = std::sqrt(perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2]);
             constexpr float kCupReach = 0.22f;     // a pistol's cupping hand
+            constexpr float kCupOnlyReach = 0.24f; // pistol/magnum-only cup allowance
             constexpr float kPistolLength = 0.22f; // closer than this is on a pistol
             constexpr float kSleeveRadius = 0.28f; // around the barrel: the grip does nothing else now
             constexpr float kSleeveFar = 0.85f;    // past the longest hold, the Ithaca's 52 cm
-            const bool cupped = dist < kCupReach;
-            const bool alongBarrel = along > 0.0f && along < kSleeveFar && lateral < kSleeveRadius;
-            if (cupped || alongBarrel) {
+            bool accept = false;
+            bool nextCupped = false;
+            if (gripInfo.kind == ArmIkWeaponGrip::Cupped) {
+                accept = dist < kCupOnlyReach;
+                nextCupped = true;
+            } else if (gripInfo.kind == ArmIkWeaponGrip::Forward) {
+                const float maxFar = gripInfo.barrelLenCm > 15.0f
+                    ? std::clamp(gripInfo.barrelLenCm * 0.01f + 0.14f, 0.42f, 0.80f)
+                    : kSleeveFar;
+                accept = along > 0.08f && along < maxFar && lateral < kSleeveRadius;
+                nextCupped = false;
+            } else if (gripInfo.kind == ArmIkWeaponGrip::TopHandle) {
+                accept = along > 0.05f && along < 0.70f && lateral < 0.35f;
+                nextCupped = false;
+            } else {
+                const bool cupped = dist < kCupReach;
+                const bool alongBarrel = along > 0.0f && along < kSleeveFar && lateral < kSleeveRadius;
+                accept = cupped || alongBarrel;
+                nextCupped = !alongBarrel || dist < kPistolLength;
+            }
+            if (accept) {
                 s_held = true;
-                // Anything this close is a pistol, front or back, and a pistol
-                // is supported from behind. The shortest long-gun hold measured
-                // is the VZ61's 26 cm, so 22 cm leaves room either side.
-                g_twoHandCupped = !alongBarrel || dist < kPistolLength;
+                g_twoHandCupped = nextCupped;
                 s_holdLen = dist;
                 for (int r = 0; r < 3; ++r)
                     s_holdDir[r] = l[r] / dist;
                 XrInput_Pulse(gi, 0.4f, 0.04f);
                 XrInput_Pulse(oi, 0.4f, 0.04f);
-                Log_Printf("TwoHand: holding, off hand %.2f m right %.2f up %.2f along the gun - %s", l[0],
-                    l[1], l[2], g_twoHandCupped ? "cupped, the gun hand still aims" : "both hands aim it");
+                Log_Printf("TwoHand: holding (wid=0x%02X), off hand %.2f m right %.2f up %.2f along the gun - %s",
+                    gripInfo.weaponId & 0xFF, l[0], l[1], l[2],
+                    g_twoHandCupped ? "cupped, the gun hand still aims" : "both hands aim it");
             } else {
-                Log_Printf("TwoHand: grip at %.2f m right %.2f up %.2f along the gun - not on it", l[0], l[1],
-                    l[2]);
+                Log_Printf("TwoHand: grip (wid=0x%02X) at %.2f m right %.2f up %.2f along the gun - not on it",
+                    gripInfo.weaponId & 0xFF, l[0], l[1], l[2]);
             }
         }
         s_wasGrip = gripNow;

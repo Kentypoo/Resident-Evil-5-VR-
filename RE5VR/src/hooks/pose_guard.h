@@ -47,6 +47,11 @@ void PoseGuard_Hold(unsigned char* joints, int index, const float quat[4]);
 // Releases a previously held joint rotation so game animation drives it again.
 void PoseGuard_Release(unsigned char* joints, int index);
 
+// Reads the most recent pre-overwrite quaternion written by RE5 for a held
+// joint, captured inside the hardware watchpoint handler before restoring our
+// held pose. Returns false if no valid game animation quaternion was observed.
+bool PoseGuard_GetRawQuat(unsigned char* joints, int index, float quatOut[4], unsigned long* seqOut = nullptr);
+
 // Holds a joint's local translation (3 floats at posOffset, e.g. J0 root height at +0x40).
 void PoseGuard_HoldPos(unsigned char* joints, int index, int posOffset, const float pos[3]);
 void PoseGuard_ReleasePos(unsigned char* joints, int index);

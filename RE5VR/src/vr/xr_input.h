@@ -301,9 +301,9 @@ struct XrInputSettings {
     // gun is aimed. With holsters on, that grip is no longer the knife: the
     // knife only comes from its holster, so the grip is free for this.
     bool twoHanded = true;
-    // How high on a long gun the support hand sits, in cm, on top of what the
-    // grab itself says. The first pass sat every hand under the gun.
-    float twoHandRaiseCm = 4.0f;
+    // Vertical fine-tuning trim (in cm) applied on top of the measured
+    // under-barrel foregrip anchor on a long gun.
+    float twoHandRaiseCm = 0.0f;
     // How much of a long gun's aim the support hand owns, 0 to 1. At 1 the
     // gun follows only the line between your hands, which the user found "too
     // locked": switching targets meant moving both hands together. Shared,

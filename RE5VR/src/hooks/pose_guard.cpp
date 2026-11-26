@@ -36,6 +36,8 @@ struct Held {
     unsigned char* joints; // whose skeleton, so two characters cannot collide
     unsigned char* rotation;
     float quat[4];
+    float rawQuat[4];
+    volatile LONG rawSeq;
     // The joint's first eight bytes (its class word and its id/parent links)
     // when the hold was taken. A swapped skeleton frees this memory and the
     // game reuses it; writing a quaternion into whatever lives there now is
@@ -103,6 +105,21 @@ LONG CALLBACK GuardHandler(EXCEPTION_POINTERS* ep)
             if ((base[1] & 0xFF00FF00u) != (h.sig[1] & 0xFF00FF00u)) {
                 InterlockedExchange(&h.valid, 0);
                 continue;
+            }
+            float q[4];
+            std::memcpy(q, h.rotation, sizeof(q));
+            const float qLen2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+            if (qLen2 > 0.85f && qLen2 < 1.15f) {
+                const float diff =
+                    (q[0] - h.quat[0]) * (q[0] - h.quat[0]) +
+                    (q[1] - h.quat[1]) * (q[1] - h.quat[1]) +
+                    (q[2] - h.quat[2]) * (q[2] - h.quat[2]) +
+                    (q[3] - h.quat[3]) * (q[3] - h.quat[3]);
+                if (diff > 1e-9f) {
+                    InterlockedIncrement(&h.rawSeq);
+                    std::memcpy(h.rawQuat, q, sizeof(q));
+                    InterlockedIncrement(&h.rawSeq);
+                }
             }
             std::memcpy(h.rotation, h.quat, sizeof(h.quat));
             g_saves.fetch_add(1, std::memory_order_relaxed);
@@ -270,6 +287,8 @@ void PoseGuard_Set(const PoseGuardSlot* slots, int count, int jointStride, int r
         g_held[i].index = -1;
         g_held[i].joints = nullptr;
         g_held[i].rotation = nullptr;
+        std::memset(g_held[i].rawQuat, 0, sizeof(g_held[i].rawQuat));
+        InterlockedExchange(&g_held[i].rawSeq, 0);
     }
     for (int i = 0; i < kHeldPos; ++i) {
         InterlockedExchange(&g_heldPos[i].valid, 0);
@@ -316,6 +335,8 @@ void PoseGuard_Hold(unsigned char* joints, int index, const float quat[4])
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
+    std::memset(g_held[free].rawQuat, 0, sizeof(g_held[free].rawQuat));
+    InterlockedExchange(&g_held[free].rawSeq, 0);
     std::memcpy(g_held[free].quat, quat, sizeof(g_held[free].quat));
     InterlockedExchange(&g_held[free].valid, 1);
 }
@@ -330,8 +351,40 @@ void PoseGuard_Release(unsigned char* joints, int index)
             g_held[i].rotation = nullptr;
             g_held[i].joints = nullptr;
             g_held[i].index = -1;
+            std::memset(g_held[i].rawQuat, 0, sizeof(g_held[i].rawQuat));
+            InterlockedExchange(&g_held[i].rawSeq, 0);
         }
     }
+}
+
+bool PoseGuard_GetRawQuat(unsigned char* joints, int index, float quatOut[4], unsigned long* seqOut)
+{
+    if (!joints || index < 0 || !quatOut)
+        return false;
+    for (int i = 0; i < kHeld; ++i) {
+        const Held& h = g_held[i];
+        if (!h.valid || h.joints != joints || h.index != index)
+            continue;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const LONG s1 = InterlockedCompareExchange(const_cast<volatile LONG*>(&h.rawSeq), 0, 0);
+            if (s1 <= 0 || (s1 & 1) != 0)
+                continue;
+            float q[4];
+            std::memcpy(q, h.rawQuat, sizeof(q));
+            const LONG s2 = InterlockedCompareExchange(const_cast<volatile LONG*>(&h.rawSeq), 0, 0);
+            if (s1 != s2)
+                continue;
+            const float qLen2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+            if (qLen2 <= 0.85f || qLen2 >= 1.15f)
+                return false;
+            std::memcpy(quatOut, q, sizeof(q));
+            if (seqOut)
+                *seqOut = static_cast<unsigned long>(s2);
+            return true;
+        }
+        return false;
+    }
+    return false;
 }
 
 void PoseGuard_HoldPos(unsigned char* joints, int index, int posOffset, const float pos[3])
@@ -395,6 +448,8 @@ void PoseGuard_Clear()
         g_held[i].rotation = nullptr;
         g_held[i].joints = nullptr;
         g_held[i].index = -1;
+        std::memset(g_held[i].rawQuat, 0, sizeof(g_held[i].rawQuat));
+        InterlockedExchange(&g_held[i].rawSeq, 0);
     }
     for (int i = 0; i < kHeldPos; ++i) {
         InterlockedExchange(&g_heldPos[i].valid, 0);

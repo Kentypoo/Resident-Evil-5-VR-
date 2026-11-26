@@ -1531,9 +1531,9 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "squeeze its grip. Long guns then point along the line between your hands. With holsters "
                    "on, that grip no longer readies the knife; the knife comes from its holster.");
         ImGui::BeginDisabled(!s.xrInput.twoHanded);
-        changed |= ImGui::SliderFloat("Support hand height", &s.xrInput.twoHandRaiseCm, -5.0f, 15.0f, "%.1f cm");
-        HelpMarker("Where your other hand sits on a rifle, shotgun or SMG. Raise it if the hand hangs under "
-                   "the gun, lower it if it sinks into it. Changes show while you are holding.");
+        changed |= ImGui::SliderFloat("Support hand height", &s.xrInput.twoHandRaiseCm, -10.0f, 10.0f, "%.1f cm");
+        HelpMarker("Vertical trim for where your off hand grips under a rifle, shotgun or SMG. 0 sits under the "
+                   "barrel automatically; adjust if you want it slightly lower or higher.");
         changed |= ImGui::Checkbox("Lock the gun in the hand", &s.xrInput.gunLock);
         HelpMarker("The weapon keeps the place in your hand it already had, instead of being rebuilt every frame "
                    "from the character's animation. This is what takes out the shake while firing and the hop on "
