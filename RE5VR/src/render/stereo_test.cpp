@@ -1502,7 +1502,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const float neckDx = dx - neckOffX;
             const float neckDz = dz - neckOffZ;
 
-            const bool tpActionShift = CameraRigHook_IsCurrentPlayerInThirdPersonAction();
+            const bool tpActionShift = CameraRigHook_IsCurrentPlayerInThirdPersonAction() || !CameraRigHook_IsEnabled();
             const bool roomscaleCapsuleActive = !tpActionShift && haveBodyEye && XrInput_GetSettings().roomStep;
             float eyeShiftWorld[3] = { 0.0f, 0.0f, 0.0f };
             if (tpActionShift) {

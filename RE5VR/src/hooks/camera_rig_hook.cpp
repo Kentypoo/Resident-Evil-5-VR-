@@ -37,6 +37,52 @@ void CameraRigHook_RecenterRoomscale()
     g_resetStandingRig.store(true, std::memory_order_release);
 }
 
+extern "C" volatile uintptr_t g_poseFastLo0 = 0;
+extern "C" volatile uintptr_t g_poseFastHi0 = 0;
+extern "C" volatile uintptr_t g_poseFastLo1 = 0;
+extern "C" volatile uintptr_t g_poseFastHi1 = 0;
+
+void CameraRigHook_SetPoseFastRanges(const void* joints0, size_t bytes0, const void* joints1, size_t bytes1)
+{
+    const uintptr_t lo0 = (joints0 && bytes0 > 0) ? reinterpret_cast<uintptr_t>(joints0) : 0;
+    const uintptr_t hi0 = lo0 ? (lo0 + bytes0) : 0;
+    const uintptr_t lo1 = (joints1 && bytes1 > 0) ? reinterpret_cast<uintptr_t>(joints1) : 0;
+    const uintptr_t hi1 = lo1 ? (lo1 + bytes1) : 0;
+    g_poseFastHi0 = 0;
+    g_poseFastLo0 = lo0;
+    g_poseFastHi0 = hi0;
+    g_poseFastHi1 = 0;
+    g_poseFastLo1 = lo1;
+    g_poseFastHi1 = hi1;
+}
+
+extern "C" void* g_headShadowOrigBindPalette = nullptr;
+extern "C" void __stdcall HeadShadow_OnBindBonePalettePost(void* renderCtx, uint32_t handle, void* paletteMgr);
+
+__declspec(naked) void HeadShadow_BindBonePaletteStub()
+{
+    __asm {
+        push edi
+        push edx
+        push eax
+        call g_headShadowOrigBindPalette
+        pushfd
+        push eax
+        push ecx
+        push edx
+        push dword ptr [esp + 24]
+        push dword ptr [esp + 24]
+        push dword ptr [esp + 24]
+        call HeadShadow_OnBindBonePalettePost
+        pop edx
+        pop ecx
+        pop eax
+        popfd
+        add esp, 12
+        ret
+    }
+}
+
 namespace {
 
 bool g_enabled = false;
@@ -190,7 +236,7 @@ bool GameIsDrivingTheCamera();
 
 void KeepTheRigCollapsed()
 {
-    if (!g_enabled)
+    if (!g_enabled || CameraRigHook_IsCurrentPlayerInThirdPersonAction())
         return;
     void* bases[8] = {};
     bool aim[8] = {};
@@ -1213,6 +1259,9 @@ constexpr unsigned long long kHookQuietMs = 100;  // no camera-hook update for t
 constexpr float kWatchdogHideDistance = 35.0f;   // camera this close to the head pivot -> hide it again
 unsigned char* g_lastPlayerHead = nullptr;       // head joint of whoever was last the player
 unsigned char* g_lastPlayerJoints = nullptr;     // and the array it came from, for validation
+unsigned char* g_lastPlayerChar = nullptr;       // player model / character object owning g_lastPlayerJoints
+int g_lastPlayerJointCount = 0;
+int g_lastPlayerHeadIdx = -1;
 unsigned long long g_lastPlayerHeadMs = 0;
 bool g_watchdogRestored = false;                 // the watchdog, not UpdateHead, owns the head now
 std::atomic<unsigned long> g_watchdogRestores{0};
@@ -2436,6 +2485,425 @@ void SetHeadScale(unsigned char* head, float s)
     scale[0] = scale[1] = scale[2] = s;
 }
 
+namespace headshadow {
+
+constexpr DWORD kRvaModelDraw = 0x19AC40;
+constexpr DWORD kRvaBindBonePalette = 0x02C3E0;
+constexpr DWORD kRvaBuildCpuMorphVB = 0x199940;
+constexpr uintptr_t kOffSRenderCurPalSlot = 0xE342E0;
+constexpr uintptr_t kOffSRenderPrevPalSlot = 0xE3430C;
+constexpr int kPalRingSlots = 256;
+constexpr int kMaxPalBones = 32;
+constexpr int kPalFloatsPerBone = 12;
+
+typedef void(__fastcall* ModelDraw_t)(void* self, void* edxUnused, void* renderCtx);
+typedef void(__stdcall* BuildCpuMorphVB_t)(void* model);
+
+ModelDraw_t g_origModelDraw = nullptr;
+BuildCpuMorphVB_t g_origBuildCpuMorphVB = nullptr;
+bool g_drawHooked = false;
+bool g_bindHooked = false;
+bool g_morphHooked = false;
+std::atomic<bool> g_hooksOk{ false };
+std::atomic<bool> g_hideActive{ false };
+std::atomic<void*> g_hideModel{ nullptr };
+std::atomic<int> g_headIdx{ -1 };
+uintptr_t g_exeBase = 0;
+
+SRWLOCK g_maskLock = SRWLOCK_INIT;
+unsigned char g_headMask[256] = {};
+unsigned char* g_maskCachedChar = nullptr;
+unsigned char* g_maskCachedJoints = nullptr;
+int g_maskCachedCount = 0;
+int g_maskCachedHead = -1;
+
+alignas(16) float g_palRing[kPalRingSlots][kMaxPalBones * kPalFloatsPerBone] = {};
+volatile LONG g_palRingCursor = 0;
+
+struct DrawHideCtx {
+    bool active;
+    float headPivot[3];
+    uint32_t numEnv;
+    uint32_t handles[64];
+    const unsigned char* envTable;
+    unsigned char headMask[256];
+};
+thread_local DrawHideCtx t_ctx = {};
+
+bool IsReady()
+{
+    return g_hooksOk.load(std::memory_order_acquire);
+}
+
+void RebuildMaskLocked(unsigned char* joints, int jointCount, int headIdx)
+{
+    std::memset(g_headMask, 0, sizeof(g_headMask));
+    if (!joints || jointCount <= 0 || headIdx < 0 || headIdx >= 256 || headIdx >= jointCount)
+        return;
+    unsigned char parents[256] = {};
+    const int n = jointCount < 256 ? jointCount : 256;
+    for (int i = 0; i < n; ++i) {
+        unsigned char links[4] = {};
+        if (!TryRead(links, joints + i * kJointStride + kOffJointLinks, sizeof(links)))
+            return;
+        parents[i] = links[1];
+    }
+    g_headMask[headIdx] = 1;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (int i = 0; i < n; ++i) {
+            if (!g_headMask[i]) {
+                const int p = parents[i];
+                if (p < n && g_headMask[p]) {
+                    g_headMask[i] = 1;
+                    changed = true;
+                }
+            }
+        }
+    }
+}
+
+void SetHidden(unsigned char* character, unsigned char* joints, int jointCount, int headIdx, bool hidden)
+{
+    if (!hidden || !character || !joints || jointCount <= 0 || headIdx < 0 || headIdx >= 256 || !IsReady()) {
+        g_hideActive.store(false, std::memory_order_release);
+        g_hideModel.store(nullptr, std::memory_order_release);
+        return;
+    }
+
+    if (character != g_maskCachedChar || joints != g_maskCachedJoints
+        || jointCount != g_maskCachedCount || headIdx != g_maskCachedHead) {
+        AcquireSRWLockExclusive(&g_maskLock);
+        if (character != g_maskCachedChar || joints != g_maskCachedJoints
+            || jointCount != g_maskCachedCount || headIdx != g_maskCachedHead) {
+            RebuildMaskLocked(joints, jointCount, headIdx);
+            g_maskCachedChar = character;
+            g_maskCachedJoints = joints;
+            g_maskCachedCount = jointCount;
+            g_maskCachedHead = headIdx;
+        }
+        ReleaseSRWLockExclusive(&g_maskLock);
+    }
+
+    g_headIdx.store(headIdx, std::memory_order_relaxed);
+    g_hideModel.store(character, std::memory_order_release);
+    g_hideActive.store(true, std::memory_order_release);
+}
+
+bool TrySetupDrawHideCtx(void* model, void* renderCtx, DrawHideCtx& ctx)
+{
+    __try {
+        if (!model || !renderCtx)
+            return false;
+        const unsigned char* rc = static_cast<const unsigned char*>(renderCtx);
+        const unsigned char* rv = *reinterpret_cast<const unsigned char* const*>(rc + 8);
+        if (!rv)
+            return false;
+        const uint32_t viewType = *reinterpret_cast<const uint32_t*>(rv + 0x1FC) & 0xFFu;
+        if (viewType == 0x08u || viewType == 0x80u)
+            return false; // ShadowCast & ShadowBlock keep full real head
+
+        const unsigned char* m = static_cast<const unsigned char*>(model);
+        const int headIdx = g_headIdx.load(std::memory_order_relaxed);
+        const unsigned char* joints = *reinterpret_cast<const unsigned char* const*>(m + 0x318);
+        const uint32_t jointCount = *reinterpret_cast<const uint32_t*>(m + 0x314);
+        if (!joints || headIdx < 0 || static_cast<uint32_t>(headIdx) >= jointCount)
+            return false;
+
+        const float* hp = reinterpret_cast<const float*>(joints + headIdx * kJointStride + kOffJointWorldPos);
+        if (!std::isfinite(hp[0]) || !std::isfinite(hp[1]) || !std::isfinite(hp[2]))
+            return false;
+        ctx.headPivot[0] = hp[0];
+        ctx.headPivot[1] = hp[1];
+        ctx.headPivot[2] = hp[2];
+
+        const unsigned char* rModel = *reinterpret_cast<const unsigned char* const*>(m + 0xA80);
+        if (!rModel)
+            return false;
+        const unsigned char* envTable = *reinterpret_cast<const unsigned char* const*>(rModel + 0x80);
+        uint32_t numEnv = *reinterpret_cast<const uint32_t*>(m + 0x294);
+        if (!envTable || numEnv == 0)
+            return false;
+        if (numEnv > 64u)
+            numEnv = 64u;
+        ctx.envTable = envTable;
+        ctx.numEnv = numEnv;
+        const uint32_t* handles = reinterpret_cast<const uint32_t*>(m + 0x194);
+        for (uint32_t i = 0; i < numEnv; ++i)
+            ctx.handles[i] = handles[i];
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void __fastcall DrawModelHook(void* self, void* edxUnused, void* renderCtx)
+{
+    if (!g_hideActive.load(std::memory_order_acquire)
+        || self != g_hideModel.load(std::memory_order_relaxed)
+        || !g_origModelDraw) {
+        if (g_origModelDraw)
+            g_origModelDraw(self, edxUnused, renderCtx);
+        return;
+    }
+
+    if (!TrySetupDrawHideCtx(self, renderCtx, t_ctx)) {
+        g_origModelDraw(self, edxUnused, renderCtx);
+        return;
+    }
+
+    AcquireSRWLockShared(&g_maskLock);
+    std::memcpy(t_ctx.headMask, g_headMask, sizeof(t_ctx.headMask));
+    ReleaseSRWLockShared(&g_maskLock);
+
+    const bool prevActive = t_ctx.active;
+    t_ctx.active = true;
+    g_origModelDraw(self, edxUnused, renderCtx);
+    t_ctx.active = prevActive;
+}
+
+void PatchPaletteSlotSafe(uint32_t* cmd, const uint8_t* envBoneIds, uint32_t envBoneCount, const DrawHideCtx& ctx)
+{
+    __try {
+        if (!cmd)
+            return;
+        const uint32_t regCount = cmd[0];
+        const float* src = reinterpret_cast<const float*>(cmd[1]);
+        if (!src || regCount < 3u)
+            return;
+        uint32_t copyFloats = regCount * 4u;
+        if (copyFloats > kMaxPalBones * kPalFloatsPerBone)
+            copyFloats = kMaxPalBones * kPalFloatsPerBone;
+        const LONG rawIdx = InterlockedIncrement(&g_palRingCursor) - 1;
+        const int slot = static_cast<int>(static_cast<unsigned long>(rawIdx) % kPalRingSlots);
+        float* dst = g_palRing[slot];
+        std::memcpy(dst, src, copyFloats * sizeof(float));
+
+        const uint32_t cmdBones = copyFloats / kPalFloatsPerBone;
+        const uint32_t limit = envBoneCount < cmdBones ? envBoneCount : cmdBones;
+        const float hx = ctx.headPivot[0];
+        const float hy = ctx.headPivot[1];
+        const float hz = ctx.headPivot[2];
+        for (uint32_t k = 0; k < limit; ++k) {
+            const uint8_t b = envBoneIds[k];
+            if (ctx.headMask[b]) {
+                float* m = dst + k * kPalFloatsPerBone;
+                m[0] = 0.0f; m[1] = 0.0f; m[2] = 0.0f; m[3] = hx;
+                m[4] = 0.0f; m[5] = 0.0f; m[6] = 0.0f; m[7] = hy;
+                m[8] = 0.0f; m[9] = 0.0f; m[10] = 0.0f; m[11] = hz;
+            }
+        }
+        cmd[1] = reinterpret_cast<uint32_t>(dst);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void OnBindBonePalettePostImpl(void* renderCtx, uint32_t handle)
+{
+    if (!t_ctx.active || !renderCtx || !g_exeBase || handle == 0xFFFFFFFFu)
+        return;
+
+    int matchedEnv = -1;
+    for (uint32_t e = 0; e < t_ctx.numEnv; ++e) {
+        if (t_ctx.handles[e] == handle) {
+            matchedEnv = static_cast<int>(e);
+            break;
+        }
+    }
+    if (matchedEnv < 0 || !t_ctx.envTable)
+        return;
+
+    __try {
+        const unsigned char* envPtr = t_ctx.envTable + matchedEnv * 0x24;
+        const uint32_t envBoneCount = *reinterpret_cast<const uint32_t*>(envPtr);
+        if (envBoneCount == 0 || envBoneCount > kMaxPalBones)
+            return;
+        const uint8_t* envBoneIds = envPtr + 4;
+        bool hasHeadBone = false;
+        for (uint32_t k = 0; k < envBoneCount; ++k) {
+            if (t_ctx.headMask[envBoneIds[k]]) {
+                hasHeadBone = true;
+                break;
+            }
+        }
+        if (!hasHeadBone)
+            return;
+
+        unsigned char* rc = static_cast<unsigned char*>(renderCtx);
+        uint32_t* const* stateArr = *reinterpret_cast<uint32_t* const* const*>(rc + 0x0C);
+        if (!stateArr)
+            return;
+        const uint32_t curSlot = *reinterpret_cast<const uint32_t*>(g_exeBase + kOffSRenderCurPalSlot);
+        const uint32_t prevSlot = *reinterpret_cast<const uint32_t*>(g_exeBase + kOffSRenderPrevPalSlot);
+        PatchPaletteSlotSafe(stateArr[curSlot], envBoneIds, envBoneCount, t_ctx);
+        if (prevSlot != curSlot)
+            PatchPaletteSlotSafe(stateArr[prevSlot], envBoneIds, envBoneCount, t_ctx);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+struct SavedJointMat {
+    unsigned char* dst;
+    float mat[16];
+};
+
+bool PrepareCpuMorphHeadCollapse(void* model, const unsigned char headMask[256], SavedJointMat saved[64], int* outCount)
+{
+    __try {
+        *outCount = 0;
+        const unsigned char* m = static_cast<const unsigned char*>(model);
+        const int headIdx = g_headIdx.load(std::memory_order_relaxed);
+        unsigned char* joints = *reinterpret_cast<unsigned char* const*>(m + 0x318);
+        const uint32_t jointCount = *reinterpret_cast<const uint32_t*>(m + 0x314);
+        if (!joints || headIdx < 0 || static_cast<uint32_t>(headIdx) >= jointCount)
+            return false;
+
+        const float* hp = reinterpret_cast<const float*>(joints + headIdx * kJointStride + kOffJointWorldPos);
+        if (!std::isfinite(hp[0]) || !std::isfinite(hp[1]) || !std::isfinite(hp[2]))
+            return false;
+        const float hx = hp[0], hy = hp[1], hz = hp[2];
+
+        const uint32_t n = jointCount < 256u ? jointCount : 256u;
+        int cnt = 0;
+        for (uint32_t j = 0; j < n && cnt < 64; ++j) {
+            if (!headMask[j])
+                continue;
+            unsigned char* matPtr = joints + j * kJointStride + kOffJointWorldMatrix;
+            saved[cnt].dst = matPtr;
+            std::memcpy(saved[cnt].mat, matPtr, sizeof(saved[cnt].mat));
+            const float collapsed[16] = {
+                0.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 0.0f, 0.0f,
+                hx,   hy,   hz,   1.0f
+            };
+            std::memcpy(matPtr, collapsed, sizeof(collapsed));
+            ++cnt;
+        }
+        *outCount = cnt;
+        return cnt > 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void RestoreCpuMorphJoints(const SavedJointMat saved[64], int count)
+{
+    __try {
+        for (int i = 0; i < count; ++i)
+            std::memcpy(saved[i].dst, saved[i].mat, sizeof(saved[i].mat));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void __stdcall BuildCpuMorphVBHook(void* model)
+{
+    if (!g_hideActive.load(std::memory_order_acquire)
+        || model != g_hideModel.load(std::memory_order_relaxed)
+        || !g_origBuildCpuMorphVB) {
+        if (g_origBuildCpuMorphVB)
+            g_origBuildCpuMorphVB(model);
+        return;
+    }
+
+    unsigned char maskCopy[256];
+    AcquireSRWLockShared(&g_maskLock);
+    std::memcpy(maskCopy, g_headMask, sizeof(maskCopy));
+    ReleaseSRWLockShared(&g_maskLock);
+
+    SavedJointMat saved[64];
+    int savedCount = 0;
+    const bool collapsed = PrepareCpuMorphHeadCollapse(model, maskCopy, saved, &savedCount);
+    g_origBuildCpuMorphVB(model);
+    if (collapsed)
+        RestoreCpuMorphJoints(saved, savedCount);
+}
+
+void Install(uintptr_t moduleBase, bool sayIt)
+{
+    g_exeBase = moduleBase;
+    if (g_hooksOk.load(std::memory_order_relaxed))
+        return;
+
+    if (!g_drawHooked) {
+        static const unsigned char kExpectedDraw[12] = {
+            0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x14, 0x53, 0x56, 0x8B
+        };
+        unsigned char* at = reinterpret_cast<unsigned char*>(moduleBase + kRvaModelDraw);
+        unsigned char sig[12] = {};
+        if (TryRead(sig, at, sizeof(sig)) && std::memcmp(sig, kExpectedDraw, sizeof(kExpectedDraw)) == 0) {
+            MH_STATUS st = MH_CreateHook(at, reinterpret_cast<void*>(&DrawModelHook),
+                reinterpret_cast<void**>(&g_origModelDraw));
+            if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+                st = MH_EnableHook(at);
+            g_drawHooked = (st == MH_OK);
+            if (g_drawHooked || sayIt)
+                Log_Printf("HeadShadow: uModel::draw hook at exe+19AC40 -> %s (%d)",
+                    g_drawHooked ? "OK" : "FAILED", static_cast<int>(st));
+        }
+    }
+
+    if (!g_bindHooked) {
+        static const unsigned char kExpectedBind[16] = {
+            0x51, 0x53, 0x8B, 0xCA, 0xC1, 0xE9, 0x0C, 0x81, 0xE1, 0xFF, 0x0F, 0x00, 0x00, 0x55, 0x8B, 0xDA
+        };
+        unsigned char* at = reinterpret_cast<unsigned char*>(moduleBase + kRvaBindBonePalette);
+        unsigned char sig[16] = {};
+        if (TryRead(sig, at, sizeof(sig)) && std::memcmp(sig, kExpectedBind, sizeof(kExpectedBind)) == 0) {
+            MH_STATUS st = MH_CreateHook(at, reinterpret_cast<void*>(&HeadShadow_BindBonePaletteStub),
+                &g_headShadowOrigBindPalette);
+            if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+                st = MH_EnableHook(at);
+            g_bindHooked = (st == MH_OK);
+            if (g_bindHooked || sayIt)
+                Log_Printf("HeadShadow: BindBonePalette hook at exe+02C3E0 -> %s (%d)",
+                    g_bindHooked ? "OK" : "FAILED", static_cast<int>(st));
+        }
+    }
+
+    if (!g_morphHooked) {
+        static const unsigned char kExpectedMorphHead[7] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0xA1 };
+        unsigned char* at = reinterpret_cast<unsigned char*>(moduleBase + kRvaBuildCpuMorphVB);
+        unsigned char sig[11] = {};
+        if (TryRead(sig, at, sizeof(sig)) && std::memcmp(sig, kExpectedMorphHead, sizeof(kExpectedMorphHead)) == 0
+            && *reinterpret_cast<const uint32_t*>(sig + 7) == static_cast<uint32_t>(moduleBase + 0xE345D4)) {
+            MH_STATUS st = MH_CreateHook(at, reinterpret_cast<void*>(&BuildCpuMorphVBHook),
+                reinterpret_cast<void**>(&g_origBuildCpuMorphVB));
+            if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+                st = MH_EnableHook(at);
+            g_morphHooked = (st == MH_OK);
+            if (g_morphHooked || sayIt)
+                Log_Printf("HeadShadow: BuildCpuMorphVB hook at exe+199940 -> %s (%d)",
+                    g_morphHooked ? "OK" : "FAILED", static_cast<int>(st));
+        }
+    }
+
+    if (g_drawHooked && g_bindHooked && g_morphHooked)
+        g_hooksOk.store(true, std::memory_order_release);
+}
+
+} // namespace headshadow
+
+extern "C" void __stdcall HeadShadow_OnBindBonePalettePost(void* renderCtx, uint32_t handle, void* /*paletteMgr*/)
+{
+    headshadow::OnBindBonePalettePostImpl(renderCtx, handle);
+}
+
+void ApplyPlayerHeadVisibility(unsigned char* character, unsigned char* head, unsigned char* joints,
+    int jointCount, int headIdx, bool showHead)
+{
+    if (!head)
+        return;
+    if (headshadow::IsReady() && joints) {
+        SetHeadScale(head, 1.0f);
+        headshadow::SetHidden(character, joints, jointCount, headIdx, !showHead);
+    } else {
+        SetHeadScale(head, showHead ? 1.0f : 0.0f);
+        headshadow::SetHidden(nullptr, nullptr, 0, -1, false);
+    }
+}
+
 // ---- Does the game move our camera when Sheva is close? (2026-09-13) ----
 // The user found the jitter's trigger by playing: "When standing near sheva,
 // it jitters. Running away from her and moving my head, smooth ... as soon as
@@ -2572,7 +3040,7 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
 
     if (!g_enabled) {
         if (track->collapsed) {
-            SetHeadScale(head, 1.0f);
+            ApplyPlayerHeadVisibility(nullptr, head, track->joints, track->skel.jointCount, track->skel.headIndex, true);
             track->collapsed = false;
         }
         track->headShown = false;
@@ -2921,17 +3389,23 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
         // happened at all - its whole job is noticing that these stop.
         g_lastPlayerHead = head;
         g_lastPlayerJoints = track->joints;
+        g_lastPlayerChar = headChar;
+        g_lastPlayerJointCount = track->skel.jointCount;
+        g_lastPlayerHeadIdx = track->skel.headIndex;
         g_lastPlayerHeadMs = now;
         g_watchdogRestored = false;
-        const float* scale = reinterpret_cast<const float*>(head + kOffJointScale);
-        if (track->collapsed && scale[0] != 0.0f)
-            g_headScaleResets.fetch_add(1, std::memory_order_relaxed);
-        SetHeadScale(head, track->headShown ? 1.0f : 0.0f);
+        if (!headshadow::IsReady()) {
+            const float* scale = reinterpret_cast<const float*>(head + kOffJointScale);
+            if (track->collapsed && scale[0] != 0.0f)
+                g_headScaleResets.fetch_add(1, std::memory_order_relaxed);
+        }
+        ApplyPlayerHeadVisibility(headChar, head, track->joints, track->skel.jointCount, track->skel.headIndex,
+            track->headShown);
         track->collapsed = !track->headShown;
         if (!track->headShown)
             g_headCollapseFrames.fetch_add(1, std::memory_order_relaxed);
     } else if (track->collapsed) {
-        SetHeadScale(head, 1.0f);
+        ApplyPlayerHeadVisibility(nullptr, head, track->joints, track->skel.jointCount, track->skel.headIndex, true);
         track->collapsed = false;
         track->headShown = true;
     }
@@ -6927,7 +7401,8 @@ std::atomic<unsigned long long> g_aimViewRendered{ 0 };
 // nothing fresh (test off, VR off, a scripted camera owns the view).
 bool BuildAimRenderView(void* self, float* out)
 {
-    if (!g_aimViewTest.load(std::memory_order_relaxed) || CameraRigHook_BodyFollowActive())
+    if (!g_aimViewTest.load(std::memory_order_relaxed) || CameraRigHook_BodyFollowActive()
+        || CameraRigHook_IsCurrentPlayerInThirdPersonAction())
         return false;
     const int front = g_hfTargetsFront.load(std::memory_order_acquire);
     if (front < 0 || GetTickCount64() - g_hfTargetsMs.load(std::memory_order_acquire) > 100)
@@ -6995,7 +7470,7 @@ void ViewRefused(const char* why);
 bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[3])
 {
     if (!g_enabled || !g_keepCameraOnHead.load(std::memory_order_relaxed) || !forward
-        || !outEye)
+        || !outEye || CameraRigHook_IsCurrentPlayerInThirdPersonAction())
         return false;
     if (!g_lastPlayerHead)
         return false;
@@ -7066,8 +7541,8 @@ void ViewRefused(const char* why)
 
 bool BuildHeadLockedView(void* self, float* out)
 {
-    if (!g_enabled) {
-        ViewRefused("first person is off");
+    if (!g_enabled || CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
+        ViewRefused(CameraRigHook_IsCurrentPlayerInThirdPersonAction() ? "3rd-person action active" : "first person is off");
         return false;
     }
     if (!g_keepCameraOnHead.load(std::memory_order_relaxed)) {
@@ -8016,22 +8491,179 @@ bool BuildHeadLockedView(void* self, float* out)
     return true;
 }
 
-bool BuildShadowCascadeView(void* self, float* out)
+SRWLOCK g_lastMainShadowLock = SRWLOCK_INIT;
+float g_lastMainShadowEye[3] = {};
+float g_lastMainShadowFwd[3] = { 0.0f, 0.0f, 1.0f };
+unsigned long long g_lastMainShadowMs = 0;
+
+void CacheMainShadowViewFromMatrix(const float out[16])
 {
-    if (!g_vrActive.load(std::memory_order_relaxed) || !self || !out || CameraRigHook_InScriptedCamera())
-        return false;
-
-    if (!BuildAimRenderView(self, out) && !BuildHeadLockedView(self, out))
-        g_origGetViewMatrix(self, out);
-
-    // cCamera::GetViewMatrix stores translation in row 3 (+0x30/+0x34/+0x38 = out[12..14])
-    // and column vectors in columns 0..2, matching uShadow::BuildCascadeProj at 0x6396E7..0x639821.
+    if (!out)
+        return;
     const float eye[3] = {
         -(out[12] * out[0] + out[13] * out[1] + out[14] * out[2]),
         -(out[12] * out[4] + out[13] * out[5] + out[14] * out[6]),
         -(out[12] * out[8] + out[13] * out[9] + out[14] * out[10]),
     };
-    float fwd[3] = { -out[2], -out[6], -out[10] };
+    const float fwd[3] = { -out[2], -out[6], -out[10] };
+    const float fl = Length3(fwd);
+    if (!(fl > 0.5f) || !std::isfinite(eye[0]) || !std::isfinite(eye[1]) || !std::isfinite(eye[2]))
+        return;
+    const unsigned long long now = GetTickCount64();
+    AcquireSRWLockExclusive(&g_lastMainShadowLock);
+    g_lastMainShadowFwd[0] = fwd[0] / fl;
+    g_lastMainShadowFwd[1] = fwd[1] / fl;
+    g_lastMainShadowFwd[2] = fwd[2] / fl;
+    std::memcpy(g_lastMainShadowEye, eye, sizeof(eye));
+    g_lastMainShadowMs = now;
+    ReleaseSRWLockExclusive(&g_lastMainShadowLock);
+}
+
+bool s_tpCamActive = false;
+
+bool BuildThirdPersonActionView(void* self, float* out)
+{
+    if (!g_vrActive.load(std::memory_order_relaxed) || !self || !out)
+        return false;
+    const bool tpAction = CameraRigHook_IsCurrentPlayerInThirdPersonAction();
+    const bool manualThirdPerson = !g_enabled && !CameraRigHook_InScriptedCamera();
+    if (!tpAction && !manualThirdPerson) {
+        s_tpCamActive = false;
+        return false;
+    }
+
+    const unsigned char* controller = static_cast<const unsigned char*>(CameraRigHook_GetPlayerController());
+    unsigned char* character = nullptr;
+    if (!controller || !TryRead(&character, controller + kOffControllerCharacter, sizeof(character)) || !character)
+        return false;
+
+    float pivot[3] = {};
+    bool havePivot = false;
+    if (g_lastPlayerHead && TryRead(pivot, g_lastPlayerHead + kOffJointWorldPos, sizeof(pivot))) {
+        pivot[1] -= 18.0f;
+        havePivot = std::isfinite(pivot[0]) && std::isfinite(pivot[1]) && std::isfinite(pivot[2]);
+    }
+    if (!havePivot) {
+        if (!TryRead(pivot, character + kOffCharacterPos, sizeof(pivot)))
+            return false;
+        if (!std::isfinite(pivot[0]) || !std::isfinite(pivot[1]) || !std::isfinite(pivot[2]))
+            return false;
+        pivot[1] += 145.0f;
+    }
+
+    float bodyFwd[2] = { 0.0f, 1.0f };
+    bool haveBodyFwd = false;
+    float row0[4] = {};
+    if (TryRead(row0, character + kOffBodyTransform[0], sizeof(row0))) {
+        const float fx = -row0[2];
+        const float fz = row0[0];
+        const float fl = std::sqrt(fx * fx + fz * fz);
+        if (fl > 1e-3f) {
+            bodyFwd[0] = fx / fl;
+            bodyFwd[1] = fz / fl;
+            haveBodyFwd = true;
+        }
+    }
+
+    unsigned char fake[0x60];
+    if (!TryRead(fake, static_cast<unsigned char*>(self), sizeof(fake)))
+        return false;
+    float origEye[3], origTarget[3];
+    std::memcpy(origEye, fake + 0x30, sizeof(origEye));
+    std::memcpy(origTarget, fake + 0x50, sizeof(origTarget));
+
+    if (!haveBodyFwd) {
+        const float fx = origTarget[0] - origEye[0];
+        const float fz = origTarget[2] - origEye[2];
+        const float fl = std::sqrt(fx * fx + fz * fz);
+        if (fl > 1e-3f) {
+            bodyFwd[0] = fx / fl;
+            bodyFwd[1] = fz / fl;
+            haveBodyFwd = true;
+        }
+    }
+    if (!haveBodyFwd)
+        return false;
+
+    static float s_tpFwd[2] = { 0.0f, 1.0f };
+    static unsigned long long s_tpLastMs = 0;
+    const unsigned long long now = GetTickCount64();
+    if (!s_tpCamActive || (now - s_tpLastMs) > 250ull) {
+        s_tpFwd[0] = bodyFwd[0];
+        s_tpFwd[1] = bodyFwd[1];
+        s_tpCamActive = true;
+    } else {
+        const float dt = std::clamp(static_cast<float>(now - s_tpLastMs) * 0.001f, 0.0f, 0.05f);
+        if (dt > 0.0f) {
+            const float alpha = 1.0f - std::exp(-5.0f * dt);
+            const float sx = s_tpFwd[0] + (bodyFwd[0] - s_tpFwd[0]) * alpha;
+            const float sz = s_tpFwd[1] + (bodyFwd[1] - s_tpFwd[1]) * alpha;
+            const float sl = std::sqrt(sx * sx + sz * sz);
+            if (sl > 1e-3f) {
+                s_tpFwd[0] = sx / sl;
+                s_tpFwd[1] = sz / sl;
+            }
+        }
+    }
+    s_tpLastMs = now;
+
+    constexpr float kTpCameraDistance = 155.0f; // ~5 feet behind Chris
+    float dist = kTpCameraDistance;
+    if (!tpAction) {
+        const float awayDot = (origEye[0] - pivot[0]) * (-s_tpFwd[0]) + (origEye[2] - pivot[2]) * (-s_tpFwd[1]);
+        if (awayDot > kTpCameraDistance && awayDot < 500.0f)
+            dist = awayDot;
+    }
+
+    const float tpEye[3] = {
+        pivot[0] - s_tpFwd[0] * dist,
+        pivot[1] + 22.0f,
+        pivot[2] - s_tpFwd[1] * dist
+    };
+    const float tpTarget[3] = {
+        pivot[0],
+        pivot[1] + 6.0f,
+        pivot[2]
+    };
+    const float worldUp[3] = { 0.0f, 1.0f, 0.0f };
+
+    std::memcpy(fake + 0x30, tpEye, sizeof(tpEye));
+    std::memcpy(fake + 0x40, worldUp, sizeof(worldUp));
+    std::memcpy(fake + 0x50, tpTarget, sizeof(tpTarget));
+    g_origGetViewMatrix(fake, out);
+    return true;
+}
+
+bool BuildShadowCascadeView(void* self, float* out)
+{
+    if (!g_vrActive.load(std::memory_order_relaxed) || !self || !out || CameraRigHook_InScriptedCamera())
+        return false;
+
+    float eye[3] = {};
+    float fwd[3] = { 0.0f, 0.0f, 1.0f };
+    bool haveCached = false;
+    const unsigned long long now = GetTickCount64();
+    AcquireSRWLockShared(&g_lastMainShadowLock);
+    if (g_lastMainShadowMs && (now - g_lastMainShadowMs) < 250ull) {
+        std::memcpy(eye, g_lastMainShadowEye, sizeof(eye));
+        std::memcpy(fwd, g_lastMainShadowFwd, sizeof(fwd));
+        haveCached = true;
+    }
+    ReleaseSRWLockShared(&g_lastMainShadowLock);
+
+    unsigned char fake[0x60];
+    if (!TryRead(fake, static_cast<unsigned char*>(self), sizeof(fake)))
+        return false;
+
+    if (!haveCached) {
+        float target[3];
+        std::memcpy(eye, fake + 0x30, sizeof(eye));
+        std::memcpy(target, fake + 0x50, sizeof(target));
+        fwd[0] = target[0] - eye[0];
+        fwd[1] = target[1] - eye[1];
+        fwd[2] = target[2] - eye[2];
+    }
+
     for (int i = 0; i < 3; ++i) {
         if (!std::isfinite(eye[i]) || !std::isfinite(fwd[i]))
             return false;
@@ -8054,12 +8686,11 @@ bool BuildShadowCascadeView(void* self, float* out)
         s_lastShadowHz = hz;
     }
 
-    // Clamp vertical pitch to [-18 deg, +15 deg] and pull eye 220 cm behind Chris so his mesh
-    // stays strictly forward of near=16 cm inside Cascade 0 and never hits LiSPSM warp poles.
+    const float pullBack = (CameraRigHook_IsCurrentPlayerInThirdPersonAction() || !g_enabled) ? 65.0f : 220.0f;
     const float py = (std::max)(-0.309f, (std::min)(0.259f, fwd[1]));
     const float cosP = std::sqrt((std::max)(0.0f, 1.0f - py * py));
     const float shadowDir[3] = { hx * cosP, py, hz * cosP };
-    const float shadowEye[3] = { eye[0] - hx * 220.0f, eye[1] + 25.0f, eye[2] - hz * 220.0f };
+    const float shadowEye[3] = { eye[0] - hx * pullBack, eye[1] + 25.0f, eye[2] - hz * pullBack };
     const float shadowTarget[3] = {
         shadowEye[0] + shadowDir[0] * 1000.0f,
         shadowEye[1] + shadowDir[1] * 1000.0f,
@@ -8067,9 +8698,6 @@ bool BuildShadowCascadeView(void* self, float* out)
     };
     const float worldUp[3] = { 0.0f, 1.0f, 0.0f };
 
-    unsigned char fake[0x60];
-    if (!TryRead(fake, static_cast<unsigned char*>(self), sizeof(fake)))
-        return false;
     std::memcpy(fake + 0x30, shadowEye, sizeof(shadowEye));
     std::memcpy(fake + 0x40, worldUp, sizeof(worldUp));
     std::memcpy(fake + 0x50, shadowTarget, sizeof(shadowTarget));
@@ -8217,11 +8845,18 @@ float* __fastcall GetViewMatrixHook(void* self, void* /*edx*/, float* out)
 #endif
     {
         static const DWORD s_base = static_cast<DWORD>(reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr)));
-        if (IsRenderViewCaller(ret - s_base)) {
-            if (mainCamera && IsShadowFrustumViewCaller(ret - s_base) && BuildShadowCascadeView(self, out))
+        const DWORD exeOff = ret - s_base;
+        if (IsRenderViewCaller(exeOff)) {
+            if (mainCamera && IsShadowFrustumViewCaller(exeOff) && BuildShadowCascadeView(self, out))
                 return out;
+            if (mainCamera && BuildThirdPersonActionView(self, out)) {
+                ++g_viewFromGame;
+                CacheMainShadowViewFromMatrix(out);
+                return out;
+            }
             if (mainCamera && BuildAimRenderView(self, out)) {
                 ++g_viewFromAim;
+                CacheMainShadowViewFromMatrix(out);
                 return out;
             }
             // Back to the player's own camera only (2026-09-17). Applying this
@@ -8237,10 +8872,15 @@ float* __fastcall GetViewMatrixHook(void* self, void* /*edx*/, float* out)
             // Which camera it IS has to be part of the test.
             if (mainCamera && BuildHeadLockedView(self, out)) {
                 ++g_viewFromHeadLock;
+                CacheMainShadowViewFromMatrix(out);
                 return out;
             }
-            if (mainCamera)
+            if (mainCamera) {
                 ++g_viewFromGame;
+                float* r = g_origGetViewMatrix(self, out);
+                CacheMainShadowViewFromMatrix(out);
+                return r;
+            }
         }
     }
     return g_origGetViewMatrix(self, out);
@@ -8426,6 +9066,21 @@ CallPoseComplete_t g_callPoseComplete = &PoseComplete;
 __declspec(naked) void PoseDoneHook0_Stub()
 {
     __asm {
+        pushfd
+        cmp esi, g_poseFastLo0
+        jb check_partner
+        cmp esi, g_poseFastHi0
+        jb run_pose_hook
+    check_partner:
+        cmp esi, g_poseFastLo1
+        jb skip_pose_hook
+        cmp esi, g_poseFastHi1
+        jb run_pose_hook
+    skip_pose_hook:
+        popfd
+        jmp g_poseDoneTrampoline[0]
+    run_pose_hook:
+        popfd
         pushad
         pushfd
         mov ebp, esp
@@ -8580,6 +9235,10 @@ void HeadWatchdog_Tick()
         // Whoever that was is gone. Forget them rather than write into it.
         g_lastPlayerHead = nullptr;
         g_lastPlayerJoints = nullptr;
+        g_lastPlayerChar = nullptr;
+        g_lastPlayerJointCount = 0;
+        g_lastPlayerHeadIdx = -1;
+        headshadow::SetHidden(nullptr, nullptr, 0, -1, false);
         g_watchdogRestored = false;
         return;
     }
@@ -8640,7 +9299,8 @@ void HeadWatchdog_Tick()
     if (now - s_lastToggleMs < 250)
         return;
     s_lastToggleMs = now;
-    SetHeadScale(g_lastPlayerHead, wantVisible ? 1.0f : 0.0f);
+    ApplyPlayerHeadVisibility(g_lastPlayerChar, g_lastPlayerHead, g_lastPlayerJoints, g_lastPlayerJointCount,
+        g_lastPlayerHeadIdx, wantVisible);
     g_watchdogRestored = wantVisible;
     if (wantVisible) {
         g_watchdogRestores.fetch_add(1, std::memory_order_relaxed);
@@ -9998,6 +10658,8 @@ void CameraRigHook_Install()
                        "follows the game camera");
         }
     }
+
+    headshadow::Install(moduleBase, sayIt);
 
     if (!kInstallLegacyWriteHooks)
         return;

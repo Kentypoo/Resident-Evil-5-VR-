@@ -95,6 +95,11 @@ void CameraRigHook_GetRunLead(float out[3]);
 // inside the game's own update.
 void CameraRigHook_OnPresent();
 
+// Publishes the byte ranges [joints, joints + bytes) for player (slot 0) and
+// partner (slot 1) skeletons so the per-joint PoseDone hook can reject NPC
+// and prop joints in a few register compares before fxsave/fxrstor.
+void CameraRigHook_SetPoseFastRanges(const void* joints0, size_t bytes0, const void* joints1, size_t bytes1);
+
 // True while the OpenXR session is delivering frames (polled from the
 // render thread every 100 ms). Safe to call from any thread.
 bool CameraRigHook_IsVrActive();

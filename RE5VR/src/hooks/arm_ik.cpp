@@ -715,6 +715,7 @@ int g_lastClearSite = 0;            // and which line did it
 unsigned char* g_poseQuatJoints[kArmBodies] = {};
 float g_posePos[kArmBodies][kMaxJoints][3] = {};
 bool g_posePosValid[kArmBodies][kMaxJoints] = {};
+std::atomic<bool> g_poseWriteLocal{ true };
 
 constexpr DWORD kOffModelJoints = 0x318;
 constexpr int kMaxGunJoints = 64;
@@ -1552,6 +1553,7 @@ struct ArmRecoilProfile {
     float maxBackCm;
     float recoverRate;
     unsigned long long minCadenceMs;
+    bool isAuto;
 };
 
 bool GetWeaponRecoilProfile(int wid, bool twoHanded, ArmRecoilProfile& out)
@@ -1567,51 +1569,51 @@ bool GetWeaponRecoilProfile(int wid, bool twoHanded, ArmRecoilProfile& out)
     switch (wid) {
     // Magnums (S&W M29, L.Hawk)
     case 0x0B: case 0x1A:
-        out = { 4.8f, 2.2f, 20.0f, 3.0f, 32.0f, 8.5f, 11.0f, 360ull };
+        out = { 4.8f, 2.2f, 20.0f, 3.0f, 32.0f, 8.5f, 11.0f, 360ull, false };
         break;
     // Heavy Magnum (S&W M500)
     case 0x1B:
-        out = { 6.0f, 2.8f, 24.0f, 4.0f, 36.0f, 10.0f, 9.5f, 480ull };
+        out = { 6.0f, 2.8f, 24.0f, 4.0f, 36.0f, 10.0f, 9.5f, 480ull, false };
         break;
     // Barry's Custom Handgun
     case 0x12:
-        out = { 3.2f, 1.3f, 12.5f, 2.0f, 22.0f, 6.0f, 13.5f, 160ull };
+        out = { 3.2f, 1.3f, 12.5f, 2.0f, 22.0f, 6.0f, 13.5f, 160ull, false };
         break;
     // Handguns (M92F/PX4, H&K P8, SIG P226, M93R, Samurai Edge)
     case 0x02: case 0x10: case 0x11: case 0x18: case 0x1E: case 0x1F: case 0x28: case 0x29:
-        out = { 2.4f, 0.9f, 9.5f, 1.5f, 18.0f, 4.5f, 15.0f, 110ull };
+        out = { 2.4f, 0.9f, 9.5f, 1.5f, 18.0f, 4.5f, 15.0f, 110ull, false };
         break;
     // SMGs (VZ61 Scorpion, H&K MP5)
     case 0x03: case 0x13:
-        out = { 1.6f, 0.5f, 4.8f, 0.9f, 12.0f, 3.5f, 18.0f, 75ull };
+        out = { 1.6f, 0.5f, 4.8f, 0.9f, 12.0f, 3.5f, 18.0f, 75ull, true };
         break;
     // Assault Rifles (SIG 556, AK-74)
     case 0x09: case 0x1D:
-        out = { 2.1f, 0.7f, 6.2f, 1.2f, 15.0f, 4.5f, 16.0f, 95ull };
+        out = { 2.1f, 0.7f, 6.2f, 1.2f, 15.0f, 4.5f, 16.0f, 95ull, true };
         break;
     // Shotguns (Ithaca M37, Benelli M3, Jail Breaker, Hydra)
     case 0x04: case 0x16: case 0x17: case 0x19:
-        out = { 5.2f, 2.0f, 16.5f, 2.5f, 26.0f, 9.0f, 10.5f, 420ull };
+        out = { 5.2f, 2.0f, 16.5f, 2.5f, 26.0f, 9.0f, 10.5f, 420ull, false };
         break;
     // Sniper Rifles (Sako S75, H&K PSG-1, Dragunov SVD)
     case 0x05: case 0x1C: case 0x20:
-        out = { 4.4f, 1.5f, 13.5f, 1.8f, 22.0f, 7.5f, 11.5f, 260ull };
+        out = { 4.4f, 1.5f, 13.5f, 1.8f, 22.0f, 7.5f, 11.5f, 260ull, false };
         break;
     // Launchers (Grenade Launchers, Rocket Launcher, Satellite Laser)
     case 0x0C: case 0x0D: case 0x25: case 0x26: case 0x27:
     case 0x34: case 0x35: case 0x38: case 0x39: case 0x3A: case 0x3B:
-        out = { 5.8f, 2.2f, 17.0f, 2.0f, 24.0f, 9.5f, 9.0f, 550ull };
+        out = { 5.8f, 2.2f, 17.0f, 2.0f, 24.0f, 9.5f, 9.0f, 550ull, false };
         break;
     // Gatling Gun
     case 0x15:
-        out = { 1.4f, 0.4f, 3.2f, 1.0f, 9.0f, 3.0f, 20.0f, 65ull };
+        out = { 1.4f, 0.4f, 3.2f, 1.0f, 9.0f, 3.0f, 20.0f, 65ull, true };
         break;
     // Flamethrower
     case 0x21:
-        out = { 0.5f, 0.15f, 1.2f, 0.3f, 4.0f, 1.5f, 20.0f, 90ull };
+        out = { 0.5f, 0.15f, 1.2f, 0.3f, 4.0f, 1.5f, 20.0f, 90ull, true };
         break;
     default:
-        out = { 2.4f, 0.9f, 9.5f, 1.5f, 18.0f, 4.5f, 15.0f, 140ull };
+        out = { 2.4f, 0.9f, 9.5f, 1.5f, 18.0f, 4.5f, 15.0f, 140ull, false };
         break;
     }
 
@@ -1642,6 +1644,7 @@ struct ArmRecoilState {
     unsigned char* prevAmmoMag = nullptr;
     int prevLoaded = -1;
     bool prevInFireAct = false;
+    bool magTracksAmmo = false;
     unsigned long long lastStepMs = 0;
     unsigned long long lastAmmoDropMs = 0;
     unsigned long long lastKickMs = 0;
@@ -1751,6 +1754,7 @@ void StepArmRecoil(const ArmIkBody& body, const XrInputSettings& settings)
         g_armRecoil.prevAmmoMag = nullptr;
         g_armRecoil.prevLoaded = -1;
         g_armRecoil.prevInFireAct = false;
+        g_armRecoil.magTracksAmmo = false;
         return;
     }
 
@@ -1777,6 +1781,9 @@ void StepArmRecoil(const ArmIkBody& body, const XrInputSettings& settings)
         g_armRecoil.prevAmmoMag = haveMag ? mag.mag : nullptr;
         g_armRecoil.prevLoaded = haveMag ? curLoaded : -1;
         g_armRecoil.prevInFireAct = false;
+        g_armRecoil.magTracksAmmo = false;
+    } else if (haveMag && mag.mag != g_armRecoil.prevAmmoMag) {
+        g_armRecoil.magTracksAmmo = false;
     }
 
     const bool twoHanded = XrInput_GetTwoHand(nullptr);
@@ -1787,6 +1794,7 @@ void StepArmRecoil(const ArmIkBody& body, const XrInputSettings& settings)
         g_armRecoil.prevAmmoMag = haveMag ? mag.mag : nullptr;
         g_armRecoil.prevLoaded = haveMag ? curLoaded : -1;
         g_armRecoil.prevInFireAct = false;
+        g_armRecoil.magTracksAmmo = false;
         return;
     }
 
@@ -1811,9 +1819,15 @@ void StepArmRecoil(const ArmIkBody& body, const XrInputSettings& settings)
         if (ammoDropped) {
             triggered = true;
             g_armRecoil.lastAmmoDropMs = nowMs;
-        } else if ((nowMs - g_armRecoil.lastAmmoDropMs) > 350ull && inFireAct && (shotRecent || !g_armRecoil.prevInFireAct)) {
-            if (!g_armRecoil.prevInFireAct || (nowMs - g_armRecoil.lastKickMs) >= prof.minCadenceMs)
-                triggered = true;
+            g_armRecoil.magTracksAmmo = true;
+        } else if (!g_armRecoil.magTracksAmmo && inFireAct) {
+            if (!prof.isAuto) {
+                if (!g_armRecoil.prevInFireAct && (nowMs - g_armRecoil.lastKickMs) >= prof.minCadenceMs)
+                    triggered = true;
+            } else {
+                if (!g_armRecoil.prevInFireAct || (shotRecent && (nowMs - g_armRecoil.lastKickMs) >= prof.minCadenceMs))
+                    triggered = true;
+            }
         }
     }
 
@@ -2912,7 +2926,23 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                             && !g_tiesCalibrated[hand] && AimSettled()) {
                             float wristNow[9], ctrlT[9];
                             if (WorldRot(joints, arm.wrist, wristNow)) {
-                                Transpose3(g_ctrlWorld[hand], ctrlT);
+                                float rawCtrl[9];
+                                std::memcpy(rawCtrl, g_ctrlWorld[hand], sizeof(rawCtrl));
+                                const int gunSlot = kPlayerSlot + (XrInput_GetSettings().characterLeftHanded ? 0 : 1);
+                                const ArmIkWeaponGripInfo grip = ArmIk_GetWeaponGripInfo();
+                                if (hand == gunSlot
+                                    && (grip.kind == ArmIkWeaponGrip::Forward || grip.kind == ArmIkWeaponGrip::TopHandle)) {
+                                    constexpr float kRad = 15.0f * (3.1415926535f / 180.0f);
+                                    const float cp = std::cos(kRad);
+                                    const float sp = std::sin(kRad);
+                                    for (int k = 0; k < 3; ++k) {
+                                        const float u = rawCtrl[3 + k];
+                                        const float f = rawCtrl[6 + k];
+                                        rawCtrl[3 + k] = cp * u - sp * f;
+                                        rawCtrl[6 + k] = sp * u + cp * f;
+                                    }
+                                }
+                                Transpose3(rawCtrl, ctrlT);
                                 Mul3(wristNow, ctrlT, g_wristOffset[hand]);
                                 g_haveWristOffset[hand] = true;
                             }
@@ -3273,6 +3303,15 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
 ArmIkBody g_body;
 bool g_haveBody = false;
 unsigned long long g_bodyMs = 0;
+
+void SyncPoseFastRanges()
+{
+    const void* j0 = (g_haveBody && g_body.joints && g_body.jointCount > 0) ? g_body.joints : nullptr;
+    const size_t b0 = j0 ? static_cast<size_t>(g_body.jointCount) * kJointStride : 0;
+    const void* j1 = (g_havePartnerBody && g_partnerBody.joints && g_partnerBody.jointCount > 0) ? g_partnerBody.joints : nullptr;
+    const size_t b1 = j1 ? static_cast<size_t>(g_partnerBody.jointCount) * kJointStride : 0;
+    CameraRigHook_SetPoseFastRanges(j0, b0, j1, b1);
+}
 
 bool g_seen[kMaxJoints] = {};
 int g_seenCount = 0;
@@ -3993,6 +4032,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
     }
 #endif
     const XrInputSettings settings = XrInput_GetSettings();
+    g_poseWriteLocal.store(settings.armIkWriteLocal, std::memory_order_relaxed);
     // armIk is about YOUR hands driving YOUR arms, so it gates the player's
     // solve and not the partner's. Somebody on a pad, with no controllers and
     // no reason to turn 6DOF on, still gets to watch a VR partner's arms move.
@@ -7770,6 +7810,7 @@ void ArmIk_SetBody(const ArmIkBody& body)
     ArmIkSolveLock lock;
     g_untwistedThisFrame = false;
     const XrInputSettings settings = XrInput_GetSettings();
+    g_poseWriteLocal.store(settings.armIkWriteLocal, std::memory_order_relaxed);
 
     // The finder lives here rather than in the solve: it wants arming once,
     // whether or not anything is driving the arms.
@@ -8221,6 +8262,7 @@ void ArmIk_SetBody(const ArmIkBody& body)
     }
     g_haveBody = body.joints != nullptr && body.character != nullptr;
     g_bodyMs = GetTickCount64();
+    SyncPoseFastRanges();
     if (g_haveBody && body.left.valid && body.right.valid && g_neededFor != body.joints) {
         g_neededFor = body.joints;
         BuildNeededSet(body);
@@ -8504,10 +8546,6 @@ void ArmIk_OnPoseComplete(unsigned char* joint)
         ++g_poseNoJoint;
         return;
     }
-    // armIkWriteLocal is the player's own choice about how THEIR arms are
-    // written, so it cannot decide whether a partner's pose lands. Checked per
-    // body below instead (2026-09-20).
-    const bool writeLocal = XrInput_GetSettings().armIkWriteLocal;
 
     // Which character's joint is this? The hook fires for every skeleton the
     // animation touches, so the pointer decides (2026-09-19). It used to test
@@ -8579,6 +8617,10 @@ void ArmIk_OnPoseComplete(unsigned char* joint)
         ++g_poseNoCache;
         return;
     }
+    // armIkWriteLocal is the player's own choice about how THEIR arms are
+    // written, so it cannot decide whether a partner's pose lands. Checked per
+    // body below instead (2026-09-20).
+    const bool writeLocal = g_poseWriteLocal.load(std::memory_order_relaxed);
     // And checked where it is used. This is the one line that makes "Sheva is
     // Sheva, Chris is Chris" true by construction rather than by careful
     // reasoning about heap layout.
@@ -12214,6 +12256,7 @@ void ArmIk_SetPartnerBody(const ArmIkBody& body)
     ArmIkSolveLock lock;
     if (!body.joints || !body.character || body.jointCount < 8) {
         g_havePartnerBody = false;
+        SyncPoseFastRanges();
         return;
     }
     // The partner is not you (2026-09-24). This is the door the whole problem
@@ -12239,6 +12282,7 @@ void ArmIk_SetPartnerBody(const ArmIkBody& body)
                 body.joints);
         }
         g_havePartnerBody = false;
+        SyncPoseFastRanges();
         return;
     }
     // Same rule as the player's, for the same reason (2026-09-20). The tie
@@ -12267,6 +12311,7 @@ void ArmIk_SetPartnerBody(const ArmIkBody& body)
     g_partnerBody = body;
     g_havePartnerBody = true;
     g_partnerBodyMs = GetTickCount64();
+    SyncPoseFastRanges();
 }
 
 void ArmIk_NoteOtherSkeleton(unsigned char* joints, int jointCount)
@@ -13207,6 +13252,7 @@ void ArmIk_LeanSpine()
 
 void ArmIk_ForgetSkeleton()
 {
+    CameraRigHook_SetPoseFastRanges(nullptr, 0, nullptr, 0);
     ClearVrHandAttachState();
     ResetGunRecoil();
     g_neededFor = nullptr; // the next body rebuilds the needed set and clears the index-keyed caches

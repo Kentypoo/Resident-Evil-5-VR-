@@ -53,7 +53,7 @@ constexpr uintptr_t kOffShadowRecvPrepared = 0x237E51;
 constexpr uintptr_t kOffCameraGetProjectionMatrix = 0x435C50;
 constexpr uintptr_t kRetOffShadowBuildCascadeProj = 0x2398C6;
 
-constexpr float kVrMainEffectiveProj22 = 10.0f;
+constexpr float kVrMainEffectiveProj22 = 3.2f;
 constexpr float kShadowCascadeEffectiveProj22 = 1.732f; // cot(60 deg / 2), matches shadow FOV
 constexpr float kShadowCascadeMaxFovDeg = 60.0f;        // tight crisp cascades (~2.65x smaller area than 80 deg @ 2.0)
 constexpr float kShadowCascadeMaxAspect = 1.45f;        // replaces bogus 2.000 SBS double-wide backbuffer aspect
@@ -163,45 +163,33 @@ bool SwapCameraAspectSafe(void* camera, float newAspect, bool clampIfGreater, fl
     }
 }
 
-bool IsPlayerBioModelSafe(const void* model)
+int __fastcall hkBioModelCullFrustum(void* model, void* edxUnused, void* renderCtx)
 {
-    if (!model || !g_playerVtable0)
-        return false;
+    if (!CameraRigHook_IsVrActive() || !model || !renderCtx)
+        return g_origBioModelCullFrustum(model, edxUnused, renderCtx);
     __try {
-        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(model);
-        if (!vt)
-            return false;
-        return *reinterpret_cast<const uintptr_t*>(vt) == g_playerVtable0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
+        const unsigned char* rv = *reinterpret_cast<const unsigned char* const*>(
+            static_cast<const unsigned char*>(renderCtx) + 8);
+        if (!rv)
+            return g_origBioModelCullFrustum(model, edxUnused, renderCtx);
+        const unsigned char viewType = *reinterpret_cast<const unsigned char*>(rv + 0x1FC);
+        const bool isShadowCast = (viewType == 8 || viewType == 0x80);
+        if (!isShadowCast && viewType != 1 && viewType != 4)
+            return g_origBioModelCullFrustum(model, edxUnused, renderCtx);
 
-bool IsSkinnedCharacterModelSafe(const void* model)
-{
-    if (IsPlayerBioModelSafe(model))
-        return true;
-    if (!model)
-        return false;
-    __try {
+        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(model);
+        const bool isPlayer = g_playerVtable0 && vt && (*reinterpret_cast<const uintptr_t*>(vt) == g_playerVtable0);
+        if (isPlayer)
+            return 0x3F;
+        if (isShadowCast)
+            return g_origBioModelCullFrustum(model, edxUnused, renderCtx);
+
         const unsigned char* m = static_cast<const unsigned char*>(model);
         const unsigned int jointCount = *reinterpret_cast<const unsigned int*>(m + 0x314);
         const void* joints = *reinterpret_cast<void* const*>(m + 0x318);
-        return jointCount >= 8 && jointCount <= 512 && joints != nullptr;
+        if (jointCount >= 8 && jointCount <= 512 && joints != nullptr)
+            return 0x3F; // keep MainScene / ShadowRecv skinned characters visible in wide VR peripheral view
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-int __fastcall hkBioModelCullFrustum(void* model, void* edxUnused, void* renderCtx)
-{
-    if (!CameraRigHook_IsVrActive())
-        return g_origBioModelCullFrustum(model, edxUnused, renderCtx);
-    unsigned char viewType = 0;
-    ReadRenderViewSafe(renderCtx, &viewType);
-    if ((viewType == 1 || viewType == 4 || viewType == 8 || viewType == 0x80)
-        && IsSkinnedCharacterModelSafe(model)) {
-        return 0x3F; // fully inside frustum so CullSubmesh never clips character limbs/shadows
     }
     return g_origBioModelCullFrustum(model, edxUnused, renderCtx);
 }
