@@ -54,8 +54,9 @@ constexpr uintptr_t kOffCameraGetProjectionMatrix = 0x435C50;
 constexpr uintptr_t kRetOffShadowBuildCascadeProj = 0x2398C6;
 
 constexpr float kVrMainEffectiveProj22 = 10.0f;
-constexpr float kShadowCascadeEffectiveProj22 = 1.50f;
-constexpr float kShadowCascadeMaxFovDeg = 80.0f;
+constexpr float kShadowCascadeEffectiveProj22 = 1.732f; // cot(60 deg / 2), matches shadow FOV
+constexpr float kShadowCascadeMaxFovDeg = 60.0f;        // tight crisp cascades (~2.65x smaller area than 80 deg @ 2.0)
+constexpr float kShadowCascadeMaxAspect = 1.45f;        // replaces bogus 2.000 SBS double-wide backbuffer aspect
 
 typedef bool(__fastcall* SphereVisible_t)(void* camera, void* edxUnused, const float* sphere);
 SphereVisible_t g_origSphereVisible = nullptr;
@@ -144,6 +145,24 @@ bool SwapCameraFovSafe(void* camera, float newFov, bool clampIfGreater, float* o
     }
 }
 
+bool SwapCameraAspectSafe(void* camera, float newAspect, bool clampIfGreater, float* outSavedAspect)
+{
+    if (!camera)
+        return false;
+    __try {
+        float* pAspect = reinterpret_cast<float*>(static_cast<unsigned char*>(camera) + 0x20);
+        const float curAspect = *pAspect;
+        if (clampIfGreater && !(curAspect > newAspect && curAspect < 10.0f))
+            return false;
+        if (outSavedAspect)
+            *outSavedAspect = curAspect;
+        *pAspect = newAspect;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool IsPlayerBioModelSafe(const void* model)
 {
     if (!model || !g_playerVtable0)
@@ -219,9 +238,13 @@ void* __fastcall hkCameraGetProjectionMatrix(void* camera, void* edxUnused, floa
         const uintptr_t retOff = reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_exeBase;
         if (retOff == kRetOffShadowBuildCascadeProj) {
             float savedFov = 0.0f;
-            const bool swapped = SwapCameraFovSafe(camera, kShadowCascadeMaxFovDeg, true, &savedFov);
+            float savedAspect = 0.0f;
+            const bool swappedFov = SwapCameraFovSafe(camera, kShadowCascadeMaxFovDeg, true, &savedFov);
+            const bool swappedAspect = SwapCameraAspectSafe(camera, kShadowCascadeMaxAspect, true, &savedAspect);
             void* result = g_origCameraGetProj(camera, edxUnused, outMatrix);
-            if (swapped)
+            if (swappedAspect)
+                SwapCameraAspectSafe(camera, savedAspect, false, nullptr);
+            if (swappedFov)
                 SwapCameraFovSafe(camera, savedFov, false, nullptr);
             return result;
         }
@@ -778,9 +801,9 @@ extern "C" void __cdecl ShadowRecvPrepared(void* renderCtx)
         }
         *reinterpret_cast<float*>(renderView + 0x1F0) = vrLodScale;
 
-        // Gently pad the 6 tight shadow-receiver planes by 3m so floor under Chris never culls
-        // when looking down in VR, without adding 200 km bloat.
-        ExpandPlanesInPlace(reinterpret_cast<float(*)[4]>(renderView + 0x180), 300.0f);
+        // Pad the 6 shadow-receiver planes by 1.5m around the pulled-back Cascade 0 view
+        // so floor directly below Chris never culls without adding bloated receiver frusta.
+        ExpandPlanesInPlace(reinterpret_cast<float(*)[4]>(renderView + 0x180), 150.0f);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }

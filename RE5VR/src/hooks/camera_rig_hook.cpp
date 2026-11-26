@@ -6894,6 +6894,23 @@ bool IsRenderViewCaller(DWORD exeOffset)
     }
 }
 
+bool IsShadowFrustumViewCaller(DWORD exeOffset)
+{
+    switch (exeOffset) {
+    case 0x22D530: // uShadow mode 1 |dot(camFwd, lightDir)| split
+    case 0x22EBC6: // uShadow mode 0 |dot(camFwd, lightDir)| split
+    case 0x2301E7: // uShadow mode 2 camFwd
+    case 0x23023C: // uShadow mode 2 eye
+    case 0x2396E7: // uShadow::BuildCascadeProj eye
+    case 0x2397FC: // uShadow::BuildCascadeProj camFwd
+    case 0x2398D9: // uShadow::BuildCascadeProj view*proj corners
+    case 0x23AF9E: // uShadow::BuildCascadeProj LiSPSM light basis
+        return true;
+    default:
+        return false;
+    }
+}
+
 // Rotates v about unit axis k by the angle with cosine c and sine s.
 void RotateAboutAxisRig(float v[3], const float k[3], float c, float s)
 {
@@ -7999,6 +8016,67 @@ bool BuildHeadLockedView(void* self, float* out)
     return true;
 }
 
+bool BuildShadowCascadeView(void* self, float* out)
+{
+    if (!g_vrActive.load(std::memory_order_relaxed) || !self || !out || CameraRigHook_InScriptedCamera())
+        return false;
+
+    if (!BuildAimRenderView(self, out) && !BuildHeadLockedView(self, out))
+        g_origGetViewMatrix(self, out);
+
+    // cCamera::GetViewMatrix stores translation in row 3 (+0x30/+0x34/+0x38 = out[12..14])
+    // and column vectors in columns 0..2, matching uShadow::BuildCascadeProj at 0x6396E7..0x639821.
+    const float eye[3] = {
+        -(out[12] * out[0] + out[13] * out[1] + out[14] * out[2]),
+        -(out[12] * out[4] + out[13] * out[5] + out[14] * out[6]),
+        -(out[12] * out[8] + out[13] * out[9] + out[14] * out[10]),
+    };
+    float fwd[3] = { -out[2], -out[6], -out[10] };
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(eye[i]) || !std::isfinite(fwd[i]))
+            return false;
+    }
+    const float fwdLen = Length3(fwd);
+    if (!(fwdLen > 0.5f))
+        return false;
+    for (int i = 0; i < 3; ++i)
+        fwd[i] /= fwdLen;
+
+    static float s_lastShadowHx = 0.0f;
+    static float s_lastShadowHz = 1.0f;
+    float hx = s_lastShadowHx;
+    float hz = s_lastShadowHz;
+    const float flatLen = std::sqrt(fwd[0] * fwd[0] + fwd[2] * fwd[2]);
+    if (flatLen > 0.15f) {
+        hx = fwd[0] / flatLen;
+        hz = fwd[2] / flatLen;
+        s_lastShadowHx = hx;
+        s_lastShadowHz = hz;
+    }
+
+    // Clamp vertical pitch to [-18 deg, +15 deg] and pull eye 220 cm behind Chris so his mesh
+    // stays strictly forward of near=16 cm inside Cascade 0 and never hits LiSPSM warp poles.
+    const float py = (std::max)(-0.309f, (std::min)(0.259f, fwd[1]));
+    const float cosP = std::sqrt((std::max)(0.0f, 1.0f - py * py));
+    const float shadowDir[3] = { hx * cosP, py, hz * cosP };
+    const float shadowEye[3] = { eye[0] - hx * 220.0f, eye[1] + 25.0f, eye[2] - hz * 220.0f };
+    const float shadowTarget[3] = {
+        shadowEye[0] + shadowDir[0] * 1000.0f,
+        shadowEye[1] + shadowDir[1] * 1000.0f,
+        shadowEye[2] + shadowDir[2] * 1000.0f
+    };
+    const float worldUp[3] = { 0.0f, 1.0f, 0.0f };
+
+    unsigned char fake[0x60];
+    if (!TryRead(fake, static_cast<unsigned char*>(self), sizeof(fake)))
+        return false;
+    std::memcpy(fake + 0x30, shadowEye, sizeof(shadowEye));
+    std::memcpy(fake + 0x40, worldUp, sizeof(worldUp));
+    std::memcpy(fake + 0x50, shadowTarget, sizeof(shadowTarget));
+    g_origGetViewMatrix(fake, out);
+    return true;
+}
+
 float* __fastcall GetViewMatrixHook(void* self, void* /*edx*/, float* out)
 {
     const DWORD ret = static_cast<DWORD>(reinterpret_cast<uintptr_t>(_ReturnAddress()));
@@ -8140,6 +8218,8 @@ float* __fastcall GetViewMatrixHook(void* self, void* /*edx*/, float* out)
     {
         static const DWORD s_base = static_cast<DWORD>(reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr)));
         if (IsRenderViewCaller(ret - s_base)) {
+            if (mainCamera && IsShadowFrustumViewCaller(ret - s_base) && BuildShadowCascadeView(self, out))
+                return out;
             if (mainCamera && BuildAimRenderView(self, out)) {
                 ++g_viewFromAim;
                 return out;
