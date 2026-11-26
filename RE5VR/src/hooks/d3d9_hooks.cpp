@@ -553,7 +553,9 @@ void Hooks_OnDeviceCreated(IDirect3DDevice9* pDevice)
     Log_Printf("Hooks_OnDeviceCreated: Reset hook enabled -> %d", static_cast<int>(st));
 
     ConstantProbe_Install(pDevice);
+#if RE5VR_DIAGNOSTICS
     PixelConstantProbe_Install(pDevice);
+#endif
     QueryProbe_Install(pDevice);
     // Before the game loads its shaders, so every one of them is hashed at creation.
     HudShaders_Install(pDevice);

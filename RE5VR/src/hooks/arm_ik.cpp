@@ -25,6 +25,10 @@
 #include <cstring>
 #include <mutex>
 
+void ApplyFirstPersonHeadTrack(unsigned char* character, unsigned char* joints,
+    const unsigned char* parents, int count, int chestPivot,
+    const float chestWantBasis[9], bool writeLocal);
+
 namespace {
 
 constexpr int kJointStride = 0x90;
@@ -4068,7 +4072,44 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
     // (as the camera hook did while aiming) swung the solved hands away from
     // the controllers along with the shoulders.
     if (!remote) {
-        ArmIk_UntwistTorso();
+        if (settings.untwistTorso) {
+            ArmIk_UntwistTorso();
+        } else {
+            float r0[4] = {};
+            if (TryRead(r0, body.character + kOffBodyTransform, sizeof(r0))) {
+                float leftVec[3] = { r0[0], 0.0f, r0[2] };
+                if (Normalise3(leftVec)) {
+                    const float chestBasis[9] = {
+                         leftVec[0], 0.0f,  leftVec[2],
+                         0.0f,       1.0f,  0.0f,
+                        -leftVec[2], 0.0f,  leftVec[0]
+                    };
+                    bool isLeftAnc[kMaxJoints] = {};
+                    for (int j = body.left.shoulder; j >= 0 && j < count; ) {
+                        isLeftAnc[j] = true;
+                        const int up = parents[j];
+                        if (up == 0xFF || up == j || up >= count)
+                            break;
+                        j = up;
+                    }
+                    int chestPivot = -1;
+                    for (int j = body.right.shoulder; j >= 0 && j < count; ) {
+                        if (isLeftAnc[j]) {
+                            chestPivot = j;
+                            break;
+                        }
+                        const int up = parents[j];
+                        if (up == 0xFF || up == j || up >= count)
+                            break;
+                        j = up;
+                    }
+                    if (chestPivot >= 0) {
+                        ApplyFirstPersonHeadTrack(body.character, body.joints, parents, count,
+                            chestPivot, chestBasis, settings.armIkWriteLocal);
+                    }
+                }
+            }
+        }
     }
 
     // The character's own axes. Row 0 of the transform at +0x60 is across the
@@ -10128,6 +10169,169 @@ bool ThisIsOurs(const void* character)
     return static_cast<const void*>(ours) == character;
 }
 
+void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
+    const float rootPos[3], const float rootRot[9], const float rootT[9], float upm)
+{
+    static unsigned char* s_slideObj = nullptr;
+    static int s_slideBone = -1;
+    static bool s_haveSlideLockPose = false;
+    static float s_slideLockRootRot[9] = {};
+    static float s_slideLockRootPos[3] = {};
+    static float s_slideLockLen[3] = { 1.0f, 1.0f, 1.0f };
+    static float s_slideRestPos[kMaxGunJoints][3] = {};
+    static bool s_haveSlideRest[kMaxGunJoints] = {};
+
+    if (sk.object != s_slideObj) {
+        s_slideObj = sk.object;
+        s_slideBone = -1;
+        s_haveSlideLockPose = false;
+        std::memset(s_haveSlideRest, 0, sizeof(s_haveSlideRest));
+    }
+
+    const ULONGLONG nowMs = GetTickCount64();
+    const ULONGLONG lastShot = XrInput_LastShotMs();
+    const bool lockedBack = XrInput_IsSlideLockedBack();
+    const int limit = sk.count < kMaxGunJoints ? sk.count : kMaxGunJoints;
+
+    if (!lockedBack) {
+        if (!lastShot || nowMs - lastShot > 400ull) {
+            for (int j = 1; j < limit; ++j) {
+                if (j == magBone || j == magWithBone)
+                    continue;
+                float p[3];
+                if (!JointWorldPos(sk.joints, j, p))
+                    continue;
+                const float d[3] = { p[0] - rootPos[0], p[1] - rootPos[1], p[2] - rootPos[2] };
+                for (int r = 0; r < 3; ++r)
+                    s_slideRestPos[j][r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
+                s_haveSlideRest[j] = true;
+            }
+        } else {
+            float bestDeltaCm = 0.0f;
+            for (int j = 1; j < limit; ++j) {
+                if (j == magBone || j == magWithBone || !s_haveSlideRest[j])
+                    continue;
+                float m[16];
+                if (!TryRead(m, sk.joints + j * kJointStride + kOffJointWorldMatrix, sizeof(m)))
+                    continue;
+                const float d[3] = { m[12] - rootPos[0], m[13] - rootPos[1], m[14] - rootPos[2] };
+                float rel[3];
+                for (int r = 0; r < 3; ++r)
+                    rel[r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
+                const float diff[3] = {
+                    rel[0] - s_slideRestPos[j][0],
+                    rel[1] - s_slideRestPos[j][1],
+                    rel[2] - s_slideRestPos[j][2]
+                };
+                const float deltaCm = Length3(diff) * 100.0f / upm;
+                if (deltaCm >= 0.8f && deltaCm <= 8.0f && deltaCm > bestDeltaCm) {
+                    float len[3], rows[9];
+                    for (int r = 0; r < 3; ++r) {
+                        len[r] = std::sqrt(m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2]);
+                        if (!(len[r] > 0.001f))
+                            len[r] = 1.0f;
+                        for (int k = 0; k < 3; ++k)
+                            rows[r * 3 + k] = m[r * 4 + k] / len[r];
+                    }
+                    Mul3(rows, rootT, s_slideLockRootRot);
+                    std::memcpy(s_slideLockRootPos, rel, sizeof(rel));
+                    std::memcpy(s_slideLockLen, len, sizeof(len));
+                    s_slideBone = j;
+                    s_haveSlideLockPose = true;
+                    bestDeltaCm = deltaCm;
+                }
+            }
+        }
+        return;
+    }
+
+    if (!s_haveSlideLockPose) {
+        float bestDeltaCm = 0.0f;
+        for (int j = 1; j < limit; ++j) {
+            if (j == magBone || j == magWithBone || !s_haveSlideRest[j])
+                continue;
+            float m[16];
+            if (!TryRead(m, sk.joints + j * kJointStride + kOffJointWorldMatrix, sizeof(m)))
+                continue;
+            const float d[3] = { m[12] - rootPos[0], m[13] - rootPos[1], m[14] - rootPos[2] };
+            float rel[3];
+            for (int r = 0; r < 3; ++r)
+                rel[r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
+            const float diff[3] = {
+                rel[0] - s_slideRestPos[j][0],
+                rel[1] - s_slideRestPos[j][1],
+                rel[2] - s_slideRestPos[j][2]
+            };
+            const float deltaCm = Length3(diff) * 100.0f / upm;
+            if (deltaCm >= 0.6f && deltaCm <= 10.0f && deltaCm > bestDeltaCm) {
+                float len[3], rows[9];
+                for (int r = 0; r < 3; ++r) {
+                    len[r] = std::sqrt(m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2]);
+                    if (!(len[r] > 0.001f))
+                        len[r] = 1.0f;
+                    for (int k = 0; k < 3; ++k)
+                        rows[r * 3 + k] = m[r * 4 + k] / len[r];
+                }
+                Mul3(rows, rootT, s_slideLockRootRot);
+                std::memcpy(s_slideLockRootPos, rel, sizeof(rel));
+                std::memcpy(s_slideLockLen, len, sizeof(len));
+                s_slideBone = j;
+                s_haveSlideLockPose = true;
+                bestDeltaCm = deltaCm;
+            }
+        }
+        if (!s_haveSlideLockPose && limit > 1) {
+            int fallbackJ = -1;
+            float bestY = -1e9f;
+            const int fbLimit = limit < 6 ? limit : 6;
+            for (int j = 1; j < fbLimit; ++j) {
+                if (j == magBone || j == magWithBone || !s_haveSlideRest[j])
+                    continue;
+                if (fallbackJ < 0 || s_slideRestPos[j][1] > bestY) {
+                    fallbackJ = j;
+                    bestY = s_slideRestPos[j][1];
+                }
+            }
+            if (fallbackJ < 0)
+                fallbackJ = (magBone == 1 && limit > 2) ? 2 : 1;
+            float m[16];
+            if (fallbackJ > 0 && fallbackJ < limit
+                && TryRead(m, sk.joints + fallbackJ * kJointStride + kOffJointWorldMatrix, sizeof(m))) {
+                float len[3], rows[9];
+                for (int r = 0; r < 3; ++r) {
+                    len[r] = std::sqrt(m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2]);
+                    if (!(len[r] > 0.001f))
+                        len[r] = 1.0f;
+                    for (int k = 0; k < 3; ++k)
+                        rows[r * 3 + k] = m[r * 4 + k] / len[r];
+                }
+                Mul3(rows, rootT, s_slideLockRootRot);
+                if (s_haveSlideRest[fallbackJ]) {
+                    std::memcpy(s_slideLockRootPos, s_slideRestPos[fallbackJ], sizeof(s_slideLockRootPos));
+                } else {
+                    const float d[3] = { m[12] - rootPos[0], m[13] - rootPos[1], m[14] - rootPos[2] };
+                    for (int r = 0; r < 3; ++r)
+                        s_slideLockRootPos[r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
+                }
+                s_slideLockRootPos[2] -= 3.8f * upm / 100.0f;
+                std::memcpy(s_slideLockLen, len, sizeof(len));
+                s_slideBone = fallbackJ;
+                s_haveSlideLockPose = true;
+            }
+        }
+    }
+
+    if (s_haveSlideLockPose && s_slideBone > 0 && s_slideBone < sk.count && s_slideBone < kMaxGunJoints) {
+        float rows[9], pos[3];
+        Mul3(s_slideLockRootRot, rootRot, rows);
+        for (int k = 0; k < 3; ++k)
+            pos[k] = rootPos[k] + s_slideLockRootPos[0] * rootRot[k]
+                + s_slideLockRootPos[1] * rootRot[3 + k]
+                + s_slideLockRootPos[2] * rootRot[6 + k];
+        WriteBoneWorld(sk.joints, s_slideBone, rows, pos, s_slideLockLen);
+    }
+}
+
 void MoveTheMagazine(const XrInputSettings& settings)
 {
     const int state = XrInput_MagazineHeld();
@@ -10323,6 +10527,16 @@ void MoveTheMagazine(const XrInputSettings& settings)
         if (const KnownWeapon* k = FindKnown(key))
             BonesOf(*k, bone, withBone);
     }
+
+    // The weapon's own frame, which is what both learning and putting back are
+    // expressed in: a magazine seated in a gun does not care where the gun is.
+    float rootPos[3], rootRot[9], rootT[9];
+    const bool haveRoot = JointWorldPos(sk->joints, 0, rootPos) && WorldRot(sk->joints, 0, rootRot);
+    if (haveRoot) {
+        Transpose3(rootRot, rootT);
+        HoldLockedSlide(*sk, bone, withBone, rootPos, rootRot, rootT, upm);
+    }
+
     if (bone < 0) {
         // Not known yet. Watch this reload rather than taking it over: the
         // ammunition still works, the gesture still works, and the only thing
@@ -10338,13 +10552,6 @@ void MoveTheMagazine(const XrInputSettings& settings)
         FinishLearning();
     if (bone >= sk->count || bone >= kMaxGunJoints)
         return;
-
-    // The weapon's own frame, which is what both learning and putting back are
-    // expressed in: a magazine seated in a gun does not care where the gun is.
-    float rootPos[3], rootRot[9], rootT[9];
-    const bool haveRoot = JointWorldPos(sk->joints, 0, rootPos) && WorldRot(sk->joints, 0, rootRot);
-    if (haveRoot)
-        Transpose3(rootRot, rootT);
 
     const int parts[kMagParts] = { bone, withBone };
 
@@ -10454,7 +10661,11 @@ void MoveTheMagazine(const XrInputSettings& settings)
             for (int k = 0; k < 3; ++k)
                 wr[r * 3 + k] = -wr[r * 3 + k];
         // A few centimetres out of the wrist, into where fingers close.
-        const float outCm = 6.0f * upm / 100.0f;
+        // Beretta models sit ~4 inches (+10.16 cm) too far back in the left hand.
+        const int magWid = ReadEquippedWeaponId(g_body.character);
+        const bool isBeretta = (magWid == 0x02 || magWid == 0x11 || magWid == 0x1E
+            || magWid == 0x1F || magWid == 0x28 || magWid == 0x29);
+        const float outCm = (isBeretta ? 16.16f : 6.0f) * upm / 100.0f;
         float wantPos[3];
         for (int k = 0; k < 3; ++k)
             wantPos[k] = wp[k] + wr[6 + k] * outCm;
@@ -12410,6 +12621,286 @@ bool LeanOneJoint(unsigned char* jp, const float M[9], const float pivotPos[3], 
     return true;
 }
 
+void SnapCardinalOrtho(const float in[9], float out[9])
+{
+    int usedCol[3] = { -1, -1, -1 };
+    float snapped[9] = {};
+    for (int r = 0; r < 2; ++r) {
+        int bestC = 0;
+        float bestVal = -1.0f;
+        for (int c = 0; c < 3; ++c) {
+            if (c == usedCol[0])
+                continue;
+            const float av = std::fabs(in[r * 3 + c]);
+            if (av > bestVal) {
+                bestVal = av;
+                bestC = c;
+            }
+        }
+        usedCol[r] = bestC;
+        snapped[r * 3 + bestC] = (in[r * 3 + bestC] >= 0.0f) ? 1.0f : -1.0f;
+    }
+    Cross3(snapped, snapped + 3, snapped + 6);
+    if (!Normalise3(snapped + 6)) {
+        static const float kIdent[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+        std::memcpy(out, kIdent, sizeof(kIdent));
+        return;
+    }
+    std::memcpy(out, snapped, sizeof(snapped));
+}
+
+void HeadExtractAxisAngle(const float M[9], float axis[3], float* outAngle)
+{
+    float trace = M[0] + M[4] + M[8];
+    if (trace > 3.0f) trace = 3.0f;
+    if (trace < -1.0f) trace = -1.0f;
+    const float angle = std::acos((trace - 1.0f) * 0.5f);
+    *outAngle = angle;
+
+    float ax = M[7] - M[5];
+    float ay = M[2] - M[6];
+    float az = M[3] - M[1];
+    const float len = std::sqrt(ax * ax + ay * ay + az * az);
+    if (len > 1e-4f) {
+        axis[0] = ax / len;
+        axis[1] = ay / len;
+        axis[2] = az / len;
+        return;
+    }
+    if (angle > 2.5f) {
+        if (M[0] >= M[4] && M[0] >= M[8]) {
+            const float s = std::sqrt((std::max)(0.0f, 1.0f + M[0] - M[4] - M[8])) * 2.0f;
+            if (s > 1e-4f) {
+                axis[0] = 0.25f * s;
+                axis[1] = (M[1] + M[3]) / s;
+                axis[2] = (M[2] + M[6]) / s;
+                Normalise3(axis);
+                return;
+            }
+        } else if (M[4] >= M[8]) {
+            const float s = std::sqrt((std::max)(0.0f, 1.0f + M[4] - M[0] - M[8])) * 2.0f;
+            if (s > 1e-4f) {
+                axis[0] = (M[1] + M[3]) / s;
+                axis[1] = 0.25f * s;
+                axis[2] = (M[5] + M[7]) / s;
+                Normalise3(axis);
+                return;
+            }
+        } else {
+            const float s = std::sqrt((std::max)(0.0f, 1.0f + M[8] - M[0] - M[4])) * 2.0f;
+            if (s > 1e-4f) {
+                axis[0] = (M[2] + M[6]) / s;
+                axis[1] = (M[5] + M[7]) / s;
+                axis[2] = 0.25f * s;
+                Normalise3(axis);
+                return;
+            }
+        }
+    }
+    axis[0] = 0.0f;
+    axis[1] = 1.0f;
+    axis[2] = 0.0f;
+}
+
+void HeadFromAxisAngle(const float axis[3], float angle, float out[9])
+{
+    const float c = std::cos(angle);
+    const float s = std::sin(angle);
+    const float t = 1.0f - c;
+    const float ux = axis[0], uy = axis[1], uz = axis[2];
+    out[0] = ux * ux * t + c;      out[1] = ux * uy * t - uz * s; out[2] = ux * uz * t + uy * s;
+    out[3] = uy * ux * t + uz * s; out[4] = uy * uy * t + c;      out[5] = uy * uz * t - ux * s;
+    out[6] = uz * ux * t - uy * s; out[7] = uz * uy * t + ux * s; out[8] = uz * uz * t + c;
+}
+
+void ApplyFirstPersonHeadTrack(unsigned char* character, unsigned char* joints, const unsigned char* parents,
+    int count, int chestPivot, const float chestWantBasis[9], bool writeLocal)
+{
+    if (!CameraRigHook_IsEnabled() || !CameraRigHook_IsVrActive())
+        return;
+    if (!character || !joints || !parents || count < 8 || chestPivot < 0 || chestPivot >= count)
+        return;
+    if (g_body.head < 0 || g_body.head >= count)
+        return;
+    if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed)
+        || CameraRigHook_IsPlayerAttacked(character)
+        || CameraRigHook_IsThirdPersonAction(character))
+        return;
+
+    XRBridgeEyeView lv = {}, rv = {};
+    if (!VRBridge_GetEyeViews(lv, rv))
+        return;
+
+    float dX[3] = {
+        (lv.rotationDelta[0] + rv.rotationDelta[0]) * 0.5f,
+        (lv.rotationDelta[1] + rv.rotationDelta[1]) * 0.5f,
+        (lv.rotationDelta[2] + rv.rotationDelta[2]) * 0.5f
+    };
+    float dY[3] = {
+        (lv.rotationDelta[3] + rv.rotationDelta[3]) * 0.5f,
+        (lv.rotationDelta[4] + rv.rotationDelta[4]) * 0.5f,
+        (lv.rotationDelta[5] + rv.rotationDelta[5]) * 0.5f
+    };
+    if (!Normalise3(dX))
+        return;
+    const float xy = Dot3(dY, dX);
+    for (int k = 0; k < 3; ++k)
+        dY[k] -= dX[k] * xy;
+    if (!Normalise3(dY))
+        return;
+    float dZ[3];
+    Cross3(dY, dX, dZ);
+    if (!Normalise3(dZ))
+        return;
+    const float delta[9] = {
+        dX[0], dX[1], dX[2],
+        dY[0], dY[1], dY[2],
+        dZ[0], dZ[1], dZ[2]
+    };
+
+    float playspaceDeg = 0.0f;
+    CameraRigHook_GetPlayspaceYawDeg(&playspaceDeg);
+    const float tRoom = playspaceDeg * (3.1415926535f / 180.0f);
+    const float bRoom[9] = {
+        -std::sin(tRoom), 0.0f, -std::cos(tRoom),
+        0.0f,             1.0f, 0.0f,
+        -std::cos(tRoom), 0.0f, std::sin(tRoom)
+    };
+
+    float hmdWorldRU[9];
+    Mul3(delta, bRoom, hmdWorldRU);
+    const float hmdWorldLU[9] = {
+        -hmdWorldRU[0], -hmdWorldRU[1], -hmdWorldRU[2],
+         hmdWorldRU[3],  hmdWorldRU[4],  hmdWorldRU[5],
+         hmdWorldRU[6],  hmdWorldRU[7],  hmdWorldRU[8]
+    };
+
+    float chestT[9], R_world[9];
+    Transpose3(chestWantBasis, chestT);
+    Mul3(chestT, hmdWorldLU, R_world);
+
+    float axis[3] = {};
+    float angle = 0.0f;
+    HeadExtractAxisAngle(R_world, axis, &angle);
+    constexpr float kMaxHeadAngleRad = 105.0f * (3.1415926535f / 180.0f);
+    if (angle > kMaxHeadAngleRad)
+        angle = kMaxHeadAngleRad;
+
+    float R_neck[9], R_head[9];
+    HeadFromAxisAngle(axis, angle * 0.40f, R_neck);
+    HeadFromAxisAngle(axis, angle, R_head);
+
+    const int rawNeck = parents[g_body.head];
+    const int neckJoint = (rawNeck >= 0 && rawNeck < count && rawNeck != chestPivot && rawNeck != g_body.head)
+        ? rawNeck : -1;
+
+    static unsigned char* s_lastHeadChar = nullptr;
+    static unsigned char* s_lastHeadJoints = nullptr;
+    static int s_lastHeadIdx = -1;
+    static float s_neckBindRel[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+    static float s_headBindRel[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+    static bool s_haveNeckBind = false;
+    static bool s_haveHeadBind = false;
+    if (character != s_lastHeadChar || joints != s_lastHeadJoints || g_body.head != s_lastHeadIdx) {
+        s_lastHeadChar = character;
+        s_lastHeadJoints = joints;
+        s_lastHeadIdx = g_body.head;
+        s_haveNeckBind = false;
+        s_haveHeadBind = false;
+    }
+
+    auto applyJointAndDescendants = [&](int rootJoint, const float wantW[9], const float curW[9], const float pivot[3]) {
+        float curT[9], M[9];
+        Transpose3(curW, curT);
+        Mul3(curT, wantW, M);
+
+        bool isDesc[kMaxJoints] = {};
+        for (int i = 0; i < count; ++i) {
+            int j = i, guard = 0;
+            while (j >= 0 && j < count && guard++ < count) {
+                if (j == rootJoint) {
+                    isDesc[i] = true;
+                    break;
+                }
+                const int up = parents[j];
+                if (up == 0xFF || up == j || up >= count)
+                    break;
+                j = up;
+            }
+        }
+        for (int i = 0; i < count; ++i) {
+            if (isDesc[i])
+                LeanOneJoint(joints + i * kJointStride, M, pivot);
+        }
+    };
+
+    float neckWantW[9];
+    bool wroteNeckWant = false;
+    if (neckJoint >= 0) {
+        float curNeckW[9], neckPos[3];
+        if (WorldRot(joints, neckJoint, curNeckW) && JointWorldPos(joints, neckJoint, neckPos)) {
+            if (!s_haveNeckBind) {
+                float rel[9];
+                Mul3(curNeckW, chestT, rel);
+                SnapCardinalOrtho(rel, s_neckBindRel);
+                s_haveNeckBind = true;
+            }
+            float chestNeckW[9];
+            Mul3(chestWantBasis, R_neck, chestNeckW);
+            Mul3(s_neckBindRel, chestNeckW, neckWantW);
+            applyJointAndDescendants(neckJoint, neckWantW, curNeckW, neckPos);
+            wroteNeckWant = true;
+        }
+    }
+
+    float headWantW[9];
+    bool wroteHeadWant = false;
+    {
+        float curHeadW[9], headPos[3];
+        if (WorldRot(joints, g_body.head, curHeadW) && JointWorldPos(joints, g_body.head, headPos)) {
+            if (!s_haveHeadBind) {
+                float rel[9];
+                Mul3(curHeadW, chestT, rel);
+                SnapCardinalOrtho(rel, s_headBindRel);
+                s_haveHeadBind = true;
+            }
+            float chestHeadW[9];
+            Mul3(chestWantBasis, R_head, chestHeadW);
+            Mul3(s_headBindRel, chestHeadW, headWantW);
+            applyJointAndDescendants(g_body.head, headWantW, curHeadW, headPos);
+            wroteHeadWant = true;
+        }
+    }
+
+    if (writeLocal && (wroteNeckWant || wroteHeadWant)) {
+        DecideQuatConvention(joints, parents, count, g_body.right.elbow);
+        const int prevSolvingBody = g_solvingBody;
+        unsigned char* const prevSolvingJoints = g_solvingJoints;
+        g_solvingBody = kPlayerBody;
+        g_solvingJoints = joints;
+        if (wroteNeckWant) {
+            const int neckPar = parents[neckJoint];
+            float neckParW[9];
+            if (neckPar == chestPivot || neckPar < 0 || neckPar >= count || !WorldRot(joints, neckPar, neckParW))
+                std::memcpy(neckParW, chestWantBasis, sizeof(neckParW));
+            WriteLocalRotation(joints, neckJoint, neckWantW, neckParW);
+        }
+        if (wroteHeadWant) {
+            float headParW[9];
+            if (wroteNeckWant) {
+                std::memcpy(headParW, neckWantW, sizeof(headParW));
+            } else {
+                const int headPar = parents[g_body.head];
+                if (headPar == chestPivot || headPar < 0 || headPar >= count || !WorldRot(joints, headPar, headParW))
+                    std::memcpy(headParW, chestWantBasis, sizeof(headParW));
+            }
+            WriteLocalRotation(joints, g_body.head, headWantW, headParW);
+        }
+        g_solvingBody = prevSolvingBody;
+        g_solvingJoints = prevSolvingJoints;
+    }
+}
+
 void ArmIk_UntwistTorso()
 {
     const XrInputSettings settings = XrInput_GetSettings();
@@ -12922,37 +13413,9 @@ void ArmIk_UntwistTorso()
         }
     }
 
-    // ---- Cervical Neck IK: articulate neck joint (parent of head) toward headset yaw/pitch ----
-    if (g_body.head >= 0 && g_body.head < count) {
-        const int neckJoint = s_parent[g_body.head];
-        XRBridgeUpperBodyPose ub = {};
-        XRBridgeEyeView lv = {}, rv = {};
-        if (neckJoint >= 0 && neckJoint < count && neckJoint != chestPivot
-            && VRBridge_GetUpperBodyPose(ub) && ub.active && VRBridge_GetEyeViews(lv, rv)) {
-            const float fx = lv.rotationDelta[6] + rv.rotationDelta[6];
-            const float fz = lv.rotationDelta[8] + rv.rotationDelta[8];
-            const float flatF = std::sqrt(fx * fx + fz * fz);
-            if (flatF > 0.2f) {
-                const float headYawDeg = std::atan2(fx, fz) * (180.0f / 3.1415926535f);
-                float neckYawDeltaDeg = headYawDeg - ub.torsoYawDeg;
-                while (neckYawDeltaDeg > 180.0f) neckYawDeltaDeg -= 360.0f;
-                while (neckYawDeltaDeg < -180.0f) neckYawDeltaDeg += 360.0f;
-                // Neck joint takes 50% of the head-to-chest yaw twist (clamped to +/- 28 deg)
-                const float neckTurnRad = std::clamp(neckYawDeltaDeg * 0.50f, -28.0f, 28.0f) * (3.1415926535f / 180.0f);
-                float neckPos[3];
-                if (std::fabs(neckTurnRad) > 0.01f && JointWorldPos(g_body.joints, neckJoint, neckPos)) {
-                    const float cn = std::cos(neckTurnRad), sn = std::sin(neckTurnRad);
-                    const float Mneck[9] = {
-                         cn, 0.0f,  sn,
-                        0.0f, 1.0f, 0.0f,
-                        -sn, 0.0f,  cn
-                    };
-                    LeanOneJoint(g_body.joints + neckJoint * kJointStride, Mneck, neckPos);
-                    LeanOneJoint(g_body.joints + g_body.head * kJointStride, Mneck, neckPos);
-                }
-            }
-        }
-    }
+    // ---- Full 1st-Person HMD Head & Neck Tracking (zero game head/idle animation) ----
+    ApplyFirstPersonHeadTrack(g_body.character, g_body.joints, s_parent, count, chestPivot, chestWantBasis,
+        settings.armIkWriteLocal);
 }
 
 void ArmIk_LeanSpine()

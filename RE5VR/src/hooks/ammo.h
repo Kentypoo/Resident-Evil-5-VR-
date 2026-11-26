@@ -88,6 +88,8 @@ void Ammo_Dump();
 // owner record is known, the copy it is refreshed from - otherwise the next
 // sync would simply put the old number back.
 bool Ammo_SetLoaded(int rounds);
+bool Ammo_SetLoadedFor(unsigned char* magPtr, int rounds);
+bool Ammo_ReadSlot(unsigned char* magPtr, AmmoSlot& out);
 bool Ammo_SetReserve(int rounds);
 
 // A reload, in the two halves the gesture has. Ejecting empties the gun;
@@ -107,4 +109,5 @@ bool Ammo_SetReserve(int rounds);
 void Ammo_FindTheBag();
 
 bool Ammo_Eject(bool keepTheRounds);
+bool Ammo_EjectSlot(unsigned char* magPtr, bool keepTheRounds);
 bool Ammo_Seat(int* tookOut);

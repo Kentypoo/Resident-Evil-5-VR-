@@ -56,6 +56,7 @@ void CameraRigHook_SetPoseFastRanges(const void* joints0, size_t bytes0, const v
     g_poseFastHi1 = hi1;
 }
 
+extern "C" volatile unsigned char g_headShadowInDraw = 0;
 extern "C" void* g_headShadowOrigBindPalette = nullptr;
 extern "C" void __stdcall HeadShadow_OnBindBonePalettePost(void* renderCtx, uint32_t handle, void* paletteMgr);
 
@@ -67,6 +68,8 @@ __declspec(naked) void HeadShadow_BindBonePaletteStub()
         push eax
         call g_headShadowOrigBindPalette
         pushfd
+        cmp byte ptr [g_headShadowInDraw], 0
+        je skip_post
         push eax
         push ecx
         push edx
@@ -77,6 +80,7 @@ __declspec(naked) void HeadShadow_BindBonePaletteStub()
         pop edx
         pop ecx
         pop eax
+    skip_post:
         popfd
         add esp, 12
         ret
@@ -2488,6 +2492,8 @@ void SetHeadScale(unsigned char* head, float s)
 namespace headshadow {
 
 constexpr DWORD kRvaModelDraw = 0x19AC40;
+constexpr DWORD kRvaBioModelDraw = 0x430330;
+constexpr DWORD kRvaDeferredAlphaDraw = 0x1E2F60;
 constexpr DWORD kRvaBindBonePalette = 0x02C3E0;
 constexpr DWORD kRvaBuildCpuMorphVB = 0x199940;
 constexpr uintptr_t kOffSRenderCurPalSlot = 0xE342E0;
@@ -2497,11 +2503,17 @@ constexpr int kMaxPalBones = 32;
 constexpr int kPalFloatsPerBone = 12;
 
 typedef void(__fastcall* ModelDraw_t)(void* self, void* edxUnused, void* renderCtx);
+typedef bool(__fastcall* BioModelDraw_t)(void* self, void* edxUnused, void* renderCtx, void* drawParams);
+typedef void(__stdcall* DeferredAlphaDraw_t)(void* drawCmd, void* renderCtx);
 typedef void(__stdcall* BuildCpuMorphVB_t)(void* model);
 
 ModelDraw_t g_origModelDraw = nullptr;
+BioModelDraw_t g_origBioModelDraw = nullptr;
+DeferredAlphaDraw_t g_origDeferredAlphaDraw = nullptr;
 BuildCpuMorphVB_t g_origBuildCpuMorphVB = nullptr;
 bool g_drawHooked = false;
+bool g_bioDrawHooked = false;
+bool g_alphaDrawHooked = false;
 bool g_bindHooked = false;
 bool g_morphHooked = false;
 std::atomic<bool> g_hooksOk{ false };
@@ -2570,6 +2582,12 @@ void SetHidden(unsigned char* character, unsigned char* joints, int jointCount, 
         g_hideActive.store(false, std::memory_order_release);
         g_hideModel.store(nullptr, std::memory_order_release);
         return;
+    }
+
+    uint32_t modelJointCount = 0;
+    if (TryRead(&modelJointCount, character + 0x314, sizeof(modelJointCount))
+        && modelJointCount > static_cast<uint32_t>(jointCount)) {
+        jointCount = modelJointCount <= 256u ? static_cast<int>(modelJointCount) : 256;
     }
 
     if (character != g_maskCachedChar || joints != g_maskCachedJoints
@@ -2658,8 +2676,72 @@ void __fastcall DrawModelHook(void* self, void* edxUnused, void* renderCtx)
     ReleaseSRWLockShared(&g_maskLock);
 
     const bool prevActive = t_ctx.active;
+    const unsigned char prevInDraw = g_headShadowInDraw;
     t_ctx.active = true;
+    g_headShadowInDraw = 1;
     g_origModelDraw(self, edxUnused, renderCtx);
+    g_headShadowInDraw = prevInDraw;
+    t_ctx.active = prevActive;
+}
+
+bool __fastcall DrawBioModelHook(void* self, void* edxUnused, void* renderCtx, void* drawParams)
+{
+    if (!g_hideActive.load(std::memory_order_acquire)
+        || self != g_hideModel.load(std::memory_order_relaxed)
+        || !g_origBioModelDraw) {
+        return g_origBioModelDraw ? g_origBioModelDraw(self, edxUnused, renderCtx, drawParams) : false;
+    }
+
+    if (!TrySetupDrawHideCtx(self, renderCtx, t_ctx))
+        return g_origBioModelDraw(self, edxUnused, renderCtx, drawParams);
+
+    AcquireSRWLockShared(&g_maskLock);
+    std::memcpy(t_ctx.headMask, g_headMask, sizeof(t_ctx.headMask));
+    ReleaseSRWLockShared(&g_maskLock);
+
+    const bool prevActive = t_ctx.active;
+    const unsigned char prevInDraw = g_headShadowInDraw;
+    t_ctx.active = true;
+    g_headShadowInDraw = 1;
+    const bool res = g_origBioModelDraw(self, edxUnused, renderCtx, drawParams);
+    g_headShadowInDraw = prevInDraw;
+    t_ctx.active = prevActive;
+    return res;
+}
+
+void __stdcall DeferredAlphaDrawHook(void* drawCmd, void* renderCtx)
+{
+    if (!g_hideActive.load(std::memory_order_acquire) || !g_origDeferredAlphaDraw) {
+        if (g_origDeferredAlphaDraw)
+            g_origDeferredAlphaDraw(drawCmd, renderCtx);
+        return;
+    }
+
+    void* model = nullptr;
+    void* hideModel = g_hideModel.load(std::memory_order_relaxed);
+    if (drawCmd && hideModel) {
+        void* cmdModel = nullptr;
+        if (TryRead(&cmdModel, static_cast<const unsigned char*>(drawCmd) + 0x74, sizeof(cmdModel))
+            && cmdModel == hideModel) {
+            model = cmdModel;
+        }
+    }
+
+    if (!model || !TrySetupDrawHideCtx(model, renderCtx, t_ctx)) {
+        g_origDeferredAlphaDraw(drawCmd, renderCtx);
+        return;
+    }
+
+    AcquireSRWLockShared(&g_maskLock);
+    std::memcpy(t_ctx.headMask, g_headMask, sizeof(t_ctx.headMask));
+    ReleaseSRWLockShared(&g_maskLock);
+
+    const bool prevActive = t_ctx.active;
+    const unsigned char prevInDraw = g_headShadowInDraw;
+    t_ctx.active = true;
+    g_headShadowInDraw = 1;
+    g_origDeferredAlphaDraw(drawCmd, renderCtx);
+    g_headShadowInDraw = prevInDraw;
     t_ctx.active = prevActive;
 }
 
@@ -2844,6 +2926,42 @@ void Install(uintptr_t moduleBase, bool sayIt)
         }
     }
 
+    if (!g_bioDrawHooked) {
+        static const unsigned char kExpectedBioDraw[13] = {
+            0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x14, 0x53, 0x56, 0x8B, 0xF1
+        };
+        unsigned char* at = reinterpret_cast<unsigned char*>(moduleBase + kRvaBioModelDraw);
+        unsigned char sig[13] = {};
+        if (TryRead(sig, at, sizeof(sig)) && std::memcmp(sig, kExpectedBioDraw, sizeof(kExpectedBioDraw)) == 0) {
+            MH_STATUS st = MH_CreateHook(at, reinterpret_cast<void*>(&DrawBioModelHook),
+                reinterpret_cast<void**>(&g_origBioModelDraw));
+            if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+                st = MH_EnableHook(at);
+            g_bioDrawHooked = (st == MH_OK);
+            if (g_bioDrawHooked || sayIt)
+                Log_Printf("HeadShadow: uBioModel::draw hook at exe+430330 -> %s (%d)",
+                    g_bioDrawHooked ? "OK" : "FAILED", static_cast<int>(st));
+        }
+    }
+
+    if (!g_alphaDrawHooked) {
+        static const unsigned char kExpectedAlphaDraw[12] = {
+            0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x81, 0xEC, 0x44, 0x01, 0x00, 0x00
+        };
+        unsigned char* at = reinterpret_cast<unsigned char*>(moduleBase + kRvaDeferredAlphaDraw);
+        unsigned char sig[12] = {};
+        if (TryRead(sig, at, sizeof(sig)) && std::memcmp(sig, kExpectedAlphaDraw, sizeof(kExpectedAlphaDraw)) == 0) {
+            MH_STATUS st = MH_CreateHook(at, reinterpret_cast<void*>(&DeferredAlphaDrawHook),
+                reinterpret_cast<void**>(&g_origDeferredAlphaDraw));
+            if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+                st = MH_EnableHook(at);
+            g_alphaDrawHooked = (st == MH_OK);
+            if (g_alphaDrawHooked || sayIt)
+                Log_Printf("HeadShadow: DeferredAlphaDraw hook at exe+1E2F60 -> %s (%d)",
+                    g_alphaDrawHooked ? "OK" : "FAILED", static_cast<int>(st));
+        }
+    }
+
     if (!g_bindHooked) {
         static const unsigned char kExpectedBind[16] = {
             0x51, 0x53, 0x8B, 0xCA, 0xC1, 0xE9, 0x0C, 0x81, 0xE1, 0xFF, 0x0F, 0x00, 0x00, 0x55, 0x8B, 0xDA
@@ -2879,7 +2997,7 @@ void Install(uintptr_t moduleBase, bool sayIt)
         }
     }
 
-    if (g_drawHooked && g_bindHooked && g_morphHooked)
+    if ((g_bioDrawHooked || g_drawHooked) && g_bindHooked && g_morphHooked)
         g_hooksOk.store(true, std::memory_order_release);
 }
 
@@ -8664,6 +8782,15 @@ bool BuildShadowCascadeView(void* self, float* out)
         fwd[2] = target[2] - eye[2];
     }
 
+    if (g_enabled && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
+        float liveFwd[3] = {};
+        if (StereoTest_GetLiveHmdWorldForward(liveFwd)) {
+            fwd[0] = liveFwd[0];
+            fwd[1] = liveFwd[1];
+            fwd[2] = liveFwd[2];
+        }
+    }
+
     for (int i = 0; i < 3; ++i) {
         if (!std::isfinite(eye[i]) || !std::isfinite(fwd[i]))
             return false;
@@ -8686,7 +8813,7 @@ bool BuildShadowCascadeView(void* self, float* out)
         s_lastShadowHz = hz;
     }
 
-    const float pullBack = (CameraRigHook_IsCurrentPlayerInThirdPersonAction() || !g_enabled) ? 65.0f : 220.0f;
+    const float pullBack = (CameraRigHook_IsCurrentPlayerInThirdPersonAction() || !g_enabled) ? 65.0f : 260.0f;
     const float py = (std::max)(-0.309f, (std::min)(0.259f, fwd[1]));
     const float cosP = std::sqrt((std::max)(0.0f, 1.0f - py * py));
     const float shadowDir[3] = { hx * cosP, py, hz * cosP };

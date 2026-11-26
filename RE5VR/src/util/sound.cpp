@@ -234,6 +234,16 @@ BYTE* Synthesise(const char* name, DWORD& outBytes)
         h[nh++] = { 0.0080f, 0.15f, 0.0010f };
         // The magazine leaving the well afterwards, dragging as it goes.
         h[nh++] = { 0.0180f, 0.16f, 0.0260f };
+    } else if (_stricmp(name, "sliderelease") == 0) {
+        seconds = 0.09f;
+        direct = 0.22f;
+        r[nr++] = { 850.0f, 4.0f, 0.35f, 0, 0 };
+        r[nr++] = { 1600.0f, 7.0f, 0.55f, 0, 0 };
+        r[nr++] = { 2900.0f, 10.0f, 0.60f, 0, 0 };
+        r[nr++] = { 4400.0f, 11.0f, 0.30f, 0, 0 };
+        h[nh++] = { 0.000f, 0.40f, 0.0012f };
+        h[nh++] = { 0.012f, 1.00f, 0.0010f };
+        h[nh++] = { 0.017f, 0.32f, 0.0008f };
     } else {
         return nullptr;
     }

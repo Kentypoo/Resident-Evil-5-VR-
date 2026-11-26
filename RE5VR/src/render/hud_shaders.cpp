@@ -4,6 +4,7 @@
 #include <MinHook.h>
 #include <windows.h>
 
+#include <atomic>
 #include <vector>
 
 // ---- Which shaders are the HUD (2026-09-13) -----------------------------
@@ -32,10 +33,18 @@ constexpr unsigned long kHudVertexShaderHashes[] = { 0x18A5AA2Bul, 0x1D73ACCBul 
 constexpr unsigned long kHudPixelShaderHashes[] = { 0x781175EAul };
 
 constexpr size_t kIDirect3DDevice9_CreateVertexShader = 91;
+constexpr size_t kIDirect3DDevice9_SetVertexShader = 92;
 constexpr size_t kIDirect3DDevice9_CreatePixelShader = 106;
+constexpr size_t kIDirect3DDevice9_SetPixelShader = 107;
 
 std::vector<void*> g_hudVs, g_hudPs;
 SRWLOCK g_lock = SRWLOCK_INIT; // shaders can be created off the render thread
+std::atomic<bool> g_anyHudShaders{ false };
+bool g_setShaderHooksOk = false;
+void* g_boundVs = nullptr;
+void* g_boundPs = nullptr;
+bool g_boundVsIsHud = false;
+bool g_boundPsIsHud = false;
 unsigned g_vsSeen = 0, g_psSeen = 0;
 
 // Same FNV-1a over GetFunction's bytes as the K capture, so the numbers agree.
@@ -78,6 +87,7 @@ void Note(std::vector<void*>& set, void* shader, bool isHud)
     }
     if (isHud)
         set.push_back(shader);
+    g_anyHudShaders.store(!g_hudVs.empty() && !g_hudPs.empty(), std::memory_order_release);
     ReleaseSRWLockExclusive(&g_lock);
 }
 
@@ -91,8 +101,42 @@ bool Contains(const std::vector<void*>& set, void* shader)
 
 typedef HRESULT(WINAPI* CreateVertexShader_t)(IDirect3DDevice9*, const DWORD*, IDirect3DVertexShader9**);
 typedef HRESULT(WINAPI* CreatePixelShader_t)(IDirect3DDevice9*, const DWORD*, IDirect3DPixelShader9**);
+typedef HRESULT(WINAPI* SetVertexShader_t)(IDirect3DDevice9*, IDirect3DVertexShader9*);
+typedef HRESULT(WINAPI* SetPixelShader_t)(IDirect3DDevice9*, IDirect3DPixelShader9*);
 CreateVertexShader_t oCreateVertexShader = nullptr;
 CreatePixelShader_t oCreatePixelShader = nullptr;
+SetVertexShader_t oSetVertexShader = nullptr;
+SetPixelShader_t oSetPixelShader = nullptr;
+
+HRESULT WINAPI hkSetVertexShader(IDirect3DDevice9* This, IDirect3DVertexShader9* pShader)
+{
+    if (static_cast<void*>(pShader) != g_boundVs) {
+        g_boundVs = pShader;
+        if (!pShader || g_hudVs.empty()) {
+            g_boundVsIsHud = false;
+        } else {
+            AcquireSRWLockShared(&g_lock);
+            g_boundVsIsHud = Contains(g_hudVs, pShader);
+            ReleaseSRWLockShared(&g_lock);
+        }
+    }
+    return oSetVertexShader(This, pShader);
+}
+
+HRESULT WINAPI hkSetPixelShader(IDirect3DDevice9* This, IDirect3DPixelShader9* pShader)
+{
+    if (static_cast<void*>(pShader) != g_boundPs) {
+        g_boundPs = pShader;
+        if (!pShader || g_hudPs.empty()) {
+            g_boundPsIsHud = false;
+        } else {
+            AcquireSRWLockShared(&g_lock);
+            g_boundPsIsHud = Contains(g_hudPs, pShader);
+            ReleaseSRWLockShared(&g_lock);
+        }
+    }
+    return oSetPixelShader(This, pShader);
+}
 
 HRESULT WINAPI hkCreateVertexShader(IDirect3DDevice9* This, const DWORD* pFunction, IDirect3DVertexShader9** ppShader)
 {
@@ -142,17 +186,27 @@ void HudShaders_Install(IDirect3DDevice9* device)
     if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
         st = MH_EnableHook(VTableEntry(device, kIDirect3DDevice9_CreatePixelShader));
     Log_Printf("HudShaders_Install: CreatePixelShader hook -> %d", static_cast<int>(st));
+
+    MH_STATUS stVs = MH_CreateHook(VTableEntry(device, kIDirect3DDevice9_SetVertexShader),
+        reinterpret_cast<void*>(&hkSetVertexShader), reinterpret_cast<void**>(&oSetVertexShader));
+    if (stVs == MH_OK || stVs == MH_ERROR_ALREADY_CREATED)
+        stVs = MH_EnableHook(VTableEntry(device, kIDirect3DDevice9_SetVertexShader));
+    MH_STATUS stPs = MH_CreateHook(VTableEntry(device, kIDirect3DDevice9_SetPixelShader),
+        reinterpret_cast<void*>(&hkSetPixelShader), reinterpret_cast<void**>(&oSetPixelShader));
+    if (stPs == MH_OK || stPs == MH_ERROR_ALREADY_CREATED)
+        stPs = MH_EnableHook(VTableEntry(device, kIDirect3DDevice9_SetPixelShader));
+    g_setShaderHooksOk = (stVs == MH_OK && stPs == MH_OK);
+    Log_Printf("HudShaders_Install: SetVertexShader/SetPixelShader cache hooks -> %d / %d",
+        static_cast<int>(stVs), static_cast<int>(stPs));
 }
 
 bool HudShaders_IsHudDraw(IDirect3DDevice9* device)
 {
-    // Cheap exit before any COM calls: nothing recognised yet (early startup,
-    // or a game build whose shaders do not match).
-    AcquireSRWLockShared(&g_lock);
-    const bool anyKnown = !g_hudVs.empty() && !g_hudPs.empty();
-    ReleaseSRWLockShared(&g_lock);
-    if (!anyKnown)
+    // Cheap exit before any COM calls or SRW locks.
+    if (!g_anyHudShaders.load(std::memory_order_acquire))
         return false;
+    if (g_setShaderHooksOk)
+        return g_boundVsIsHud && g_boundPsIsHud;
 
     IDirect3DVertexShader9* vs = nullptr;
     IDirect3DPixelShader9* ps = nullptr;

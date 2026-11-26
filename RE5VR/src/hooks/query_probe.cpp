@@ -31,12 +31,16 @@ namespace {
 constexpr size_t kIDirect3DDevice9_CreateQuery = 118;
 // IDirect3DQuery9: QueryInterface, AddRef, Release, GetDevice, GetType,
 // GetDataSize, Issue, GetData.
+constexpr size_t kIDirect3DQuery9_Issue = 6;
 constexpr size_t kIDirect3DQuery9_GetData = 7;
 constexpr int kMaxQueryType = 16;
 constexpr DWORD kForcedVisiblePixels = 0x00100000; // far above any "is it visible" threshold
 
 typedef HRESULT(WINAPI* CreateQuery_t)(IDirect3DDevice9* This, D3DQUERYTYPE Type, IDirect3DQuery9** ppQuery);
 CreateQuery_t g_origCreateQuery = nullptr;
+
+typedef HRESULT(WINAPI* Issue_t)(IDirect3DQuery9* This, DWORD dwIssueFlags);
+Issue_t g_origIssue = nullptr;
 
 typedef HRESULT(WINAPI* GetData_t)(IDirect3DQuery9* This, void* pData, DWORD dwSize, DWORD dwGetDataFlags);
 GetData_t g_origGetData = nullptr;
@@ -73,25 +77,37 @@ void* VTableEntry(void* pInterface, size_t index)
     return vtable[index];
 }
 
-HRESULT WINAPI hkGetData(IDirect3DQuery9* This, void* pData, DWORD dwSize, DWORD dwGetDataFlags)
+HRESULT WINAPI hkIssue(IDirect3DQuery9* This, DWORD dwIssueFlags)
 {
-    const HRESULT hr = g_origGetData(This, pData, dwSize, dwGetDataFlags);
-    if (!CameraRigHook_IsVrActive() || This->GetType() != D3DQUERYTYPE_OCCLUSION || !pData || dwSize < sizeof(DWORD))
-        return hr;
-    InterlockedIncrement(&g_occlusionReads);
-    DWORD* pixels = static_cast<DWORD*>(pData);
-    if (hr != S_OK || *pixels == 0)
-        InterlockedIncrement(&g_occlusionForced);
-    *pixels = kForcedVisiblePixels;
-    return S_OK;
+    if (CameraRigHook_IsVrActive() && This->GetType() == D3DQUERYTYPE_OCCLUSION)
+        return D3D_OK;
+    return g_origIssue(This, dwIssueFlags);
 }
 
-// Hooks GetData of the query implementation class, once, from the first
+HRESULT WINAPI hkGetData(IDirect3DQuery9* This, void* pData, DWORD dwSize, DWORD dwGetDataFlags)
+{
+    if (CameraRigHook_IsVrActive() && This->GetType() == D3DQUERYTYPE_OCCLUSION && pData && dwSize >= sizeof(DWORD)) {
+        InterlockedIncrement(&g_occlusionReads);
+        InterlockedIncrement(&g_occlusionForced);
+        *static_cast<DWORD*>(pData) = kForcedVisiblePixels;
+        return S_OK;
+    }
+    return g_origGetData(This, pData, dwSize, dwGetDataFlags);
+}
+
+// Hooks Issue & GetData of the query implementation class, once, from the first
 // occlusion query the game creates.
 void HookGetDataFrom(IDirect3DQuery9* query)
 {
     if (InterlockedCompareExchange(&g_getDataHooked, 1, 0) != 0)
         return;
+    void* issueTarget = VTableEntry(query, kIDirect3DQuery9_Issue);
+    MH_STATUS ist = MH_CreateHook(issueTarget, reinterpret_cast<void*>(&hkIssue), reinterpret_cast<void**>(&g_origIssue));
+    if (ist == MH_OK || ist == MH_ERROR_ALREADY_CREATED)
+        ist = MH_EnableHook(issueTarget);
+    Log_Printf("QueryProbe: occlusion Issue hook enabled -> %d (target=%p)",
+        static_cast<int>(ist), issueTarget);
+
     void* target = VTableEntry(query, kIDirect3DQuery9_GetData);
     MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&hkGetData), reinterpret_cast<void**>(&g_origGetData));
     if (st != MH_OK && st != MH_ERROR_ALREADY_CREATED) {

@@ -56,6 +56,7 @@ struct HeldPos {
 Slot g_slots[kSlots];
 Held g_held[kHeld];
 HeldPos g_heldPos[kHeldPos];
+volatile LONG g_heldHighWater = 0;
 PVOID g_handler = nullptr;
 std::atomic<bool> g_armed{ false };
 std::atomic<unsigned long> g_saves{ 0 };
@@ -90,31 +91,24 @@ LONG CALLBACK GuardHandler(EXCEPTION_POINTERS* ep)
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     ++t_inHandler;
-    for (int i = 0; i < kHeld; ++i) {
-        Held& h = g_held[i];
-        if (!h.valid || !h.rotation)
-            continue;
-        __try {
+    const LONG heldLimit = g_heldHighWater;
+    __try {
+        for (int i = 0; i < heldLimit; ++i) {
+            Held& h = g_held[i];
+            if (!h.valid || !h.rotation)
+                continue;
             const unsigned int* base = reinterpret_cast<const unsigned int*>(h.rotation - g_rotOffset);
-            // Id (byte 3) and parent (byte 1) only (2026-09-22). Comparing all
-            // eight bytes caught state flags changing as the gun came up, took
-            // that for a swapped skeleton and dropped the hold - which handed
-            // the arm to the animation whenever the player aimed.
             if ((base[1] & 0xFF00FF00u) != (h.sig[1] & 0xFF00FF00u)) {
                 InterlockedExchange(&h.valid, 0);
                 continue;
             }
             std::memcpy(h.rotation, h.quat, sizeof(h.quat));
             g_saves.fetch_add(1, std::memory_order_relaxed);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            // The character went away underneath us; the next Set fixes it.
         }
-    }
-    for (int i = 0; i < kHeldPos; ++i) {
-        HeldPos& hp = g_heldPos[i];
-        if (!hp.valid || !hp.pos)
-            continue;
-        __try {
+        for (int i = 0; i < kHeldPos; ++i) {
+            HeldPos& hp = g_heldPos[i];
+            if (!hp.valid || !hp.pos)
+                continue;
             const unsigned int* base = reinterpret_cast<const unsigned int*>(hp.pos - hp.posOffset);
             if ((base[1] & 0xFF00FF00u) != (hp.sig[1] & 0xFF00FF00u)) {
                 InterlockedExchange(&hp.valid, 0);
@@ -122,8 +116,9 @@ LONG CALLBACK GuardHandler(EXCEPTION_POINTERS* ep)
             }
             std::memcpy(hp.pos, hp.xyz, sizeof(hp.xyz));
             g_saves.fetch_add(1, std::memory_order_relaxed);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // The character went away underneath us; the next Set fixes it.
     }
     --t_inHandler;
     ctx->Dr6 = 0;
@@ -265,6 +260,7 @@ void PoseGuard_Set(const PoseGuardSlot* slots, int count, int jointStride, int r
             InterlockedExchange(&s.active, 0);
         }
     }
+    g_heldHighWater = 0;
     for (int i = 0; i < kHeld; ++i) {
         InterlockedExchange(&g_held[i].valid, 0);
         g_held[i].index = -1;
@@ -317,6 +313,8 @@ void PoseGuard_Hold(unsigned char* joints, int index, const float quat[4])
         return;
     }
     std::memcpy(g_held[free].quat, quat, sizeof(g_held[free].quat));
+    if (free + 1 > g_heldHighWater)
+        g_heldHighWater = free + 1;
     InterlockedExchange(&g_held[free].valid, 1);
 }
 
@@ -390,6 +388,7 @@ void PoseGuard_Clear()
         InterlockedExchange(&g_slots[i].active, 0);
         g_slots[i].address = nullptr;
     }
+    g_heldHighWater = 0;
     for (int i = 0; i < kHeld; ++i) {
         InterlockedExchange(&g_held[i].valid, 0);
         g_held[i].rotation = nullptr;

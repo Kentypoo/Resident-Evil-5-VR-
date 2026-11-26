@@ -35,6 +35,17 @@ bool IsTwoHandLongWeapon(ArmIkWeaponGrip kind)
     return kind == ArmIkWeaponGrip::Forward || kind == ArmIkWeaponGrip::TopHandle;
 }
 
+bool IsSlideHandgun(int wid)
+{
+    switch (wid) {
+    case 0x02: case 0x10: case 0x11: case 0x12: case 0x18:
+    case 0x1A: case 0x1E: case 0x1F: case 0x28: case 0x29:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void ApplyLocalPitchDeg(float m[9], float deg)
 {
     constexpr float kPi = 3.14159265358979f;
@@ -46,6 +57,20 @@ void ApplyLocalPitchDeg(float m[9], float deg)
         const float fwdK = m[6 + k];
         m[3 + k] = c * upK - s * fwdK;
         m[6 + k] = s * upK + c * fwdK;
+    }
+}
+
+void ApplyLocalRollCwDeg(float m[9], float deg)
+{
+    constexpr float kPi = 3.14159265358979f;
+    const float rad = deg * (kPi / 180.0f);
+    const float c = std::cos(rad);
+    const float s = std::sin(rad);
+    for (int k = 0; k < 3; ++k) {
+        const float rightK = m[k];
+        const float upK = m[3 + k];
+        m[k] = c * rightK - s * upK;
+        m[3 + k] = s * rightK + c * upK;
     }
 }
 
@@ -126,6 +151,9 @@ volatile bool g_gameReloading = false;
 // filling it, and bills the inventory for the difference. It is the only way
 // to keep those rounds without writing an inventory we cannot reach.
 volatile long g_ejectedRounds = 0;
+unsigned char* g_ejectedMag = nullptr;
+std::atomic<bool> g_slideLockedBack{ false };
+unsigned char* g_slideLockedMag = nullptr;
 // Set when the magazine reaches the weapon, read a few hundred lines later
 // where the pad is assembled. See the reload block for why the game is asked
 // to do the loading rather than being told what the answer is.
@@ -1267,8 +1295,10 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 location.pose.orientation.x, location.pose.orientation.y,
                 location.pose.orientation.z, location.pose.orientation.w);
             VRBridge_ApplyDashboardStageComp(nullptr, aimMat.m);
-            if (isLongWeapon)
-                ApplyLocalPitchDeg(aimMat.m, -15.0f);
+            if (isLongWeapon) {
+                ApplyLocalPitchDeg(aimMat.m, -20.0f);
+                ApplyLocalRollCwDeg(aimMat.m, 5.0f);
+            }
             const float* f = aimMat.m + 6;
             const float flat = std::sqrt(f[0] * f[0] + f[2] * f[2]);
             constexpr float kPi = 3.14159265358979f;
@@ -1330,7 +1360,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     }
 
     if (isLongWeapon && handPose[gunHand].tracked) {
-        ApplyLocalPitchDeg(handPose[gunHand].rot, -15.0f);
+        ApplyLocalPitchDeg(handPose[gunHand].rot, -20.0f);
+        ApplyLocalRollCwDeg(handPose[gunHand].rot, 5.0f);
         const float* f = handPose[gunHand].rot + 6;
         const float flat = std::sqrt(f[0] * f[0] + f[2] * f[2]);
         constexpr float kPi = 3.14159265358979f;
@@ -2198,9 +2229,13 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             // is the right price, and the reason there is no undo here at all.
             const auto dropIt = [&](const char* why) {
                 Log_Printf("Reload: %s - the magazine falls", why);
-                // A dropped magazine keeps nothing: those rounds are on the
-                // floor with it, and the next reload is a full one.
-                g_ejectedRounds = 0;
+                // When reloadKeepsRounds is off, dropped rounds are gone;
+                // when on, preserve the carried-over rounds for that magazine
+                // so partial rounds are not permanently lost on an aborted reach.
+                if (!settings.reloadKeepsRounds) {
+                    g_ejectedRounds = 0;
+                    g_ejectedMag = nullptr;
+                }
                 s_stage = 0;
                 s_mag = nullptr;
                 g_magInHand = false;
@@ -2214,31 +2249,40 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         Log_Printf("Reload: nothing in hand that takes a magazine");
                     } else if (mag.loaded >= mag.capacity) {
                         Log_Printf("Reload: already full, %d of %d", mag.loaded, mag.capacity);
-                    } else if (mag.reserve <= 0) {
-                        Log_Printf("Reload: no ammunition left for this weapon");
-                        XrInput_Pulse(offIdx, 0.3f, 0.03f);
                     } else {
-                        s_mag = mag.mag;
-                        s_hadLoaded = mag.loaded;
-                        s_hadReserve = mag.reserve;
-                        // Usually already gone, on the reload button. Reaching
-                        // for a fresh one with the old still in drops it too,
-                        // so the gesture works on its own and the button is a
-                        // shortcut rather than a step you can forget.
-                        if (mag.loaded > 0) {
-                            g_ejectedRounds = mag.loaded;
-                            Ammo_Eject(settings.reloadKeepsRounds);
-                            g_magOutAt = nowHol;
-                            if (settings.reloadSounds)
-                                Sound_Play("magout");
+                        if (g_ejectedMag && g_ejectedMag != mag.mag) {
+                            g_ejectedRounds = 0;
+                            g_ejectedMag = nullptr;
                         }
-                        s_stage = 1;
-                        s_stageAt = nowHol;
-                        g_magInHand = true;
-                        g_reloadCarrying = true;
-                        XrInput_Pulse(offIdx, 0.7f, 0.05f);
-                        Log_Printf("Reload: magazine out at belt right %+.2f up %+.2f fwd %+.2f - had %d of %d, %d spare",
-                            offRight, offUp, offFwd, mag.loaded, mag.capacity, mag.reserve);
+                        const bool hasCarry = settings.reloadKeepsRounds && g_ejectedRounds > 0
+                            && g_ejectedMag == mag.mag;
+                        if (mag.reserve <= 0 && !hasCarry && mag.loaded <= 0) {
+                            Log_Printf("Reload: no ammunition left for this weapon");
+                            XrInput_Pulse(offIdx, 0.3f, 0.03f);
+                        } else {
+                            s_mag = mag.mag;
+                            s_hadLoaded = mag.loaded;
+                            s_hadReserve = mag.reserve;
+                            // Usually already gone, on the reload button. Reaching
+                            // for a fresh one with the old still in drops it too,
+                            // so the gesture works on its own and the button is a
+                            // shortcut rather than a step you can forget.
+                            if (mag.loaded > 0) {
+                                g_ejectedRounds = mag.loaded;
+                                g_ejectedMag = mag.mag;
+                                Ammo_EjectSlot(mag.mag, settings.reloadKeepsRounds);
+                                g_magOutAt = nowHol;
+                                if (settings.reloadSounds)
+                                    Sound_Play("magout");
+                            }
+                            s_stage = 1;
+                            s_stageAt = nowHol;
+                            g_magInHand = true;
+                            g_reloadCarrying = true;
+                            XrInput_Pulse(offIdx, 0.7f, 0.05f);
+                            Log_Printf("Reload: magazine out at belt right %+.2f up %+.2f fwd %+.2f - had %d of %d, %d spare",
+                                offRight, offUp, offFwd, mag.loaded, mag.capacity, mag.reserve);
+                        }
                     }
                 }
             } else if (s_stage == 1) {
@@ -2273,51 +2317,77 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     // and the eight you were carrying are neither lost nor
                     // invented. Off, they leave with the magazine and the
                     // game bills you for a full one.
+                    unsigned char* targetMag = (g_ejectedMag && g_ejectedMag == s_mag) ? g_ejectedMag
+                        : (s_mag ? s_mag : g_ejectedMag);
                     if (settings.reloadKeepsRounds && g_ejectedRounds > 0) {
-                        if (Ammo_SetLoaded(static_cast<int>(g_ejectedRounds)))
+                        const bool restored = targetMag
+                            ? Ammo_SetLoadedFor(targetMag, static_cast<int>(g_ejectedRounds))
+                            : Ammo_SetLoaded(static_cast<int>(g_ejectedRounds));
+                        if (restored)
                             Log_Printf("Reload: %ld round(s) carried over, so the game only pays for the rest",
                                 g_ejectedRounds);
                     }
-                    // WHAT WE HANDED THE GAME (2026-09-26, user: "when keep
-                    // ammunition is on, the weapon animation plays out, it
-                    // doesn't freeze mag as we intended").
-                    //
-                    // Because the next stage was waiting for the count to rise
-                    // above zero, and with the rounds carried over it was
-                    // already above zero on the frame it started. The reload
-                    // read as finished before it began, the freeze came off
-                    // immediately, and the animation had the magazine back.
-                    //
-                    // So it waits for the count to rise above what WE put
-                    // there, not above nothing. With the carry over off that is
-                    // zero and nothing changes.
-                    s_seatedWith = settings.reloadKeepsRounds ? static_cast<int>(g_ejectedRounds) : 0;
-                    g_ejectedRounds = 0;
-                    s_stage = 2;
-                    s_stageAt = nowHol;
-                    g_reloadAskAt = nowHol;
-                    // AND THE MOD LETS GO HERE (2026-09-25, user: "the magazine
-                    // isn't disappearing from my hand and letting the animation
-                    // drive it once you get close to the gun - funnily enough,
-                    // the bullet does").
-                    //
-                    // It was held for the whole second the game took to load,
-                    // because carrying and reloading were the same flag. They
-                    // are two different things: your hand is finished the
-                    // moment the magazine touches the weapon, and from that
-                    // instant the animation owns it. The reload carries on, and
-                    // the wrist tap and the support hand stay suppressed until
-                    // it finishes, but nothing is written to the bone any more.
-                    g_magInHand = false;
-                    g_gameReloading = true;
-                    // The magazine going home. The game's reload starts on the
-                    // same frame, so this sits under the front of it rather
-                    // than replacing it.
-                    if (settings.reloadSounds)
-                        Sound_Play("magin");
-                    XrInput_Pulse(offIdx, 1.0f, 0.07f);
-                    XrInput_Pulse(gunIdx, 1.0f, 0.07f);
-                    Log_Printf("Reload: magazine in - asking the game to load it");
+                    AmmoSlot seated;
+                    const bool haveSeated = (targetMag && Ammo_ReadSlot(targetMag, seated)) || Ammo_Held(seated);
+                    if (settings.reloadKeepsRounds && haveSeated && seated.loaded > 0
+                        && (seated.reserve <= 0 || seated.loaded >= seated.capacity)) {
+                        s_stage = 0;
+                        s_mag = nullptr;
+                        g_ejectedRounds = 0;
+                        g_ejectedMag = nullptr;
+                        g_magInHand = false;
+                        g_gameReloading = false;
+                        g_reloadCarrying = false;
+                        g_magOutAt = 0;
+                        if (settings.reloadSounds)
+                            Sound_Play("magin");
+                        XrInput_Pulse(offIdx, 1.0f, 0.07f);
+                        XrInput_Pulse(gunIdx, 1.0f, 0.07f);
+                        Log_Printf("Reload: magazine in - %d of %d (nothing more to draw from spare)",
+                            seated.loaded, seated.capacity);
+                    } else {
+                        // WHAT WE HANDED THE GAME (2026-09-26, user: "when keep
+                        // ammunition is on, the weapon animation plays out, it
+                        // doesn't freeze mag as we intended").
+                        //
+                        // Because the next stage was waiting for the count to rise
+                        // above zero, and with the rounds carried over it was
+                        // already above zero on the frame it started. The reload
+                        // read as finished before it began, the freeze came off
+                        // immediately, and the animation had the magazine back.
+                        //
+                        // So it waits for the count to rise above what WE put
+                        // there, not above nothing. With the carry over off that is
+                        // zero and nothing changes.
+                        s_seatedWith = settings.reloadKeepsRounds ? static_cast<int>(g_ejectedRounds) : 0;
+                        g_ejectedRounds = 0;
+                        g_ejectedMag = nullptr;
+                        s_stage = 2;
+                        s_stageAt = nowHol;
+                        g_reloadAskAt = nowHol;
+                        // AND THE MOD LETS GO HERE (2026-09-25, user: "the magazine
+                        // isn't disappearing from my hand and letting the animation
+                        // drive it once you get close to the gun - funnily enough,
+                        // the bullet does").
+                        //
+                        // It was held for the whole second the game took to load,
+                        // because carrying and reloading were the same flag. They
+                        // are two different things: your hand is finished the
+                        // moment the magazine touches the weapon, and from that
+                        // instant the animation owns it. The reload carries on, and
+                        // the wrist tap and the support hand stay suppressed until
+                        // it finishes, but nothing is written to the bone any more.
+                        g_magInHand = false;
+                        g_gameReloading = true;
+                        // The magazine going home. The game's reload starts on the
+                        // same frame, so this sits under the front of it rather
+                        // than replacing it.
+                        if (settings.reloadSounds)
+                            Sound_Play("magin");
+                        XrInput_Pulse(offIdx, 1.0f, 0.07f);
+                        XrInput_Pulse(gunIdx, 1.0f, 0.07f);
+                        Log_Printf("Reload: magazine in - asking the game to load it");
+                    }
                 }
             } else {
                 // Waiting for that reload to land. It is the game's now, so all
@@ -2325,7 +2395,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 // not: a press the game ignores would otherwise leave you
                 // standing there with an empty weapon and no way to tell why.
                 AmmoSlot now;
-                const bool loaded = Ammo_Held(now) && now.loaded > s_seatedWith;
+                const bool loaded = ((s_mag && Ammo_ReadSlot(s_mag, now)) || Ammo_Held(now))
+                    && now.loaded > s_seatedWith;
                 if (loaded) {
                     s_stage = 0;
                     s_mag = nullptr;
@@ -2508,7 +2579,35 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     if (settings.manualReload) {
         static bool s_wasReloadPress = false;
         static ULONGLONG s_askUntil = 0;
+        static unsigned char* s_prevMagPtr = nullptr;
+        static int s_prevMagLoaded = -1;
         const ULONGLONG nowPad = GetTickCount64();
+        {
+            const ArmIkWeaponGripInfo curGrip = ArmIk_GetWeaponGripInfo();
+            AmmoSlot curMag;
+            if (Ammo_Held(curMag) && curMag.capacity > 0) {
+                if (g_slideLockedBack.load(std::memory_order_relaxed)) {
+                    if ((g_slideLockedMag && curMag.mag != g_slideLockedMag) || !IsSlideHandgun(curGrip.weaponId)) {
+                        g_slideLockedBack.store(false, std::memory_order_release);
+                        g_slideLockedMag = nullptr;
+                    }
+                } else if (curMag.mag == s_prevMagPtr && s_prevMagLoaded > 0 && curMag.loaded == 0
+                    && !g_magOutAt && !g_gameReloading && IsSlideHandgun(curGrip.weaponId)) {
+                    g_slideLockedBack.store(true, std::memory_order_release);
+                    g_slideLockedMag = curMag.mag;
+                    Log_Printf("Reload: slide locked back (0 of %d)", curMag.capacity);
+                }
+                s_prevMagPtr = curMag.mag;
+                s_prevMagLoaded = curMag.loaded;
+            } else {
+                if (g_slideLockedBack.load(std::memory_order_relaxed)) {
+                    g_slideLockedBack.store(false, std::memory_order_release);
+                    g_slideLockedMag = nullptr;
+                }
+                s_prevMagPtr = nullptr;
+                s_prevMagLoaded = -1;
+            }
+        }
         const bool aiming = pad.bLeftTrigger > 128;
         const bool pressed = (pad.wButtons & XINPUT_GAMEPAD_A) != 0;
         if (aiming) {
@@ -2517,6 +2616,14 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 AmmoSlot mag;
                 if (!Ammo_Held(mag)) {
                     Log_Printf("Reload: nothing in hand that takes a magazine");
+                } else if (g_slideLockedBack.load(std::memory_order_acquire)
+                    && !g_gameReloading && !g_reloadCarrying && mag.loaded > 0) {
+                    g_slideLockedBack.store(false, std::memory_order_release);
+                    g_slideLockedMag = nullptr;
+                    if (settings.reloadSounds)
+                        Sound_Play("sliderelease");
+                    XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.04f);
+                    Log_Printf("Reload: slide released, %d of %d ready", mag.loaded, mag.capacity);
                 } else if (mag.loaded <= 0) {
                     // Fired dry. There is nothing to take out of the books, but
                     // there is still a magazine in the weapon and you have just
@@ -2529,7 +2636,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     Log_Printf("Reload: empty magazine dropped");
                 } else {
                     g_ejectedRounds = mag.loaded;
-                    Ammo_Eject(settings.reloadKeepsRounds);
+                    g_ejectedMag = mag.mag;
+                    Ammo_EjectSlot(mag.mag, settings.reloadKeepsRounds);
                     g_magOutAt = nowPad;
                     if (settings.reloadSounds)
                         Sound_Play("magout");
@@ -2571,7 +2679,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         {
             AmmoSlot mag;
             const bool empty = Ammo_Held(mag) && mag.capacity > 0 && mag.loaded <= 0;
-            if (empty && aiming) {
+            const bool slideHeld = g_slideLockedBack.load(std::memory_order_acquire);
+            if ((empty || slideHeld) && aiming) {
                 const bool pulling = pad.bRightTrigger > 128;
                 pad.bRightTrigger = 0;
                 static ULONGLONG s_clickAgain = 0;
@@ -2601,9 +2710,14 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             pad.bLeftTrigger = 255;
             pad.wButtons |= XINPUT_GAMEPAD_A;
         }
-    } else if (g_magOutAt) {
+    } else {
         // Turned off part way through a reload. Nothing stays held.
-        g_magOutAt = 0;
+        if (g_magOutAt)
+            g_magOutAt = 0;
+        if (g_slideLockedBack.load(std::memory_order_relaxed)) {
+            g_slideLockedBack.store(false, std::memory_order_release);
+            g_slideLockedMag = nullptr;
+        }
     }
 
     AcquireSRWLockExclusive(&g_lock);
@@ -2698,4 +2812,9 @@ void XrInput_OnInstanceDestroyed()
     g_instance = XR_NULL_HANDLE;
     g_session = XR_NULL_HANDLE;
     g_attached = false;
+}
+
+bool XrInput_IsSlideLockedBack()
+{
+    return g_slideLockedBack.load(std::memory_order_acquire);
 }

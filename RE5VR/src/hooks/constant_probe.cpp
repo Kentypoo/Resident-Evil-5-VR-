@@ -3,7 +3,7 @@
 #include "fade_probe.h"
 #include "../render/stereo_test.h"
 #include "../render/bone_palette.h"
-#include "../render/bone_palette.h"
+#include "../util/build_config.h"
 #include "../util/log.h"
 
 #include <MinHook.h>
@@ -221,28 +221,10 @@ HRESULT WINAPI hkSetVertexShaderConstantF(IDirect3DDevice9* This, UINT StartRegi
 {
     FadeProbe_OnSetVertexShaderConstantF(StartRegister, pConstantData, Vector4fCount);
 
+#if RE5VR_DIAGNOSTICS
     if (StartRegister == 23 && pConstantData && Vector4fCount >= 3 && Vector4fCount % 3 == 0) {
         g_tableJustUploaded = Vector4fCount / 3;
         g_tableHadNaN = LooksHidden(pConstantData, Vector4fCount);
-
-        // AND OUT AGAIN, WITH PROOF (2026-09-28).
-        //
-        // Wiring BonePalette_Filter in for one build was worth it for the
-        // one line it printed:
-        //
-        //   a table of 28 bone(s). Your joints run 5189 157 -3891 ...
-        //     entry 0 translation 2321.8 -71.1 -3392.1
-        //
-        // Nearly three thousand units apart. The palette holds skinning
-        // matrices - inverse bind times world - so their translations are
-        // not world positions and cannot be matched against joints at all.
-        // It hid 676 entries out of 47,000 by coincidence, which is exactly
-        // what "arms isn\x27t collapsing where we want" looks like.
-        //
-        // That is why the module was never called. It is not a wiring
-        // oversight, it is an approach that cannot work, and the hiding
-        // belongs back in the skeleton where the hierarchy is known. See
-        // hooks/arm_ik.cpp: collapse, not NaN.
     }
 
     // Anything big enough to be a skinning table. A camera matrix is four
@@ -259,6 +241,7 @@ HRESULT WINAPI hkSetVertexShaderConstantF(IDirect3DDevice9* This, UINT StartRegi
             }
         }
     }
+#endif
 
     // The poke. Zeroes a range of registers on their way to the shader, on
     // every model that uses them - so a bone hidden this way goes missing on

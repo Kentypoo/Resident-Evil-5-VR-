@@ -70,7 +70,7 @@ HRESULT WINAPI hkSetPixelShaderConstantF(IDirect3DDevice9* This, UINT StartRegis
 {
     FadeProbe_OnSetPixelShaderConstantF(StartRegister, pConstantData, Vector4fCount);
 
-    if (Vector4fCount >= 1 && StartRegister < g_live.size() && pConstantData) {
+    if (g_snapshotArmed && Vector4fCount >= 1 && StartRegister < g_live.size() && pConstantData) {
         LiveRegister& live = g_live[StartRegister];
         live.everSet = true;
         std::memcpy(live.value, pConstantData, sizeof(live.value));

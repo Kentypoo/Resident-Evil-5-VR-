@@ -583,6 +583,10 @@ bool XrInput_GetMenuHand(float* xRad, float* yRad);
 // When the trigger last fired with the gun up (GetTickCount64), 0 if never.
 unsigned long long XrInput_LastShotMs();
 
+// True when a semi-auto handgun was fired empty under manual reload and its
+// slide is locked back awaiting a manual slide release press after reload.
+bool XrInput_IsSlideLockedBack();
+
 // The pad built from the last sync. False when motion controllers are off, a
 // controller hasn't answered recently, or VR isn't running.
 bool XrInput_GetPad(XINPUT_GAMEPAD* out);

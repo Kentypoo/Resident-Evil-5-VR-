@@ -373,37 +373,57 @@ void Ammo_Dump()
     }
 }
 
-bool Ammo_SetLoaded(int rounds)
+bool Ammo_ReadSlot(unsigned char* magPtr, AmmoSlot& out)
+{
+    if (!magPtr)
+        return false;
+    unsigned char block[0x40] = {};
+    if (!TryRead(magPtr, block, sizeof(block)))
+        return false;
+    const int i = SlotFor(magPtr);
+    out = AmmoSlot{};
+    out.mag = magPtr;
+    out.owner = (i >= 0) ? AsPointer(g_slots[i].owner) : nullptr;
+    out.hits = (i >= 0) ? static_cast<unsigned long>(g_slots[i].hits) : 0;
+    out.loaded = *reinterpret_cast<const int*>(block + kOffLoaded);
+    out.capacity = *reinterpret_cast<const int*>(block + kOffCapacity);
+    out.reserve = *reinterpret_cast<const int*>(block + kOffReserve);
+    out.mark = *reinterpret_cast<const unsigned*>(block + kOffMark);
+    out.id = *reinterpret_cast<const unsigned*>(block + kOffId);
+    out.state = *reinterpret_cast<const unsigned*>(block + kOffState);
+    out.lastMs = (i >= 0) ? g_slots[i].lastMs : 0;
+    out.alive = true;
+    return out.capacity > 0 && out.capacity <= 1000 && out.loaded >= 0 && out.loaded <= out.capacity
+        && out.reserve >= 0 && out.reserve <= 100000;
+}
+
+bool Ammo_SetLoadedFor(unsigned char* magPtr, int rounds)
 {
     AmmoSlot s;
-    if (!Ammo_Held(s) || rounds < 0 || rounds > s.capacity)
+    if (!Ammo_ReadSlot(magPtr, s) || rounds < 0 || rounds > s.capacity)
         return false;
     const int i = SlotFor(s.mag);
     bool ok = TryWriteInt(s.mag + kOffLoaded, rounds);
     // And the record it is refreshed from, or the copy above lasts one sync.
-    //
-    // Only where that record really is holding the same count, though. The
-    // weapon's own offset is proven - a watchpoint caught the store landing on
-    // it - and this one is inferred, from an address that survived the same
-    // narrowing. Inferred is not good enough to write blind into a live
-    // object, so it has to agree with what we already know before it is
-    // touched, and a session where it never agrees simply never gets written.
     if (s.owner) {
-        int mirror = 0;
-        if (TryRead(s.owner + kOffOwnerLoaded, &mirror, sizeof(mirror)) && mirror == s.loaded)
-            ok = TryWriteInt(s.owner + kOffOwnerLoaded, rounds) || ok;
-        else if (mirror != rounds)
-            Log_Printf("Ammo: the record at %p+%X holds %d, not the %d in the gun - left alone", s.owner,
-                kOffOwnerLoaded, mirror, s.loaded);
+        int mirror = -1;
+        if (TryRead(s.owner + kOffOwnerLoaded, &mirror, sizeof(mirror)) && mirror >= 0 && mirror <= s.capacity) {
+            if (mirror != rounds)
+                ok = TryWriteInt(s.owner + kOffOwnerLoaded, rounds) || ok;
+        }
     }
     if (ok && i >= 0) {
         g_slots[i].loaded = rounds;
-        // NOT the clock. That field means "when the game last changed this",
-        // and it is one of the things the picker ranks on, so bumping it here
-        // let a magazine win the ranking by having been written BY US. Choosing
-        // wrongly once then made that choice permanent.
     }
     return ok;
+}
+
+bool Ammo_SetLoaded(int rounds)
+{
+    AmmoSlot s;
+    if (!Ammo_Held(s))
+        return false;
+    return Ammo_SetLoadedFor(s.mag, rounds);
 }
 
 bool Ammo_SetReserve(int rounds)
@@ -480,32 +500,23 @@ void Ammo_FindTheBag()
         mirror);
 }
 
+bool Ammo_EjectSlot(unsigned char* magPtr, bool keepTheRounds)
+{
+    AmmoSlot s;
+    if (!Ammo_ReadSlot(magPtr, s) || s.loaded <= 0)
+        return false;
+    (void)keepTheRounds;
+    const bool ok = Ammo_SetLoadedFor(s.mag, 0);
+    Log_Printf("Ammo: magazine out with %d round(s) still in it", s.loaded);
+    return ok;
+}
+
 bool Ammo_Eject(bool keepTheRounds)
 {
     AmmoSlot s;
     if (!Ammo_Held(s) || s.loaded <= 0)
         return false;
-    // KEEPING THE ROUNDS IS NOT DONE HERE (2026-09-25, user: "I noticed that
-    // the keep existing ammo checkbox does nothing, as the mag eject always
-    // dumps you to 0 so the game always reloads a full mag and burns x amount
-    // of ammo").
-    //
-    // Exactly so, and adding them to the spare count was never going to help:
-    // that count is the mirror the game rewrites from an inventory we cannot
-    // reach, so the addition lasted about a second and the reload billed for a
-    // full magazine regardless.
-    //
-    // The rounds are kept somewhere else entirely, and without writing the
-    // inventory at all. RE5's reload TOPS UP the magazine rather than filling
-    // it from empty, so a magazine reading 8 when the reload fires costs two
-    // rounds instead of ten. The gun stays at zero for as long as you are
-    // carrying, which is the whole point of doing this by hand, and the true
-    // count goes back for the one frame before the game is asked to reload.
-    // See the reload gesture in xr_input.cpp.
-    (void)keepTheRounds;
-    const bool ok = Ammo_SetLoaded(0);
-    Log_Printf("Ammo: magazine out with %d round(s) still in it", s.loaded);
-    return ok;
+    return Ammo_EjectSlot(s.mag, keepTheRounds);
 }
 
 bool Ammo_Seat(int* tookOut)

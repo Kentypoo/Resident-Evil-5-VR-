@@ -76,6 +76,11 @@ float StereoTest_GetBackbufferAspect();
 // snap back as they reconverge.
 bool StereoTest_GetLatchedHeadForward(float out[3]);
 
+// World-space eye forward direction computed by BeginStereoDraw for the
+// active frame. Used by shadow cascades so shadows track head turns
+// instantaneously without waiting for the game camera to catch up.
+bool StereoTest_GetLiveHmdWorldForward(float out[3]);
+
 // The pose id of that latch (0 if none).
 unsigned long long StereoTest_GetLatchedPoseId();
 

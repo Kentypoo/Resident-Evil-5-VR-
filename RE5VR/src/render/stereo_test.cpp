@@ -25,6 +25,8 @@
 namespace {
 
 // Same stable vtable slot numbering used elsewhere in this project.
+constexpr size_t kIDirect3DDevice9_SetRenderTarget = 37;
+constexpr size_t kIDirect3DDevice9_SetViewport = 47;
 constexpr size_t kIDirect3DDevice9_DrawPrimitive = 81;
 constexpr size_t kIDirect3DDevice9_DrawIndexedPrimitive = 82;
 constexpr size_t kIDirect3DDevice9_DrawPrimitiveUP = 83;
@@ -194,6 +196,8 @@ float g_eyeOffThisFrame = 0.0f;
 // And WHICH WAY, not just how far. The culling needs to move the frustum to
 // where the eye actually is, and a distance cannot say that.
 std::atomic<float> g_eyeOffX{ 0.0f }, g_eyeOffY{ 0.0f }, g_eyeOffZ{ 0.0f };
+std::atomic<bool> g_haveLiveEyeFwd{ false };
+std::atomic<float> g_liveEyeFwdX{ 0.0f }, g_liveEyeFwdY{ 0.0f }, g_liveEyeFwdZ{ 1.0f };
 float g_eyeOffSum[3] = {};
 bool g_haveRoomStep = false;
 
@@ -278,6 +282,29 @@ unsigned long long g_lastPresentMs = 0;
 unsigned g_presentCount = 0;
 UINT g_backBufferWidth = 0;
 UINT g_backBufferHeight = 0;
+
+bool g_rt0ScreenShapedValid = false;
+bool g_rt0IsScreenShaped = true;
+bool g_rt0CachedMonoSmall = true;
+bool g_haveCachedViewport = false;
+D3DVIEWPORT9 g_cachedViewport = {};
+
+typedef HRESULT(WINAPI* SetRenderTarget_t)(IDirect3DDevice9* This, DWORD RenderTargetIndex, IDirect3DSurface9* pRenderTarget);
+typedef HRESULT(WINAPI* SetViewport_t)(IDirect3DDevice9* This, const D3DVIEWPORT9* pViewport);
+SetRenderTarget_t oSetRenderTarget = nullptr;
+SetViewport_t oSetViewport = nullptr;
+
+bool g_stereoCacheValid = false;
+unsigned g_stereoCachePresentCount = 0;
+float g_stereoCacheBaseMatrix[16] = {};
+float g_stereoCacheLeftMatrix[16] = {};
+float g_stereoCacheRightMatrix[16] = {};
+bool g_stereoCacheEnabled = false;
+bool g_stereoCacheInTheatre = false;
+bool g_stereoCacheTp = false;
+bool g_stereoCacheFrameFixes = false;
+bool g_stereoCacheResult = false;
+int g_stereoCachePath = kStereoPathOff;
 
 // What the draw hooks did with each draw, logged every 5 s while in VR.
 struct DrawCensus {
@@ -687,33 +714,13 @@ void BuildScreenSpaceEyes(const float base[16], StereoDrawContext& ctx)
     }
 }
 
-// Same aspect as the backbuffer (within 2%): full- and reduced-size scene
-// buffers pass, square shadow maps don't.
-bool RenderTargetIsScreenShaped(IDirect3DDevice9* pDevice)
+bool ComputeRenderTargetScreenShaped(IDirect3DSurface9* rt)
 {
-    if (!g_backBufferWidth || !g_backBufferHeight)
-        return true;
-    IDirect3DSurface9* rt = nullptr;
-    if (FAILED(pDevice->GetRenderTarget(0, &rt)) || !rt)
+    if (!g_backBufferWidth || !g_backBufferHeight || !rt)
         return true;
     D3DSURFACE_DESC d = {};
-    const bool haveDesc = SUCCEEDED(rt->GetDesc(&d));
-    rt->Release();
-    if (!haveDesc || !d.Width || !d.Height)
+    if (FAILED(rt->GetDesc(&d)) || !d.Width || !d.Height)
         return true;
-    // Aspect alone is not enough (2026-09-12). The post-process chain -
-    // bright-pass, bloom, light shafts - renders into buffers that are a
-    // half or a quarter of the backbuffer but keep its ASPECT, so they
-    // sailed through this test and got scissor-split per eye like real
-    // scene geometry. A radial light-shaft blur reading from a source that
-    // has been shifted and clipped in half produces exactly the hard-edged
-    // bright wedges the user reported as "light leaks" - present with
-    // culling on or off, wide FOV or not, because it was never a culling
-    // problem. Anything meaningfully smaller than the backbuffer is now
-    // drawn ONCE, untouched, and composited mono - user-confirmed to remove
-    // the leaks, twice: when it first landed, and again on 2026-09-12 after
-    // the flag had been left off in a working tree. '/' puts the per-eye
-    // splitting back for comparison.
     if (g_monoSmallTargets.load(std::memory_order_relaxed)) {
         const bool fullSize = d.Width * 10 >= g_backBufferWidth * 9 && d.Height * 10 >= g_backBufferHeight * 9;
         if (!fullSize) {
@@ -721,13 +728,57 @@ bool RenderTargetIsScreenShaped(IDirect3DDevice9* pDevice)
             return false;
         }
     }
-
     const float rtAspect = static_cast<float>(d.Width) / static_cast<float>(d.Height);
     const float bbAspect = static_cast<float>(g_backBufferWidth) / static_cast<float>(g_backBufferHeight);
     if (std::fabs(rtAspect - bbAspect) <= 0.02f * bbAspect)
         return true;
     CountOffscreenTarget(d.Width, d.Height);
     return false;
+}
+
+HRESULT WINAPI hkSetRenderTarget(IDirect3DDevice9* This, DWORD RenderTargetIndex, IDirect3DSurface9* pRenderTarget)
+{
+    const HRESULT hr = oSetRenderTarget(This, RenderTargetIndex, pRenderTarget);
+    if (SUCCEEDED(hr) && RenderTargetIndex == 0) {
+        g_rt0CachedMonoSmall = g_monoSmallTargets.load(std::memory_order_relaxed);
+        g_rt0IsScreenShaped = ComputeRenderTargetScreenShaped(pRenderTarget);
+        g_rt0ScreenShapedValid = true;
+        g_haveCachedViewport = false; // D3D9 resets viewport to the new RT0 dimensions
+    }
+    return hr;
+}
+
+HRESULT WINAPI hkSetViewport(IDirect3DDevice9* This, const D3DVIEWPORT9* pViewport)
+{
+    const HRESULT hr = oSetViewport(This, pViewport);
+    if (SUCCEEDED(hr) && pViewport) {
+        g_cachedViewport = *pViewport;
+        g_haveCachedViewport = true;
+    }
+    return hr;
+}
+
+// Same aspect as the backbuffer (within 2%): full- and reduced-size scene
+// buffers pass, square shadow maps don't.
+bool RenderTargetIsScreenShaped(IDirect3DDevice9* pDevice)
+{
+    if (!g_backBufferWidth || !g_backBufferHeight)
+        return true;
+    const bool monoSmall = g_monoSmallTargets.load(std::memory_order_relaxed);
+    if (g_rt0ScreenShapedValid && g_rt0CachedMonoSmall == monoSmall) {
+        if (!g_rt0IsScreenShaped)
+            ++g_census.offscreen;
+        return g_rt0IsScreenShaped;
+    }
+    IDirect3DSurface9* rt = nullptr;
+    if (FAILED(pDevice->GetRenderTarget(0, &rt)) || !rt)
+        return true;
+    const bool res = ComputeRenderTargetScreenShaped(rt);
+    rt->Release();
+    g_rt0CachedMonoSmall = monoSmall;
+    g_rt0IsScreenShaped = res;
+    g_rt0ScreenShapedValid = true;
+    return res;
 }
 
 bool GetEyeViewsForDraw(XRBridgeEyeView& outLeft, XRBridgeEyeView& outRight)
@@ -745,6 +796,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     // Flat while the film is on: one camera, one picture, no eye offset.
     if (!g_enabled || g_suppressed || g_inTheatre) {
         g_stereoPath = kStereoPathOff;
+        g_haveLiveEyeFwd.store(false, std::memory_order_relaxed);
         return false;
     }
 
@@ -768,6 +820,20 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             g_stereoPath = kStereoPathScreenSpace;
             return true;
         }
+    }
+    const bool tpNow = CameraRigHook_IsCurrentPlayerInThirdPersonAction() || !CameraRigHook_IsEnabled();
+    if (g_stereoCacheValid && g_stereoCachePresentCount == g_presentCount
+        && g_stereoCacheEnabled == g_enabled && g_stereoCacheInTheatre == g_inTheatre
+        && g_stereoCacheTp == tpNow && g_stereoCacheFrameFixes == g_frameFixes
+        && std::memcmp(g_stereoCacheBaseMatrix, baseMatrix, sizeof(baseMatrix)) == 0) {
+        std::memcpy(ctx.leftMatrix, g_stereoCacheLeftMatrix, sizeof(ctx.leftMatrix));
+        std::memcpy(ctx.rightMatrix, g_stereoCacheRightMatrix, sizeof(ctx.rightMatrix));
+        g_stereoPath = g_stereoCachePath;
+        if (g_stereoPath == kStereoPathCamera)
+            ++g_census.split3d;
+        else if (g_stereoPath == kStereoPathNudged && haveEyeViews)
+            ++g_census.nudged;
+        return g_stereoCacheResult;
     }
     if (!haveEyeViews || !IsPlausibleCameraMatrix(baseMatrix)) {
         g_stereoPath = kStereoPathNudged;
@@ -831,12 +897,41 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         static unsigned long long s_headingFrameCount = 0;
         static bool s_haveFrameHeading = false;
         static float s_frameHeadingDeg = 0.0f;
+        static bool s_wasInThirdPerson = false;
+        static Mat3 s_tpEntryInvYaw = Mat3Identity();
+        const bool inThirdPerson = tpNow;
         if (g_presentCount != s_headingFrameCount) {
             s_headingFrameCount = g_presentCount;
             s_haveFrameHeading = CameraRigHook_GetPlayspaceYawDeg(&s_frameHeadingDeg);
+            if (inThirdPerson && !s_wasInThirdPerson) {
+                const float hxRaw = leftView.rotationDelta[6] + rightView.rotationDelta[6];
+                const float hzRaw = leftView.rotationDelta[8] + rightView.rotationDelta[8];
+                const float hLen = std::sqrt(hxRaw * hxRaw + hzRaw * hzRaw);
+                const float rxRaw = leftView.rotationDelta[0] + rightView.rotationDelta[0];
+                const float rzRaw = leftView.rotationDelta[2] + rightView.rotationDelta[2];
+                const float rLen = std::sqrt(rxRaw * rxRaw + rzRaw * rzRaw);
+                float hfx = 0.0f, hfz = 1.0f;
+                if (hLen > 0.25f) {
+                    hfx = hxRaw / hLen;
+                    hfz = hzRaw / hLen;
+                } else if (rLen > 0.1f) {
+                    const float rxn = rxRaw / rLen, rzn = rzRaw / rLen;
+                    hfx = -rzn;
+                    hfz = rxn;
+                }
+                const float detSign = (rLen > 0.1f && (hfz * rxRaw - hfx * rzRaw) < 0.0f) ? -1.0f : 1.0f;
+                Mat3 yawMat = Mat3Identity();
+                yawMat.m[0] = detSign * hfz;
+                yawMat.m[2] = -detSign * hfx;
+                yawMat.m[6] = hfx;
+                yawMat.m[8] = hfz;
+                s_tpEntryInvYaw = Mat3Transpose(yawMat);
+            } else if (!inThirdPerson) {
+                s_tpEntryInvYaw = Mat3Identity();
+            }
+            s_wasInThirdPerson = inThirdPerson;
         }
-        if (flatLen > 1e-4f && rgtLen > 1e-4f && s_haveFrameHeading
-            && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
+        if (flatLen > 1e-4f && rgtLen > 1e-4f && s_haveFrameHeading && !inThirdPerson) {
             constexpr float kPiF = 3.14159265358979f;
             const float want = (s_frameHeadingDeg - 90.0f) * kPiF / 180.0f;
             const float have = std::atan2(baseBasis.forward[0], baseBasis.forward[2]);
@@ -857,6 +952,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             baseBasis.right[0] = rgtSign * baseBasis.forward[2];
             baseBasis.right[1] = 0.0f;
             baseBasis.right[2] = -rgtSign * baseBasis.forward[0];
+        } else if (inThirdPerson) {
+            ApplyHeadRotation(baseBasis, s_tpEntryInvYaw);
         }
     }
     g_lastBaseBasis = baseBasis;
@@ -1257,86 +1354,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
 #endif
     s_departed = departed;
 
-    // Handed over rather than snapped (2026-09-23, user: "it does 'snap' when
-    // you regain control rather than a smooth takeover"). Taking the view is
-    // quick, because whatever is happening has already started; giving it back
-    // is slower, because nothing is happening any more and there is time to be
-    // gentle about it. About a twentieth of a second in, a fifth of a second
-    // out.
-    // THE HANDOVER (2026-09-25, user: "it's not really a smooth transition back
-    // to my control. It's disorienting").
-    //
-    // Two things wrong with what was here. It moved a share of the REMAINING
-    // distance each frame, which is an exponential: it starts at full speed and
-    // crawls at the end, so the eye leaves fast enough to feel like a shove and
-    // then takes an age over the last centimetre. And the share was per FRAME,
-    // so the whole thing ran twice as fast at 120 as at 60 - the disorientation
-    // literally depended on the frame rate.
-    //
-    // A fixed duration with a smoothstep over it instead. Smoothstep leaves and
-    // arrives at zero speed, so there is no jerk at either end, and seconds are
-    // seconds whatever the machine is doing. Out is slower than in, because
-    // being taken somewhere is expected and being handed back is not.
-    static float s_holdT = 0.0f;
-    {
-        static LARGE_INTEGER s_qpf = {};
-        static LARGE_INTEGER s_last = {};
-        if (!s_qpf.QuadPart)
-            QueryPerformanceFrequency(&s_qpf);
-        LARGE_INTEGER nowQ;
-        QueryPerformanceCounter(&nowQ);
-        float dt = 1.0f / 90.0f;
-        if (s_last.QuadPart && s_qpf.QuadPart)
-            dt = static_cast<float>(nowQ.QuadPart - s_last.QuadPart) / static_cast<float>(s_qpf.QuadPart);
-        s_last = nowQ;
-        // A hitch must not teleport the eye across the room.
-        if (!(dt > 0.0f))
-            dt = 0.0f;
-        if (dt > 0.05f)
-            dt = 0.05f;
-        // AND I HAD THE OLD CODE BACKWARDS (2026-09-25, user: "the action camera
-        // was worse because I'm no longer staying in first person, I think that
-        // fix was due to the one that was dealing with the camera leaving the
-        // body" - correct on both counts).
-        //
-        // I called the old line a slow exponential. It was not. This runs once
-        // per DRAW CALL, thousands of times a frame, so moving a quarter of the
-        // remaining distance each time reached 1.0 inside a single frame. It was
-        // effectively instant, and being instant is exactly why the camera never
-        // appeared to leave your body.
-        //
-        // Making it honestly time-based was right; the third of a second was
-        // not. That is a third of a second of the camera visibly pulling out on
-        // every kick, which never used to happen. Taking the view is as close to
-        // instant as a smoothstep can be, and only the handing back is gentle,
-        // which was the actual complaint.
-        // AND THE TAKE IS NOT A RAMP AT ALL (2026-09-26, user: "we've got to
-        // stop action camera from moving your head at all - that's what causes
-        // a number of issues and discomfort, I'm almost sure of it").
-        //
-        // Eighty milliseconds sounded instant when I wrote it and is not: at
-        // 90 Hz it is seven frames during which your eye is still following a
-        // camera that has started swinging away, because the hold has not
-        // finished coming up yet. Seven frames of unrequested head movement is
-        // exactly the thing that makes people ill, and it happens on every
-        // kick, every stomp and every vault.
-        //
-        // There is also no reason for it to be gradual. Ramping IN means
-        // easing your head part of the way somewhere it should never go; the
-        // smoothness only ever mattered on the way back, which is where the
-        // original complaint was. So the hold snaps on and eases off.
-        constexpr float kGiveBackSec = 0.60f;
-        if (departed)
-            s_holdT = 1.0f;
-        else
-            s_holdT -= dt / kGiveBackSec;
-        if (s_holdT > 1.0f)
-            s_holdT = 1.0f;
-        if (s_holdT < 0.0f)
-            s_holdT = 0.0f;
-    }
     // Pure first person: never blend camera position with 3rd-person baseBasis.camPos
-    (void)s_holdT;
     (void)departed;
     (void)holdYawCos;
     (void)holdYawSin;
@@ -1769,6 +1787,33 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     }
     ++g_census.split3d;
     g_stereoPath = kStereoPathCamera;
+
+    {
+        float liveFwd[3] = {
+            (leftBasis.forward[0] + rightBasis.forward[0]) * 0.5f,
+            (leftBasis.forward[1] + rightBasis.forward[1]) * 0.5f,
+            (leftBasis.forward[2] + rightBasis.forward[2]) * 0.5f
+        };
+        const float lfl = Length3(liveFwd);
+        if (lfl > 1e-4f) {
+            g_liveEyeFwdX.store(liveFwd[0] / lfl, std::memory_order_relaxed);
+            g_liveEyeFwdY.store(liveFwd[1] / lfl, std::memory_order_relaxed);
+            g_liveEyeFwdZ.store(liveFwd[2] / lfl, std::memory_order_relaxed);
+            g_haveLiveEyeFwd.store(true, std::memory_order_release);
+        }
+    }
+
+    g_stereoCachePresentCount = g_presentCount;
+    std::memcpy(g_stereoCacheBaseMatrix, baseMatrix, sizeof(baseMatrix));
+    std::memcpy(g_stereoCacheLeftMatrix, ctx.leftMatrix, sizeof(ctx.leftMatrix));
+    std::memcpy(g_stereoCacheRightMatrix, ctx.rightMatrix, sizeof(ctx.rightMatrix));
+    g_stereoCacheEnabled = g_enabled;
+    g_stereoCacheInTheatre = g_inTheatre;
+    g_stereoCacheTp = tpNow;
+    g_stereoCacheFrameFixes = g_frameFixes;
+    g_stereoCacheResult = true;
+    g_stereoCachePath = kStereoPathCamera;
+    g_stereoCacheValid = true;
     return true;
 }
 
@@ -1779,8 +1824,11 @@ void SetEyeState(IDirect3DDevice9* pDevice, const StereoDrawContext& ctx, bool l
 {
     ConstantProbe_CallRealSetVertexShaderConstantF(pDevice, 0, leftEye ? ctx.leftMatrix : ctx.rightMatrix, 4);
 
-    D3DVIEWPORT9 vp;
-    pDevice->GetViewport(&vp);
+    if (!g_haveCachedViewport) {
+        if (SUCCEEDED(pDevice->GetViewport(&g_cachedViewport)))
+            g_haveCachedViewport = true;
+    }
+    const D3DVIEWPORT9& vp = g_cachedViewport;
 
     RECT r;
     r.top = static_cast<LONG>(vp.Y);
@@ -1794,7 +1842,8 @@ void SetEyeState(IDirect3DDevice9* pDevice, const StereoDrawContext& ctx, bool l
     }
 
     pDevice->SetScissorRect(&r);
-    pDevice->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+    if (leftEye)
+        pDevice->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
 }
 
 void EndStereoDraw(IDirect3DDevice9* pDevice, const StereoDrawContext& ctx)
@@ -2302,11 +2351,13 @@ DrawPrimitive_t oDrawPrimitive = nullptr;
 
 HRESULT WINAPI hkDrawPrimitive(IDirect3DDevice9* This, D3DPRIMITIVETYPE PrimitiveType, UINT StartVertex, UINT PrimitiveCount)
 {
+#if RE5VR_DIAGNOSTICS
     HeadHideProbe_OnDrawCall(This, "DrawPrimitive", PrimitiveCount);
     PixelConstantProbe_OnDrawCall(This);
     FadeProbe_OnDraw(This, 0, PrimitiveType, static_cast<INT>(StartVertex), 0, 0, 0, PrimitiveCount);
     if (HeadHideHook_ShouldSkip(This))
         return D3D_OK;
+#endif
 
     const HudDrawClass hudClass = ClassifyHudDraw(This, PrimitiveCount);
     if (hudClass == kHudDrop)
@@ -2341,11 +2392,13 @@ DrawIndexedPrimitive_t oDrawIndexedPrimitive = nullptr;
 
 HRESULT WINAPI hkDrawIndexedPrimitive(IDirect3DDevice9* This, D3DPRIMITIVETYPE Type, INT BaseVertexIndex, UINT MinVertexIndex, UINT NumVertices, UINT startIndex, UINT primCount)
 {
+#if RE5VR_DIAGNOSTICS
     HeadHideProbe_OnDrawCall(This, "DrawIndexedPrimitive", primCount);
     PixelConstantProbe_OnDrawCall(This);
     FadeProbe_OnDraw(This, 1, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
     if (HeadHideHook_ShouldSkip(This))
         return D3D_OK;
+#endif
 
     const HudDrawClass hudClass = ClassifyHudDraw(This, primCount);
     if (hudClass == kHudDrop)
@@ -2383,10 +2436,12 @@ DrawPrimitiveUP_t oDrawPrimitiveUP = nullptr;
 
 HRESULT WINAPI hkDrawPrimitiveUP(IDirect3DDevice9* This, D3DPRIMITIVETYPE PrimitiveType, UINT PrimitiveCount, const void* pVertexStreamZeroData, UINT VertexStreamZeroStride)
 {
+#if RE5VR_DIAGNOSTICS
     HeadHideProbe_OnDrawCall(This, "DrawPrimitiveUP", PrimitiveCount);
     PixelConstantProbe_OnDrawCall(This);
     if (HeadHideHook_ShouldSkip(This))
         return D3D_OK;
+#endif
 
     const HudDrawClass hudClass = ClassifyHudDraw(This, PrimitiveCount);
     if (hudClass == kHudDrop)
@@ -2424,10 +2479,12 @@ DrawIndexedPrimitiveUP_t oDrawIndexedPrimitiveUP = nullptr;
 
 HRESULT WINAPI hkDrawIndexedPrimitiveUP(IDirect3DDevice9* This, D3DPRIMITIVETYPE PrimitiveType, UINT MinVertexIndex, UINT NumVertices, UINT PrimitiveCount, const void* pIndexData, D3DFORMAT IndexDataFormat, const void* pVertexStreamZeroData, UINT VertexStreamZeroStride)
 {
+#if RE5VR_DIAGNOSTICS
     HeadHideProbe_OnDrawCall(This, "DrawIndexedPrimitiveUP", PrimitiveCount);
     PixelConstantProbe_OnDrawCall(This);
     if (HeadHideHook_ShouldSkip(This))
         return D3D_OK;
+#endif
 
     const HudDrawClass hudClass = ClassifyHudDraw(This, PrimitiveCount);
     if (hudClass == kHudDrop)
@@ -2482,6 +2539,8 @@ void StereoTest_Install(IDirect3DDevice9* pDevice)
     };
 
     HookSpec specs[] = {
+        { kIDirect3DDevice9_SetRenderTarget,        reinterpret_cast<void*>(&hkSetRenderTarget),        reinterpret_cast<void**>(&oSetRenderTarget),        "SetRenderTarget" },
+        { kIDirect3DDevice9_SetViewport,            reinterpret_cast<void*>(&hkSetViewport),            reinterpret_cast<void**>(&oSetViewport),            "SetViewport" },
         { kIDirect3DDevice9_DrawPrimitive,          reinterpret_cast<void*>(&hkDrawPrimitive),          reinterpret_cast<void**>(&oDrawPrimitive),          "DrawPrimitive" },
         { kIDirect3DDevice9_DrawIndexedPrimitive,   reinterpret_cast<void*>(&hkDrawIndexedPrimitive),   reinterpret_cast<void**>(&oDrawIndexedPrimitive),   "DrawIndexedPrimitive" },
         { kIDirect3DDevice9_DrawPrimitiveUP,        reinterpret_cast<void*>(&hkDrawPrimitiveUP),        reinterpret_cast<void**>(&oDrawPrimitiveUP),        "DrawPrimitiveUP" },
@@ -2872,6 +2931,9 @@ void StereoTest_OnBeforeDeviceReset()
 void StereoTest_OnDeviceReset()
 {
     g_haveBackBufferSize = false;
+    g_rt0ScreenShapedValid = false;
+    g_haveCachedViewport = false;
+    g_stereoCacheValid = false;
 }
 
 void StereoTest_OnEndScene(IDirect3DDevice9* pDevice)
@@ -3051,6 +3113,16 @@ bool StereoTest_GetLatchedHeadForward(float out[3])
     return true;
 }
 
+bool StereoTest_GetLiveHmdWorldForward(float out[3])
+{
+    if (!out || !g_haveLiveEyeFwd.load(std::memory_order_acquire))
+        return false;
+    out[0] = g_liveEyeFwdX.load(std::memory_order_relaxed);
+    out[1] = g_liveEyeFwdY.load(std::memory_order_relaxed);
+    out[2] = g_liveEyeFwdZ.load(std::memory_order_relaxed);
+    return true;
+}
+
 float StereoTest_GetBackbufferAspect()
 {
     if (!g_backBufferWidth || !g_backBufferHeight)
@@ -3185,6 +3257,9 @@ void StereoTest_OnPresent()
     g_frameViewsPoseId = g_haveFrameViews ? viewsPoseId : 0;
     g_lastPresentMs = GetTickCount64();
     ++g_presentCount;
+    g_rt0ScreenShapedValid = false;
+    g_haveCachedViewport = false;
+    g_stereoCacheValid = false;
 
     // Immediately refresh g_leanWorld / g_leanRoomDx / g_leanRoomDz from the
     // newly latched g_frameViews so UpdateRoomscaleCapsule() and skeleton bodyEye

@@ -1561,13 +1561,19 @@ bool CreateD3D11DeviceFor(const XrGraphicsRequirementsD3D11KHR& gfxReq)
     // Studio installed so it likely is, but don't hard-fail the whole
     // bridge if not.
     D3D_FEATURE_LEVEL achievedLevel;
-    HRESULT hr = D3D11CreateDevice(chosenAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_DEBUG, nullptr, 0,
+    HRESULT hr = E_FAIL;
+#if defined(_DEBUG)
+    hr = D3D11CreateDevice(chosenAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_DEBUG, nullptr, 0,
         D3D11_SDK_VERSION, &g_d3d11Device, &achievedLevel, &g_d3d11Context);
     if (FAILED(hr)) {
         Log_Printf("XRBridge: D3D11CreateDevice with D3D11_CREATE_DEVICE_DEBUG failed (hr=0x%08lX) - debug layer probably not installed, falling back to non-debug device", hr);
         hr = D3D11CreateDevice(chosenAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
             D3D11_SDK_VERSION, &g_d3d11Device, &achievedLevel, &g_d3d11Context);
     }
+#else
+    hr = D3D11CreateDevice(chosenAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
+        D3D11_SDK_VERSION, &g_d3d11Device, &achievedLevel, &g_d3d11Context);
+#endif
     chosenAdapter->Release();
     if (FAILED(hr)) {
         Log_Printf("XRBridge: D3D11CreateDevice (on OpenXR's required adapter) failed (hr=0x%08lX)", hr);
@@ -2043,7 +2049,7 @@ void XrSubmitOneFrame()
     // it keeps firing every 30th call for the entire session lifetime
     // instead of going silent after a fixed budget runs out.
     ++iterCount;
-    const bool logThisIteration = (iterCount % 30 == 0);
+    const bool logThisIteration = (RE5VR_DIAGNOSTICS != 0) && (iterCount % 30 == 0);
 
     {
         ScopedTimer t("PumpXrEvents", logThisIteration);
@@ -2444,6 +2450,7 @@ void XrSubmitOneFrame()
                         // every 30th frame indefinitely so a longer test
                         // run shows the trend instead of just the opening
                         // burst.
+#if RE5VR_DIAGNOSTICS
                         ++g_deltaLogCount[eye];
                         if (g_deltaLogCount[eye] <= 20 || g_deltaLogCount[eye] % 30 == 0) {
                             float trace = delta.m[0] + delta.m[4] + delta.m[8];
@@ -2456,6 +2463,7 @@ void XrSubmitOneFrame()
                                 delta.m[3], delta.m[4], delta.m[5],
                                 delta.m[6], delta.m[7], delta.m[8]);
                         }
+#endif
                     } else if (!g_haveEyeReference[eye]) {
                         // No reference yet and this frame's orientation
                         // isn't trustworthy either - report identity rather

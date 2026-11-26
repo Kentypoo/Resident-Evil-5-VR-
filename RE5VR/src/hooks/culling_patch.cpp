@@ -565,24 +565,30 @@ bool __fastcall hkSphereVisible(void* camera, void* edxUnused, const float* sphe
 
 bool __fastcall hkSCameraSphereVisible(void* sCam, void* edxUnused, int viewportIdx, const float* pos, float radius)
 {
-    const bool visible = g_origSCameraSphereVisible(sCam, edxUnused, viewportIdx, pos, radius);
-    if (!CameraRigHook_IsVrActive())
-        return visible;
-    InterlockedIncrement(&g_calls);
-    if (!visible)
-        InterlockedIncrement(&g_wouldCull);
-    return true;
+    if (CameraRigHook_IsVrActive()) {
+#if RE5VR_DIAGNOSTICS
+        const bool visible = g_origSCameraSphereVisible(sCam, edxUnused, viewportIdx, pos, radius);
+        InterlockedIncrement(&g_calls);
+        if (!visible)
+            InterlockedIncrement(&g_wouldCull);
+#endif
+        return true;
+    }
+    return g_origSCameraSphereVisible(sCam, edxUnused, viewportIdx, pos, radius);
 }
 
 bool __fastcall hkSCameraAABBVisible(void* sCam, void* edxUnused, int viewportIdx, const void* aabb)
 {
-    const bool visible = g_origSCameraAABBVisible(sCam, edxUnused, viewportIdx, aabb);
-    if (!CameraRigHook_IsVrActive())
-        return visible;
-    InterlockedIncrement(&g_calls);
-    if (!visible)
-        InterlockedIncrement(&g_wouldCull);
-    return true;
+    if (CameraRigHook_IsVrActive()) {
+#if RE5VR_DIAGNOSTICS
+        const bool visible = g_origSCameraAABBVisible(sCam, edxUnused, viewportIdx, aabb);
+        InterlockedIncrement(&g_calls);
+        if (!visible)
+            InterlockedIncrement(&g_wouldCull);
+#endif
+        return true;
+    }
+    return g_origSCameraAABBVisible(sCam, edxUnused, viewportIdx, aabb);
 }
 
 // ---- Widening the planes where they are built (2026-09-17) --------------
@@ -626,7 +632,9 @@ extern "C" void __cdecl FrustumBuilt(void* camera)
     StereoTest_EyeOffset(delta);
     const float by = kPlanePushOut;
     __try {
-        MoveAndWidenFrustum(camera, delta, by);
+        const float* firstPlane = reinterpret_cast<const float*>(static_cast<const unsigned char*>(camera) + kOffFrustumPlanes[0]);
+        if (firstPlane[3] <= 1e7f)
+            MoveAndWidenFrustum(camera, delta, by);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
@@ -789,9 +797,9 @@ extern "C" void __cdecl ShadowRecvPrepared(void* renderCtx)
         }
         *reinterpret_cast<float*>(renderView + 0x1F0) = vrLodScale;
 
-        // Pad the 6 shadow-receiver planes by 1.5m around the pulled-back Cascade 0 view
-        // so floor directly below Chris never culls without adding bloated receiver frusta.
-        ExpandPlanesInPlace(reinterpret_cast<float(*)[4]>(renderView + 0x180), 150.0f);
+        // Pad the 6 shadow-receiver planes by 3m around the pulled-back Cascade 0 view
+        // so floor directly below Chris never culls or flickers during fast head turns.
+        ExpandPlanesInPlace(reinterpret_cast<float(*)[4]>(renderView + 0x180), 300.0f);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
