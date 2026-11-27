@@ -29,22 +29,15 @@
 
 namespace {
 
-constexpr unsigned long kHudVertexShaderHashes[] = { 0x18A5AA2Bul, 0x97CFEC33ul, 0xCA70CEA2ul, 0x1D73ACCBul };
+constexpr unsigned long kPure2dHudVsHash = 0x18A5AA2Bul;
 constexpr unsigned long kLaserSpriteVertexShaderHash = 0x1D73ACCBul;
-constexpr unsigned long kHudPixelShaderHashes[] = {
-    // Linear-sampled textured 2D UI
-    0x781175EAul, 0x10CCC138ul, 0xFB88F645ul, 0x0DD2B25Bul,
-    // Untextured solid-color / vertex-color / gradient 2D quads (menu highlights & bars)
-    0x6B8CE500ul, 0x37CE31EFul, 0x57782467ul, 0x2B6DD3A8ul,
-    // Brightness-scaled textured 2D UI (gXfBaseMapScale - glowing highlights)
-    0xC172A7E0ul, 0x51F48ABEul, 0x6CBDC8AFul, 0x244F3CDDul,
-    0xB0C975F7ul, 0x9DEE7811ul, 0xC7FF8CE4ul, 0x6F53C5F6ul,
-    // Point-sampled textured 2D UI
-    0x164000A0ul, 0x785A2EE6ul, 0x4FAEF437ul, 0x1747FCADul,
-    // UV-clamped 2D UI
-    0xB01683DEul, 0x348CB2C9ul, 0xDB72FB94ul, 0x04D16A9Ful,
-    0xBBDD5E40ul, 0x73857406ul, 0x3DB370F1ul, 0x74EEBA06ul,
-    0xF425AA93ul, 0x347294F8ul, 0x6AD79813ul, 0x050E4F8Dul,
+constexpr unsigned long kOrigHudPsHash = 0x781175EAul;
+constexpr unsigned long kPure2dHudPsHashes[] = {
+    0x781175EAul, // Linear-sampled textured 2D UI
+    0x6B8CE500ul, // Untextured solid-color / gradient 2D quads (menu highlights & bars)
+    0x164000A0ul, // Point-sampled textured 2D UI
+    0xC172A7E0ul, // Brightness-scaled linear textured 2D UI (glowing highlights)
+    0x51F48ABEul, // Brightness-scaled point textured 2D UI
 };
 
 constexpr size_t kIDirect3DDevice9_CreateVertexShader = 91;
@@ -52,15 +45,16 @@ constexpr size_t kIDirect3DDevice9_SetVertexShader = 92;
 constexpr size_t kIDirect3DDevice9_CreatePixelShader = 106;
 constexpr size_t kIDirect3DDevice9_SetPixelShader = 107;
 
-std::vector<void*> g_hudVs, g_hudPs, g_laserSpriteVs;
+std::vector<void*> g_pure2dVs, g_laserSpriteVs, g_pure2dPs, g_origHudPs;
 SRWLOCK g_lock = SRWLOCK_INIT; // shaders can be created off the render thread
 std::atomic<bool> g_anyHudShaders{ false };
 bool g_setShaderHooksOk = false;
 void* g_boundVs = nullptr;
 void* g_boundPs = nullptr;
-bool g_boundVsIsHud = false;
+bool g_boundVsIsPure2d = false;
 bool g_boundVsIsLaserSprite = false;
-bool g_boundPsIsHud = false;
+bool g_boundPsIsPure2d = false;
+bool g_boundPsIsOrigHud = false;
 unsigned g_vsSeen = 0, g_psSeen = 0;
 
 // Same FNV-1a over GetFunction's bytes as the K capture, so the numbers agree.
@@ -93,17 +87,20 @@ bool IsListed(unsigned long hash, const unsigned long* list, size_t n)
 void Note(std::vector<void*>& set, void* shader, bool isHud)
 {
     AcquireSRWLockExclusive(&g_lock);
+    bool changed = false;
     for (size_t i = 0; i < set.size(); ++i) {
         if (set[i] == shader) {
             if (!isHud)
                 set.erase(set.begin() + i); // pointer reused by a different shader
-            ReleaseSRWLockExclusive(&g_lock);
-            return;
+            changed = true;
+            break;
         }
     }
-    if (isHud)
+    if (!changed && isHud)
         set.push_back(shader);
-    g_anyHudShaders.store(!g_hudVs.empty() && !g_hudPs.empty(), std::memory_order_release);
+    g_anyHudShaders.store(
+        (!g_pure2dVs.empty() && !g_pure2dPs.empty()) || (!g_laserSpriteVs.empty() && !g_origHudPs.empty()),
+        std::memory_order_release);
     ReleaseSRWLockExclusive(&g_lock);
 }
 
@@ -129,11 +126,11 @@ HRESULT WINAPI hkSetVertexShader(IDirect3DDevice9* This, IDirect3DVertexShader9*
     if (static_cast<void*>(pShader) != g_boundVs) {
         g_boundVs = pShader;
         if (!pShader) {
-            g_boundVsIsHud = false;
+            g_boundVsIsPure2d = false;
             g_boundVsIsLaserSprite = false;
         } else {
             AcquireSRWLockShared(&g_lock);
-            g_boundVsIsHud = !g_hudVs.empty() && Contains(g_hudVs, pShader);
+            g_boundVsIsPure2d = !g_pure2dVs.empty() && Contains(g_pure2dVs, pShader);
             g_boundVsIsLaserSprite = !g_laserSpriteVs.empty() && Contains(g_laserSpriteVs, pShader);
             ReleaseSRWLockShared(&g_lock);
         }
@@ -145,11 +142,13 @@ HRESULT WINAPI hkSetPixelShader(IDirect3DDevice9* This, IDirect3DPixelShader9* p
 {
     if (static_cast<void*>(pShader) != g_boundPs) {
         g_boundPs = pShader;
-        if (!pShader || g_hudPs.empty()) {
-            g_boundPsIsHud = false;
+        if (!pShader) {
+            g_boundPsIsPure2d = false;
+            g_boundPsIsOrigHud = false;
         } else {
             AcquireSRWLockShared(&g_lock);
-            g_boundPsIsHud = Contains(g_hudPs, pShader);
+            g_boundPsIsPure2d = !g_pure2dPs.empty() && Contains(g_pure2dPs, pShader);
+            g_boundPsIsOrigHud = !g_origHudPs.empty() && Contains(g_origHudPs, pShader);
             ReleaseSRWLockShared(&g_lock);
         }
     }
@@ -162,10 +161,11 @@ HRESULT WINAPI hkCreateVertexShader(IDirect3DDevice9* This, const DWORD* pFuncti
     if (SUCCEEDED(hr) && ppShader && *ppShader) {
         ++g_vsSeen;
         const unsigned long h = HashShader(*ppShader);
-        const bool hud = IsListed(h, kHudVertexShaderHashes, _countof(kHudVertexShaderHashes));
-        Note(g_hudVs, *ppShader, hud);
-        Note(g_laserSpriteVs, *ppShader, h == kLaserSpriteVertexShaderHash);
-        if (hud)
+        const bool pure2d = (h == kPure2dHudVsHash);
+        const bool sprite = (h == kLaserSpriteVertexShaderHash);
+        Note(g_pure2dVs, *ppShader, pure2d);
+        Note(g_laserSpriteVs, *ppShader, sprite);
+        if (pure2d || sprite)
             Log_Printf("HudShaders: HUD vertex shader recognised (hash %08lX) -> %p", h, *ppShader);
     }
     return hr;
@@ -177,9 +177,11 @@ HRESULT WINAPI hkCreatePixelShader(IDirect3DDevice9* This, const DWORD* pFunctio
     if (SUCCEEDED(hr) && ppShader && *ppShader) {
         ++g_psSeen;
         const unsigned long h = HashShader(*ppShader);
-        const bool hud = IsListed(h, kHudPixelShaderHashes, _countof(kHudPixelShaderHashes));
-        Note(g_hudPs, *ppShader, hud);
-        if (hud)
+        const bool pure2d = IsListed(h, kPure2dHudPsHashes, _countof(kPure2dHudPsHashes));
+        const bool orig = (h == kOrigHudPsHash);
+        Note(g_pure2dPs, *ppShader, pure2d);
+        Note(g_origHudPs, *ppShader, orig);
+        if (pure2d)
             Log_Printf("HudShaders: HUD pixel shader recognised (hash %08lX) -> %p", h, *ppShader);
     }
     return hr;
@@ -225,7 +227,7 @@ bool HudShaders_IsHudDraw(IDirect3DDevice9* device)
     if (!g_anyHudShaders.load(std::memory_order_acquire))
         return false;
     if (g_setShaderHooksOk)
-        return g_boundVsIsHud && g_boundPsIsHud;
+        return (g_boundVsIsPure2d && g_boundPsIsPure2d) || (g_boundVsIsLaserSprite && g_boundPsIsOrigHud);
 
     IDirect3DVertexShader9* vs = nullptr;
     IDirect3DPixelShader9* ps = nullptr;
@@ -239,7 +241,8 @@ bool HudShaders_IsHudDraw(IDirect3DDevice9* device)
         return false;
 
     AcquireSRWLockShared(&g_lock);
-    const bool hud = Contains(g_hudVs, vs) && Contains(g_hudPs, ps);
+    const bool hud = (Contains(g_pure2dVs, vs) && Contains(g_pure2dPs, ps))
+        || (Contains(g_laserSpriteVs, vs) && Contains(g_origHudPs, ps));
     ReleaseSRWLockShared(&g_lock);
     return hud;
 }
@@ -252,8 +255,8 @@ bool HudShaders_IsLaserSpriteVs()
 void HudShaders_GetCounts(int* hudVertexShaders, int* hudPixelShaders, unsigned* shadersSeen)
 {
     AcquireSRWLockShared(&g_lock);
-    *hudVertexShaders = static_cast<int>(g_hudVs.size());
-    *hudPixelShaders = static_cast<int>(g_hudPs.size());
+    *hudVertexShaders = static_cast<int>(g_pure2dVs.size() + g_laserSpriteVs.size());
+    *hudPixelShaders = static_cast<int>(g_pure2dPs.size());
     *shadersSeen = g_vsSeen + g_psSeen;
     ReleaseSRWLockShared(&g_lock);
 }

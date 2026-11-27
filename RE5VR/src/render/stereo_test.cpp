@@ -2023,7 +2023,8 @@ enum HudDrawClass { kNotHud, kHudPanel, kHudDrop };
 
 bool IsLaserGlowSprite(IDirect3DDevice9* dev, UINT prims)
 {
-    if (prims != 4 || !HudShaders_IsLaserSpriteVs())
+    (void)prims;
+    if (!HudShaders_IsLaserSpriteVs())
         return false;
     DWORD dst = 0;
     if (FAILED(dev->GetRenderState(D3DRS_DESTBLEND, &dst)) || dst != D3DBLEND_ONE)
