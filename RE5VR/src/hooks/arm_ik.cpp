@@ -7975,9 +7975,10 @@ void ArmIk_SetBody(const ArmIkBody& body)
     // register goes to the partner - which until today got none at all.
     const bool attacked = body.character && CameraRigHook_IsPlayerAttacked(body.character);
     const bool tpAction = body.character && CameraRigHook_IsThirdPersonAction(body.character);
+    const bool scripted = CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera();
     const bool wasAttacked = g_playerAttacked.exchange(attacked, std::memory_order_relaxed);
-    const bool wasTpAction = g_playerTpAction.exchange(tpAction, std::memory_order_relaxed);
-    const bool yieldAnim = attacked || tpAction;
+    const bool wasTpAction = g_playerTpAction.exchange(tpAction || scripted, std::memory_order_relaxed);
+    const bool yieldAnim = attacked || tpAction || scripted;
     if (yieldAnim) {
         ClearVrHandAttachState();
         ResetGunRecoil();
@@ -12833,6 +12834,7 @@ void ApplyFirstPersonHeadTrack(unsigned char* character, unsigned char* joints, 
     if (g_body.head < 0 || g_body.head >= count)
         return;
     if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed)
+        || (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
         || CameraRigHook_IsPlayerAttacked(character)
         || CameraRigHook_IsThirdPersonAction(character))
         return;
@@ -12987,6 +12989,7 @@ void ArmIk_UntwistTorso()
         || !g_body.left.valid || !g_body.right.valid)
         return;
     if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed)
+        || (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
         || CameraRigHook_IsPlayerAttacked(g_body.character)
         || CameraRigHook_IsThirdPersonAction(g_body.character))
         return;
@@ -13503,6 +13506,7 @@ void ArmIk_LeanSpine()
     if (!settings.spineLean || !settings.armIk || !g_haveBody || !g_body.joints || g_body.head < 0)
         return;
     if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed)
+        || (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
         || (g_body.character && (CameraRigHook_IsPlayerAttacked(g_body.character)
             || CameraRigHook_IsThirdPersonAction(g_body.character))))
         return;
@@ -14083,4 +14087,169 @@ bool ArmIk_GetHandWorldPositions(float outPos[2][3], float outSpeed[2], bool out
     }
     ReleaseSRWLockShared(&g_handWorldLock);
     return fresh && (outValid[0] || outValid[1]);
+}
+
+bool ArmIk_CheckGunMeleeHit(bool gunIsLeft, float* outDistCm, int* outMesId)
+{
+    if (outDistCm)
+        *outDistCm = 0.0f;
+    if (outMesId)
+        *outMesId = 0;
+    if (!g_haveBody || !g_body.character)
+        return false;
+
+    const float upm = g_solvedUpm > 1.0f ? g_solvedUpm : 85.8f;
+    const int gunIdx = gunIsLeft ? 0 : 1;
+    const ULONGLONG now = GetTickCount64();
+
+    float handPos[3] = {};
+    bool handValid = false;
+    AcquireSRWLockShared(&g_handWorldLock);
+    if (g_handWorldMs != 0 && (now - g_handWorldMs) < 250ull && g_handWorldValid[gunIdx]) {
+        std::memcpy(handPos, g_handWorldPos[gunIdx], sizeof(handPos));
+        handValid = true;
+    }
+    ReleaseSRWLockShared(&g_handWorldLock);
+    if (!handValid || !std::isfinite(handPos[0]) || !std::isfinite(handPos[1]) || !std::isfinite(handPos[2]))
+        return false;
+
+    float probes[3][3] = {};
+    int probeCount = 1;
+    std::memcpy(probes[0], handPos, sizeof(handPos));
+    if (g_activeLaserChar == g_body.character && g_activeLaserMs != 0 && (now - g_activeLaserMs) < 250ull) {
+        float muz[3] = {};
+        std::memcpy(muz, g_activeLaserOrig, sizeof(muz));
+        if (std::isfinite(muz[0]) && std::isfinite(muz[1]) && std::isfinite(muz[2])) {
+            float dMuz[3] = {};
+            Sub3(muz, handPos, dMuz);
+            if (Length3(dMuz) < 1.2f * upm) {
+                std::memcpy(probes[1], muz, sizeof(muz));
+                for (int k = 0; k < 3; ++k)
+                    probes[2][k] = (handPos[k] + muz[k]) * 0.5f;
+                probeCount = 3;
+            }
+        }
+    }
+
+    float playerRoot[3] = {};
+    if (!TryRead(playerRoot, g_body.character + kOffBodyTransform + 0x30, sizeof(playerRoot))
+        || !std::isfinite(playerRoot[0]) || !std::isfinite(playerRoot[1]) || !std::isfinite(playerRoot[2]))
+        return false;
+
+    const uintptr_t moduleBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (!moduleBase)
+        return false;
+
+    unsigned char* sActBtn = nullptr;
+    unsigned char* sUnitPlayer = nullptr;
+    if (!TryRead(&sActBtn, reinterpret_cast<const void*>(moduleBase + 0xDB1794), sizeof(sActBtn))
+        || reinterpret_cast<uintptr_t>(sActBtn) < 0x10000)
+        return false;
+    if (!TryRead(&sUnitPlayer, reinterpret_cast<const void*>(moduleBase + 0xDB27DC), sizeof(sUnitPlayer))
+        || reinterpret_cast<uintptr_t>(sUnitPlayer) < 0x10000)
+        return false;
+
+    int playerIdx = -1;
+    for (int i = 0; i < 4; ++i) {
+        unsigned char* pl = nullptr;
+        if (TryRead(&pl, sUnitPlayer + 0x24 + i * 4, sizeof(pl)) && pl == g_body.character) {
+            playerIdx = i;
+            break;
+        }
+    }
+    if (playerIdx < 0)
+        return false;
+
+    const unsigned char* slotBase = sActBtn + 0x40 + playerIdx * 0x2D0;
+    for (int slot = 0; slot < 2; ++slot) {
+        unsigned char active = 0;
+        unsigned char* entry = nullptr;
+        if (!TryRead(&active, slotBase + 0x234 + slot * 0x48, sizeof(active)) || !active)
+            continue;
+        if (!TryRead(&entry, slotBase + 0x23C + slot * 0x48, sizeof(entry))
+            || reinterpret_cast<uintptr_t>(entry) < 0x10000)
+            continue;
+
+        int actBtnType = 0, btn = 0, mesId = 0;
+        unsigned char* targetEnemy = nullptr;
+        if (!TryRead(&actBtnType, entry + 0x1C, sizeof(actBtnType)))
+            continue;
+        if (!TryRead(&btn, entry + 0x20, sizeof(btn)) || btn != 1)
+            continue;
+        if (!TryRead(&mesId, entry + 0x24, sizeof(mesId)))
+            continue;
+        const bool isMelee = (actBtnType == 0x19) || (actBtnType == 0x1B && mesId == 0x4E);
+        if (!isMelee)
+            continue;
+        if (!TryRead(&targetEnemy, entry + 0x40, sizeof(targetEnemy))
+            || reinterpret_cast<uintptr_t>(targetEnemy) < 0x10000 || targetEnemy == g_body.character)
+            continue;
+
+        float enemyRoot[3] = {};
+        if (!TryRead(enemyRoot, targetEnemy + kOffBodyTransform + 0x30, sizeof(enemyRoot))
+            || !std::isfinite(enemyRoot[0]) || !std::isfinite(enemyRoot[1]) || !std::isfinite(enemyRoot[2]))
+            continue;
+        float dPlayer[3] = {};
+        Sub3(enemyRoot, playerRoot, dPlayer);
+        if (Length3(dPlayer) >= 5.0f * upm)
+            continue;
+
+        float bestDistU = 1e9f;
+        // 1. Vertical fallback torso capsule along targetEnemy
+        const float segA[3] = { enemyRoot[0], enemyRoot[1] + 0.30f * upm, enemyRoot[2] };
+        const float segB[3] = { enemyRoot[0], enemyRoot[1] + 1.55f * upm, enemyRoot[2] };
+        float segAb[3] = {};
+        Sub3(segB, segA, segAb);
+        const float abLenSq = Dot3(segAb, segAb);
+        for (int p = 0; p < probeCount; ++p) {
+            float ap[3] = {};
+            Sub3(probes[p], segA, ap);
+            float t = abLenSq > 1e-6f ? (Dot3(ap, segAb) / abLenSq) : 0.0f;
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            float closest[3] = { segA[0] + segAb[0] * t, segA[1] + segAb[1] * t, segA[2] + segAb[2] * t };
+            float dSeg[3] = {};
+            Sub3(probes[p], closest, dSeg);
+            const float distU = Length3(dSeg);
+            if (distU < bestDistU)
+                bestDistU = distU;
+        }
+
+        // 2. Live enemy skeleton joints
+        unsigned char* eJoints = nullptr;
+        if (TryRead(&eJoints, targetEnemy + kOffModelJoints, sizeof(eJoints))
+            && reinterpret_cast<uintptr_t>(eJoints) >= 0x10000) {
+            for (int j = 0; j < 32; ++j) {
+                float w[16] = {};
+                if (!TryRead(w, eJoints + j * kJointStride + kOffJointWorldMatrix, sizeof(w))
+                    || std::fabs(w[15] - 1.0f) > 0.05f)
+                    break;
+                const float jPos[3] = { w[12], w[13], w[14] };
+                if (!std::isfinite(jPos[0]) || !std::isfinite(jPos[1]) || !std::isfinite(jPos[2]))
+                    continue;
+                float dRoot[3] = {};
+                Sub3(jPos, enemyRoot, dRoot);
+                if (Length3(dRoot) >= 2.2f * upm)
+                    continue;
+                for (int p = 0; p < probeCount; ++p) {
+                    float dJ[3] = {};
+                    Sub3(probes[p], jPos, dJ);
+                    const float distU = Length3(dJ);
+                    if (distU < bestDistU)
+                        bestDistU = distU;
+                }
+            }
+        }
+
+        const float distCm = bestDistU * 100.0f / upm;
+        if (distCm <= 32.0f) {
+            if (outDistCm)
+                *outDistCm = distCm;
+            if (outMesId)
+                *outMesId = mesId;
+            return true;
+        }
+    }
+
+    return false;
 }

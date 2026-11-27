@@ -188,6 +188,10 @@ struct XrInputSettings {
     // so the default sits in the gap. Speed is measured as one hand AGAINST the
     // other, so walking, turning and leaning move both and cancel out.
     float meleeSwingSpeed = 3.0f;
+    // Physical gun melee on stunned enemies. When a contextual melee prompt (X) is
+    // active, physically swinging your gun/hand into the stunned enemy triggers it
+    // in 1st-person while keeping your VR arms/gun in your hands (100% online-safe).
+    bool gunMelee = true;
     // Holsters (2026-09-19). Reach to a place on your body and squeeze the gun
     // hand's grip, and that place is a weapon: over the left shoulder is the
     // knife, the two hips and the right shoulder and the lower back are the

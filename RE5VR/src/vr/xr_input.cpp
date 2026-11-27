@@ -2614,7 +2614,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // leaning carry both hands along together and cancel to nothing; a swing
     // moves one hand and not the other, so the difference is the swing itself.
     // That costs no head pose and no extra locate.
-    if (settings.meleeSwing) {
+    if (settings.meleeSwing || settings.gunMelee) {
         static bool s_have = false;
         static XrTime s_prevTime = 0;
         static float s_prevPos[2][3] = {};
@@ -2703,29 +2703,58 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         const bool knifeUp = ((!isFrameController && off.squeeze > 0.5f && !settings.holsters && !g_twoHandHeld)
             || (isFrameController && hand[kRight].bumper)
             || (pad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0);
-        if (!knifeUp)
-            s_gripSince = 0;
-        else if (!s_gripSince)
-            s_gripSince = nowMelee;
-        const bool ready = xrFocused && !teleported && s_gripSince && nowMelee - s_gripSince > 150;
+        if (settings.meleeSwing) {
+            if (!knifeUp)
+                s_gripSince = 0;
+            else if (!s_gripSince)
+                s_gripSince = nowMelee;
+            const bool ready = xrFocused && !teleported && s_gripSince && nowMelee - s_gripSince > 150;
 
-        const bool swinging = nowMelee < s_strikeUntil;
-        if (ready && !swinging && s_lead > settings.meleeSwingSpeed
-            && nowMelee - s_lastSwing > 400) {
-            s_lastSwing = nowMelee;
-            const float atSpeed = s_speed, atLead = s_lead;
-            s_strikeUntil = nowMelee + 140;
-            s_speed = s_lead = 0.0f; // so the tail of one swing cannot start another
-            XrInput_Pulse(s_own[kRight] >= s_own[kLeft] ? kRight : kLeft, 0.8f, 0.07f);
-            // Both numbers, because the gap between them IS the head start.
-            Log_Printf("Melee: swing at %.1f m/s, heading for %.1f", atSpeed, atLead);
+            const bool swinging = nowMelee < s_strikeUntil;
+            if (ready && !swinging && s_lead > settings.meleeSwingSpeed
+                && nowMelee - s_lastSwing > 400) {
+                s_lastSwing = nowMelee;
+                const float atSpeed = s_speed, atLead = s_lead;
+                s_strikeUntil = nowMelee + 140;
+                s_speed = s_lead = 0.0f; // so the tail of one swing cannot start another
+                XrInput_Pulse(s_own[kRight] >= s_own[kLeft] ? kRight : kLeft, 0.8f, 0.07f);
+                // Both numbers, because the gap between them IS the head start.
+                Log_Printf("Melee: swing at %.1f m/s, heading for %.1f", atSpeed, atLead);
+            }
+            // The grip is the player's own and already reaches the pad as the left
+            // shoulder, so all that is added here is the trigger.
+            if (knifeUp || nowMelee < s_strikeUntil)
+                pad.bLeftTrigger = 0;
+            if (nowMelee < s_strikeUntil)
+                pad.bRightTrigger = 255;
         }
-        // The grip is the player's own and already reaches the pad as the left
-        // shoulder, so all that is added here is the trigger.
-        if (knifeUp || nowMelee < s_strikeUntil)
-            pad.bLeftTrigger = 0;
-        if (nowMelee < s_strikeUntil)
-            pad.bRightTrigger = 255;
+        if (settings.gunMelee) {
+            static ULONGLONG s_gunMeleePressUntil = 0;
+            static ULONGLONG s_lastGunMelee = 0;
+            const int gunIdxM = gunIsLeft ? kLeft : kRight;
+            const float gunOwnSpeed = s_own[gunIdxM];
+            const bool holdingKnife = knifeUp || g_knifeLatched;
+            const bool busyReload = g_magInHand || g_reloadCarrying || g_gameReloading;
+            if (xrFocused && !teleported && !holdingKnife && !busyReload
+                && nowMelee >= s_gunMeleePressUntil
+                && nowMelee - s_lastGunMelee > 900
+                && gunOwnSpeed >= 1.2f) {
+                float hitDistCm = 0.0f;
+                int mesId = 0;
+                if (ArmIk_CheckGunMeleeHit(gunIsLeft, &hitDistCm, &mesId)) {
+                    s_lastGunMelee = nowMelee;
+                    s_gunMeleePressUntil = nowMelee + 140;
+                    CameraRigHook_StartGunMeleeFirstPerson(1800);
+                    XrInput_Pulse(gunIdxM, 1.0f, 0.08f);
+                    Log_Printf("GunMelee: hit stunned enemy (dist %.1f cm, speed %.1f m/s, mesId 0x%X) -> X",
+                        hitDistCm, gunOwnSpeed, mesId);
+                }
+            }
+            if (nowMelee < s_gunMeleePressUntil) {
+                pad.bLeftTrigger = 0;
+                pad.wButtons |= XINPUT_GAMEPAD_X;
+            }
+        }
     }
 
     if ((pad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0)

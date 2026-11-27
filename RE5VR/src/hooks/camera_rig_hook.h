@@ -334,3 +334,6 @@ struct CameraRigStatus {
     unsigned long headCutaways = 0, watchdogRestores = 0, flickerLockouts = 0;
 };
 void CameraRigHook_GetStatus(CameraRigStatus& out);
+
+void CameraRigHook_StartGunMeleeFirstPerson(unsigned long long holdMs);
+bool CameraRigHook_IsGunMeleeFirstPersonActive();

@@ -42,6 +42,8 @@ extern "C" volatile uintptr_t g_poseFastHi0 = 0;
 extern "C" volatile uintptr_t g_poseFastLo1 = 0;
 extern "C" volatile uintptr_t g_poseFastHi1 = 0;
 
+void UpdateGunMeleeFirstPersonState(const unsigned char* character);
+
 void CameraRigHook_SetPoseFastRanges(const void* joints0, size_t bytes0, const void* joints1, size_t bytes1)
 {
     const uintptr_t lo0 = (joints0 && bytes0 > 0) ? reinterpret_cast<uintptr_t>(joints0) : 0;
@@ -1917,7 +1919,7 @@ bool IsJumpingActionName(const char* actName)
 {
     if (!actName || !actName[0])
         return false;
-    return ContainsCaseInsensitive(actName, "jump_")
+    return ContainsCaseInsensitive(actName, "jump")
         || ContainsCaseInsensitive(actName, "bump_")
         || ContainsCaseInsensitive(actName, "fence")
         || ContainsCaseInsensitive(actName, "climb")
@@ -1925,11 +1927,18 @@ bool IsJumpingActionName(const char* actName)
         || ContainsCaseInsensitive(actName, "windowevent_dive");
 }
 
+bool IsContextualMeleeActionName(const char* actName)
+{
+    if (!actName || !actName[0])
+        return false;
+    return ContainsCaseInsensitive(actName, "pl_act_attack_");
+}
+
 bool IsActionSequenceName(const char* actName)
 {
     if (!actName || !actName[0])
         return false;
-    if (ContainsCaseInsensitive(actName, "coop_") && !ContainsCaseInsensitive(actName, "coop_item_"))
+    if (ContainsCaseInsensitive(actName, "coop") && !ContainsCaseInsensitive(actName, "coop_item_"))
         return true;
     if (StartsWithCaseInsensitive(actName, "cOm")
         && !IsLadderActionName(actName)
@@ -1952,8 +1961,8 @@ bool IsActionSequenceName(const char* actName)
         || ContainsCaseInsensitive(actName, "push_")
         || ContainsCaseInsensitive(actName, "pull_")
         || ContainsCaseInsensitive(actName, "carry_")
-        || ContainsCaseInsensitive(actName, "lift_")
-        || ContainsCaseInsensitive(actName, "assist_")
+        || ContainsCaseInsensitive(actName, "lift")
+        || ContainsCaseInsensitive(actName, "assist")
         || ContainsCaseInsensitive(actName, "partner_")
         || ContainsCaseInsensitive(actName, "rescue_")
         || ContainsCaseInsensitive(actName, "heal_")
@@ -2057,7 +2066,8 @@ bool IsPlayerAttackedImpl(const unsigned char* character)
     const bool actionAttacked = IsAttackedActionName(actName);
     const bool normalAction = IsNormalRecoverableActionName(actName);
     const bool hpCritical = haveHp && maxHp > 0 && maxHp <= 10000 && curHp <= 1;
-    const bool scriptedAction = (actionCamFlag != 0 && CameraRigHook_InScriptedCamera());
+    const bool gunMelee1p = CameraRigHook_IsGunMeleeFirstPersonActive() && IsContextualMeleeActionName(actName);
+    const bool scriptedAction = !gunMelee1p && (actionCamFlag != 0 && CameraRigHook_InScriptedCamera());
     const bool attackedNow = actionAttacked || hpCritical || scriptedAction;
 
     const unsigned long long now = GetTickCount64();
@@ -2328,6 +2338,8 @@ std::atomic<bool> g_tpLadders{ true };
 std::atomic<bool> g_tpPickups{ true };
 std::atomic<bool> g_tpJumping{ true };
 std::atomic<bool> g_playerInThirdPersonAction{ false };
+std::atomic<unsigned long long> g_gunMelee1pUntilMs{ 0 };
+std::atomic<bool> g_gunMelee1pSawAttack{ false };
 constexpr float kHeadHideDistance = 25.0f;             // and back inside this...
 constexpr unsigned long long kHeadHideDwellMs = 100;   // ...for this long -> hide it again
 
@@ -6980,6 +6992,8 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
     const bool isPlayer = IsPlayerController(controller);
     unsigned char* overrideChar = nullptr;
     TryRead(&overrideChar, controller + kOffControllerCharacter, sizeof(overrideChar));
+    if (isPlayer && overrideChar)
+        UpdateGunMeleeFirstPersonState(overrideChar);
     const bool tpActionNow = vrActive && isPlayer && overrideChar && CameraRigHook_IsThirdPersonAction(overrideChar);
     if (isPlayer)
         g_playerInThirdPersonAction.store(tpActionNow, std::memory_order_release);
@@ -12646,12 +12660,53 @@ bool CameraRigHook_IsCurrentPlayerInPickupAction()
     return CameraRigHook_IsPlayerInPickupAction(character);
 }
 
+void CameraRigHook_StartGunMeleeFirstPerson(unsigned long long holdMs)
+{
+    const unsigned long long until = GetTickCount64() + holdMs;
+    g_gunMelee1pSawAttack.store(false, std::memory_order_relaxed);
+    g_gunMelee1pUntilMs.store(until, std::memory_order_release);
+    actioncam::Set(0, true);
+}
+
+bool CameraRigHook_IsGunMeleeFirstPersonActive()
+{
+    const unsigned long long until = g_gunMelee1pUntilMs.load(std::memory_order_acquire);
+    return until != 0 && GetTickCount64() < until;
+}
+
+void UpdateGunMeleeFirstPersonState(const unsigned char* character)
+{
+    const unsigned long long until = g_gunMelee1pUntilMs.load(std::memory_order_acquire);
+    if (until == 0)
+        return;
+    const unsigned long long now = GetTickCount64();
+    char actName[96] = {};
+    const bool haveAct = character && ReadPlayerActionName(character, actName, sizeof(actName));
+    if (haveAct && IsContextualMeleeActionName(actName)) {
+        g_gunMelee1pSawAttack.store(true, std::memory_order_relaxed);
+        const unsigned long long extendUntil = now + 350ull;
+        if (extendUntil > until)
+            g_gunMelee1pUntilMs.store(extendUntil, std::memory_order_release);
+        actioncam::Set(0, true);
+    } else if ((g_gunMelee1pSawAttack.load(std::memory_order_relaxed) && haveAct && IsNormalRecoverableActionName(actName))
+        || now >= until) {
+        g_gunMelee1pUntilMs.store(0, std::memory_order_release);
+        g_gunMelee1pSawAttack.store(false, std::memory_order_relaxed);
+        const bool refuseMelee = g_holdViewInMelee.load(std::memory_order_relaxed)
+            && !(g_thirdPersonActions.load(std::memory_order_relaxed)
+                && g_tpActionSequences.load(std::memory_order_relaxed));
+        actioncam::Set(0, refuseMelee);
+    }
+}
+
 bool CameraRigHook_IsThirdPersonAction(const unsigned char* character)
 {
     if (!g_thirdPersonActions.load(std::memory_order_relaxed) || !character)
         return false;
     char actName[96] = {};
     if (!ReadPlayerActionName(character, actName, sizeof(actName)))
+        return false;
+    if (CameraRigHook_IsGunMeleeFirstPersonActive() && IsContextualMeleeActionName(actName))
         return false;
     if (g_tpLadders.load(std::memory_order_relaxed) && IsLadderActionName(actName))
         return true;
@@ -12938,7 +12993,7 @@ void CameraRigHook_ApplySettings(const CameraRigSettings& in)
     flag(g_tpJumping, s.tpJumping, old.tpJumping, "3rd-person jumping / climbing");
     const bool refuseMelee = s.holdViewInMelee && !(s.thirdPersonActions && s.tpActionSequences);
     meleecam::SetOn(refuseMelee);
-    actioncam::Set(0, refuseMelee);
+    actioncam::Set(0, refuseMelee || CameraRigHook_IsGunMeleeFirstPersonActive());
     actioncam::Set(1, s.partnerNoCamera);
     actioncam::Set(2, s.scopeThirdPerson);
     flag(g_keepCameraOnHead, s.headLock, old.headLock, "keeping the view on your head during action cameras");

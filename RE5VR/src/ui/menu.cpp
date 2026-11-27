@@ -334,6 +334,7 @@ void ApplySettings(const AllSettings& in)
     X("VR", "HowSolid", xrInput.armIkTouchRadius)                    \
     X("VR", "SwingToKnife", xrInput.meleeSwing)                      \
     X("VR", "SwingStrength", xrInput.meleeSwingSpeed)                \
+    X("VR", "GunMelee", xrInput.gunMelee)                            \
     X("VR", "ReachAllowance", xrInput.armIkReachAllowanceM)          \
     X("VR", "CharacterLeftHanded", xrInput.characterLeftHanded)      \
     X("VR", "StickPitch", xrInput.stickPitch)                        \
@@ -822,10 +823,10 @@ Layout ComputeLayout(UINT bbW, UINT bbH)
     // keep text and boxes square in the headset.
     const float pyt = eyes[0].pxPerTanY;
     L.sx = eyes[0].pxPerTanX / pyt;
-    // About 50 x 53 degrees of view - big enough to read, small enough that
-    // the edges stay out of the blurry part of the lens.
-    L.unitsH = (std::min)(1.0f * pyt, L.bbH * 0.95f);
-    L.unitsW = (std::min)(0.95f * pyt, eyes[0].halfWidth * 0.95f / L.sx);
+    // Make the VR panel roomy enough that VR tab labels and sliders don't clip,
+    // with a slightly tighter default text size.
+    L.unitsH = (std::min)(1.25f * pyt, L.bbH * 0.96f);
+    L.unitsW = (std::min)(1.40f * pyt, eyes[0].halfWidth * 0.96f / L.sx);
     const float pw = L.unitsW * L.sx;
     for (int e = 0; e < 2; ++e) {
         const StereoPanelEye& eye = eyes[e];
@@ -838,7 +839,7 @@ Layout ComputeLayout(UINT bbW, UINT bbH)
         L.clipX0[e] = eye.halfX0;
         L.clipX1[e] = eye.halfX0 + eye.halfWidth;
     }
-    L.fontPx = 0.042f * pyt * g_prefs.uiScale;
+    L.fontPx = 0.030f * pyt * g_prefs.uiScale;
     return L;
 }
 
@@ -1732,6 +1733,10 @@ void DrawVrTab(AllSettings& s, bool& changed)
         HelpMarker("How hard a swing has to be. Lower it if your swings are not landing, raise it if the knife "
                    "goes in while you are only moving about.");
         ImGui::EndDisabled();
+        changed |= ImGui::Checkbox("Gun melee on stunned enemies", &s.xrInput.gunMelee);
+        HelpMarker("When a melee prompt (X) appears on a stunned enemy, step in and swing your gun or hand into them "
+                   "to trigger the melee attack in 1st-person without playing the canned animation. Keeps full damage, "
+                   "enemy blowback, and online co-op sync.");
 #if RE5VR_DIAGNOSTICS
         changed |= ImGui::Checkbox("Measure holster spots", &s.xrInput.holsterMeasure);
         HelpMarker("Prints where your gun hand is, in body coordinates, every time you squeeze its grip. "
@@ -2292,7 +2297,7 @@ void DrawStatusTab()
 void DrawMenuTab(AllSettings& s, bool& changed, bool& resetAll)
 {
     ImGui::SeparatorText("Menu");
-    changed |= ImGui::SliderFloat("Text size", &s.menu.uiScale, 0.75f, 2.0f, "%.2fx");
+    changed |= ImGui::SliderFloat("Text size", &s.menu.uiScale, 0.50f, 2.0f, "%.2fx");
     changed |= ImGui::Checkbox("Open with a click of both sticks", &s.menu.padChord);
     changed |= ImGui::Checkbox("Show the menu hint at startup", &s.menu.startupHint);
     if (ImGui::Checkbox("Check Nexus for updates at startup", &s.menu.checkForUpdates)) {
