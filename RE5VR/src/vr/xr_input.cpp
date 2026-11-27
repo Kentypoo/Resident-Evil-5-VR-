@@ -234,6 +234,22 @@ ULONGLONG g_reloadAskAt = 0;
 // back, and this is the only window in which the mod touches the trigger at
 // all - outside it, an empty weapon behaves exactly as the game intends.
 ULONGLONG g_magOutAt = 0;
+unsigned char* g_magOutMag = nullptr;
+std::atomic<int> g_magOutWeaponId{ -1 };
+
+void SetMagOut(ULONGLONG now, unsigned char* mag, int wid)
+{
+    g_magOutMag = mag;
+    g_magOutWeaponId.store(wid, std::memory_order_release);
+    g_magOutAt = now;
+}
+
+void ClearMagOut()
+{
+    g_magOutAt = 0;
+    g_magOutMag = nullptr;
+    g_magOutWeaponId.store(-1, std::memory_order_release);
+}
 volatile unsigned long long g_lastShotMs = 0;
 volatile bool g_twoHandCupped = false;
 // The twist the gun did not take, for the support hand to keep.
@@ -857,7 +873,15 @@ int XrInput_MagazineHeld()
     // own hands just did stays exactly where you put it.
     if (g_gameReloading)
         return 3;
-    return g_magOutAt ? 1 : 0;
+    if (!g_magOutAt)
+        return 0;
+    const int outWid = g_magOutWeaponId.load(std::memory_order_acquire);
+    if (outWid >= 0) {
+        const int curWid = ArmIk_GetWeaponGripInfo().weaponId;
+        if (curWid >= 0 && curWid != outWid)
+            return 0;
+    }
+    return 1;
 }
 
 bool XrInput_GunHandIsLeft()
@@ -2391,7 +2415,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             g_magInHand = false;
                             g_gameReloading = false;
                             g_reloadCarrying = false;
-                            g_magOutAt = 0;
+                            ClearMagOut();
                             if (settings.reloadSounds)
                                 Sound_Play("magin");
                             XrInput_Pulse(offIdx, 0.9f, 0.05f);
@@ -2406,7 +2430,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             g_reloadAskAt = nowHol;
                             g_magInHand = false;
                             g_gameReloading = true;
-                            g_magOutAt = 0;
+                            ClearMagOut();
                             if (settings.reloadSounds)
                                 Sound_Play("magin");
                             XrInput_Pulse(offIdx, 0.9f, 0.05f);
@@ -2474,7 +2498,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         g_magInHand = false;
                         g_gameReloading = false;
                         g_reloadCarrying = false;
-                        g_magOutAt = 0;
+                        ClearMagOut();
                         if (settings.reloadSounds)
                             Sound_Play("magin");
                         XrInput_Pulse(offIdx, 1.0f, 0.07f);
@@ -2516,7 +2540,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         // it finishes, but nothing is written to the bone any more.
                         g_magInHand = false;
                         g_gameReloading = true;
-                        g_magOutAt = 0;
+                        ClearMagOut();
                         // The magazine going home. The game's reload starts on the
                         // same frame, so this sits under the front of it rather
                         // than replacing it.
@@ -2730,6 +2754,11 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         const ULONGLONG nowPad = GetTickCount64();
         {
             const ArmIkWeaponGripInfo curGrip = ArmIk_GetWeaponGripInfo();
+            if (g_magOutAt != 0) {
+                const int outWid = g_magOutWeaponId.load(std::memory_order_relaxed);
+                if (outWid >= 0 && curGrip.weaponId >= 0 && curGrip.weaponId != outWid)
+                    ClearMagOut();
+            }
             if (g_slideLockedBack.load(std::memory_order_relaxed)) {
                 if ((curGrip.weaponId >= 0 && !IsSlideHandgun(curGrip.weaponId))
                     || (g_slideLockedWeaponId >= 0 && curGrip.weaponId >= 0 && curGrip.weaponId != g_slideLockedWeaponId)) {
@@ -2739,6 +2768,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             }
             AmmoSlot curMag;
             if (Ammo_Held(curMag) && curMag.capacity > 0) {
+                if (g_magOutAt != 0 && g_magOutMag && curMag.mag != g_magOutMag)
+                    ClearMagOut();
                 if (!g_slideLockedBack.load(std::memory_order_relaxed)
                     && curMag.mag == s_prevMagPtr && s_prevMagLoaded > 0 && curMag.loaded == 0
                     && !g_magOutAt && !g_gameReloading) {
@@ -2753,7 +2784,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 }
                 if (curMag.loaded == 0 && !g_magOutAt && !g_gameReloading
                     && settings.reloadKeepsRounds && GetSavedEjectedRounds(curMag.mag) > 0) {
-                    g_magOutAt = nowPad;
+                    SetMagOut(nowPad, curMag.mag, curGrip.weaponId);
                 }
                 s_prevMagPtr = curMag.mag;
                 s_prevMagLoaded = curMag.loaded;
@@ -2794,7 +2825,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         g_ejectedRounds = 0;
                         g_ejectedMag = nullptr;
                     }
-                    g_magOutAt = nowPad;
+                    SetMagOut(nowPad, mag.mag, gripInfo.weaponId);
                     if (settings.reloadSounds)
                         Sound_Play("magout");
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.05f);
@@ -2807,7 +2838,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     g_ejectedRounds = mag.loaded;
                     g_ejectedMag = mag.mag;
                     Ammo_EjectSlot(mag.mag, settings.reloadKeepsRounds);
-                    g_magOutAt = nowPad;
+                    SetMagOut(nowPad, mag.mag, gripInfo.weaponId);
                     if (settings.reloadSounds)
                         Sound_Play("magout");
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.05f);
@@ -2864,7 +2895,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 }
             }
             if (!empty && g_magOutAt)
-                g_magOutAt = 0;
+                ClearMagOut();
         }
 
         // And the press given back. Aim goes with it because RE5 reloads from
@@ -2882,7 +2913,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     } else {
         // Turned off part way through a reload. Nothing stays held.
         if (g_magOutAt)
-            g_magOutAt = 0;
+            ClearMagOut();
         if (g_slideLockedBack.load(std::memory_order_relaxed)) {
             g_slideLockedBack.store(false, std::memory_order_release);
             g_slideLockedWeaponId = -1;
