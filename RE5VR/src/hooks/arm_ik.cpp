@@ -10790,14 +10790,16 @@ void MoveTheMagazine(const XrInputSettings& settings)
             for (int k = 0; k < 3; ++k)
                 wr[r * 3 + k] = -wr[r * 3 + k];
         // A few centimetres out of the wrist, into where fingers close.
-        // Use the Beretta left-hand position (+6 cm up, +4 in / 10.16 cm forward) for all magazines.
+        // Use the Beretta left-hand position (+6 cm up, +4 in / 10.16 cm forward, +2 in / 5.08 cm right) for all magazines.
         const int magWid = ReadEquippedWeaponId(g_body.character);
         const float outUpCm = 6.0f * upm / 100.0f;
         const float outFwdCm = 10.16f * upm / 100.0f;
+        const float outRightCm = 5.08f * upm / 100.0f;
         const float fwdSign = settings.characterLeftHanded ? 1.0f : -1.0f;
+        const float rightSign = settings.characterLeftHanded ? -1.0f : 1.0f;
         float wantPos[3];
         for (int k = 0; k < 3; ++k)
-            wantPos[k] = wp[k] + wr[6 + k] * outUpCm + wr[k] * (fwdSign * outFwdCm);
+            wantPos[k] = wp[k] + wr[6 + k] * outUpCm + wr[k] * (fwdSign * outFwdCm) + wr[3 + k] * (rightSign * outRightCm);
         // MP5 magazine appears upside down in the left hand; roll 180 deg about its forward axis (row 0)
         // after computing wantPos so it stays at the exact same Beretta hand position.
         if (magWid == 0x13) {
