@@ -2174,13 +2174,6 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         // as it was. An abandoned reload should cost you the time it wasted and
         // nothing else.
         if (settings.manualReload && haveHead && handPose[gunIdx].tracked && handPose[offIdx].tracked) {
-            // The belt, measured against the head like every other zone here,
-            // so leaning forward brings the pouch to meet your hand.
-            constexpr float kPouchUp = -0.42f;
-            constexpr float kPouchNear = 0.02f; // on your support side, not across the middle
-            constexpr float kPouchFar = 0.45f;
-            constexpr float kPouchBack = -0.20f;
-            constexpr float kPouchFwd = 0.45f;
             constexpr float kSeatMetres = 0.20f; // the magazine reaching the well
             constexpr ULONGLONG kGiveUpMs = 15000;
 
@@ -2204,10 +2197,6 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             const float offRight = offRef[0] * cb + offRef[2] * sb;
             const float offUp = offRef[1];
             const float offFwd = -offRef[0] * sb + offRef[2] * cb;
-            // Your support side, whichever hand it happens to be.
-            const float ownSide = gunIsLeft ? offRight : -offRight;
-            const bool atThePouch = offUp < kPouchUp && ownSide > kPouchNear && ownSide < kPouchFar
-                && offFwd > kPouchBack && offFwd < kPouchFwd;
 
             float span[3];
             for (int k = 0; k < 3; ++k)
@@ -2244,7 +2233,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             };
 
             if (s_stage == 0) {
-                if (offGrip && !s_wasOffGrip && (atThePouch || g_magOutAt != 0)) {
+                if (offGrip && !s_wasOffGrip && g_magOutAt != 0) {
                     AmmoSlot mag;
                     if (!Ammo_Held(mag)) {
                         Log_Printf("Reload: nothing in hand that takes a magazine");
@@ -2264,22 +2253,6 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             s_mag = mag.mag;
                             s_hadLoaded = mag.loaded;
                             s_hadReserve = mag.reserve;
-                            // Usually already gone, on the reload button. Reaching
-                            // for a fresh one with the old still in drops it too,
-                            // so the gesture works on its own and the button is a
-                            // shortcut rather than a step you can forget.
-                            if (mag.loaded > 0) {
-                                g_ejectedRounds = mag.loaded;
-                                g_ejectedMag = mag.mag;
-                                Ammo_EjectSlot(mag.mag, settings.reloadKeepsRounds);
-                                g_magOutAt = nowHol;
-                                if (settings.reloadSounds)
-                                    Sound_Play("magout");
-                            } else if (!g_magOutAt) {
-                                g_magOutAt = nowHol;
-                                if (settings.reloadSounds)
-                                    Sound_Play("magout");
-                            }
                             s_stage = 1;
                             s_stageAt = nowHol;
                             g_magInHand = true;
