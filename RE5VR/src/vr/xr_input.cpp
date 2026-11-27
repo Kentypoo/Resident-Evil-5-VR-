@@ -1394,7 +1394,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             VRBridge_ApplyDashboardStageComp(nullptr, aimMat.m);
             if (isGun) {
                 ApplyLocalYawRightDeg(aimMat.m, 4.0f);
-                ApplyLocalPitchDeg(aimMat.m, -24.0f);
+                ApplyLocalPitchDeg(aimMat.m, -17.0f);
                 ApplyLocalRollCwDeg(aimMat.m, -5.0f);
             }
             const float* f = aimMat.m + 6;
@@ -1459,7 +1459,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
 
     if (isGun && handPose[gunHand].tracked) {
         ApplyLocalYawRightDeg(handPose[gunHand].rot, 4.0f);
-        ApplyLocalPitchDeg(handPose[gunHand].rot, -24.0f);
+        ApplyLocalPitchDeg(handPose[gunHand].rot, -17.0f);
         ApplyLocalRollCwDeg(handPose[gunHand].rot, -5.0f);
         const float* f = handPose[gunHand].rot + 6;
         const float flat = std::sqrt(f[0] * f[0] + f[2] * f[2]);
