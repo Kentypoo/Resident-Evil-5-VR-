@@ -7526,6 +7526,11 @@ void DiscoverGunSkeletons(const ArmIkBody& body, const XrInputSettings& settings
             for (unsigned int f : fields)
                 cands[nc++] = f;
         }
+        {
+            unsigned int activeObj = 0;
+            if (TryRead(&activeObj, body.character + 0x2634, sizeof(activeObj)) && activeObj >= 0x10000u)
+                cands[nc++] = activeObj;
+        }
         for (int e = 0; e < 12; ++e) {
             unsigned int obj = 0;
             if (!TryRead(&obj, body.character + 0x21D0 + e * 0x30, sizeof(obj)) || obj < 0x10000u)
@@ -10444,36 +10449,33 @@ void MoveTheMagazine(const XrInputSettings& settings)
     // weapons genuinely sit on top of each other it may pick wrong, which is
     // the failure the additions were chasing - but a wrong pick that follows
     // your switches beats a right pick that sticks to the gun you put away.
+    unsigned char* activeWeapon = nullptr;
+    TryRead(&activeWeapon, g_body.character + 0x2634, sizeof(activeWeapon));
+
     const GunSkeleton* sk = nullptr;
-    float best = 0.0f;
-    for (int s = 0; s < g_gunSkCount && s < kMaxGunSkeletons && !sk; ++s) {
-        float p[3];
-        if (!g_gunSk[s].object
-            || !TryRead(p, g_gunSk[s].object + kOffAttachCurrent + 0x30, sizeof(p)))
-            continue;
-        const float d[3] = { p[0] - hp[0], p[1] - hp[1], p[2] - hp[2] };
-        float cm = Length3(d) * 100.0f / upm;
-        // HOW NEAR IS IN YOUR HAND (2026-09-26). Forty was too generous: a
-        // holstered weapon sits inside it, and with the loyalty credit below
-        // that meant drawing a different gun never took the job away.
-        //
-        // Fifteen was then too tight, and for an embarrassing reason - it came
-        // off the ATTACHMENT scan, which measures the weapon's attach transform
-        // at 0.0 cm from the wrist. This measures bone 0 of the weapon's
-        // SKELETON, which is a different point, and the whole search stopped
-        // matching anything at all. Twenty five is what the rest of this file
-        // already uses for "this weapon is on this hand", and the log below
-        // prints what was actually measured so the next change to this number
-        // comes from a reading rather than from a neighbouring one.
-        // Four centimetres. The drawn weapon measures zero and the nearest
-        // stowed one measured eight, so this has room on both sides - and no
-        // loyalty credit, because with a gap that clear there is nothing for
-        // stickiness to fix and plenty for it to break.
-        if (cm > 4.0f)
-            continue;
-        if (!sk || cm < best) {
-            sk = &g_gunSk[s];
-            best = cm;
+    if (activeWeapon) {
+        for (int s = 0; s < g_gunSkCount && s < kMaxGunSkeletons; ++s) {
+            if (g_gunSk[s].object == activeWeapon) {
+                sk = &g_gunSk[s];
+                break;
+            }
+        }
+    }
+    if (!sk) {
+        float best = 0.0f;
+        for (int s = 0; s < g_gunSkCount && s < kMaxGunSkeletons; ++s) {
+            float p[3];
+            if (!g_gunSk[s].object
+                || !TryRead(p, g_gunSk[s].object + kOffAttachCurrent + 0x30, sizeof(p)))
+                continue;
+            const float d[3] = { p[0] - hp[0], p[1] - hp[1], p[2] - hp[2] };
+            float cm = Length3(d) * 100.0f / upm;
+            if (cm > 4.0f)
+                continue;
+            if (!sk || cm < best) {
+                sk = &g_gunSk[s];
+                best = cm;
+            }
         }
     }
     // THE MAGAZINE BELONGS TO THIS WEAPON (2026-09-29, user: "when I press
@@ -10516,6 +10518,16 @@ void MoveTheMagazine(const XrInputSettings& settings)
         return;
     }
 
+    static unsigned char* s_lastMagSkObj = nullptr;
+    if (sk->object != s_lastMagSkObj) {
+        s_lastMagSkObj = sk->object;
+        g_magFalling = false;
+        g_magWasInHand = false;
+        g_magWasState = 0;
+        for (bool& had : g_haveMagRest)
+            had = false;
+    }
+
     // Learned, or set by hand. A bone number in the menu overrides everything
     // for every weapon, which is what it is for: checking a guess without a
     // build. Leave it at -1 and the mod works it out per weapon.
@@ -10526,6 +10538,15 @@ void MoveTheMagazine(const XrInputSettings& settings)
     if (bone < 0) {
         if (const KnownWeapon* k = FindKnown(key))
             BonesOf(*k, bone, withBone);
+    }
+    if (withBone >= 0 && withBone < sk->count && withBone < kMaxGunJoints) {
+        unsigned char withLinks[4] = {};
+        if (!TryRead(withLinks, sk->joints + withBone * kJointStride + kOffJointLinks, sizeof(withLinks))
+            || withLinks[3] >= 100) {
+            withBone = -1;
+        }
+    } else {
+        withBone = -1;
     }
 
     // The weapon's own frame, which is what both learning and putting back are
@@ -10661,14 +10682,16 @@ void MoveTheMagazine(const XrInputSettings& settings)
             for (int k = 0; k < 3; ++k)
                 wr[r * 3 + k] = -wr[r * 3 + k];
         // A few centimetres out of the wrist, into where fingers close.
-        // Beretta models sit ~4 inches (+10.16 cm) too far back in the left hand.
+        // Beretta models sit ~4 inches (+10.16 cm) forward along the forearm/hand axis.
         const int magWid = ReadEquippedWeaponId(g_body.character);
         const bool isBeretta = (magWid == 0x02 || magWid == 0x11 || magWid == 0x1E
             || magWid == 0x1F || magWid == 0x28 || magWid == 0x29);
-        const float outCm = (isBeretta ? 16.16f : 6.0f) * upm / 100.0f;
+        const float outUpCm = 6.0f * upm / 100.0f;
+        const float outFwdCm = isBeretta ? (10.16f * upm / 100.0f) : 0.0f;
+        const float fwdSign = settings.characterLeftHanded ? 1.0f : -1.0f;
         float wantPos[3];
         for (int k = 0; k < 3; ++k)
-            wantPos[k] = wp[k] + wr[6 + k] * outCm;
+            wantPos[k] = wp[k] + wr[6 + k] * outUpCm + wr[k] * (fwdSign * outFwdCm);
 
         float isRows[9];
         for (int r = 0; r < 3; ++r)
@@ -12621,34 +12644,6 @@ bool LeanOneJoint(unsigned char* jp, const float M[9], const float pivotPos[3], 
     return true;
 }
 
-void SnapCardinalOrtho(const float in[9], float out[9])
-{
-    int usedCol[3] = { -1, -1, -1 };
-    float snapped[9] = {};
-    for (int r = 0; r < 2; ++r) {
-        int bestC = 0;
-        float bestVal = -1.0f;
-        for (int c = 0; c < 3; ++c) {
-            if (c == usedCol[0])
-                continue;
-            const float av = std::fabs(in[r * 3 + c]);
-            if (av > bestVal) {
-                bestVal = av;
-                bestC = c;
-            }
-        }
-        usedCol[r] = bestC;
-        snapped[r * 3 + bestC] = (in[r * 3 + bestC] >= 0.0f) ? 1.0f : -1.0f;
-    }
-    Cross3(snapped, snapped + 3, snapped + 6);
-    if (!Normalise3(snapped + 6)) {
-        static const float kIdent[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
-        std::memcpy(out, kIdent, sizeof(kIdent));
-        return;
-    }
-    std::memcpy(out, snapped, sizeof(snapped));
-}
-
 void HeadExtractAxisAngle(const float M[9], float axis[3], float* outAngle)
 {
     float trace = M[0] + M[4] + M[8];
@@ -12749,7 +12744,7 @@ void ApplyFirstPersonHeadTrack(unsigned char* character, unsigned char* joints, 
     if (!Normalise3(dY))
         return;
     float dZ[3];
-    Cross3(dY, dX, dZ);
+    Cross3(dX, dY, dZ);
     if (!Normalise3(dZ))
         return;
     const float delta[9] = {
@@ -12782,7 +12777,7 @@ void ApplyFirstPersonHeadTrack(unsigned char* character, unsigned char* joints, 
     float axis[3] = {};
     float angle = 0.0f;
     HeadExtractAxisAngle(R_world, axis, &angle);
-    constexpr float kMaxHeadAngleRad = 105.0f * (3.1415926535f / 180.0f);
+    constexpr float kMaxHeadAngleRad = 95.0f * (3.1415926535f / 180.0f);
     if (angle > kMaxHeadAngleRad)
         angle = kMaxHeadAngleRad;
 
@@ -12793,21 +12788,6 @@ void ApplyFirstPersonHeadTrack(unsigned char* character, unsigned char* joints, 
     const int rawNeck = parents[g_body.head];
     const int neckJoint = (rawNeck >= 0 && rawNeck < count && rawNeck != chestPivot && rawNeck != g_body.head)
         ? rawNeck : -1;
-
-    static unsigned char* s_lastHeadChar = nullptr;
-    static unsigned char* s_lastHeadJoints = nullptr;
-    static int s_lastHeadIdx = -1;
-    static float s_neckBindRel[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
-    static float s_headBindRel[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
-    static bool s_haveNeckBind = false;
-    static bool s_haveHeadBind = false;
-    if (character != s_lastHeadChar || joints != s_lastHeadJoints || g_body.head != s_lastHeadIdx) {
-        s_lastHeadChar = character;
-        s_lastHeadJoints = joints;
-        s_lastHeadIdx = g_body.head;
-        s_haveNeckBind = false;
-        s_haveHeadBind = false;
-    }
 
     auto applyJointAndDescendants = [&](int rootJoint, const float wantW[9], const float curW[9], const float pivot[3]) {
         float curT[9], M[9];
@@ -12839,15 +12819,7 @@ void ApplyFirstPersonHeadTrack(unsigned char* character, unsigned char* joints, 
     if (neckJoint >= 0) {
         float curNeckW[9], neckPos[3];
         if (WorldRot(joints, neckJoint, curNeckW) && JointWorldPos(joints, neckJoint, neckPos)) {
-            if (!s_haveNeckBind) {
-                float rel[9];
-                Mul3(curNeckW, chestT, rel);
-                SnapCardinalOrtho(rel, s_neckBindRel);
-                s_haveNeckBind = true;
-            }
-            float chestNeckW[9];
-            Mul3(chestWantBasis, R_neck, chestNeckW);
-            Mul3(s_neckBindRel, chestNeckW, neckWantW);
+            Mul3(chestWantBasis, R_neck, neckWantW);
             applyJointAndDescendants(neckJoint, neckWantW, curNeckW, neckPos);
             wroteNeckWant = true;
         }
@@ -12858,15 +12830,7 @@ void ApplyFirstPersonHeadTrack(unsigned char* character, unsigned char* joints, 
     {
         float curHeadW[9], headPos[3];
         if (WorldRot(joints, g_body.head, curHeadW) && JointWorldPos(joints, g_body.head, headPos)) {
-            if (!s_haveHeadBind) {
-                float rel[9];
-                Mul3(curHeadW, chestT, rel);
-                SnapCardinalOrtho(rel, s_headBindRel);
-                s_haveHeadBind = true;
-            }
-            float chestHeadW[9];
-            Mul3(chestWantBasis, R_head, chestHeadW);
-            Mul3(s_headBindRel, chestHeadW, headWantW);
+            Mul3(chestWantBasis, R_head, headWantW);
             applyJointAndDescendants(g_body.head, headWantW, curHeadW, headPos);
             wroteHeadWant = true;
         }

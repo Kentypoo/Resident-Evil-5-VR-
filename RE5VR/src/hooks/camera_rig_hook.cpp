@@ -2619,8 +2619,8 @@ bool TrySetupDrawHideCtx(void* model, void* renderCtx, DrawHideCtx& ctx)
         if (!rv)
             return false;
         const uint32_t viewType = *reinterpret_cast<const uint32_t*>(rv + 0x1FC) & 0xFFu;
-        if (viewType == 0x08u || viewType == 0x80u)
-            return false; // ShadowCast & ShadowBlock keep full real head
+        if (viewType != 0x01u && viewType != 0x04u)
+            return false; // Hide head only in MainScene (0x01) & ShadowRecv (0x04); keep full head in all shadow-caster/depth/reflection passes (0x02, 0x08, 0x10, 0x20, 0x80)
 
         const unsigned char* m = static_cast<const unsigned char*>(model);
         const int headIdx = g_headIdx.load(std::memory_order_relaxed);

@@ -1296,8 +1296,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 location.pose.orientation.z, location.pose.orientation.w);
             VRBridge_ApplyDashboardStageComp(nullptr, aimMat.m);
             if (isLongWeapon) {
-                ApplyLocalPitchDeg(aimMat.m, -20.0f);
-                ApplyLocalRollCwDeg(aimMat.m, 5.0f);
+                ApplyLocalPitchDeg(aimMat.m, -24.0f);
+                ApplyLocalRollCwDeg(aimMat.m, -5.0f);
             }
             const float* f = aimMat.m + 6;
             const float flat = std::sqrt(f[0] * f[0] + f[2] * f[2]);
@@ -1360,8 +1360,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     }
 
     if (isLongWeapon && handPose[gunHand].tracked) {
-        ApplyLocalPitchDeg(handPose[gunHand].rot, -20.0f);
-        ApplyLocalRollCwDeg(handPose[gunHand].rot, 5.0f);
+        ApplyLocalPitchDeg(handPose[gunHand].rot, -24.0f);
+        ApplyLocalRollCwDeg(handPose[gunHand].rot, -5.0f);
         const float* f = handPose[gunHand].rot + 6;
         const float flat = std::sqrt(f[0] * f[0] + f[2] * f[2]);
         constexpr float kPi = 3.14159265358979f;
@@ -1433,6 +1433,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             && ((gripInfo.kind == ArmIkWeaponGrip::Forward || gripInfo.kind == ArmIkWeaponGrip::TopHandle)
                 && g_twoHandCupped);
         if (!settings.twoHanded || !gripNow || !tracked || g_reloadCarrying || g_knifeLatched
+            || (settings.manualReload && g_magOutAt != 0)
             || gripInfo.kind == ArmIkWeaponGrip::None || mismatchCupped || mismatchLong) {
             if (s_held)
                 Log_Printf("TwoHand: let go");
@@ -2243,7 +2244,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             };
 
             if (s_stage == 0) {
-                if (offGrip && !s_wasOffGrip && atThePouch) {
+                if (offGrip && !s_wasOffGrip && (atThePouch || g_magOutAt != 0)) {
                     AmmoSlot mag;
                     if (!Ammo_Held(mag)) {
                         Log_Printf("Reload: nothing in hand that takes a magazine");
@@ -2290,7 +2291,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     dropIt("let go before it got there");
                 } else if (nowHol - s_stageAt > kGiveUpMs) {
                     dropIt("carried too long");
-                } else if (toGun < kSeatMetres) {
+                } else if ((nowHol - s_stageAt >= 180) && toGun < kSeatMetres) {
                     // THE GAME DOES THE LOADING (2026-09-25, user: "the nice
                     // thing about the in game reload function, is that it also
                     // has the sound effects of the reload ... and animations of
@@ -2592,10 +2593,14 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         g_slideLockedMag = nullptr;
                     }
                 } else if (curMag.mag == s_prevMagPtr && s_prevMagLoaded > 0 && curMag.loaded == 0
-                    && !g_magOutAt && !g_gameReloading && IsSlideHandgun(curGrip.weaponId)) {
-                    g_slideLockedBack.store(true, std::memory_order_release);
-                    g_slideLockedMag = curMag.mag;
-                    Log_Printf("Reload: slide locked back (0 of %d)", curMag.capacity);
+                    && !g_magOutAt && !g_gameReloading) {
+                    g_ejectedRounds = 0;
+                    g_ejectedMag = nullptr;
+                    if (IsSlideHandgun(curGrip.weaponId)) {
+                        g_slideLockedBack.store(true, std::memory_order_release);
+                        g_slideLockedMag = curMag.mag;
+                        Log_Printf("Reload: slide locked back (0 of %d)", curMag.capacity);
+                    }
                 }
                 s_prevMagPtr = curMag.mag;
                 s_prevMagLoaded = curMag.loaded;
@@ -2629,6 +2634,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     // there is still a magazine in the weapon and you have just
                     // asked for it to leave, which is exactly what anyone does
                     // after the last round. It drops, empty.
+                    g_ejectedRounds = 0;
+                    g_ejectedMag = nullptr;
                     g_magOutAt = nowPad;
                     if (settings.reloadSounds)
                         Sound_Play("magout");
