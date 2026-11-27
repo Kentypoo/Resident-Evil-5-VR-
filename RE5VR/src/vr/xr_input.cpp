@@ -153,7 +153,7 @@ volatile bool g_gameReloading = false;
 volatile long g_ejectedRounds = 0;
 unsigned char* g_ejectedMag = nullptr;
 std::atomic<bool> g_slideLockedBack{ false };
-unsigned char* g_slideLockedMag = nullptr;
+int g_slideLockedWeaponId = -1;
 // Set when the magazine reaches the weapon, read a few hundred lines later
 // where the pad is assembled. See the reload block for why the game is asked
 // to do the loading rather than being told what the answer is.
@@ -2275,6 +2275,10 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                                 g_magOutAt = nowHol;
                                 if (settings.reloadSounds)
                                     Sound_Play("magout");
+                            } else if (!g_magOutAt) {
+                                g_magOutAt = nowHol;
+                                if (settings.reloadSounds)
+                                    Sound_Play("magout");
                             }
                             s_stage = 1;
                             s_stageAt = nowHol;
@@ -2380,6 +2384,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         // it finishes, but nothing is written to the bone any more.
                         g_magInHand = false;
                         g_gameReloading = true;
+                        g_magOutAt = 0;
                         // The magazine going home. The game's reload starts on the
                         // same frame, so this sits under the front of it rather
                         // than replacing it.
@@ -2585,30 +2590,29 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         const ULONGLONG nowPad = GetTickCount64();
         {
             const ArmIkWeaponGripInfo curGrip = ArmIk_GetWeaponGripInfo();
+            if (g_slideLockedBack.load(std::memory_order_relaxed)) {
+                if ((curGrip.weaponId >= 0 && !IsSlideHandgun(curGrip.weaponId))
+                    || (g_slideLockedWeaponId >= 0 && curGrip.weaponId >= 0 && curGrip.weaponId != g_slideLockedWeaponId)) {
+                    g_slideLockedBack.store(false, std::memory_order_release);
+                    g_slideLockedWeaponId = -1;
+                }
+            }
             AmmoSlot curMag;
             if (Ammo_Held(curMag) && curMag.capacity > 0) {
-                if (g_slideLockedBack.load(std::memory_order_relaxed)) {
-                    if ((g_slideLockedMag && curMag.mag != g_slideLockedMag) || !IsSlideHandgun(curGrip.weaponId)) {
-                        g_slideLockedBack.store(false, std::memory_order_release);
-                        g_slideLockedMag = nullptr;
-                    }
-                } else if (curMag.mag == s_prevMagPtr && s_prevMagLoaded > 0 && curMag.loaded == 0
+                if (!g_slideLockedBack.load(std::memory_order_relaxed)
+                    && curMag.mag == s_prevMagPtr && s_prevMagLoaded > 0 && curMag.loaded == 0
                     && !g_magOutAt && !g_gameReloading) {
                     g_ejectedRounds = 0;
                     g_ejectedMag = nullptr;
                     if (IsSlideHandgun(curGrip.weaponId)) {
                         g_slideLockedBack.store(true, std::memory_order_release);
-                        g_slideLockedMag = curMag.mag;
-                        Log_Printf("Reload: slide locked back (0 of %d)", curMag.capacity);
+                        g_slideLockedWeaponId = curGrip.weaponId;
+                        Log_Printf("Reload: slide locked back (0 of %d, wid 0x%02X)", curMag.capacity, curGrip.weaponId);
                     }
                 }
                 s_prevMagPtr = curMag.mag;
                 s_prevMagLoaded = curMag.loaded;
             } else {
-                if (g_slideLockedBack.load(std::memory_order_relaxed)) {
-                    g_slideLockedBack.store(false, std::memory_order_release);
-                    g_slideLockedMag = nullptr;
-                }
                 s_prevMagPtr = nullptr;
                 s_prevMagLoaded = -1;
             }
@@ -2622,9 +2626,9 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 if (!Ammo_Held(mag)) {
                     Log_Printf("Reload: nothing in hand that takes a magazine");
                 } else if (g_slideLockedBack.load(std::memory_order_acquire)
-                    && !g_gameReloading && !g_reloadCarrying && mag.loaded > 0) {
+                    && !g_reloadCarrying && !g_magOutAt && (mag.loaded > 0 || g_gameReloading)) {
                     g_slideLockedBack.store(false, std::memory_order_release);
-                    g_slideLockedMag = nullptr;
+                    g_slideLockedWeaponId = -1;
                     if (settings.reloadSounds)
                         Sound_Play("sliderelease");
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.04f);
@@ -2723,7 +2727,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             g_magOutAt = 0;
         if (g_slideLockedBack.load(std::memory_order_relaxed)) {
             g_slideLockedBack.store(false, std::memory_order_release);
-            g_slideLockedMag = nullptr;
+            g_slideLockedWeaponId = -1;
         }
     }
 

@@ -10180,80 +10180,68 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
     static unsigned char* s_slideObj = nullptr;
     static int s_slideBone = -1;
     static bool s_haveSlideLockPose = false;
+    static float s_bestSlideDeltaCm = 0.0f;
+    static bool s_slideLoggedHold = false;
     static float s_slideLockRootRot[9] = {};
     static float s_slideLockRootPos[3] = {};
     static float s_slideLockLen[3] = { 1.0f, 1.0f, 1.0f };
     static float s_slideRestPos[kMaxGunJoints][3] = {};
+    static float s_slideRestRot[kMaxGunJoints][9] = {};
     static bool s_haveSlideRest[kMaxGunJoints] = {};
 
     if (sk.object != s_slideObj) {
         s_slideObj = sk.object;
         s_slideBone = -1;
         s_haveSlideLockPose = false;
+        s_bestSlideDeltaCm = 0.0f;
+        s_slideLoggedHold = false;
         std::memset(s_haveSlideRest, 0, sizeof(s_haveSlideRest));
     }
 
     const ULONGLONG nowMs = GetTickCount64();
     const ULONGLONG lastShot = XrInput_LastShotMs();
     const bool lockedBack = XrInput_IsSlideLockedBack();
+    const int magState = XrInput_MagazineHeld();
     const int limit = sk.count < kMaxGunJoints ? sk.count : kMaxGunJoints;
 
-    if (!lockedBack) {
-        if (!lastShot || nowMs - lastShot > 400ull) {
-            for (int j = 1; j < limit; ++j) {
-                if (j == magBone || j == magWithBone)
-                    continue;
-                float p[3];
-                if (!JointWorldPos(sk.joints, j, p))
-                    continue;
-                const float d[3] = { p[0] - rootPos[0], p[1] - rootPos[1], p[2] - rootPos[2] };
-                for (int r = 0; r < 3; ++r)
-                    s_slideRestPos[j][r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
-                s_haveSlideRest[j] = true;
-            }
-        } else {
-            float bestDeltaCm = 0.0f;
-            for (int j = 1; j < limit; ++j) {
-                if (j == magBone || j == magWithBone || !s_haveSlideRest[j])
-                    continue;
-                float m[16];
-                if (!TryRead(m, sk.joints + j * kJointStride + kOffJointWorldMatrix, sizeof(m)))
-                    continue;
-                const float d[3] = { m[12] - rootPos[0], m[13] - rootPos[1], m[14] - rootPos[2] };
-                float rel[3];
-                for (int r = 0; r < 3; ++r)
-                    rel[r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
-                const float diff[3] = {
-                    rel[0] - s_slideRestPos[j][0],
-                    rel[1] - s_slideRestPos[j][1],
-                    rel[2] - s_slideRestPos[j][2]
-                };
-                const float deltaCm = Length3(diff) * 100.0f / upm;
-                if (deltaCm >= 0.8f && deltaCm <= 8.0f && deltaCm > bestDeltaCm) {
-                    float len[3], rows[9];
-                    for (int r = 0; r < 3; ++r) {
-                        len[r] = std::sqrt(m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2]);
-                        if (!(len[r] > 0.001f))
-                            len[r] = 1.0f;
-                        for (int k = 0; k < 3; ++k)
-                            rows[r * 3 + k] = m[r * 4 + k] / len[r];
-                    }
-                    Mul3(rows, rootT, s_slideLockRootRot);
-                    std::memcpy(s_slideLockRootPos, rel, sizeof(rel));
-                    std::memcpy(s_slideLockLen, len, sizeof(len));
-                    s_slideBone = j;
-                    s_haveSlideLockPose = true;
-                    bestDeltaCm = deltaCm;
-                }
-            }
+    auto isSkipBone = [&](int j, unsigned char* outId) -> bool {
+        if (j == magBone || j == magWithBone)
+            return true;
+        unsigned char links[4] = {};
+        if (!TryRead(links, sk.joints + j * kJointStride + kOffJointLinks, sizeof(links)))
+            return true;
+        if (outId)
+            *outId = links[3];
+        return links[3] >= 100;
+    };
+
+    float railRear[3] = { 1.0f, 0.0f, 0.0f };
+    for (int j = 1; j < limit; ++j) {
+        unsigned char links[4] = {};
+        if (!TryRead(links, sk.joints + j * kJointStride + kOffJointLinks, sizeof(links)) || links[3] != 101)
+            continue;
+        float mp[3];
+        if (!JointWorldPos(sk.joints, j, mp))
+            break;
+        const float d[3] = { mp[0] - rootPos[0], mp[1] - rootPos[1], mp[2] - rootPos[2] };
+        float rel[3];
+        for (int r = 0; r < 3; ++r)
+            rel[r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
+        if (std::fabs(rel[0]) >= std::fabs(rel[2]) && std::fabs(rel[0]) > 5.0f) {
+            railRear[0] = rel[0] < 0.0f ? 1.0f : -1.0f;
+            railRear[1] = 0.0f;
+            railRear[2] = 0.0f;
+        } else if (std::fabs(rel[2]) > 5.0f) {
+            railRear[0] = 0.0f;
+            railRear[1] = 0.0f;
+            railRear[2] = rel[2] < 0.0f ? 1.0f : -1.0f;
         }
-        return;
+        break;
     }
 
-    if (!s_haveSlideLockPose) {
-        float bestDeltaCm = 0.0f;
+    auto sampleRearwardMover = [&]() {
         for (int j = 1; j < limit; ++j) {
-            if (j == magBone || j == magWithBone || !s_haveSlideRest[j])
+            if (isSkipBone(j, nullptr) || !s_haveSlideRest[j])
                 continue;
             float m[16];
             if (!TryRead(m, sk.joints + j * kJointStride + kOffJointWorldMatrix, sizeof(m)))
@@ -10268,7 +10256,8 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
                 rel[2] - s_slideRestPos[j][2]
             };
             const float deltaCm = Length3(diff) * 100.0f / upm;
-            if (deltaCm >= 0.6f && deltaCm <= 10.0f && deltaCm > bestDeltaCm) {
+            const float alongRailCm = Dot3(diff, railRear) * 100.0f / upm;
+            if (deltaCm >= 1.5f && deltaCm <= 9.0f && alongRailCm >= deltaCm * 0.75f && deltaCm > s_bestSlideDeltaCm) {
                 float len[3], rows[9];
                 for (int r = 0; r < 3; ++r) {
                     len[r] = std::sqrt(m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2]);
@@ -10281,59 +10270,135 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
                 std::memcpy(s_slideLockRootPos, rel, sizeof(rel));
                 std::memcpy(s_slideLockLen, len, sizeof(len));
                 s_slideBone = j;
+                s_bestSlideDeltaCm = deltaCm;
                 s_haveSlideLockPose = true;
-                bestDeltaCm = deltaCm;
             }
         }
-        if (!s_haveSlideLockPose && limit > 1) {
-            int fallbackJ = -1;
-            float bestY = -1e9f;
-            const int fbLimit = limit < 6 ? limit : 6;
-            for (int j = 1; j < fbLimit; ++j) {
-                if (j == magBone || j == magWithBone || !s_haveSlideRest[j])
+    };
+
+    if (!lockedBack) {
+        s_slideLoggedHold = false;
+        if ((!lastShot || nowMs - lastShot > 400ull) && magState == 0) {
+            for (int j = 1; j < limit; ++j) {
+                if (isSkipBone(j, nullptr))
                     continue;
-                if (fallbackJ < 0 || s_slideRestPos[j][1] > bestY) {
-                    fallbackJ = j;
-                    bestY = s_slideRestPos[j][1];
-                }
-            }
-            if (fallbackJ < 0)
-                fallbackJ = (magBone == 1 && limit > 2) ? 2 : 1;
-            float m[16];
-            if (fallbackJ > 0 && fallbackJ < limit
-                && TryRead(m, sk.joints + fallbackJ * kJointStride + kOffJointWorldMatrix, sizeof(m))) {
-                float len[3], rows[9];
+                float m[16];
+                if (!TryRead(m, sk.joints + j * kJointStride + kOffJointWorldMatrix, sizeof(m)))
+                    continue;
+                const float d[3] = { m[12] - rootPos[0], m[13] - rootPos[1], m[14] - rootPos[2] };
+                for (int r = 0; r < 3; ++r)
+                    s_slideRestPos[j][r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
+                float rows[9];
                 for (int r = 0; r < 3; ++r) {
-                    len[r] = std::sqrt(m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2]);
-                    if (!(len[r] > 0.001f))
-                        len[r] = 1.0f;
+                    float len = std::sqrt(m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2]);
+                    if (!(len > 0.001f))
+                        len = 1.0f;
                     for (int k = 0; k < 3; ++k)
-                        rows[r * 3 + k] = m[r * 4 + k] / len[r];
+                        rows[r * 3 + k] = m[r * 4 + k] / len;
                 }
-                Mul3(rows, rootT, s_slideLockRootRot);
-                if (s_haveSlideRest[fallbackJ]) {
-                    std::memcpy(s_slideLockRootPos, s_slideRestPos[fallbackJ], sizeof(s_slideLockRootPos));
-                } else {
-                    const float d[3] = { m[12] - rootPos[0], m[13] - rootPos[1], m[14] - rootPos[2] };
-                    for (int r = 0; r < 3; ++r)
-                        s_slideLockRootPos[r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
-                }
-                s_slideLockRootPos[2] -= 3.8f * upm / 100.0f;
-                std::memcpy(s_slideLockLen, len, sizeof(len));
-                s_slideBone = fallbackJ;
-                s_haveSlideLockPose = true;
+                Mul3(rows, rootT, s_slideRestRot[j]);
+                s_haveSlideRest[j] = true;
             }
+        } else if (lastShot && nowMs - lastShot <= 400ull) {
+            sampleRearwardMover();
+        }
+        return;
+    }
+
+    if (magState != 3)
+        sampleRearwardMover();
+
+    if (!s_haveSlideLockPose && limit > 1) {
+        int fallbackJ = -1;
+        for (int j = 1; j < limit; ++j) {
+            unsigned char id = 0;
+            if (!isSkipBone(j, &id) && id == 2) {
+                fallbackJ = j;
+                break;
+            }
+        }
+        if (fallbackJ < 0 && limit > 2 && !isSkipBone(2, nullptr))
+            fallbackJ = 2;
+        if (fallbackJ < 0) {
+            float bestZ = -1e9f;
+            for (int j = 1; j < limit; ++j) {
+                if (isSkipBone(j, nullptr) || !s_haveSlideRest[j])
+                    continue;
+                if (fallbackJ < 0 || s_slideRestPos[j][2] > bestZ) {
+                    fallbackJ = j;
+                    bestZ = s_slideRestPos[j][2];
+                }
+            }
+        }
+        if (fallbackJ < 0)
+            fallbackJ = (magBone == 1 && limit > 2) ? 2 : 1;
+        float m[16];
+        if (fallbackJ > 0 && fallbackJ < limit
+            && TryRead(m, sk.joints + fallbackJ * kJointStride + kOffJointWorldMatrix, sizeof(m))) {
+            float len[3], rows[9];
+            for (int r = 0; r < 3; ++r) {
+                len[r] = std::sqrt(m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2]);
+                if (!(len[r] > 0.001f))
+                    len[r] = 1.0f;
+                for (int k = 0; k < 3; ++k)
+                    rows[r * 3 + k] = m[r * 4 + k] / len[r];
+            }
+            if (s_haveSlideRest[fallbackJ]) {
+                std::memcpy(s_slideLockRootRot, s_slideRestRot[fallbackJ], sizeof(s_slideLockRootRot));
+                std::memcpy(s_slideLockRootPos, s_slideRestPos[fallbackJ], sizeof(s_slideLockRootPos));
+            } else {
+                Mul3(rows, rootT, s_slideLockRootRot);
+                const float d[3] = { m[12] - rootPos[0], m[13] - rootPos[1], m[14] - rootPos[2] };
+                for (int r = 0; r < 3; ++r)
+                    s_slideLockRootPos[r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
+            }
+            const float lockShift = 3.5f * upm / 100.0f;
+            for (int k = 0; k < 3; ++k)
+                s_slideLockRootPos[k] += railRear[k] * lockShift;
+            std::memcpy(s_slideLockLen, len, sizeof(len));
+            s_bestSlideDeltaCm = 3.5f;
+            s_slideBone = fallbackJ;
+            s_haveSlideLockPose = true;
         }
     }
 
     if (s_haveSlideLockPose && s_slideBone > 0 && s_slideBone < sk.count && s_slideBone < kMaxGunJoints) {
-        float rows[9], pos[3];
-        Mul3(s_slideLockRootRot, rootRot, rows);
-        for (int k = 0; k < 3; ++k)
-            pos[k] = rootPos[k] + s_slideLockRootPos[0] * rootRot[k]
-                + s_slideLockRootPos[1] * rootRot[3 + k]
-                + s_slideLockRootPos[2] * rootRot[6 + k];
-        WriteBoneWorld(sk.joints, s_slideBone, rows, pos, s_slideLockLen);
+        bool needHold = (magState == 3);
+        if (!needHold && s_haveSlideRest[s_slideBone]) {
+            float curPos[3];
+            if (JointWorldPos(sk.joints, s_slideBone, curPos)) {
+                const float d[3] = { curPos[0] - rootPos[0], curPos[1] - rootPos[1], curPos[2] - rootPos[2] };
+                float curRel[3];
+                for (int r = 0; r < 3; ++r)
+                    curRel[r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
+                const float diff[3] = {
+                    curRel[0] - s_slideRestPos[s_slideBone][0],
+                    curRel[1] - s_slideRestPos[s_slideBone][1],
+                    curRel[2] - s_slideRestPos[s_slideBone][2]
+                };
+                const float curAlongRailCm = Dot3(diff, railRear) * 100.0f / upm;
+                if (curAlongRailCm < s_bestSlideDeltaCm * 0.8f)
+                    needHold = true;
+            } else {
+                needHold = true;
+            }
+        } else if (!needHold) {
+            needHold = true;
+        }
+        if (needHold) {
+            float rows[9], pos[3];
+            Mul3(s_slideLockRootRot, rootRot, rows);
+            for (int k = 0; k < 3; ++k)
+                pos[k] = rootPos[k] + s_slideLockRootPos[0] * rootRot[k]
+                    + s_slideLockRootPos[1] * rootRot[3 + k]
+                    + s_slideLockRootPos[2] * rootRot[6 + k];
+            WriteBoneWorld(sk.joints, s_slideBone, rows, pos, s_slideLockLen);
+            if (!s_slideLoggedHold) {
+                s_slideLoggedHold = true;
+                Log_Printf("SlideLock: holding bone %d back by %.1f cm along rail (%.1f, %.1f, %.1f)",
+                    s_slideBone, s_bestSlideDeltaCm, railRear[0], railRear[1], railRear[2]);
+            }
+        }
     }
 }
 
