@@ -10002,8 +10002,12 @@ unsigned WeaponKey(const GunSkeleton& sk)
     // that fires the same rounds; the ammunition record's +14h reads 1 on
     // everything; and the weapon object's +14h is that same class again.
     unsigned key = 0;
-    if (!TryRead(&key, sk.object + 0x04, sizeof(key)) || !key)
+    const int eqWid = ReadEquippedWeaponId(g_body.character);
+    if (eqWid >= 0) {
+        key = 0x01000000u | static_cast<unsigned>(eqWid & 0xFF);
+    } else if (!TryRead(&key, sk.object + 0x04, sizeof(key)) || !key) {
         key = (haveAmmo ? mag.mark : 0u) << 8 | static_cast<unsigned>(sk.count & 0xFF);
+    }
     const unsigned mark = haveAmmo ? mag.mark : 0u;
     // WHAT MAKES ONE WEAPON DIFFERENT (2026-09-26, user: "switching pistols, it
     // didn't realize that was a different pistol I was on").
@@ -10747,16 +10751,21 @@ void MoveTheMagazine(const XrInputSettings& settings)
             for (int k = 0; k < 3; ++k)
                 wr[r * 3 + k] = -wr[r * 3 + k];
         // A few centimetres out of the wrist, into where fingers close.
-        // Beretta models sit ~4 inches (+10.16 cm) forward along the forearm/hand axis.
+        // Use the Beretta left-hand position (+6 cm up, +4 in / 10.16 cm forward) for all magazines.
         const int magWid = ReadEquippedWeaponId(g_body.character);
-        const bool isBeretta = (magWid == 0x02 || magWid == 0x11 || magWid == 0x1E
-            || magWid == 0x1F || magWid == 0x28 || magWid == 0x29);
         const float outUpCm = 6.0f * upm / 100.0f;
-        const float outFwdCm = isBeretta ? (10.16f * upm / 100.0f) : 0.0f;
+        const float outFwdCm = 10.16f * upm / 100.0f;
         const float fwdSign = settings.characterLeftHanded ? 1.0f : -1.0f;
         float wantPos[3];
         for (int k = 0; k < 3; ++k)
             wantPos[k] = wp[k] + wr[6 + k] * outUpCm + wr[k] * (fwdSign * outFwdCm);
+        // MP5 magazine appears upside down in the left hand; roll 180 deg about its forward axis (row 0)
+        // after computing wantPos so it stays at the exact same Beretta hand position.
+        if (magWid == 0x13) {
+            for (int r = 1; r < 3; ++r)
+                for (int k = 0; k < 3; ++k)
+                    wr[r * 3 + k] = -wr[r * 3 + k];
+        }
 
         float isRows[9];
         for (int r = 0; r < 3; ++r)

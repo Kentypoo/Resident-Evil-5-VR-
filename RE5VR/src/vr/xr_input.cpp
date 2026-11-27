@@ -30,9 +30,11 @@ namespace {
 constexpr int kLeft = 0;
 constexpr int kRight = 1;
 
-bool IsTwoHandLongWeapon(ArmIkWeaponGrip kind)
+bool IsFirearmGrip(ArmIkWeaponGrip kind)
 {
-    return kind == ArmIkWeaponGrip::Forward || kind == ArmIkWeaponGrip::TopHandle;
+    return kind == ArmIkWeaponGrip::Cupped
+        || kind == ArmIkWeaponGrip::Forward
+        || kind == ArmIkWeaponGrip::TopHandle;
 }
 
 bool IsSlideHandgun(int wid)
@@ -1284,7 +1286,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // position in the room is deliberately ignored.
     const int gunHand = gunIsLeft ? kLeft : kRight;
     const ArmIkWeaponGripInfo gripInfo = ArmIk_GetWeaponGripInfo();
-    const bool isLongWeapon = IsTwoHandLongWeapon(gripInfo.kind);
+    const bool isGun = IsFirearmGrip(gripInfo.kind);
     float gunYawDeg = 0.0f, gunPitchDeg = 0.0f;
     bool gunAimed = false;
     if (g_aimSpace[gunHand] != XR_NULL_HANDLE && baseSpace != XR_NULL_HANDLE) {
@@ -1295,7 +1297,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 location.pose.orientation.x, location.pose.orientation.y,
                 location.pose.orientation.z, location.pose.orientation.w);
             VRBridge_ApplyDashboardStageComp(nullptr, aimMat.m);
-            if (isLongWeapon) {
+            if (isGun) {
                 ApplyLocalPitchDeg(aimMat.m, -24.0f);
                 ApplyLocalRollCwDeg(aimMat.m, -5.0f);
             }
@@ -1359,7 +1361,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         handPose[i].ms = GetTickCount64();
     }
 
-    if (isLongWeapon && handPose[gunHand].tracked) {
+    if (isGun && handPose[gunHand].tracked) {
         ApplyLocalPitchDeg(handPose[gunHand].rot, -24.0f);
         ApplyLocalRollCwDeg(handPose[gunHand].rot, -5.0f);
         const float* f = handPose[gunHand].rot + 6;
