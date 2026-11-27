@@ -395,8 +395,8 @@ struct XrInputSettings {
     // -1 on either hands that weapon back to the watcher, which learns from
     // one reload and remembers it in re5vr_magbones.ini. That is the fallback
     // for a weapon these numbers turn out to be wrong for, not the default.
-    int magazineBone = 7;
-    int magazineWithBone = 8;
+    int magazineBone = -1;
+    int magazineWithBone = -1;
     // A click when the magazine leaves and one when it goes in, from
     // re5vr_magout.wav and re5vr_magin.wav beside the game. The game's own
     // reload noise still plays; these fill the silence where the mod took a

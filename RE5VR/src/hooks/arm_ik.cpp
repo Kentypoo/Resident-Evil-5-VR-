@@ -9928,7 +9928,7 @@ void BonesOf(const KnownWeapon& k, int& mag, int& with)
 {
     mag = k.pick >= 0 && k.pick < k.count ? k.bone[k.pick] : -1;
     with = -1;
-    int bestTravel = 0;
+    int bestTravel = 15;
     for (int i = 0; i < k.count && i < kMovers; ++i) {
         if (i == k.pick || k.bone[i] < 0)
             continue;
