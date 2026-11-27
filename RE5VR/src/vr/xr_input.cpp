@@ -2437,6 +2437,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             XrInput_Pulse(gunIdx, 0.9f, 0.05f);
                             Log_Printf("Reload: final shotgun shell - asking the game to load it");
                         } else {
+                            Log_Printf("Reload: shotgun shell load failed (no matching shell stack found)");
                             s_stage = 0;
                             s_mag = nullptr;
                             s_shellMode = false;

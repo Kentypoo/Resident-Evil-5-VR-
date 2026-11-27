@@ -564,7 +564,7 @@ int Ammo_LoadOneShell(unsigned char* magPtr, unsigned ammoItemId,
     if (!ctrl)
         return 0;
     unsigned char* character = nullptr;
-    if (!TryRead(&character, static_cast<unsigned char*>(ctrl) + 0x140, sizeof(character)) || !character)
+    if (!TryRead(static_cast<unsigned char*>(ctrl) + 0x140, &character, sizeof(character)) || !character)
         return 0;
 
     int totalReserve = 0;
@@ -574,7 +574,7 @@ int Ammo_LoadOneShell(unsigned char* magPtr, unsigned ammoItemId,
     for (int i = 0; i < 24; ++i) {
         unsigned char* slotAddr = character + 0x21A0 + 4 + i * 0x30;
         unsigned char slot[0x30] = {};
-        if (!TryRead(slot, slotAddr, sizeof(slot)))
+        if (!TryRead(slotAddr, slot, sizeof(slot)))
             break;
         if (slot[0x29] != 1)
             continue;
