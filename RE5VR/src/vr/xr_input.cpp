@@ -2822,6 +2822,10 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     SetMagOut(nowPad, curMag.mag, curGrip.weaponId);
                     if (curGrip.weaponId == 0x13)
                         g_mp5BoltLocked.store(true, std::memory_order_release);
+                    if (curGrip.weaponId == 0x02) {
+                        g_slideLockedBack.store(true, std::memory_order_release);
+                        g_slideLockedWeaponId = curGrip.weaponId;
+                    }
                 }
                 s_prevMagPtr = curMag.mag;
                 s_prevMagLoaded = curMag.loaded;
@@ -2839,7 +2843,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 if (!Ammo_Held(mag)) {
                     Log_Printf("Reload: nothing in hand that takes a magazine");
                 } else if (g_slideLockedBack.load(std::memory_order_acquire)
-                    && !g_reloadCarrying && !g_magOutAt && (mag.loaded > 0 || g_gameReloading)) {
+                    && !g_magInHand && !g_magOutAt && (mag.loaded > 0 || g_gameReloading)) {
                     g_slideLockedBack.store(false, std::memory_order_release);
                     g_slideLockedWeaponId = -1;
                     if (settings.reloadSounds)
@@ -2872,6 +2876,10 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     SetMagOut(nowPad, mag.mag, gripInfo.weaponId);
                     if (gripInfo.weaponId == 0x13)
                         g_mp5BoltLocked.store(true, std::memory_order_release);
+                    if (gripInfo.weaponId == 0x02) {
+                        g_slideLockedBack.store(true, std::memory_order_release);
+                        g_slideLockedWeaponId = gripInfo.weaponId;
+                    }
                     if (settings.reloadSounds)
                         Sound_Play("magout");
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.05f);
@@ -2887,6 +2895,10 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     SetMagOut(nowPad, mag.mag, gripInfo.weaponId);
                     if (gripInfo.weaponId == 0x13)
                         g_mp5BoltLocked.store(true, std::memory_order_release);
+                    if (gripInfo.weaponId == 0x02) {
+                        g_slideLockedBack.store(true, std::memory_order_release);
+                        g_slideLockedWeaponId = gripInfo.weaponId;
+                    }
                     if (settings.reloadSounds)
                         Sound_Play("magout");
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.05f);

@@ -10386,11 +10386,13 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
                 for (int r = 0; r < 3; ++r)
                     s_slideLockRootPos[r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
             }
-            const float lockShift = 3.5f * upm / 100.0f;
+            const int slideWid = ReadEquippedWeaponId(g_body.character);
+            const float lockShiftCm = (slideWid == 0x02) ? 4.8f : 3.5f;
+            const float lockShift = lockShiftCm * upm / 100.0f;
             for (int k = 0; k < 3; ++k)
                 s_slideLockRootPos[k] += railRear[k] * lockShift;
             std::memcpy(s_slideLockLen, len, sizeof(len));
-            s_bestSlideDeltaCm = 3.5f;
+            s_bestSlideDeltaCm = lockShiftCm;
             s_slideBone = fallbackJ;
             s_haveSlideLockPose = true;
         }
@@ -10567,11 +10569,36 @@ void UpdateMp5HalfReload(unsigned char* weapon, int magWid, int state, bool manu
     }
 }
 
+void UpdateBerettaSlideSnap(unsigned char* weapon, int magWid, bool manualReload)
+{
+    static unsigned char* s_m9Obj = nullptr;
+    static bool s_m9WasLocked = false;
+
+    if (!manualReload || !weapon || magWid != 0x02) {
+        s_m9Obj = nullptr;
+        s_m9WasLocked = false;
+        return;
+    }
+    if (s_m9Obj && s_m9Obj != weapon) {
+        s_m9Obj = nullptr;
+        s_m9WasLocked = false;
+    }
+
+    const bool locked = XrInput_IsSlideLockedBack();
+    if (s_m9WasLocked && !locked) {
+        CallWeaponSetMotion(weapon, 5u, 0.0f, 56.0f, 1.0f, 4u);
+        Log_Printf("BerettaReload: slide snapping forward on reload press (56.0 -> 102.0)");
+    }
+    s_m9Obj = weapon;
+    s_m9WasLocked = locked;
+}
+
 void MoveTheMagazine(const XrInputSettings& settings)
 {
     const int state = XrInput_MagazineHeld();
     if (!settings.manualReload) {
         UpdateMp5HalfReload(nullptr, -1, 0, false);
+        UpdateBerettaSlideSnap(nullptr, -1, false);
         g_magFalling = false;
         g_magWasInHand = false;
         g_magWasState = 0;
@@ -10751,6 +10778,7 @@ void MoveTheMagazine(const XrInputSettings& settings)
 
     const int magWid = ReadEquippedWeaponId(g_body.character);
     UpdateMp5HalfReload(sk->object, magWid, state, settings.manualReload);
+    UpdateBerettaSlideSnap(sk->object, magWid, settings.manualReload);
 
     if (magWid == 0x04 || magWid == 0x16 || magWid == 0x17 || magWid == 0x19) {
         g_magFalling = false;
@@ -10817,8 +10845,9 @@ void MoveTheMagazine(const XrInputSettings& settings)
 
     const int parts[kMagParts] = { bone, withBone };
 
-    const bool pinMp5Seated = (magWid == 0x13 && state == 0 && XrInput_Mp5BoltLocked());
-    if (state == 3 || pinMp5Seated) {
+    const bool pinSeated = (state == 0)
+        && ((magWid == 0x13 && XrInput_Mp5BoltLocked()) || (magWid == 0x02 && XrInput_IsSlideLockedBack()));
+    if (state == 3 || pinSeated) {
         // Pinned. The magazine was put here by your hand and the animation is
         // not allowed to argue with that.
         if (!haveRoot)
