@@ -2551,9 +2551,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             s_gripSince = nowMelee;
         const bool ready = xrFocused && !teleported && s_gripSince && nowMelee - s_gripSince > 150;
 
-        const bool aiming = gun.squeeze > 0.5f;
         const bool swinging = nowMelee < s_strikeUntil;
-        if (ready && !swinging && !aiming && s_lead > settings.meleeSwingSpeed
+        if (ready && !swinging && s_lead > settings.meleeSwingSpeed
             && nowMelee - s_lastSwing > 400) {
             s_lastSwing = nowMelee;
             const float atSpeed = s_speed, atLead = s_lead;
@@ -2565,9 +2564,14 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         }
         // The grip is the player's own and already reaches the pad as the left
         // shoulder, so all that is added here is the trigger.
+        if (knifeUp || nowMelee < s_strikeUntil)
+            pad.bLeftTrigger = 0;
         if (nowMelee < s_strikeUntil)
             pad.bRightTrigger = 255;
     }
+
+    if ((pad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0)
+        pad.bLeftTrigger = 0;
 
     // ---- The reload button drops the magazine (2026-09-25) -----------------
     // User: "drop the magazine should just be done regularly holding the aim
