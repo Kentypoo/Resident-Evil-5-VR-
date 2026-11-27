@@ -48,6 +48,16 @@ bool IsSlideHandgun(int wid)
     }
 }
 
+bool IsShotgunWeaponId(int wid)
+{
+    switch (wid) {
+    case 0x04: case 0x16: case 0x17: case 0x19:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void ApplyLocalPitchDeg(float m[9], float deg)
 {
     constexpr float kPi = 3.14159265358979f;
@@ -2191,6 +2201,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         // Letting go before the magazine arrives puts the old one back exactly
         // as it was. An abandoned reload should cost you the time it wasted and
         // nothing else.
+        static bool s_shellMode = false;
         if (settings.manualReload && haveHead && handPose[gunIdx].tracked && handPose[offIdx].tracked) {
             // The belt, measured against the head like every other zone here,
             // so leaning forward brings the pouch to meet your hand.
@@ -2257,17 +2268,36 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 }
                 s_stage = 0;
                 s_mag = nullptr;
+                s_shellMode = false;
                 g_magInHand = false;
                 g_reloadCarrying = false;
             };
 
             if (s_stage == 0) {
-                if (offGrip && !s_wasOffGrip && atThePouch && g_magOutAt != 0) {
+                const bool isShotgun = IsShotgunWeaponId(gripInfo.weaponId);
+                if (offGrip && !s_wasOffGrip && atThePouch && (g_magOutAt != 0 || isShotgun)) {
                     AmmoSlot mag;
                     if (!Ammo_Held(mag)) {
                         Log_Printf("Reload: nothing in hand that takes a magazine");
                     } else if (mag.loaded >= mag.capacity) {
                         Log_Printf("Reload: already full, %d of %d", mag.loaded, mag.capacity);
+                    } else if (isShotgun) {
+                        if (mag.reserve <= 0) {
+                            Log_Printf("Reload: no shotgun shells left");
+                            XrInput_Pulse(offIdx, 0.3f, 0.03f);
+                        } else {
+                            s_mag = mag.mag;
+                            s_hadLoaded = mag.loaded;
+                            s_hadReserve = mag.reserve;
+                            s_shellMode = true;
+                            s_stage = 1;
+                            s_stageAt = nowHol;
+                            g_magInHand = true;
+                            g_reloadCarrying = true;
+                            XrInput_Pulse(offIdx, 0.7f, 0.05f);
+                            Log_Printf("Reload: shotgun shell in hand (%d of %d, %d spare)",
+                                mag.loaded, mag.capacity, mag.reserve);
+                        }
                     } else {
                         if (g_ejectedMag && g_ejectedMag != mag.mag) {
                             g_ejectedRounds = 0;
@@ -2282,6 +2312,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             s_mag = mag.mag;
                             s_hadLoaded = mag.loaded;
                             s_hadReserve = mag.reserve;
+                            s_shellMode = false;
                             s_stage = 1;
                             s_stageAt = nowHol;
                             g_magInHand = true;
@@ -2293,11 +2324,52 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     }
                 }
             } else if (s_stage == 1) {
+                const float seatMetres = s_shellMode ? 0.28f : kSeatMetres;
+                const ULONGLONG debounceMs = s_shellMode ? 120ull : 180ull;
                 if (!offGrip) {
                     dropIt("let go before it got there");
                 } else if (nowHol - s_stageAt > kGiveUpMs) {
                     dropIt("carried too long");
-                } else if ((nowHol - s_stageAt >= 180) && toGun < kSeatMetres) {
+                } else if ((nowHol - s_stageAt >= debounceMs) && toGun < seatMetres) {
+                    if (s_shellMode) {
+                        int newLoaded = 0, cap = 0, newReserve = 0;
+                        const int res = Ammo_LoadOneShell(s_mag, 0x0203u, &newLoaded, &cap, &newReserve);
+                        if (res == 1) {
+                            s_stage = 0;
+                            s_mag = nullptr;
+                            s_shellMode = false;
+                            g_magInHand = false;
+                            g_gameReloading = false;
+                            g_reloadCarrying = false;
+                            g_magOutAt = 0;
+                            if (settings.reloadSounds)
+                                Sound_Play("magin");
+                            XrInput_Pulse(offIdx, 0.9f, 0.05f);
+                            XrInput_Pulse(gunIdx, 0.9f, 0.05f);
+                            Log_Printf("Reload: shotgun shell in - %d of %d (%d spare)",
+                                newLoaded, cap, newReserve);
+                        } else if (res == 2) {
+                            s_seatedWith = newLoaded;
+                            s_stage = 2;
+                            s_stageAt = nowHol;
+                            s_shellMode = false;
+                            g_reloadAskAt = nowHol;
+                            g_magInHand = false;
+                            g_gameReloading = true;
+                            g_magOutAt = 0;
+                            if (settings.reloadSounds)
+                                Sound_Play("magin");
+                            XrInput_Pulse(offIdx, 0.9f, 0.05f);
+                            XrInput_Pulse(gunIdx, 0.9f, 0.05f);
+                            Log_Printf("Reload: final shotgun shell - asking the game to load it");
+                        } else {
+                            s_stage = 0;
+                            s_mag = nullptr;
+                            s_shellMode = false;
+                            g_magInHand = false;
+                            g_reloadCarrying = false;
+                        }
+                    } else {
                     // THE GAME DOES THE LOADING (2026-09-25, user: "the nice
                     // thing about the in game reload function, is that it also
                     // has the sound effects of the reload ... and animations of
@@ -2396,6 +2468,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         XrInput_Pulse(gunIdx, 1.0f, 0.07f);
                         Log_Printf("Reload: magazine in - asking the game to load it");
                     }
+                    }
                 }
             } else {
                 // Waiting for that reload to land. It is the game's now, so all
@@ -2408,6 +2481,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 if (loaded) {
                     s_stage = 0;
                     s_mag = nullptr;
+                    s_shellMode = false;
                     g_gameReloading = false;
                     g_reloadCarrying = false;
                     Log_Printf("Reload: loaded, %d of %d", now.loaded, now.capacity);
@@ -2424,12 +2498,14 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         Log_Printf("Reload: the game did not take the press and there was nothing to load");
                     s_stage = 0;
                     s_mag = nullptr;
+                    s_shellMode = false;
                     g_gameReloading = false;
                     g_reloadCarrying = false;
                 }
             }
             s_wasOffGrip = offGrip;
         } else if (g_reloadCarrying || g_magInHand || g_gameReloading) {
+            s_shellMode = false;
             g_reloadCarrying = false;
             g_magInHand = false;
             g_gameReloading = false;
@@ -2639,6 +2715,9 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         Sound_Play("sliderelease");
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.04f);
                     Log_Printf("Reload: slide released, %d of %d ready", mag.loaded, mag.capacity);
+                } else if (IsShotgunWeaponId(gripInfo.weaponId)) {
+                    XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.25f, 0.02f);
+                    Log_Printf("Reload: shotgun loads one shell at a time from your belt");
                 } else if (mag.loaded <= 0) {
                     // Fired dry. There is nothing to take out of the books, but
                     // there is still a magazine in the weapon and you have just

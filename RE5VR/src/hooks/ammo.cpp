@@ -1,6 +1,7 @@
 #include "ammo.h"
 
 #include "aim_finder.h"
+#include "camera_rig_hook.h"
 
 #include "../util/log.h"
 
@@ -85,6 +86,18 @@ bool TryWriteInt(void* at, int value)
         return false;
     __try {
         *static_cast<volatile int*>(at) = value;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TryWriteByte(void* at, unsigned char value)
+{
+    if (!at)
+        return false;
+    __try {
+        *static_cast<volatile unsigned char*>(at) = value;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -537,4 +550,89 @@ bool Ammo_Seat(int* tookOut)
         *tookOut = take;
     Log_Printf("Ammo: magazine in, %d round(s) taken, %d left in the bag", take, s.reserve - take);
     return true;
+}
+
+int Ammo_LoadOneShell(unsigned char* magPtr, unsigned ammoItemId,
+    int* outLoaded, int* outCapacity, int* outTotalReserve)
+{
+    AmmoSlot s;
+    const bool haveSlot = (magPtr && Ammo_ReadSlot(magPtr, s)) || Ammo_Held(s);
+    if (!haveSlot || s.capacity <= 0 || s.loaded < 0 || s.loaded >= s.capacity || s.reserve <= 0)
+        return 0;
+
+    void* ctrl = CameraRigHook_GetPlayerController();
+    if (!ctrl)
+        return 0;
+    unsigned char* character = nullptr;
+    if (!TryRead(&character, static_cast<unsigned char*>(ctrl) + 0x140, sizeof(character)) || !character)
+        return 0;
+
+    int totalReserve = 0;
+    unsigned char* bestMultiSlot = nullptr;
+    int bestMultiCount = 0;
+    unsigned char* anyOneSlot = nullptr;
+    for (int i = 0; i < 24; ++i) {
+        unsigned char* slotAddr = character + 0x21A0 + 4 + i * 0x30;
+        unsigned char slot[0x30] = {};
+        if (!TryRead(slot, slotAddr, sizeof(slot)))
+            break;
+        if (slot[0x29] != 1)
+            continue;
+        unsigned int itemId = 0;
+        int count = 0;
+        std::memcpy(&itemId, slot + 0x04, sizeof(itemId));
+        std::memcpy(&count, slot + 0x08, sizeof(count));
+        if (itemId != ammoItemId || count <= 0 || count > 1000)
+            continue;
+        totalReserve += count;
+        if (count > 1) {
+            if (!bestMultiSlot || count < bestMultiCount) {
+                bestMultiSlot = slotAddr;
+                bestMultiCount = count;
+            }
+        } else if (!anyOneSlot) {
+            anyOneSlot = slotAddr;
+        }
+    }
+
+    if (totalReserve <= 0)
+        return 0;
+    if (totalReserve == 1) {
+        if (outLoaded)
+            *outLoaded = s.loaded;
+        if (outCapacity)
+            *outCapacity = s.capacity;
+        if (outTotalReserve)
+            *outTotalReserve = 1;
+        return 2;
+    }
+
+    unsigned char* targetSlot = bestMultiSlot ? bestMultiSlot : anyOneSlot;
+    if (!targetSlot)
+        return 0;
+    const int targetCount = bestMultiSlot ? bestMultiCount : 1;
+    if (targetCount > 1) {
+        if (!TryWriteInt(targetSlot + 0x08, targetCount - 1))
+            return 0;
+    } else {
+        TryWriteInt(targetSlot + 0x08, 0);
+        TryWriteInt(targetSlot + 0x04, 0);
+        TryWriteInt(targetSlot + 0x0C, 0);
+        TryWriteByte(targetSlot + 0x29, 0);
+    }
+
+    if (!Ammo_SetLoadedFor(s.mag, s.loaded + 1))
+        return 0;
+    const int idx = SlotFor(s.mag);
+    TryWriteInt(s.mag + kOffReserve, totalReserve - 1);
+    if (idx >= 0)
+        g_slots[idx].reserve = totalReserve - 1;
+
+    if (outLoaded)
+        *outLoaded = s.loaded + 1;
+    if (outCapacity)
+        *outCapacity = s.capacity;
+    if (outTotalReserve)
+        *outTotalReserve = totalReserve - 1;
+    return 1;
 }

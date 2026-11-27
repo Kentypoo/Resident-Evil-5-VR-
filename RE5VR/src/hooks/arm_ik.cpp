@@ -10587,6 +10587,16 @@ void MoveTheMagazine(const XrInputSettings& settings)
         return;
     }
 
+    {
+        const int magWid = ReadEquippedWeaponId(g_body.character);
+        if (magWid == 0x04 || magWid == 0x16 || magWid == 0x17 || magWid == 0x19) {
+            g_magFalling = false;
+            g_magWasInHand = false;
+            g_magWasState = 0;
+            return;
+        }
+    }
+
     static unsigned char* s_lastMagSkObj = nullptr;
     if (sk->object != s_lastMagSkObj) {
         s_lastMagSkObj = sk->object;

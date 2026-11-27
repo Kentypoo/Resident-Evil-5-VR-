@@ -111,3 +111,11 @@ void Ammo_FindTheBag();
 bool Ammo_Eject(bool keepTheRounds);
 bool Ammo_EjectSlot(unsigned char* magPtr, bool keepTheRounds);
 bool Ammo_Seat(int* tookOut);
+
+// Loads 1 shell into a tube-fed weapon (e.g. shotgun, ammoItemId = 0x0203)
+// by honestly deducting 1 from the player's inventory stack at character+0x21A0.
+// Returns: 1 = loaded 1 shell directly, 2 = only 1 shell left in inventory
+// (caller should trigger native reload so RE5 deletes the empty stack cleanly),
+// 0 = full / no ammo / unavailable.
+int Ammo_LoadOneShell(unsigned char* magPtr, unsigned ammoItemId,
+    int* outLoaded, int* outCapacity, int* outTotalReserve);
