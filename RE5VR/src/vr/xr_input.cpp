@@ -76,6 +76,20 @@ void ApplyLocalRollCwDeg(float m[9], float deg)
     }
 }
 
+void ApplyLocalYawRightDeg(float m[9], float deg)
+{
+    constexpr float kPi = 3.14159265358979f;
+    const float rad = deg * (kPi / 180.0f);
+    const float c = std::cos(rad);
+    const float s = std::sin(rad);
+    for (int k = 0; k < 3; ++k) {
+        const float rightK = m[k];
+        const float fwdK = m[6 + k];
+        m[k] = c * rightK - s * fwdK;
+        m[6 + k] = s * rightK + c * fwdK;
+    }
+}
+
 XrInstance g_instance = XR_NULL_HANDLE;
 XrSession g_session = XR_NULL_HANDLE;
 XrActionSet g_actionSet = XR_NULL_HANDLE;
@@ -1298,6 +1312,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 location.pose.orientation.z, location.pose.orientation.w);
             VRBridge_ApplyDashboardStageComp(nullptr, aimMat.m);
             if (isGun) {
+                ApplyLocalYawRightDeg(aimMat.m, 4.0f);
                 ApplyLocalPitchDeg(aimMat.m, -24.0f);
                 ApplyLocalRollCwDeg(aimMat.m, -5.0f);
             }
@@ -1362,6 +1377,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     }
 
     if (isGun && handPose[gunHand].tracked) {
+        ApplyLocalYawRightDeg(handPose[gunHand].rot, 4.0f);
         ApplyLocalPitchDeg(handPose[gunHand].rot, -24.0f);
         ApplyLocalRollCwDeg(handPose[gunHand].rot, -5.0f);
         const float* f = handPose[gunHand].rot + 6;
