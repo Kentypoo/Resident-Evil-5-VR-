@@ -9844,6 +9844,7 @@ bool g_learnPrimed = false;
 float g_learnStart[kMaxGunJoints][3];
 float g_learnFar[kMaxGunJoints];
 unsigned g_learnFirstMs[kMaxGunJoints];
+unsigned char g_learnParent[kMaxGunJoints];
 
 void KnownFilePath(char* out, size_t size)
 {
@@ -10071,6 +10072,7 @@ void LearnFrom(const GunSkeleton& sk, unsigned key)
         for (int j = 0; j < kMaxGunJoints; ++j) {
             g_learnFar[j] = 0.0f;
             g_learnFirstMs[j] = 0;
+            g_learnParent[j] = 0xFF;
         }
         Log_Printf("MagBone: weapon %08X is new - this reload is left alone so its magazine can be found", key);
     }
@@ -10080,6 +10082,9 @@ void LearnFrom(const GunSkeleton& sk, unsigned key)
     const float upm = g_solvedUpm > 1.0f ? g_solvedUpm : 85.8f;
     const unsigned ms = static_cast<unsigned>(GetTickCount64() - g_learnFrom);
     for (int j = 0; j < sk.count && j < kMaxGunJoints; ++j) {
+        unsigned char links[4] = {};
+        if (TryRead(links, sk.joints + j * kJointStride + kOffJointLinks, sizeof(links)))
+            g_learnParent[j] = links[1];
         float p[3];
         if (!JointWorldPos(sk.joints, j, p))
             continue;
@@ -10148,6 +10153,19 @@ void FinishLearning()
                 travel[b] = tb;
                 bone[b] = bb;
             }
+    if (n >= 2 && bone[0] >= 0 && bone[0] < kMaxGunJoints) {
+        const int par = g_learnParent[bone[0]];
+        for (int p = 1; p < n; ++p) {
+            if (bone[p] == par && travel[p] >= 15) {
+                const int tb = travel[0], bb = bone[0];
+                travel[0] = travel[p];
+                bone[0] = bone[p];
+                travel[p] = tb;
+                bone[p] = bb;
+                break;
+            }
+        }
+    }
     KnownWeapon* k = SlotFor(g_learnKey);
     if (!k)
         return;
@@ -10181,6 +10199,17 @@ bool ThisIsOurs(const void* character)
 void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
     const float rootPos[3], const float rootRot[9], const float rootT[9], float upm)
 {
+    {
+        const int slideWid = ReadEquippedWeaponId(g_body.character);
+        switch (slideWid) {
+        case 0x02: case 0x10: case 0x11: case 0x12: case 0x18:
+        case 0x1A: case 0x1E: case 0x1F: case 0x28: case 0x29:
+            break;
+        default:
+            return;
+        }
+    }
+
     static unsigned char* s_slideObj = nullptr;
     static int s_slideBone = -1;
     static bool s_haveSlideLockPose = false;
