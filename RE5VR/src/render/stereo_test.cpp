@@ -2023,7 +2023,8 @@ enum HudDrawClass { kNotHud, kHudPanel, kHudDrop };
 
 bool IsLaserGlowSprite(IDirect3DDevice9* dev, UINT prims)
 {
-    (void)prims; // 4 in the census; not needed to tell it apart
+    if (prims != 4 || !HudShaders_IsLaserSpriteVs())
+        return false;
     DWORD dst = 0;
     if (FAILED(dev->GetRenderState(D3DRS_DESTBLEND, &dst)) || dst != D3DBLEND_ONE)
         return false;
@@ -2329,6 +2330,8 @@ HudDrawClass ClassifyHudDraw(IDirect3DDevice9* pDevice, UINT prims)
     if (g_inTheatre)
         return kNotHud;
     if (isHud) {
+        if (!RenderTargetIsScreenShaped(pDevice))
+            return kNotHud;
         if (IsLaserGlowSprite(pDevice, prims)) {
             static bool logged = false;
             if (!logged) {

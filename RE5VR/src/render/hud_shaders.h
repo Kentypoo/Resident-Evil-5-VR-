@@ -12,5 +12,8 @@ void HudShaders_Install(IDirect3DDevice9* device);
 // True if the vertex and pixel shaders currently bound are the HUD's.
 bool HudShaders_IsHudDraw(IDirect3DDevice9* device);
 
+// True if the bound vertex shader is the shared laser-glow sprite VS (0x1D73ACCB).
+bool HudShaders_IsLaserSpriteVs();
+
 // For the menu's Status page: live HUD shaders recognised, and all shaders seen.
 void HudShaders_GetCounts(int* hudVertexShaders, int* hudPixelShaders, unsigned* shadersSeen);

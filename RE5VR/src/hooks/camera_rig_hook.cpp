@@ -9645,8 +9645,151 @@ bool g_skeletonHooked = false;
 bool g_poseDoneHooked = false;
 bool g_handReaderHooked = false;
 bool g_viewMatrixHooked = false;
+bool g_contextualMeleeHooked = false;
 int g_installAttempt = 0;
 unsigned long g_killDelta = 0; // read from the asm stub, so a plain long
+
+constexpr DWORD kRvaSUnitPlayer = 0xDB27DC;
+constexpr DWORD kRvaContextualMeleeUpdate = 0x87DDC0;
+constexpr BYTE kExpectedContextualMeleePrologue[12] = {
+    0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x81, 0xEC, 0xB4, 0x00, 0x00, 0x00
+};
+constexpr DWORD kRvaMeleeParamTable = 0xCFE430;
+
+using ContextualMeleeUpdateFn = void(__fastcall*)(void* act, void* edx);
+ContextualMeleeUpdateFn g_origContextualMeleeUpdate = nullptr;
+
+void CheckPlayerActiveInUnitPlayer()
+{
+    if (!g_playerController)
+        return;
+
+    static ULONGLONG s_noPlayerSinceMs = 0;
+    const uintptr_t moduleBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    unsigned char* sUnitPlayer = nullptr;
+    bool anyActivePlayer = false;
+    if (moduleBase && TryRead(&sUnitPlayer, reinterpret_cast<const void*>(moduleBase + kRvaSUnitPlayer), sizeof(sUnitPlayer))
+        && reinterpret_cast<uintptr_t>(sUnitPlayer) >= 0x10000) {
+        for (int i = 0; i < 4; ++i) {
+            unsigned char* pl = nullptr;
+            if (TryRead(&pl, sUnitPlayer + 0x24 + i * 4, sizeof(pl))
+                && reinterpret_cast<uintptr_t>(pl) >= 0x10000) {
+                anyActivePlayer = true;
+                break;
+            }
+        }
+    }
+
+    if (anyActivePlayer) {
+        s_noPlayerSinceMs = 0;
+        return;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    if (s_noPlayerSinceMs == 0) {
+        s_noPlayerSinceMs = now;
+        return;
+    }
+    if (now - s_noPlayerSinceMs >= 250ull) {
+        g_playerController = nullptr;
+        g_playerFarSinceMs = 0;
+        s_noPlayerSinceMs = 0;
+        Log_Printf("CameraRigHook: no active player in sUnitPlayer - clearing player controller for menu/theatre");
+    }
+}
+
+void __fastcall hkContextualMeleeUpdate(void* act, void* edx)
+{
+    if (!g_origContextualMeleeUpdate)
+        return;
+    if (!act || !CameraRigHook_IsGunMeleeFirstPersonActive()) {
+        g_origContextualMeleeUpdate(act, edx);
+        return;
+    }
+
+    unsigned char* actBytes = static_cast<unsigned char*>(act);
+    unsigned char* player = nullptr;
+    if (!TryRead(&player, actBytes + 0x18, sizeof(player)) || reinterpret_cast<uintptr_t>(player) < 0x10000) {
+        g_origContextualMeleeUpdate(act, edx);
+        return;
+    }
+
+    const unsigned char* pc = g_playerController;
+    unsigned char* ourChar = nullptr;
+    if (!pc || !TryRead(&ourChar, pc + kOffControllerCharacter, sizeof(ourChar)) || player != ourChar) {
+        g_origContextualMeleeUpdate(act, edx);
+        return;
+    }
+
+    uint8_t phase = 0;
+    if (TryRead(&phase, actBytes + 0x14, sizeof(phase)) && phase == 0) {
+        for (int step = 0; step < 24; ++step) {
+            g_origContextualMeleeUpdate(act, edx);
+            if (!TryRead(&phase, actBytes + 0x14, sizeof(phase)) || phase != 0)
+                break;
+        }
+        if (phase != 1)
+            return;
+    }
+
+    if (phase == 1) {
+        int atkType = -1;
+        int charType = -1;
+        uint8_t hitNow = 0;
+        uint8_t everHit = 0;
+        float curFrame = 0.0f;
+        float endFrame = 0.0f;
+        TryRead(&atkType, actBytes + 0x1C, sizeof(atkType));
+        TryRead(&charType, actBytes + 0x28, sizeof(charType));
+        TryRead(&hitNow, actBytes + 0x20, sizeof(hitNow));
+        TryRead(&everHit, actBytes + 0x22, sizeof(everHit));
+        TryRead(&curFrame, player + 0x398, sizeof(curFrame));
+        TryRead(&endFrame, player + 0x39C, sizeof(endFrame));
+
+        if (everHit == 0 && hitNow == 0) {
+            const float fastSpd = 6.0f;
+            TryWrite(player + 0x3A4, &fastSpd, sizeof(fastSpd));
+
+            const uintptr_t moduleBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+            uint32_t isSpecial = 1;
+            uint32_t slot = 0xFF;
+            uint32_t bitmask = 0;
+            if (moduleBase && charType >= 0 && charType < 16 && atkType >= 0 && atkType < 27) {
+                const unsigned char* entry = reinterpret_cast<const unsigned char*>(moduleBase + kRvaMeleeParamTable)
+                    + static_cast<size_t>(charType * 27 + atkType) * 0xA0;
+                TryRead(&isSpecial, entry + 0x1C, sizeof(isSpecial));
+                TryRead(&slot, entry + 0x60, sizeof(slot));
+                TryRead(&bitmask, entry + 0x68, sizeof(bitmask));
+            }
+
+            if (isSpecial == 0 && slot != 0xFF && bitmask != 0 && curFrame < 45.0f) {
+                uint32_t origBits = 0;
+                if (TryRead(&origBits, player + 0x448, sizeof(origBits))) {
+                    const uint32_t forcedBits = origBits | bitmask;
+                    TryWrite(player + 0x448, &forcedBits, sizeof(forcedBits));
+                    g_origContextualMeleeUpdate(act, edx);
+                    TryWrite(player + 0x448, &origBits, sizeof(origBits));
+                } else {
+                    g_origContextualMeleeUpdate(act, edx);
+                }
+            } else {
+                g_origContextualMeleeUpdate(act, edx);
+            }
+
+            uint8_t everHitAfter = 0;
+            if (TryRead(&everHitAfter, actBytes + 0x22, sizeof(everHitAfter)) && everHitAfter != 0)
+                Log_Printf("GunMelee: instant hit landed (atk=%d, frame=%.1f)", atkType, curFrame);
+            return;
+        }
+
+        const float recoverySpd = (endFrame > 1.0f && curFrame >= endFrame - 2.0f) ? 1.0f : 2.5f;
+        TryWrite(player + 0x3A4, &recoverySpd, sizeof(recoverySpd));
+        g_origContextualMeleeUpdate(act, edx);
+        return;
+    }
+
+    g_origContextualMeleeUpdate(act, edx);
+}
 
 // OURS ONLY (2026-09-27, user: "with the checkbox on, it bugs shadows out").
 //
@@ -10800,6 +10943,24 @@ void CameraRigHook_Install()
         }
     }
 
+    if (!g_contextualMeleeHooked) {
+        unsigned char* at = reinterpret_cast<unsigned char*>(moduleBase + kRvaContextualMeleeUpdate);
+        unsigned char sig[12] = {};
+        if (TryRead(sig, at, sizeof(sig))
+            && std::memcmp(sig, kExpectedContextualMeleePrologue, sizeof(kExpectedContextualMeleePrologue)) == 0) {
+            MH_STATUS st = MH_CreateHook(at, reinterpret_cast<void*>(&hkContextualMeleeUpdate),
+                reinterpret_cast<void**>(&g_origContextualMeleeUpdate));
+            if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+                st = MH_EnableHook(at);
+            g_contextualMeleeHooked = (st == MH_OK);
+            if (g_contextualMeleeHooked || sayIt)
+                Log_Printf("GunMelee: contextual melee update hook at exe+87DDC0 -> %s (%d)",
+                    g_contextualMeleeHooked ? "OK" : "FAILED", static_cast<int>(st));
+        } else if (sayIt) {
+            Log_Printf("GunMelee: contextual melee update prologue mismatch at exe+87DDC0");
+        }
+    }
+
     headshadow::Install(moduleBase, sayIt);
 
     if (!kInstallLegacyWriteHooks)
@@ -10847,7 +11008,7 @@ void CameraRigHook_RetryInstall()
         return;
 
     const bool allIn = g_rigsReadyHooked && g_skeletonHooked && g_poseDoneHooked && g_camDeltaHooked
-        && g_viewMatrixHooked;
+        && g_viewMatrixHooked && g_contextualMeleeHooked;
     if (allIn) {
         s_settled = true;
         if (g_installAttempt > 1)
@@ -11881,6 +12042,7 @@ void CameraRigHook_OnPresent()
 #if RE5VR_DIAGNOSTICS
     freezefind::Tick();
 #endif
+    CheckPlayerActiveInUnitPlayer();
     KeepTheRigCollapsed();
     TraceTheCamera();
     PinCameraToBody();
