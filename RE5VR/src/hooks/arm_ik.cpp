@@ -10461,8 +10461,11 @@ void UpdateMp5HalfReload(unsigned char* weapon, int magWid, int state, bool manu
 {
     (void)state;
     static unsigned char* s_mp5Obj = nullptr;
-    static int s_mp5HalfState = 0; // 0 idle, 1 playing half 1, 2 paused at mid, 3 playing half 2
-    static float s_mp5MidFrame = 0.0f;
+    static int s_mp5HalfState = 0; // 0 idle, 1 pulling bolt back, 2 held locked back, 3 snapping forward
+    static float s_mp5PullStart = 0.0f;
+    static float s_mp5PullDone = 0.0f;
+    static float s_mp5HoldFrame = 0.0f;
+    static float s_mp5SnapStart = 0.0f;
     static float s_mp5EndFrame = 0.0f;
 
     // Offsets on uModel motion layer 0 (+0x380), verified in re5dx9.exe:
@@ -10482,7 +10485,10 @@ void UpdateMp5HalfReload(unsigned char* weapon, int magWid, int state, bool manu
         }
         s_mp5Obj = nullptr;
         s_mp5HalfState = 0;
-        s_mp5MidFrame = 0.0f;
+        s_mp5PullStart = 0.0f;
+        s_mp5PullDone = 0.0f;
+        s_mp5HoldFrame = 0.0f;
+        s_mp5SnapStart = 0.0f;
         s_mp5EndFrame = 0.0f;
     };
 
@@ -10497,55 +10503,65 @@ void UpdateMp5HalfReload(unsigned char* weapon, int magWid, int state, bool manu
     const bool boltLocked = XrInput_Mp5BoltLocked();
     if (boltLocked) {
         if (s_mp5HalfState == 0 || s_mp5HalfState == 3) {
-            if (CallWeaponSetMotion(weapon, kReloadMotId, 0.0f, 0.0f, 1.0f, 4u)) {
+            if (CallWeaponSetMotion(weapon, kReloadMotId, 0.0f, 25.0f, 1.0f, 4u)) {
                 float endF = 0.0f;
                 if (TryRead(&endF, weapon + kOffMotEnd, sizeof(endF)) && endF > 10.0f && endF < 1000.0f) {
+                    const float scale = endF / 180.0f;
                     s_mp5Obj = weapon;
                     s_mp5EndFrame = endF;
-                    s_mp5MidFrame = endF * 0.50f;
+                    s_mp5PullStart = 25.0f * scale;
+                    s_mp5PullDone = 38.0f * scale;
+                    s_mp5HoldFrame = 130.0f * scale;
+                    s_mp5SnapStart = 148.0f * scale;
                     s_mp5HalfState = 1;
-                    Log_Printf("MP5Reload: half 1 started (0.0 -> %.1f of %.1f)", s_mp5MidFrame, s_mp5EndFrame);
+                    if (std::fabs(scale - 1.0f) > 0.02f)
+                        CallWeaponSetMotion(weapon, kReloadMotId, 0.0f, s_mp5PullStart, 1.0f, 4u);
+                    Log_Printf("MP5Reload: half 1 started immediately (%.1f -> %.1f, hold %.1f of %.1f)",
+                        s_mp5PullStart, s_mp5PullDone, s_mp5HoldFrame, s_mp5EndFrame);
                 }
             }
         } else if (s_mp5HalfState == 1) {
             unsigned short motId = 0;
             float curF = 0.0f;
             if (!TryRead(&motId, weapon + kOffMotId, sizeof(motId)) || motId != kReloadMotId) {
-                CallWeaponSetMotion(weapon, kReloadMotId, 0.0f, s_mp5MidFrame, 0.0f, 4u);
+                CallWeaponSetMotion(weapon, kReloadMotId, 0.0f, s_mp5HoldFrame, 0.0f, 4u);
                 const float zero = 0.0f;
-                TryWrite(weapon + kOffMotCur, &s_mp5MidFrame, sizeof(s_mp5MidFrame));
-                TryWrite(weapon + kOffMotNext, &s_mp5MidFrame, sizeof(s_mp5MidFrame));
+                TryWrite(weapon + kOffMotCur, &s_mp5HoldFrame, sizeof(s_mp5HoldFrame));
+                TryWrite(weapon + kOffMotNext, &s_mp5HoldFrame, sizeof(s_mp5HoldFrame));
                 TryWrite(weapon + kOffMotSpd, &zero, sizeof(zero));
                 s_mp5HalfState = 2;
-                Log_Printf("MP5Reload: paused at midpoint (frame %.1f / %.1f)", s_mp5MidFrame, s_mp5EndFrame);
-            } else if (TryRead(&curF, weapon + kOffMotCur, sizeof(curF)) && curF >= s_mp5MidFrame) {
+                Log_Printf("MP5Reload: charging handle locked back (holding frame %.1f / %.1f)", s_mp5HoldFrame, s_mp5EndFrame);
+            } else if (TryRead(&curF, weapon + kOffMotCur, sizeof(curF)) && curF >= s_mp5PullDone) {
+                CallWeaponSetMotion(weapon, kReloadMotId, 0.0f, s_mp5HoldFrame, 0.0f, 4u);
                 const float zero = 0.0f;
-                TryWrite(weapon + kOffMotCur, &s_mp5MidFrame, sizeof(s_mp5MidFrame));
-                TryWrite(weapon + kOffMotNext, &s_mp5MidFrame, sizeof(s_mp5MidFrame));
+                TryWrite(weapon + kOffMotCur, &s_mp5HoldFrame, sizeof(s_mp5HoldFrame));
+                TryWrite(weapon + kOffMotNext, &s_mp5HoldFrame, sizeof(s_mp5HoldFrame));
                 TryWrite(weapon + kOffMotSpd, &zero, sizeof(zero));
                 s_mp5HalfState = 2;
-                Log_Printf("MP5Reload: paused at midpoint (frame %.1f / %.1f)", s_mp5MidFrame, s_mp5EndFrame);
+                Log_Printf("MP5Reload: charging handle locked back (holding frame %.1f / %.1f)", s_mp5HoldFrame, s_mp5EndFrame);
             }
         } else if (s_mp5HalfState == 2) {
             unsigned short motId = 0;
             if (!TryRead(&motId, weapon + kOffMotId, sizeof(motId)) || motId != kReloadMotId)
-                CallWeaponSetMotion(weapon, kReloadMotId, 0.0f, s_mp5MidFrame, 0.0f, 4u);
+                CallWeaponSetMotion(weapon, kReloadMotId, 0.0f, s_mp5HoldFrame, 0.0f, 4u);
             const float zero = 0.0f;
-            TryWrite(weapon + kOffMotCur, &s_mp5MidFrame, sizeof(s_mp5MidFrame));
-            TryWrite(weapon + kOffMotNext, &s_mp5MidFrame, sizeof(s_mp5MidFrame));
+            TryWrite(weapon + kOffMotCur, &s_mp5HoldFrame, sizeof(s_mp5HoldFrame));
+            TryWrite(weapon + kOffMotNext, &s_mp5HoldFrame, sizeof(s_mp5HoldFrame));
             TryWrite(weapon + kOffMotSpd, &zero, sizeof(zero));
         }
     } else {
         if (s_mp5HalfState == 1 || s_mp5HalfState == 2) {
-            CallWeaponSetMotion(weapon, kReloadMotId, 0.0f, s_mp5MidFrame, 1.0f, 4u);
+            CallWeaponSetMotion(weapon, kReloadMotId, 0.0f, s_mp5SnapStart, 1.0f, 4u);
             s_mp5HalfState = 3;
-            Log_Printf("MP5Reload: half 2 playing on reload press (%.1f -> %.1f)", s_mp5MidFrame, s_mp5EndFrame);
+            Log_Printf("MP5Reload: slide snapping forward on reload press (%.1f -> %.1f)", s_mp5SnapStart, s_mp5EndFrame);
         } else if (s_mp5HalfState == 3) {
             unsigned short motId = 0;
             float curF = 0.0f;
             if (!TryRead(&motId, weapon + kOffMotId, sizeof(motId)) || motId != kReloadMotId
                 || !TryRead(&curF, weapon + kOffMotCur, sizeof(curF)) || curF >= s_mp5EndFrame - 1.0f) {
                 restoreAndReset();
+            } else if (curF < s_mp5SnapStart - 5.0f) {
+                CallWeaponSetMotion(weapon, kReloadMotId, 0.0f, s_mp5SnapStart, 1.0f, 4u);
             }
         }
     }
@@ -10801,7 +10817,8 @@ void MoveTheMagazine(const XrInputSettings& settings)
 
     const int parts[kMagParts] = { bone, withBone };
 
-    if (state == 3) {
+    const bool pinMp5Seated = (magWid == 0x13 && state == 0 && XrInput_Mp5BoltLocked());
+    if (state == 3 || pinMp5Seated) {
         // Pinned. The magazine was put here by your hand and the animation is
         // not allowed to argue with that.
         if (!haveRoot)
@@ -10822,7 +10839,7 @@ void MoveTheMagazine(const XrInputSettings& settings)
         }
         g_magFalling = false;
         g_magWasInHand = false;
-        g_magWasState = 3;
+        g_magWasState = state;
         return;
     }
 
