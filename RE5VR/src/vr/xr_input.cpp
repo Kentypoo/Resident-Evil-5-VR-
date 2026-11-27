@@ -225,6 +225,7 @@ void ClearSavedEjectedRounds(unsigned char* mag)
         }
 }
 std::atomic<bool> g_slideLockedBack{ false };
+std::atomic<bool> g_mp5BoltLocked{ false };
 int g_slideLockedWeaponId = -1;
 // Set when the magazine reaches the weapon, read a few hundred lines later
 // where the pad is assembled. See the reload block for why the game is asked
@@ -2796,6 +2797,10 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     g_slideLockedWeaponId = -1;
                 }
             }
+            if (g_mp5BoltLocked.load(std::memory_order_relaxed)
+                && curGrip.weaponId >= 0 && curGrip.weaponId != 0x13) {
+                g_mp5BoltLocked.store(false, std::memory_order_release);
+            }
             AmmoSlot curMag;
             if (Ammo_Held(curMag) && curMag.capacity > 0) {
                 if (g_magOutAt != 0 && g_magOutMag && curMag.mag != g_magOutMag)
@@ -2815,6 +2820,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 if (curMag.loaded == 0 && !g_magOutAt && !g_gameReloading
                     && settings.reloadKeepsRounds && GetSavedEjectedRounds(curMag.mag) > 0) {
                     SetMagOut(nowPad, curMag.mag, curGrip.weaponId);
+                    if (curGrip.weaponId == 0x13)
+                        g_mp5BoltLocked.store(true, std::memory_order_release);
                 }
                 s_prevMagPtr = curMag.mag;
                 s_prevMagLoaded = curMag.loaded;
@@ -2839,6 +2846,13 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         Sound_Play("sliderelease");
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.04f);
                     Log_Printf("Reload: slide released, %d of %d ready", mag.loaded, mag.capacity);
+                } else if (g_mp5BoltLocked.load(std::memory_order_acquire)
+                    && !g_magInHand && !g_magOutAt && (mag.loaded > 0 || g_gameReloading)) {
+                    g_mp5BoltLocked.store(false, std::memory_order_release);
+                    if (settings.reloadSounds)
+                        Sound_Play("sliderelease");
+                    XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.04f);
+                    Log_Printf("Reload: MP5 bolt released (%d of %d ready)", mag.loaded, mag.capacity);
                 } else if (IsShotgunWeaponId(gripInfo.weaponId)) {
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.25f, 0.02f);
                     Log_Printf("Reload: shotgun loads one shell at a time from your belt");
@@ -2856,6 +2870,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         g_ejectedMag = nullptr;
                     }
                     SetMagOut(nowPad, mag.mag, gripInfo.weaponId);
+                    if (gripInfo.weaponId == 0x13)
+                        g_mp5BoltLocked.store(true, std::memory_order_release);
                     if (settings.reloadSounds)
                         Sound_Play("magout");
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.05f);
@@ -2869,6 +2885,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     g_ejectedMag = mag.mag;
                     Ammo_EjectSlot(mag.mag, settings.reloadKeepsRounds);
                     SetMagOut(nowPad, mag.mag, gripInfo.weaponId);
+                    if (gripInfo.weaponId == 0x13)
+                        g_mp5BoltLocked.store(true, std::memory_order_release);
                     if (settings.reloadSounds)
                         Sound_Play("magout");
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.05f);
@@ -2909,7 +2927,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         {
             AmmoSlot mag;
             const bool empty = Ammo_Held(mag) && mag.capacity > 0 && mag.loaded <= 0;
-            const bool slideHeld = g_slideLockedBack.load(std::memory_order_acquire);
+            const bool slideHeld = g_slideLockedBack.load(std::memory_order_acquire) || g_mp5BoltLocked.load(std::memory_order_acquire);
             if ((empty || slideHeld) && aiming) {
                 const bool pulling = pad.bRightTrigger > 128;
                 pad.bRightTrigger = 0;
@@ -2948,6 +2966,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             g_slideLockedBack.store(false, std::memory_order_release);
             g_slideLockedWeaponId = -1;
         }
+        g_mp5BoltLocked.store(false, std::memory_order_release);
     }
 
     AcquireSRWLockExclusive(&g_lock);
@@ -3047,4 +3066,9 @@ void XrInput_OnInstanceDestroyed()
 bool XrInput_IsSlideLockedBack()
 {
     return g_slideLockedBack.load(std::memory_order_acquire);
+}
+
+bool XrInput_Mp5BoltLocked()
+{
+    return g_mp5BoltLocked.load(std::memory_order_acquire);
 }

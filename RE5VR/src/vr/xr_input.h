@@ -590,6 +590,7 @@ unsigned long long XrInput_LastShotMs();
 // True when a semi-auto handgun was fired empty under manual reload and its
 // slide is locked back awaiting a manual slide release press after reload.
 bool XrInput_IsSlideLockedBack();
+bool XrInput_Mp5BoltLocked();
 
 // The pad built from the last sync. False when motion controllers are off, a
 // controller hasn't answered recently, or VR isn't running.
