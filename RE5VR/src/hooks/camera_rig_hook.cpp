@@ -2153,6 +2153,7 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
 
     static unsigned long long s_lastLowOrAttackedMs = 0;
     static unsigned long long s_lastDuckMs = 0;
+    static unsigned long long s_stillWaitSinceMs = 0;
 
     unsigned char* character = nullptr;
     TryRead(&character, controller + kOffControllerCharacter, sizeof(character));
@@ -2172,6 +2173,7 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         g_lastWeaponOrAimNeckMs = 0;
         s_lastLowOrAttackedMs = 0;
         s_lastDuckMs = 0;
+        s_stillWaitSinceMs = 0;
     }
 
     const bool isAiming = CameraRigHook_IsPlayerAiming(controller);
@@ -2229,16 +2231,23 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         // Non-standing animation (e.g. vault/crouch/climb): follow animation height without overwriting standing rig.
         return;
     } else {
-        // Converge standing neck height toward true settled upright neck height (both up and down)
-        // so post-ladder/post-jump transitions never lock Chris too tall or too low.
+        // Converge standing neck height gently ONLY during sustained idle wait (never snap up
+        // on walk/turn/partner-proximity stride peaks, which caused a 5 cm vertical bounce).
         const bool stillWait = haveActName
             && (std::strstr(actName, "pl_act_wait") != nullptr || std::strstr(actName, "pl_act_relax") != nullptr);
+        if (settledUpright && stillWait) {
+            if (s_stillWaitSinceMs == 0)
+                s_stillWaitSinceMs = now;
+        } else {
+            s_stillWaitSinceMs = 0;
+        }
         if (settledUpright) {
-            if (stillWait && std::fabs(rigNow[1] - g_standingRigNeck[1]) > 0.5f) {
-                g_standingRigNeck[1] += (rigNow[1] - g_standingRigNeck[1]) * 0.25f;
+            if (stillWait && s_stillWaitSinceMs != 0 && (now - s_stillWaitSinceMs) >= 350ull
+                && std::fabs(rigNow[1] - g_standingRigNeck[1]) > 2.0f) {
+                g_standingRigNeck[1] += (rigNow[1] - g_standingRigNeck[1]) * 0.10f;
                 g_standingRigNeck[0] = rigNow[0];
                 g_standingRigNeck[2] = rigNow[2];
-            } else if (!stillWait && rigNow[1] > g_standingRigNeck[1] + 2.5f) {
+            } else if (!stillWait && g_standingRigNeck[1] < 140.0f && rigNow[1] > g_standingRigNeck[1] + 10.0f) {
                 g_standingRigNeck[1] = rigNow[1];
             }
         }

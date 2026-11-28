@@ -381,6 +381,9 @@ HRESULT WINAPI hkPresent(IDirect3DDevice9* This, const RECT* pSourceRect, const 
         }
     }
 
+    // Render VR-only 3D overlays (e.g. held shotgun shell) before flatscreen theatre capture.
+    StereoTest_DrawOverlays(This);
+
     // The theatre first, then the menu on top of it. A menu or a cutscene has
     // been drawn flat across the whole back buffer; this copies it onto a
     // screen in each eye. The mod's own menu is drawn afterwards so that it
@@ -420,8 +423,8 @@ HRESULT WINAPI hkPresent(IDirect3DDevice9* This, const RECT* pSourceRect, const 
 
 HRESULT WINAPI hkEndScene(IDirect3DDevice9* This)
 {
-    // The menu's own scene: none of the per-frame work below belongs to it.
-    if (Menu_IsDrawing())
+    // The menu's / overlay's own scene: none of the per-frame work below belongs to it.
+    if (Menu_IsDrawing() || StereoTest_IsOverlayDrawing())
         return oEndScene(This);
     ++g_frameCounter;
 

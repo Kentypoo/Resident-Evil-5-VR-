@@ -1,5 +1,6 @@
 #include "stereo_test.h"
 #include "../hooks/camera_rig_hook.h"
+#include "../hooks/arm_ik.h"
 #include "../hooks/constant_probe.h"
 #include "../hooks/fade_probe.h"
 #include "../hooks/head_hide_probe.h"
@@ -260,6 +261,7 @@ void ReleaseTheatreCopy()
 // recorder (hud_probe.cpp) right after the decision, so it can say exactly
 // what VR did to each HUD draw. Game thread only.
 int g_stereoPath = kStereoPathOff;
+std::atomic<bool> g_overlayDrawing{ false };
 
 // See "2026-09-11 VR hole fixes" above BeginStereoDraw. '`' toggles them.
 bool g_frameFixes = true;
@@ -3517,4 +3519,354 @@ bool StereoTest_GetPanelPlacement(float distanceMeters, UINT frameWidth, UINT fr
         e.pxPerTanY = h / spanY;
     }
     return haveViews;
+}
+
+bool StereoTest_IsOverlayDrawing()
+{
+    return g_overlayDrawing.load(std::memory_order_acquire);
+}
+
+void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
+{
+    if (!dev || !g_enabled || g_inTheatre || g_suppressed || !g_stereoCacheValid)
+        return;
+    if (!XrInput_ShellInHand())
+        return;
+
+    float center[3] = {}, axis[3] = {}, up[3] = {}, right[3] = {};
+    float upm = 85.8f;
+    if (!ArmIk_GetOffHandShellPose(center, axis, up, right, &upm))
+        return;
+
+    if (!IsPlausibleCameraMatrix(g_stereoCacheBaseMatrix))
+        return;
+    CameraBasis baseCam = {};
+    DecomposeCameraMatrix(g_stereoCacheBaseMatrix, baseCam);
+
+    // Build a procedural 12-gauge shotgun shell in world space (total length ~6.8 cm).
+    const float s = upm / 100.0f;
+    constexpr int kSegs = 16;
+    constexpr float kTwoPi = 6.28318530718f;
+
+    float cosA[kSegs], sinA[kSegs];
+    for (int i = 0; i < kSegs; ++i) {
+        const float a = kTwoPi * static_cast<float>(i) / static_cast<float>(kSegs);
+        cosA[i] = std::cos(a);
+        sinA[i] = std::sin(a);
+    }
+
+    struct WorldTri {
+        float p[3][3];
+        float n[3];
+        DWORD color;
+    };
+    struct SortTri {
+        int idx;
+        float depth;
+    };
+    struct ShellVertex {
+        float x, y, z, rhw;
+        DWORD color;
+    };
+
+    WorldTri tris[256];
+    int triCount = 0;
+
+    float keyDir[3] = { 0.45f, 0.80f, 0.40f };
+    float fillDir[3] = { -0.50f, 0.35f, -0.55f };
+    {
+        const float kl = Length3(keyDir);
+        const float fl = Length3(fillDir);
+        for (int k = 0; k < 3; ++k) {
+            keyDir[k] /= kl;
+            fillDir[k] /= fl;
+        }
+    }
+
+    auto shadeColor = [&](const float p0[3], const float p1[3], const float p2[3], const float n[3],
+        float r, float g, float b, bool isBrass) -> DWORD {
+        const float triC[3] = {
+            (p0[0] + p1[0] + p2[0]) / 3.0f,
+            (p0[1] + p1[1] + p2[1]) / 3.0f,
+            (p0[2] + p1[2] + p2[2]) / 3.0f
+        };
+        float viewDir[3] = {
+            baseCam.camPos[0] - triC[0],
+            baseCam.camPos[1] - triC[1],
+            baseCam.camPos[2] - triC[2]
+        };
+        const float vl = Length3(viewDir);
+        if (vl > 1e-4f) {
+            viewDir[0] /= vl;
+            viewDir[1] /= vl;
+            viewDir[2] /= vl;
+        } else {
+            viewDir[0] = 0.0f;
+            viewDir[1] = 1.0f;
+            viewDir[2] = 0.0f;
+        }
+
+        const float hemi = 0.40f + 0.14f * n[1];
+        const float kd1 = (std::max)(0.0f, Dot3(n, keyDir));
+        const float kd2 = (std::max)(0.0f, Dot3(n, fillDir));
+        const float kdv = (std::max)(0.0f, Dot3(n, viewDir));
+        const float diff = hemi + 0.52f * kd1 + 0.22f * kd2 + 0.18f * kdv;
+
+        float spec = 0.0f;
+        if (isBrass) {
+            float h1[3] = { keyDir[0] + viewDir[0], keyDir[1] + viewDir[1], keyDir[2] + viewDir[2] };
+            const float hl1 = Length3(h1);
+            if (hl1 > 1e-4f) {
+                h1[0] /= hl1; h1[1] /= hl1; h1[2] /= hl1;
+                spec += std::pow((std::max)(0.0f, Dot3(n, h1)), 24.0f) * 0.65f;
+            }
+            float h2[3] = { fillDir[0] + viewDir[0], fillDir[1] + viewDir[1], fillDir[2] + viewDir[2] };
+            const float hl2 = Length3(h2);
+            if (hl2 > 1e-4f) {
+                h2[0] /= hl2; h2[1] /= hl2; h2[2] /= hl2;
+                spec += std::pow((std::max)(0.0f, Dot3(n, h2)), 18.0f) * 0.28f;
+            }
+        }
+
+        const auto toByte = [](float c) -> DWORD {
+            const float cl = c < 0.0f ? 0.0f : (c > 1.0f ? 1.0f : c);
+            return static_cast<DWORD>(cl * 255.0f + 0.5f);
+        };
+        const DWORD R = toByte((r / 255.0f) * diff + spec * 1.00f);
+        const DWORD G = toByte((g / 255.0f) * diff + spec * 0.92f);
+        const DWORD B = toByte((b / 255.0f) * diff + spec * 0.65f);
+        return D3DCOLOR_ARGB(255, R, G, B);
+    };
+
+    auto evalPt = [&](float zCm, float rCm, int seg, float out[3]) {
+        const float ca = cosA[seg % kSegs];
+        const float sa = sinA[seg % kSegs];
+        for (int k = 0; k < 3; ++k)
+            out[k] = center[k] + axis[k] * (zCm * s) + (right[k] * ca + up[k] * sa) * (rCm * s);
+    };
+
+    auto pushTri = [&](const float p0[3], const float p1[3], const float p2[3], const float n[3],
+        float r, float g, float b, bool isBrass) {
+        if (triCount >= 256)
+            return;
+        WorldTri& t = tris[triCount++];
+        std::memcpy(t.p[0], p0, sizeof(float) * 3);
+        std::memcpy(t.p[1], p1, sizeof(float) * 3);
+        std::memcpy(t.p[2], p2, sizeof(float) * 3);
+        std::memcpy(t.n, n, sizeof(float) * 3);
+        t.color = shadeColor(p0, p1, p2, n, r, g, b, isBrass);
+    };
+
+    auto pushBand = [&](float z0, float r0, float z1, float r1, float br, float bg, float bb,
+        bool isBrass, bool ribShade) {
+        const float dz = z1 - z0;
+        const float dr = r1 - r0;
+        for (int i = 0; i < kSegs; ++i) {
+            const int j = (i + 1) % kSegs;
+            float p00[3], p10[3], p01[3], p11[3];
+            evalPt(z0, r0, i, p00);
+            evalPt(z0, r0, j, p10);
+            evalPt(z1, r1, i, p01);
+            evalPt(z1, r1, j, p11);
+
+            const float aMid = kTwoPi * (static_cast<float>(i) + 0.5f) / static_cast<float>(kSegs);
+            const float cm = std::cos(aMid), sm = std::sin(aMid);
+            float n[3] = {};
+            if (std::fabs(dz) < 1e-4f) {
+                const float signZ = (dr < 0.0f) ? 1.0f : -1.0f;
+                for (int k = 0; k < 3; ++k)
+                    n[k] = axis[k] * signZ;
+            } else {
+                for (int k = 0; k < 3; ++k)
+                    n[k] = (right[k] * cm + up[k] * sm) * dz - axis[k] * dr;
+                const float nl = Length3(n);
+                if (nl > 1e-5f) {
+                    n[0] /= nl; n[1] /= nl; n[2] /= nl;
+                }
+            }
+
+            const float shadeMul = (ribShade && (i & 1)) ? 0.90f : 1.0f;
+            const float rr = br * shadeMul, gg = bg * shadeMul, bl = bb * shadeMul;
+            pushTri(p00, p10, p11, n, rr, gg, bl, isBrass);
+            pushTri(p00, p11, p01, n, rr, gg, bl, isBrass);
+        }
+    };
+
+    // Cylindrical profile segments (brass rim, brass head cup, red ribbed plastic hull, front crimp bevel).
+    pushBand(-3.40f, 1.08f, -3.12f, 1.08f, 230.0f, 195.0f, 90.0f, true, false);
+    pushBand(-3.12f, 1.08f, -3.12f, 0.98f, 212.0f, 169.0f, 56.0f, true, false);
+    pushBand(-3.12f, 0.98f, -1.60f, 0.98f, 212.0f, 169.0f, 56.0f, true, false);
+    pushBand(-1.60f, 0.98f, -1.55f, 0.94f, 165.0f, 24.0f, 24.0f, false, false);
+    pushBand(-1.55f, 0.94f, +3.10f, 0.94f, 204.0f, 30.0f, 30.0f, false, true);
+    pushBand(+3.10f, 0.94f, +3.40f, 0.66f, 158.0f, 21.0f, 21.0f, false, true);
+    // Rear brass annulus and silver primer disc.
+    pushBand(-3.40f, 0.30f, -3.40f, 1.08f, 207.0f, 164.0f, 52.0f, true, false);
+
+    // Front star-crimp cap (+axis) and rear center primer fan (-axis).
+    float frontCtr[3], backCtr[3];
+    const float posAxis[3] = { axis[0], axis[1], axis[2] };
+    const float negAxis[3] = { -axis[0], -axis[1], -axis[2] };
+    for (int k = 0; k < 3; ++k) {
+        frontCtr[k] = center[k] + axis[k] * (3.28f * s);
+        backCtr[k] = center[k] + axis[k] * (-3.40f * s);
+    }
+    for (int i = 0; i < kSegs; ++i) {
+        const int j = (i + 1) % kSegs;
+        float f0[3], f1[3], b0[3], b1[3];
+        evalPt(3.40f, 0.66f, i, f0);
+        evalPt(3.40f, 0.66f, j, f1);
+        pushTri(f0, f1, frontCtr, posAxis, 124.0f, 16.0f, 16.0f, false);
+
+        evalPt(-3.40f, 0.30f, i, b0);
+        evalPt(-3.40f, 0.30f, j, b1);
+        pushTri(b1, b0, backCtr, negAxis, 220.0f, 224.0f, 230.0f, true);
+    }
+
+    IDirect3DSurface9* bb = nullptr;
+    if (FAILED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb)
+        return;
+    D3DSURFACE_DESC desc = {};
+    if (FAILED(bb->GetDesc(&desc)) || desc.Width < 16 || desc.Height < 16) {
+        bb->Release();
+        return;
+    }
+
+    IDirect3DStateBlock9* saved = nullptr;
+    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &saved)))
+        saved = nullptr;
+    IDirect3DSurface9* oldRt = nullptr;
+    IDirect3DSurface9* oldDs = nullptr;
+    dev->GetRenderTarget(0, &oldRt);
+    dev->GetDepthStencilSurface(&oldDs);
+    dev->SetRenderTarget(0, bb);
+    dev->SetDepthStencilSurface(nullptr);
+
+    g_overlayDrawing.store(true, std::memory_order_release);
+    StereoTest_SetSuppressed(true);
+    const bool began = SUCCEEDED(dev->BeginScene());
+
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    dev->SetTexture(0, nullptr);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE,
+        D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE
+            | D3DCOLORWRITEENABLE_ALPHA);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+
+    D3DVIEWPORT9 whole = {};
+    whole.Width = desc.Width;
+    whole.Height = desc.Height;
+    whole.MaxZ = 1.0f;
+    dev->SetViewport(&whole);
+
+    const float fullW = static_cast<float>(desc.Width);
+    const float fullH = static_cast<float>(desc.Height);
+    const float halfW = fullW * 0.5f;
+
+    for (int eye = 0; eye < 2; ++eye) {
+        const float* m = (eye == 0) ? g_stereoCacheLeftMatrix : g_stereoCacheRightMatrix;
+        ShellVertex projVerts[256][3];
+        SortTri order[256];
+        int visCount = 0;
+
+        for (int ti = 0; ti < triCount; ++ti) {
+            const WorldTri& t = tris[ti];
+            const float triC[3] = {
+                (t.p[0][0] + t.p[1][0] + t.p[2][0]) / 3.0f,
+                (t.p[0][1] + t.p[1][1] + t.p[2][1]) / 3.0f,
+                (t.p[0][2] + t.p[1][2] + t.p[2][2]) / 3.0f
+            };
+            const float toCam[3] = {
+                baseCam.camPos[0] - triC[0],
+                baseCam.camPos[1] - triC[1],
+                baseCam.camPos[2] - triC[2]
+            };
+            if (Dot3(t.n, toCam) <= -0.15f)
+                continue;
+
+            bool behind = false;
+            float sumCw = 0.0f;
+            for (int v = 0; v < 3; ++v) {
+                const float x = t.p[v][0], y = t.p[v][1], z = t.p[v][2];
+                const float cw = m[12] * x + m[13] * y + m[14] * z + m[15];
+                if (cw <= 1.0f) {
+                    behind = true;
+                    break;
+                }
+                const float cx = m[0] * x + m[1] * y + m[2] * z + m[3];
+                const float cy = m[4] * x + m[5] * y + m[6] * z + m[7];
+                projVerts[ti][v].x = (cx / cw + 1.0f) * 0.5f * fullW - 0.5f;
+                projVerts[ti][v].y = (1.0f - cy / cw) * 0.5f * fullH - 0.5f;
+                projVerts[ti][v].z = 0.5f;
+                projVerts[ti][v].rhw = 1.0f / cw;
+                projVerts[ti][v].color = t.color;
+                sumCw += cw;
+            }
+            if (behind)
+                continue;
+            order[visCount].idx = ti;
+            order[visCount].depth = sumCw / 3.0f;
+            ++visCount;
+        }
+
+        if (visCount <= 0)
+            continue;
+
+        std::sort(order, order + visCount, [](const SortTri& a, const SortTri& b) {
+            return a.depth > b.depth;
+        });
+
+        ShellVertex drawBuf[256 * 3];
+        for (int vi = 0; vi < visCount; ++vi) {
+            const int ti = order[vi].idx;
+            drawBuf[vi * 3 + 0] = projVerts[ti][0];
+            drawBuf[vi * 3 + 1] = projVerts[ti][1];
+            drawBuf[vi * 3 + 2] = projVerts[ti][2];
+        }
+
+        const float halfX0 = eye ? halfW : 0.0f;
+        RECT halfRect = {
+            static_cast<LONG>(halfX0),
+            0,
+            static_cast<LONG>(halfX0 + halfW),
+            static_cast<LONG>(fullH)
+        };
+        dev->SetScissorRect(&halfRect);
+        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(visCount), drawBuf, sizeof(ShellVertex));
+    }
+
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    if (began)
+        dev->EndScene();
+    StereoTest_SetSuppressed(false);
+    g_overlayDrawing.store(false, std::memory_order_release);
+
+    if (oldRt) {
+        dev->SetRenderTarget(0, oldRt);
+        oldRt->Release();
+    }
+    if (oldDs) {
+        dev->SetDepthStencilSurface(oldDs);
+        oldDs->Release();
+    }
+    if (saved) {
+        saved->Apply();
+        saved->Release();
+    }
+    bb->Release();
 }

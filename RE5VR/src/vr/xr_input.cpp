@@ -170,6 +170,7 @@ volatile bool g_reloadCarrying = false;
 // touches the weapon, the second when the game has finished putting it in.
 // Only the first should write the magazine bone.
 volatile bool g_magInHand = false;
+volatile bool g_shellInHand = false;
 volatile bool g_gameReloading = false;
 // What was still in the magazine when it came out. Not spent, not banked -
 // remembered, and written back into the weapon for the single frame before
@@ -869,6 +870,11 @@ bool XrInput_GetTwoHand(bool* cupped)
 bool XrInput_ReloadCarrying()
 {
     return g_reloadCarrying;
+}
+
+bool XrInput_ShellInHand()
+{
+    return g_shellInHand;
 }
 
 int XrInput_MagazineHeld()
@@ -2314,11 +2320,11 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         if (settings.manualReload && haveHead && handPose[gunIdx].tracked && handPose[offIdx].tracked) {
             // The belt, measured against the head like every other zone here,
             // so leaning forward brings the pouch to meet your hand.
-            constexpr float kPouchUp = -0.42f;
-            constexpr float kPouchNear = 0.02f; // on your support side, not across the middle
-            constexpr float kPouchFar = 0.45f;
-            constexpr float kPouchBack = -0.20f;
-            constexpr float kPouchFwd = 0.45f;
+            constexpr float kPouchUp = -0.35f;
+            constexpr float kPouchNear = -0.05f; // on your support side, not across the middle
+            constexpr float kPouchFar = 0.50f;
+            constexpr float kPouchBack = -0.30f;
+            constexpr float kPouchFwd = 0.50f;
             constexpr float kSeatMetres = 0.20f; // the magazine reaching the well
             constexpr ULONGLONG kGiveUpMs = 15000;
 
@@ -2343,9 +2349,12 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             const float offUp = offRef[1];
             const float offFwd = -offRef[0] * sb + offRef[2] * cb;
             // Your support side, whichever hand it happens to be.
+            const bool isShotgun = IsShotgunWeaponId(gripInfo.weaponId);
             const float ownSide = gunIsLeft ? offRight : -offRight;
-            const bool atThePouch = offUp < kPouchUp && ownSide > kPouchNear && ownSide < kPouchFar
-                && offFwd > kPouchBack && offFwd < kPouchFwd;
+            const bool atThePouch = isShotgun
+                ? (offUp < -0.25f && ownSide > -0.15f && ownSide < 0.60f && offFwd > -0.35f && offFwd < 0.55f)
+                : (offUp < kPouchUp && ownSide > kPouchNear && ownSide < kPouchFar
+                    && offFwd > kPouchBack && offFwd < kPouchFwd);
 
             float span[3];
             for (int k = 0; k < 3; ++k)
@@ -2379,13 +2388,13 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 s_stage = 0;
                 s_mag = nullptr;
                 s_shellMode = false;
+                g_shellInHand = false;
                 g_magInHand = false;
                 g_reloadCarrying = false;
             };
 
             if (s_stage == 0) {
-                const bool isShotgun = IsShotgunWeaponId(gripInfo.weaponId);
-                if (offGrip && !s_wasOffGrip && atThePouch && (g_magOutAt != 0 || isShotgun)) {
+                if (offGrip && !s_wasOffGrip && !g_twoHandHeld && atThePouch && (g_magOutAt != 0 || isShotgun)) {
                     AmmoSlot mag;
                     if (!Ammo_Held(mag)) {
                         Log_Printf("Reload: nothing in hand that takes a magazine");
@@ -2400,6 +2409,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             s_hadLoaded = mag.loaded;
                             s_hadReserve = mag.reserve;
                             s_shellMode = true;
+                            g_shellInHand = true;
                             s_stage = 1;
                             s_stageAt = nowHol;
                             g_magInHand = true;
@@ -2426,6 +2436,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             s_hadLoaded = mag.loaded;
                             s_hadReserve = mag.reserve;
                             s_shellMode = false;
+                            g_shellInHand = false;
                             s_stage = 1;
                             s_stageAt = nowHol;
                             g_magInHand = true;
@@ -2437,13 +2448,28 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     }
                 }
             } else if (s_stage == 1) {
-                const float seatMetres = s_shellMode ? 0.28f : kSeatMetres;
+                float distToSeat = toGun;
+                if (s_shellMode) {
+                    float barrelLocal[3] = { 0.0f, 0.0f, 1.0f };
+                    ArmIk_GetBarrelInController(barrelLocal);
+                    const float* gr = handPose[gunIdx].rot;
+                    float portPos[3];
+                    for (int k = 0; k < 3; ++k) {
+                        const float bDir = gr[0 + k] * barrelLocal[0] + gr[3 + k] * barrelLocal[1] + gr[6 + k] * barrelLocal[2];
+                        portPos[k] = handPose[gunIdx].posMeters[k] + bDir * 0.12f;
+                    }
+                    float portSpan[3];
+                    for (int k = 0; k < 3; ++k)
+                        portSpan[k] = handPose[offIdx].posMeters[k] - portPos[k];
+                    distToSeat = std::sqrt(portSpan[0] * portSpan[0] + portSpan[1] * portSpan[1] + portSpan[2] * portSpan[2]);
+                }
+                const float seatMetres = s_shellMode ? 0.13f : kSeatMetres;
                 const ULONGLONG debounceMs = s_shellMode ? 120ull : 180ull;
                 if (!offGrip) {
                     dropIt("let go before it got there");
                 } else if (nowHol - s_stageAt > kGiveUpMs) {
                     dropIt("carried too long");
-                } else if ((nowHol - s_stageAt >= debounceMs) && toGun < seatMetres) {
+                } else if ((nowHol - s_stageAt >= debounceMs) && distToSeat < seatMetres) {
                     if (s_shellMode) {
                         int newLoaded = 0, cap = 0, newReserve = 0;
                         const int res = Ammo_LoadOneShell(s_mag, 0x0203u, &newLoaded, &cap, &newReserve);
@@ -2451,6 +2477,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             s_stage = 0;
                             s_mag = nullptr;
                             s_shellMode = false;
+                            g_shellInHand = false;
                             g_magInHand = false;
                             g_gameReloading = false;
                             g_reloadCarrying = false;
@@ -2466,6 +2493,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             s_stage = 2;
                             s_stageAt = nowHol;
                             s_shellMode = false;
+                            g_shellInHand = false;
                             g_reloadAskAt = nowHol;
                             g_magInHand = false;
                             g_gameReloading = true;
@@ -2480,6 +2508,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             s_stage = 0;
                             s_mag = nullptr;
                             s_shellMode = false;
+                            g_shellInHand = false;
                             g_magInHand = false;
                             g_reloadCarrying = false;
                         }
@@ -2604,6 +2633,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     s_stage = 0;
                     s_mag = nullptr;
                     s_shellMode = false;
+                    g_shellInHand = false;
                     g_gameReloading = false;
                     g_reloadCarrying = false;
                     Log_Printf("Reload: loaded, %d of %d", now.loaded, now.capacity);
@@ -2621,6 +2651,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     s_stage = 0;
                     s_mag = nullptr;
                     s_shellMode = false;
+                    g_shellInHand = false;
                     g_gameReloading = false;
                     g_reloadCarrying = false;
                 }
@@ -2628,6 +2659,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             s_wasOffGrip = offGrip;
         } else if (g_reloadCarrying || g_magInHand || g_gameReloading) {
             s_shellMode = false;
+            g_shellInHand = false;
             g_reloadCarrying = false;
             g_magInHand = false;
             g_gameReloading = false;

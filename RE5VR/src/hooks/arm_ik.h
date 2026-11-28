@@ -326,6 +326,10 @@ struct ArmIkPushGeometry {
 };
 bool ArmIk_GetPushGeometry(ArmIkPushGeometry& out);
 
+// World-space pose (RE5 units) of a shotgun shell held in the off-hand fingers/palm.
+// outAxis points from brass base to red crimped tip; outUp/outRight form an orthonormal right-handed frame.
+bool ArmIk_GetOffHandShellPose(float outCenter[3], float outAxis[3], float outUp[3], float outRight[3], float* outUpm);
+
 // Returns the local player's currently equipped weapon unit (uWeapon*) if valid,
 // otherwise the local player's character unit (uPlayer*), or nullptr if unavailable.
 void* ArmIk_GetLocalPlayerWeaponOrChar();

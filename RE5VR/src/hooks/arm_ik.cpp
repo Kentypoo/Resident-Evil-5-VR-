@@ -741,6 +741,9 @@ ULONGLONG g_handWorldMs = 0;
 float g_handPalmPos[2][3] = {};
 float g_handPalmPrevPos[2][3] = {};
 float g_handWorldVel[2][3] = {};
+float g_handWristRot[2][9] = {};
+bool g_handWristRotValid[2] = {};
+float g_handWorldUpm = 85.8f;
 bool g_gunPushValid = false;
 int g_gunPushHandIdx = 1;
 float g_gunPushStart[3] = {};
@@ -5772,6 +5775,10 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         computePalmPos(body.left, okL, lwWorld, palmWorld[0]);
         computePalmPos(body.right, okR, rwWorld, palmWorld[1]);
 
+        float lwRot[9] = {}, rwRot[9] = {};
+        const bool okLRot = okL && WorldRot(body.joints, body.left.wrist, lwRot);
+        const bool okRRot = okR && WorldRot(body.joints, body.right.wrist, rwRot);
+
         bool gunOk = false;
         float gunS[3] = {}, gunE[3] = {};
         const ArmIkWeaponGripInfo curGrip = ArmIk_GetWeaponGripInfo();
@@ -5859,6 +5866,14 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         };
         updateHand(0, okL, lwWorld, palmWorld[0]);
         updateHand(1, okR, rwWorld, palmWorld[1]);
+
+        g_handWristRotValid[0] = okLRot;
+        if (okLRot)
+            std::memcpy(g_handWristRot[0], lwRot, sizeof(lwRot));
+        g_handWristRotValid[1] = okRRot;
+        if (okRRot)
+            std::memcpy(g_handWristRot[1], rwRot, sizeof(rwRot));
+        g_handWorldUpm = (g_solvedUpm > 1.0f) ? g_solvedUpm : 85.8f;
 
         if (!gunOk) {
             g_gunPushValid = false;
@@ -14527,6 +14542,68 @@ bool ArmIk_GetPushGeometry(ArmIkPushGeometry& out)
     }
     ReleaseSRWLockShared(&g_handWorldLock);
     return fresh && (out.handValid[0] || out.handValid[1] || out.gunValid);
+}
+
+bool ArmIk_GetOffHandShellPose(float outCenter[3], float outAxis[3], float outUp[3], float outRight[3], float* outUpm)
+{
+    if (!outCenter || !outAxis || !outUp || !outRight)
+        return false;
+    if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed))
+        return false;
+
+    const XrInputSettings st = XrInput_GetSettings();
+    const int armIdx = st.characterLeftHanded ? 1 : 0;
+    const ULONGLONG now = GetTickCount64();
+
+    float wp[3] = {};
+    float wr[9] = {};
+    float upm = 85.8f;
+    AcquireSRWLockShared(&g_handWorldLock);
+    const bool valid = (g_handWorldMs != 0 && (now - g_handWorldMs) < 250ull
+        && g_handWorldValid[armIdx] && g_handWristRotValid[armIdx]);
+    if (valid) {
+        std::memcpy(wp, g_handWorldPos[armIdx], sizeof(wp));
+        std::memcpy(wr, g_handWristRot[armIdx], sizeof(wr));
+        upm = g_handWorldUpm;
+    }
+    ReleaseSRWLockShared(&g_handWorldLock);
+    if (!valid)
+        return false;
+
+    // Same wrist-to-held-item flip used in MoveTheMagazine so the shell sits in the palm/fingers.
+    for (int r = 0; r < 2; ++r)
+        for (int k = 0; k < 3; ++k)
+            wr[r * 3 + k] = -wr[r * 3 + k];
+
+    const float fwdSign = st.characterLeftHanded ? 1.0f : -1.0f;
+    const float rightSign = st.characterLeftHanded ? -1.0f : 1.0f;
+
+    float axis[3] = { fwdSign * wr[0], fwdSign * wr[1], fwdSign * wr[2] };
+    float up[3] = { wr[6], wr[7], wr[8] };
+    if (!Normalise3(axis) || !Normalise3(up))
+        return false;
+
+    float right[3] = {};
+    Cross3(up, axis, right);
+    if (!Normalise3(right))
+        return false;
+    Cross3(axis, right, up);
+    if (!Normalise3(up))
+        return false;
+
+    const float cmToU = upm / 100.0f;
+    const float offUp = 3.2f * cmToU;
+    const float offFwd = 8.5f * cmToU;
+    const float offSide = 1.2f * cmToU;
+    for (int k = 0; k < 3; ++k) {
+        outCenter[k] = wp[k] + up[k] * offUp + axis[k] * offFwd + wr[3 + k] * (rightSign * offSide);
+        outAxis[k] = axis[k];
+        outUp[k] = up[k];
+        outRight[k] = right[k];
+    }
+    if (outUpm)
+        *outUpm = upm;
+    return true;
 }
 
 void* ArmIk_GetLocalPlayerWeaponOrChar()

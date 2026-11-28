@@ -55,6 +55,11 @@ void StereoTest_LimitCameraTurn(float m[16]);
 // pass straight through to a single normal draw.
 void StereoTest_SetSuppressed(bool suppressed);
 
+// Render VR-only 3D overlays (e.g. a shotgun shell held in the off-hand) directly
+// onto the backbuffer in both eye views right before Present / ComposeTheatre.
+void StereoTest_DrawOverlays(IDirect3DDevice9* pDevice);
+bool StereoTest_IsOverlayDrawing();
+
 // Directly forces dual-rendering on/off, bypassing the F8 hotkey. Used by
 // openvr_bridge.cpp so turning on VR mode (F7) also turns on the
 // underlying stereo rendering, since there's nothing to submit to the
