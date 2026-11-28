@@ -1774,20 +1774,30 @@ ArmChains FindArms(unsigned char* joints, unsigned char* character)
 
 // World position -> rig space through one of the controller's transforms
 // (row-major, orthonormal basis rows, translation in row 3).
-void WorldToRig(const unsigned char* controller, DWORD transformOff, const float world[3], float out[3])
+bool WorldToRig(const unsigned char* controller, DWORD transformOff, const float world[3], float out[3])
 {
-    const float* m = reinterpret_cast<const float*>(controller + transformOff);
+    if (!controller)
+        return false;
+    float m[16] = {};
+    if (!TryRead(m, controller + transformOff, sizeof(m)))
+        return false;
     const float d[3] = { world[0] - m[12], world[1] - m[13], world[2] - m[14] };
     for (int k = 0; k < 3; ++k)
         out[k] = d[0] * m[k * 4] + d[1] * m[k * 4 + 1] + d[2] * m[k * 4 + 2];
+    return true;
 }
 
 // The inverse: rig space -> world.
-void RigToWorld(const unsigned char* controller, DWORD transformOff, const float rig[3], float out[3])
+bool RigToWorld(const unsigned char* controller, DWORD transformOff, const float rig[3], float out[3])
 {
-    const float* m = reinterpret_cast<const float*>(controller + transformOff);
+    if (!controller)
+        return false;
+    float m[16] = {};
+    if (!TryRead(m, controller + transformOff, sizeof(m)))
+        return false;
     for (int i = 0; i < 3; ++i)
         out[i] = m[12 + i] + rig[0] * m[i] + rig[1] * m[4 + i] + rig[2] * m[8 + i];
+    return true;
 }
 
 // Which camera controller is the player's - see "Which character is YOU" in
@@ -2185,7 +2195,8 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
     const bool holdFullStanding = g_haveStandingRig && (isAiming || inWeaponAnim || inPickupAnim || inRecovery);
 
     float rigNow[3] = {};
-    WorldToRig(controller, kOffNormalTransform, pivotWorld, rigNow);
+    if (!WorldToRig(controller, kOffNormalTransform, pivotWorld, rigNow))
+        return;
 
     float charPos[3] = {};
     const bool haveCharY = character && TryRead(charPos, character + kOffCharacterPos, sizeof(charPos));
@@ -3234,8 +3245,9 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     }
 
     // Eye in rig space. VR gets its own forward offset (g_vrEyeAheadScale).
-    float pivotNormal[3];
-    WorldToRig(controller, kOffNormalTransform, pivotWorld, pivotNormal);
+    float pivotNormal[3] = {};
+    if (!WorldToRig(controller, kOffNormalTransform, pivotWorld, pivotNormal))
+        return;
     // Plausibility: a head pivot is roughly above the root, at head height.
     const bool plausible = pivotNormal[1] >= 80.0f && pivotNormal[1] <= 250.0f &&
         std::fabs(pivotNormal[0]) <= 100.0f && std::fabs(pivotNormal[2]) <= 100.0f;
@@ -3245,10 +3257,11 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     const float eyeRigNormal[3] = { pivotNormal[0], pivotNormal[1] + up, pivotNormal[2] + ahead };
 
     // Match eyeRigAim to eyeRigNormal in world space so normal rigs and aim rigs agree 100% across all weapons
-    float eyeWorldMatch[3];
-    RigToWorld(controller, kOffNormalTransform, eyeRigNormal, eyeWorldMatch);
-    float eyeRigAim[3];
-    WorldToRig(controller, kOffAimTransform, eyeWorldMatch, eyeRigAim);
+    float eyeWorldMatch[3] = {};
+    float eyeRigAim[3] = {};
+    if (!RigToWorld(controller, kOffNormalTransform, eyeRigNormal, eyeWorldMatch)
+        || !WorldToRig(controller, kOffAimTransform, eyeWorldMatch, eyeRigAim))
+        return;
 
 #if RE5VR_DIAGNOSTICS
     if (vrActive && track->isPlayer) {
@@ -3275,16 +3288,17 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     float cam[3];
     if (plausible && LastCameraPosition(cam)) {
         float eyeWorld[3];
-        RigToWorld(controller, kOffNormalTransform, eyeRigNormal, eyeWorld);
-        const float d[3] = { eyeWorld[0] - cam[0], eyeWorld[1] - cam[1], eyeWorld[2] - cam[2] };
-        track->distance = Length3(d);
-        // Kept for the trace. A distance says two points are apart; it does
-        // not say whether either of them is where it should be, and this
-        // whole investigation has been reasoning about a scalar without ever
-        // looking at its endpoints.
-        std::memcpy(track->camWorld, cam, sizeof(cam));
-        std::memcpy(track->eyeWorld, eyeWorld, sizeof(eyeWorld));
-        std::memcpy(track->headPivotWorld, headWorld, sizeof(headWorld));
+        if (RigToWorld(controller, kOffNormalTransform, eyeRigNormal, eyeWorld)) {
+            const float d[3] = { eyeWorld[0] - cam[0], eyeWorld[1] - cam[1], eyeWorld[2] - cam[2] };
+            track->distance = Length3(d);
+            // Kept for the trace. A distance says two points are apart; it does
+            // not say whether either of them is where it should be, and this
+            // whole investigation has been reasoning about a scalar without ever
+            // looking at its endpoints.
+            std::memcpy(track->camWorld, cam, sizeof(cam));
+            std::memcpy(track->eyeWorld, eyeWorld, sizeof(eyeWorld));
+            std::memcpy(track->headPivotWorld, headWorld, sizeof(headWorld));
+        }
     }
     // Candidates are controllers that are embedded in a main camera and
     // active in it (IsActiveMainCameraController). That alone is NOT unique:
