@@ -752,6 +752,9 @@ float g_gunPushPrevStart[3] = {};
 float g_gunPushPrevEnd[3] = {};
 float g_gunPushStartVel[3] = {};
 float g_gunPushEndVel[3] = {};
+float g_knifeBladeStart[3] = {};
+float g_knifeBladeEnd[3] = {};
+ULONGLONG g_knifeBladeMs = 0;
 static float g_activeLaserOrig[3] = {};
 static float g_activeLaserDir[3] = {};
 static float g_activeLaserIsPos[3] = {};
@@ -5781,12 +5784,30 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
 
         bool gunOk = false;
         float gunS[3] = {}, gunE[3] = {};
+        float kbStart[3] = {}, kbEnd[3] = {};
+        bool kbFresh = false;
+        if (g_activeKnifeActionFast.load(std::memory_order_relaxed)) {
+            AcquireSRWLockShared(&g_handWorldLock);
+            kbFresh = (g_knifeBladeMs != 0 && (nowHand - g_knifeBladeMs) < 250ull);
+            if (kbFresh) {
+                std::memcpy(kbStart, g_knifeBladeStart, sizeof(kbStart));
+                std::memcpy(kbEnd, g_knifeBladeEnd, sizeof(kbEnd));
+            }
+            ReleaseSRWLockShared(&g_handWorldLock);
+        }
         const ArmIkWeaponGripInfo curGrip = ArmIk_GetWeaponGripInfo();
         const bool laserFresh = (g_activeLaserMs != 0 && (nowHand - g_activeLaserMs) < 250ull);
-        const bool hasWeapon = (curGrip.weaponId >= 0) || (curGrip.kind != ArmIkWeaponGrip::None)
+        const bool hasWeapon = kbFresh || (curGrip.weaponId >= 0) || (curGrip.kind != ArmIkWeaponGrip::None)
             || (g_activeLaserHaveMuz && laserFresh);
         const bool gunWristOk = haveGunWrist || (gunArm == 0 ? okL : okR);
-        if (hasWeapon && gunWristOk) {
+        if (kbFresh && std::isfinite(kbStart[0]) && std::isfinite(kbStart[1]) && std::isfinite(kbStart[2])
+            && std::isfinite(kbEnd[0]) && std::isfinite(kbEnd[1]) && std::isfinite(kbEnd[2])) {
+            std::memcpy(gunS, kbStart, sizeof(gunS));
+            std::memcpy(gunE, kbEnd, sizeof(gunE));
+            float d[3] = {};
+            Sub3(gunE, gunS, d);
+            gunOk = (Length3(d) >= 8.0f);
+        } else if (hasWeapon && gunWristOk) {
             if (haveGunWrist)
                 std::memcpy(gunS, gunWristPos, sizeof(gunS));
             else
@@ -11629,6 +11650,21 @@ void SteadyGunNow()
             if (boneCount > 0 && boneCount < kMaxGunJoints) {
                 bool visualDrifted = false;
                 if (isActiveKnife) {
+                    const float tipZ = (boneCount >= 7) ? 55.0f : 31.0f;
+                    float kbStart[3] = {}, kbEnd[3] = {};
+                    for (int k = 0; k < 3; ++k) {
+                        kbStart[k] = targetWorld[0 * 4 + k] * (-9.0f) + targetWorld[1 * 4 + k] * (-2.1f)
+                            + targetWorld[2 * 4 + k] * (-3.0f) + targetWorld[3 * 4 + k];
+                        kbEnd[k] = targetWorld[0 * 4 + k] * (-9.0f) + targetWorld[1 * 4 + k] * (-2.1f)
+                            + targetWorld[2 * 4 + k] * tipZ + targetWorld[3 * 4 + k];
+                    }
+                    if (std::isfinite(kbStart[0]) && std::isfinite(kbEnd[0])) {
+                        AcquireSRWLockExclusive(&g_handWorldLock);
+                        std::memcpy(g_knifeBladeStart, kbStart, sizeof(kbStart));
+                        std::memcpy(g_knifeBladeEnd, kbEnd, sizeof(kbEnd));
+                        g_knifeBladeMs = nowMs;
+                        ReleaseSRWLockExclusive(&g_handWorldLock);
+                    }
                     const int recCount = boneCount < 8 ? boneCount : 8;
                     unsigned char curIds[8] = {};
                     unsigned char curPars[8] = {};

@@ -2696,11 +2696,17 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         static ULONGLONG s_gripSince = 0; // when the knife grip went down
         static ULONGLONG s_strikeUntil = 0;
         static ULONGLONG s_lastSwing = 0;
+        static float s_knifeSpeed = 0.0f;
+        static float s_knifeLead = 0.0f;
 
         const ULONGLONG nowMelee = GetTickCount64();
         const bool xrFocused = (r != XR_SESSION_NOT_FOCUSED);
         const bool bothTracked = xrFocused && handPose[kLeft].tracked && handPose[kRight].tracked;
         const double dt = s_have ? static_cast<double>(displayTime - s_prevTime) * 1e-9 : 0.0;
+        const int knifeIdx = gunIsLeft ? kLeft : kRight;
+        const int otherIdx = 1 - knifeIdx;
+        float knifeOwnAtk = 0.0f;
+        bool knifeWindingUp = false;
         bool teleported = false;
         if (bothTracked && s_have && dt > 0.002 && dt < 0.1) {
             float v[2][3];
@@ -2719,6 +2725,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 teleported = true;
                 s_speed = 0.0f;
                 s_lead = 0.0f;
+                s_knifeSpeed = 0.0f;
+                s_knifeLead = 0.0f;
             } else {
                 // A third of the old value. It was half, which is a frame of lag,
                 // and a frame of lag is the one thing this cannot afford: behind
@@ -2753,10 +2761,78 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 s_lead = s_speed + lead;
                 s_own[kLeft] = ownSpeed[kLeft];
                 s_own[kRight] = ownSpeed[kRight];
+
+                XRBridgeEyeView mEyeL = {}, mEyeR = {};
+                float mFrame[9] = {};
+                const bool haveMeleeHead = VRBridge_GetEyeViews(mEyeL, mEyeR) && VRBridge_GetTrackingFrame(mFrame);
+                float hFwdX = mEyeL.rotationDelta[6] + mEyeR.rotationDelta[6];
+                float hFwdZ = mEyeL.rotationDelta[8] + mEyeR.rotationDelta[8];
+                const float hfl = std::sqrt(hFwdX * hFwdX + hFwdZ * hFwdZ);
+                float hRightX = mEyeL.rotationDelta[0] + mEyeR.rotationDelta[0];
+                float hRightZ = mEyeL.rotationDelta[2] + mEyeR.rotationDelta[2];
+                const float hrl = std::sqrt(hRightX * hRightX + hRightZ * hRightZ);
+                if (haveMeleeHead && hfl > 1e-3f && hrl > 1e-3f) {
+                    hFwdX /= hfl;
+                    hFwdZ /= hfl;
+                    hRightX /= hrl;
+                    hRightZ /= hrl;
+                    auto toHeadFrame = [&](const float vTrack[3], float& outR, float& outU, float& outF) {
+                        float vr[3] = {};
+                        for (int axis = 0; axis < 3; ++axis)
+                            for (int k = 0; k < 3; ++k)
+                                vr[axis] += vTrack[k] * mFrame[axis * 3 + k];
+                        outR = vr[0] * hRightX + vr[2] * hRightZ;
+                        outU = vr[1];
+                        outF = vr[0] * hFwdX + vr[2] * hFwdZ;
+                    };
+                    float kR = 0.0f, kU = 0.0f, kF = 0.0f;
+                    toHeadFrame(v[knifeIdx], kR, kU, kF);
+                    const float vRelKnife[3] = {
+                        v[knifeIdx][0] - v[otherIdx][0],
+                        v[knifeIdx][1] - v[otherIdx][1],
+                        v[knifeIdx][2] - v[otherIdx][2]
+                    };
+                    float rR = 0.0f, rU = 0.0f, rF = 0.0f;
+                    toHeadFrame(vRelKnife, rR, rU, rF);
+                    knifeWindingUp = (kF < -0.35f) || (kU > 0.65f && kF < 0.70f);
+                    auto attackMag = [](float r, float u, float f, bool windUp) -> float {
+                        if (windUp)
+                            return 0.0f;
+                        const float fAtk = (f > 0.0f) ? f : 0.0f;
+                        const float uAtk = (u < 0.0f) ? -u : ((f > 0.75f) ? u * 0.75f : 0.0f);
+                        const float rAtk = (f > -0.30f && u < 0.65f) ? std::fabs(r) : 0.0f;
+                        return std::sqrt(fAtk * fAtk + uAtk * uAtk + rAtk * rAtk);
+                    };
+                    const float relAtk = attackMag(rR, rU, rF, knifeWindingUp);
+                    knifeOwnAtk = attackMag(kR, kU, kF, knifeWindingUp);
+                    if (knifeWindingUp) {
+                        s_knifeSpeed = 0.0f;
+                        s_knifeLead = 0.0f;
+                    } else {
+                        const float wasK = s_knifeSpeed;
+                        s_knifeSpeed = s_knifeSpeed * 0.35f + relAtk * 0.65f;
+                        constexpr float kKnifeLeadSec = 0.055f;
+                        constexpr float kKnifeLeadCap = 0.65f;
+                        float kLead = (relAtk >= 1.25f)
+                            ? (static_cast<float>((s_knifeSpeed - wasK) / dt) * kKnifeLeadSec)
+                            : 0.0f;
+                        if (kLead > kKnifeLeadCap)
+                            kLead = kKnifeLeadCap;
+                        if (kLead < -kKnifeLeadCap)
+                            kLead = -kKnifeLeadCap;
+                        s_knifeLead = s_knifeSpeed + kLead;
+                    }
+                } else {
+                    s_knifeSpeed = s_speed;
+                    s_knifeLead = s_lead;
+                    knifeOwnAtk = ownSpeed[knifeIdx];
+                }
             }
         } else if (!bothTracked) {
             s_speed = 0.0f;
             s_lead = 0.0f;
+            s_knifeSpeed = 0.0f;
+            s_knifeLead = 0.0f;
         }
         for (int i = 0; i < 2; ++i)
             for (int k = 0; k < 3; ++k)
@@ -2782,18 +2858,17 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 s_gripSince = nowMelee;
             const bool ready = xrFocused && !teleported && s_gripSince && nowMelee - s_gripSince > 60;
 
-            const int knifeIdx = gunIsLeft ? kLeft : kRight;
-            const float swingMetric = (std::max)(s_lead, s_own[knifeIdx] * 1.15f);
+            const float swingMetric = knifeWindingUp ? 0.0f : (std::max)(s_knifeLead, knifeOwnAtk * 1.05f);
             const bool swinging = nowMelee < s_strikeUntil;
             if (ready && !swinging && swingMetric > settings.meleeSwingSpeed
                 && nowMelee - s_lastSwing > 250) {
                 s_lastSwing = nowMelee;
-                const float atSpeed = s_speed, atLead = swingMetric;
+                const float atSpeed = s_knifeSpeed, atLead = swingMetric;
                 s_strikeUntil = nowMelee + 160;
-                s_speed = s_lead = 0.0f; // so the tail of one swing cannot start another
+                s_speed = s_lead = s_knifeSpeed = s_knifeLead = 0.0f; // so the tail of one swing cannot start another
                 XrInput_Pulse(knifeIdx, 0.8f, 0.07f);
                 // Both numbers, because the gap between them IS the head start.
-                Log_Printf("Melee: swing at %.1f m/s, metric %.1f (own %.1f)", atSpeed, atLead, s_own[knifeIdx]);
+                Log_Printf("Melee: swing at %.1f m/s, metric %.1f (own %.1f)", atSpeed, atLead, knifeOwnAtk);
             }
             // The grip is the player's own and already reaches the pad as the left
             // shoulder, so all that is added here is the trigger.
