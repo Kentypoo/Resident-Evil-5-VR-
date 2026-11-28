@@ -4707,8 +4707,8 @@ static float g_playerWorldZ = 0.0f;
 static bool g_havePlayerWorld = false;
 extern std::atomic<bool> g_keepCameraOnHead;
 
-static float g_rsAnchorX = 0.0f;
-static float g_rsAnchorZ = 0.0f;
+static float g_rsWorldX = 0.0f;
+static float g_rsWorldZ = 0.0f;
 static float g_rsLastWrittenX = 0.0f;
 static float g_rsLastWrittenZ = 0.0f;
 static unsigned char* g_rsLastChar = nullptr;
@@ -4718,8 +4718,8 @@ void RoomscaleCapsule_AddIntentionalStep(unsigned char* character, float stepX, 
 {
     if (!g_rsAnchorSet || character != g_rsLastChar)
         return;
-    g_rsAnchorX += stepX;
-    g_rsAnchorZ += stepZ;
+    g_rsWorldX += stepX;
+    g_rsWorldZ += stepZ;
     g_rsLastWrittenX += stepX;
     g_rsLastWrittenZ += stepZ;
     if (g_havePlayerWorld) {
@@ -4738,8 +4738,6 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     if (!character || !XrInput_GetSettings().roomStep)
         return;
 
-    static float s_prevLeanX = 0.0f;
-    static float s_prevLeanZ = 0.0f;
     static float s_prevRoomDx = 0.0f;
     static float s_prevRoomDz = 0.0f;
     static bool s_prevLeanValid = false;
@@ -4783,47 +4781,50 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     float roomDx = 0.0f, roomDz = 0.0f;
     float bRight[3] = {}, bFwd[3] = {};
     const bool haveLean = StereoTest_GetLeanData(lean, &roomDx, &roomDz, bRight, bFwd);
-    const float curLeanX = haveLean ? lean[0] : 0.0f;
-    const float curLeanZ = haveLean ? lean[2] : 0.0f;
 
     if (!g_rsAnchorSet || character != g_rsLastChar) {
-        // Anchor tracking origin directly at Chris's neck minus current physical lean
-        g_rsAnchorX = pos[0] + neckOffsetX - curLeanX;
-        g_rsAnchorZ = pos[2] + neckOffsetZ - curLeanZ;
+        // Track Chris's world position directly (without subtracting/re-adding large lean offsets)
+        // so manual redirected-walking distances never swing him across the map on 3rd-person exits.
+        g_rsWorldX = pos[0] + neckOffsetX;
+        g_rsWorldZ = pos[2] + neckOffsetZ;
         g_rsLastWrittenX = pos[0];
         g_rsLastWrittenZ = pos[2];
         g_rsLastChar = character;
         g_rsAnchorSet = true;
-        s_prevLeanValid = false;
-        s_lastWeaponOrAimMs = 0;
-        s_lastStickMs = 0;
-        s_havePrevPosY = false;
-        s_lastVertMoveMs = 0;
-        g_playerWorldX = g_rsAnchorX + curLeanX;
-        g_playerWorldZ = g_rsAnchorZ + curLeanZ;
-        g_havePlayerWorld = true;
-    }
-
-    if (g_recenterRoomscale.exchange(false, std::memory_order_acquire)) {
-        g_rsAnchorX = pos[0] + neckOffsetX - curLeanX;
-        g_rsAnchorZ = pos[2] + neckOffsetZ - curLeanZ;
-        g_rsLastWrittenX = pos[0];
-        g_rsLastWrittenZ = pos[2];
         if (haveLean) {
-            s_prevLeanX = lean[0];
-            s_prevLeanZ = lean[2];
             s_prevRoomDx = roomDx;
             s_prevRoomDz = roomDz;
             s_prevLeanValid = true;
         } else {
             s_prevLeanValid = false;
         }
-        Log_Printf("CameraRigHook: roomscale recentered at neck (%.1f, %.1f) - anchor updated", g_rsAnchorX, g_rsAnchorZ);
+        s_lastWeaponOrAimMs = 0;
+        s_lastStickMs = 0;
+        s_havePrevPosY = false;
+        s_lastVertMoveMs = 0;
+        g_playerWorldX = g_rsWorldX;
+        g_playerWorldZ = g_rsWorldZ;
+        g_havePlayerWorld = true;
+    }
+
+    if (g_recenterRoomscale.exchange(false, std::memory_order_acquire)) {
+        g_rsWorldX = pos[0] + neckOffsetX;
+        g_rsWorldZ = pos[2] + neckOffsetZ;
+        g_rsLastWrittenX = pos[0];
+        g_rsLastWrittenZ = pos[2];
+        if (haveLean) {
+            s_prevRoomDx = roomDx;
+            s_prevRoomDz = roomDz;
+            s_prevLeanValid = true;
+        } else {
+            s_prevLeanValid = false;
+        }
+        Log_Printf("CameraRigHook: roomscale recentered at neck (%.1f, %.1f) - anchor updated", g_rsWorldX, g_rsWorldZ);
     }
 
     // Detect cutscene / scripted sequence / traversal / 3rd-person action:
     // During cutscenes, ladders, jumps, pickups, or 3rd-person sequences, the engine owns
-    // root motion, so re-anchor to Capcom's animated position without dragging Chris back.
+    // root motion, so track Capcom's animated position without dragging Chris back.
     char actName[96] = {};
     ReadPlayerActionName(character, actName, sizeof(actName));
     const bool isAttacked = IsPlayerAttackedImpl(character);
@@ -4853,13 +4854,19 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         || !g_keepCameraOnHead.load(std::memory_order_relaxed)
         || isTraversal || isTp || isAttacked || (nowHook < s_postTraversalUntil);
     if (inCutscene) {
-        g_rsAnchorX = pos[0] + neckOffsetX - curLeanX;
-        g_rsAnchorZ = pos[2] + neckOffsetZ - curLeanZ;
+        g_rsWorldX = pos[0] + neckOffsetX;
+        g_rsWorldZ = pos[2] + neckOffsetZ;
         g_rsLastWrittenX = pos[0];
         g_rsLastWrittenZ = pos[2];
-        s_prevLeanValid = false;
-        g_playerWorldX = g_rsAnchorX + curLeanX;
-        g_playerWorldZ = g_rsAnchorZ + curLeanZ;
+        if (haveLean) {
+            s_prevRoomDx = roomDx;
+            s_prevRoomDz = roomDz;
+            s_prevLeanValid = true;
+        } else {
+            s_prevLeanValid = false;
+        }
+        g_playerWorldX = g_rsWorldX;
+        g_playerWorldZ = g_rsWorldZ;
         g_havePlayerWorld = true;
         return;
     }
@@ -4887,33 +4894,39 @@ void UpdateRoomscaleCapsule(unsigned char* character)
             || ContainsCaseInsensitive(actName, "pl_act_relax");
         const bool recentVertMove = (s_lastVertMoveMs != 0 && nowHook - s_lastVertMoveMs < 1000ull);
         if (gameMovedX * gameMovedX + gameMovedZ * gameMovedZ > 120.0f * 120.0f) {
-            // Discontinuity, spawn, or level load (> 1.2m in one frame): re-anchor cleanly at new position!
-            g_rsAnchorX = pos[0] + neckOffsetX - curLeanX;
-            g_rsAnchorZ = pos[2] + neckOffsetZ - curLeanZ;
-            s_prevLeanValid = false;
+            // Discontinuity, spawn, or level load (> 1.2m in one frame): snap cleanly at new position!
+            g_rsWorldX = pos[0] + neckOffsetX;
+            g_rsWorldZ = pos[2] + neckOffsetZ;
+            if (haveLean) {
+                s_prevRoomDx = roomDx;
+                s_prevRoomDz = roomDz;
+                s_prevLeanValid = true;
+            } else {
+                s_prevLeanValid = false;
+            }
         } else if (aimingNow) {
-            // Never absorb root motion while aiming (AimWalk updates g_rsAnchor explicitly).
+            // Never absorb root motion while aiming (AimWalk updates g_rsWorld explicitly).
         } else if (inWeaponAnim || inWeaponGrace) {
             if (stickActive || isAttacked) {
-                g_rsAnchorX += gameMovedX;
-                g_rsAnchorZ += gameMovedZ;
+                g_rsWorldX += gameMovedX;
+                g_rsWorldZ += gameMovedZ;
             }
         } else if (stickActive || (s_lastStickMs != 0 && nowHook - s_lastStickMs < 250ull)
             || isAttacked || isTraversal || recentVertMove
             || (actName[0] != '\0' && !isIdleWait)) {
-            g_rsAnchorX += gameMovedX;
-            g_rsAnchorZ += gameMovedZ;
+            g_rsWorldX += gameMovedX;
+            g_rsWorldZ += gameMovedZ;
         } else {
             // Ignore uncommanded idle/wait/fidget root motion.
         }
     }
 
-    if (!haveLean)
+    if (!haveLean) {
+        s_prevLeanValid = false;
         return;
+    }
 
     if (!s_prevLeanValid) {
-        s_prevLeanX = lean[0];
-        s_prevLeanZ = lean[2];
         s_prevRoomDx = roomDx;
         s_prevRoomDz = roomDz;
         s_prevLeanValid = true;
@@ -4921,43 +4934,21 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         // Physical walk delta in room tracking space:
         const float dWalkX = roomDx - s_prevRoomDx;
         const float dWalkZ = roomDz - s_prevRoomDz;
-        if (dWalkX * dWalkX + dWalkZ * dWalkZ > 45.0f * 45.0f) {
-            // OVRAS space turn or manual redirected walking snap (> 45cm in 1 frame)!
-            // Re-anchor to current position so the space turn does NOT teleport Chris through walls or map floor:
-            g_rsAnchorX = pos[0] + neckOffsetX - lean[0];
-            g_rsAnchorZ = pos[2] + neckOffsetZ - lean[2];
-            s_prevLeanX = lean[0];
-            s_prevLeanZ = lean[2];
-            s_prevRoomDx = roomDx;
-            s_prevRoomDz = roomDz;
-            s_prevLeanValid = true;
-            return;
-        }
-        // Physical walk delta projected into world space using current heading:
-        const float walkWorldX = bRight[0] * dWalkX + bFwd[0] * dWalkZ;
-        const float walkWorldZ = bRight[2] * dWalkX + bFwd[2] * dWalkZ;
-
-        // Total change in leanWorld:
-        const float totalLeanChangeX = lean[0] - s_prevLeanX;
-        const float totalLeanChangeZ = lean[2] - s_prevLeanZ;
-
-        // The portion of lean change caused purely by rotation of playspace heading:
-        const float rotLeanChangeX = totalLeanChangeX - walkWorldX;
-        const float rotLeanChangeZ = totalLeanChangeZ - walkWorldZ;
-
-        // Shift anchor to cancel rotational swing, keeping the player's physical neck as rotation pivot:
-        g_rsAnchorX -= rotLeanChangeX;
-        g_rsAnchorZ -= rotLeanChangeZ;
-
-        s_prevLeanX = lean[0];
-        s_prevLeanZ = lean[2];
         s_prevRoomDx = roomDx;
         s_prevRoomDz = roomDz;
+        if (dWalkX * dWalkX + dWalkZ * dWalkZ <= 45.0f * 45.0f) {
+            // Project genuine physical step into world space using current heading;
+            // larger jumps (> 45cm/frame) are OVRAS space turns / redirected-walking snaps and are ignored.
+            const float walkWorldX = bRight[0] * dWalkX + bFwd[0] * dWalkZ;
+            const float walkWorldZ = bRight[2] * dWalkX + bFwd[2] * dWalkZ;
+            g_rsWorldX += walkWorldX;
+            g_rsWorldZ += walkWorldZ;
+        }
     }
 
-    // Player's physical neck in room tracking space:
-    const float playerX = g_rsAnchorX + lean[0];
-    const float playerZ = g_rsAnchorZ + lean[2];
+    // Player's physical neck in game world space:
+    const float playerX = g_rsWorldX;
+    const float playerZ = g_rsWorldZ;
 
     g_playerWorldX = playerX;
     g_playerWorldZ = playerZ;
