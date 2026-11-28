@@ -326,6 +326,10 @@ struct ArmIkPushGeometry {
 };
 bool ArmIk_GetPushGeometry(ArmIkPushGeometry& out);
 
+// Returns the local player's currently equipped weapon unit (uWeapon*) if valid,
+// otherwise the local player's character unit (uPlayer*), or nullptr if unavailable.
+void* ArmIk_GetLocalPlayerWeaponOrChar();
+
 // Checks whether RE5 currently has an active contextual melee prompt (X) on a stunned
 // enemy for the local player AND whether the player's gun hand or weapon barrel is
 // physically colliding with that stunned enemy in 3D world space. Read-only.

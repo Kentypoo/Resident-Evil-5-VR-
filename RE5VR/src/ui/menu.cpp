@@ -2002,7 +2002,7 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "enemy blowback, and online co-op sync.");
         changed |= ImGui::Checkbox("Push movable objects with hands & guns", &s.xrInput.handPushObjects);
         HelpMarker("Physically shove Havok loose objects (crates, boxes, barrels, bottles, chairs, ragdolls) "
-                   "using either VR hand or your equipped weapon barrel.");
+                   "and smash breakable crates/barrels/pots using either VR hand or your equipped weapon.");
 #if RE5VR_DIAGNOSTICS
         changed |= ImGui::Checkbox("Measure holster spots", &s.xrInput.holsterMeasure);
         HelpMarker("Prints where your gun hand is, in body coordinates, every time you squeeze its grip. "

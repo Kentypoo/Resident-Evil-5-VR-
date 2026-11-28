@@ -48,6 +48,7 @@ constexpr uintptr_t kOffHavokTlsSlot           = 0x00e0c7c4; // Havok TLS index 
 constexpr uintptr_t kOffHavokWorldLock         = 0x00938350; // hkpWorld::lock
 constexpr uintptr_t kOffHavokWorldUnlock       = 0x00937130; // hkpWorld::unlock
 constexpr uintptr_t kOffHavokEntityActivate    = 0x0093eb20; // hkpEntity::activate
+constexpr uintptr_t kOffUOmBreakDtiNamePtr     = 0x00df7ff4; // uOmBreak MtDTI name pointer (0x011f7ff4)
 
 typedef void(__fastcall* RegisterContact_t)(void* thisNode, void* edxUnused, void* otherNode, void* contactData);
 typedef unsigned char(__fastcall* ObjAdjApply_t)(void* thisObjAdj, void* edxUnused, float* pos,
@@ -60,6 +61,9 @@ typedef void(__fastcall* HavokShapeGetAabb_t)(void* shape, void* edxUnused, cons
     void* outAabb);
 typedef void(__fastcall* HavokMotionApplyPointImpulse_t)(void* motion, void* edxUnused, const float imp[4],
     const float pt[4]);
+typedef const unsigned char*(__fastcall* MtObjGetDti_t)(void* obj, void* edxUnused);
+typedef void(__fastcall* UOmBreakHit_t)(void* omBreak, void* edxUnused, void* rb, const float imp[4], const float pt[4],
+    void* attacker, uint8_t usePointImpulse);
 
 static RegisterContact_t g_origRegisterContact = nullptr;
 static ObjAdjApply_t g_origObjAdjApply = nullptr;
@@ -112,6 +116,18 @@ struct alignas(16) PushHitPod {
     const char* tag;
 };
 
+struct alignas(16) BreakHitPod {
+    void* omBreak;
+    void* rb;
+    UOmBreakHit_t breakFn;
+    alignas(16) float imp[4];
+    alignas(16) float pt[4];
+    int ctrlIdx;
+    float speed;
+    uint8_t mtype;
+    const char* tag;
+};
+
 static bool IsValidHavokCodePtr(uintptr_t addr)
 {
     return g_moduleBase != 0 && addr >= (g_moduleBase + 0x1000u) && addr < (g_moduleBase + 0xB50000u);
@@ -122,13 +138,41 @@ static bool IsFinite3(const float v[3])
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
 }
 
-static void EvaluatePusherOnAabb(const PushPrimitive& prim, const HkAabbPod& aabb, const float com[3],
-    const float linVel[3], const float angVel[3], float invMass, bool* outHit, float outImp[4], float outPt[4],
-    float* outDvMag)
+static bool IsUnbrokenUOmBreak(void* unit, UOmBreakHit_t* outBreakFn)
 {
-    *outHit = false;
-    *outDvMag = 0.0f;
+    if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
+        return false;
+    const void* targetName = *reinterpret_cast<const void* const*>(g_moduleBase + kOffUOmBreakDtiNamePtr);
+    if (!targetName || reinterpret_cast<uintptr_t>(targetName) < 0x10000)
+        return false;
+    const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
+    if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000)
+        return false;
+    if (!IsValidHavokCodePtr(vtbl[4]) || !IsValidHavokCodePtr(vtbl[65]))
+        return false;
 
+    const unsigned char* dti = reinterpret_cast<MtObjGetDti_t>(vtbl[4])(unit, nullptr);
+    bool matched = false;
+    for (int hop = 0; hop < 16 && dti && reinterpret_cast<uintptr_t>(dti) >= 0x10000; ++hop) {
+        if (*reinterpret_cast<const void* const*>(dti + 4) == targetName) {
+            matched = true;
+            break;
+        }
+        dti = *reinterpret_cast<const unsigned char* const*>(dti + 0x10);
+    }
+    if (!matched)
+        return false;
+
+    if (*reinterpret_cast<const uint8_t*>(static_cast<const unsigned char*>(unit) + 0x19E0) != 0)
+        return false;
+
+    *outBreakFn = reinterpret_cast<UOmBreakHit_t>(vtbl[65]);
+    return true;
+}
+
+static bool ComputeClosestAabbContact(const PushPrimitive& prim, const HkAabbPod& aabb, float maxRadius,
+    float outPushN[3], float outCp[3], float outVPusher[3], float* outPenetration)
+{
     bool foundSample = false;
     bool bestInside = false;
     float bestDist = 1e9f;
@@ -188,29 +232,40 @@ static void EvaluatePusherOnAabb(const PushPrimitive& prim, const HkAabbPod& aab
         }
     }
 
-    if (!foundSample || (!bestInside && bestDist >= prim.radius))
-        return;
+    if (!foundSample || (!bestInside && bestDist >= maxRadius))
+        return false;
 
-    float pushN[3] = {};
-    float penetration = 0.0f;
     if (bestInside) {
-        std::memcpy(pushN, bestInsideNormal, sizeof(pushN));
-        penetration = (std::min)(prim.radius + bestFaceDepth, 0.14f);
+        std::memcpy(outPushN, bestInsideNormal, sizeof(float) * 3);
+        *outPenetration = (std::min)(maxRadius + bestFaceDepth, 0.14f);
     } else {
         const float invDist = 1.0f / bestDist;
-        pushN[0] = (bestCp[0] - bestSeg[0]) * invDist;
-        pushN[1] = (bestCp[1] - bestSeg[1]) * invDist;
-        pushN[2] = (bestCp[2] - bestSeg[2]) * invDist;
-        penetration = prim.radius - bestDist;
+        outPushN[0] = (bestCp[0] - bestSeg[0]) * invDist;
+        outPushN[1] = (bestCp[1] - bestSeg[1]) * invDist;
+        outPushN[2] = (bestCp[2] - bestSeg[2]) * invDist;
+        *outPenetration = maxRadius - bestDist;
     }
 
-    float vPusher[3] = {};
-    float rVec[3] = {};
     for (int k = 0; k < 3; ++k) {
-        vPusher[k] = prim.velA[k] + (prim.velB[k] - prim.velA[k]) * bestT;
-        rVec[k] = bestCp[k] - com[k];
+        outCp[k] = bestCp[k];
+        outVPusher[k] = prim.velA[k] + (prim.velB[k] - prim.velA[k]) * bestT;
     }
+    return true;
+}
 
+static void EvaluatePusherOnAabb(const PushPrimitive& prim, const HkAabbPod& aabb, const float com[3],
+    const float linVel[3], const float angVel[3], float invMass, bool* outHit, float outImp[4], float outPt[4],
+    float* outDvMag)
+{
+    *outHit = false;
+    *outDvMag = 0.0f;
+
+    float pushN[3] = {}, bestCp[3] = {}, vPusher[3] = {};
+    float penetration = 0.0f;
+    if (!ComputeClosestAabbContact(prim, aabb, prim.radius, pushN, bestCp, vPusher, &penetration))
+        return;
+
+    const float rVec[3] = { bestCp[0] - com[0], bestCp[1] - com[1], bestCp[2] - com[2] };
     const float vBody[3] = {
         linVel[0] + (angVel[1] * rVec[2] - angVel[2] * rVec[1]),
         linVel[1] + (angVel[2] * rVec[0] - angVel[0] * rVec[2]),
@@ -268,22 +323,74 @@ static void EvaluatePusherOnAabb(const PushPrimitive& prim, const HkAabbPod& aab
     *outHit = true;
 }
 
-static int TryPushDynamicBodiesLocked(void* world, const PushPrimitive* prims, int primCount, PushHitPod* hits,
-    int maxHits)
+static void EvaluatePusherBreakOnAabb(const PushPrimitive& prim, const HkAabbPod& aabb, bool* outBreak,
+    float outImp[4], float outPt[4], float* outSpeed)
+{
+    *outBreak = false;
+    *outSpeed = 0.0f;
+
+    float pushN[3] = {}, bestCp[3] = {}, vPusher[3] = {};
+    float penetration = 0.0f;
+    if (!ComputeClosestAabbContact(prim, aabb, prim.radius + 0.04f, pushN, bestCp, vPusher, &penetration))
+        return;
+
+    const float spd = std::sqrt(vPusher[0] * vPusher[0] + vPusher[1] * vPusher[1] + vPusher[2] * vPusher[2]);
+    const float vInto = vPusher[0] * pushN[0] + vPusher[1] * pushN[1] + vPusher[2] * pushN[2];
+    if (!((spd >= 1.15f && vInto >= 0.45f) || spd >= 1.65f))
+        return;
+
+    float dir[3] = {
+        vPusher[0] * 0.7f + pushN[0] * (spd * 0.3f),
+        vPusher[1] * 0.7f + pushN[1] * (spd * 0.3f),
+        vPusher[2] * 0.7f + pushN[2] * (spd * 0.3f)
+    };
+    const float dirLen = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+    if (dirLen > 1e-4f) {
+        const float inv = 1.0f / dirLen;
+        dir[0] *= inv;
+        dir[1] *= inv;
+        dir[2] *= inv;
+    } else {
+        std::memcpy(dir, pushN, sizeof(dir));
+    }
+
+    const float mag = std::clamp(spd * 8.0f, 12.0f, 26.0f);
+    outImp[0] = dir[0] * mag;
+    outImp[1] = dir[1] * mag;
+    outImp[2] = dir[2] * mag;
+    outImp[3] = 0.0f;
+    outPt[0] = bestCp[0];
+    outPt[1] = bestCp[1];
+    outPt[2] = bestCp[2];
+    outPt[3] = 0.0f;
+    *outSpeed = spd;
+    *outBreak = true;
+}
+
+static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPrimitive* prims, int primCount,
+    PushHitPod* hits, int maxHits, BreakHitPod* breakHits, int maxBreakHits, int* outBreakCount)
 {
     int hitCount = 0;
+    int breakCount = 0;
+    *outBreakCount = 0;
     __try {
         const unsigned char* w = static_cast<const unsigned char*>(world);
-        void* const* islandArrays[2] = {
+        void* fixedArr[1] = { *reinterpret_cast<void* const*>(w + 0x20) };
+        void* const* islandArrays[3] = {
             *reinterpret_cast<void* const* const*>(w + 0x28),
-            *reinterpret_cast<void* const* const*>(w + 0x34)
+            *reinterpret_cast<void* const* const*>(w + 0x34),
+            fixedArr
         };
-        int32_t islandCounts[2] = {
+        int32_t islandCounts[3] = {
             *reinterpret_cast<const int32_t*>(w + 0x2C),
-            *reinterpret_cast<const int32_t*>(w + 0x38)
+            *reinterpret_cast<const int32_t*>(w + 0x38),
+            (fixedArr[0] != nullptr) ? 1 : 0
         };
 
-        for (int arr = 0; arr < 2 && hitCount < maxHits; ++arr) {
+        for (int arr = 0; arr < 3 && (hitCount < maxHits || breakCount < maxBreakHits); ++arr) {
+            const bool fixedOnly = (arr == 2);
+            if (fixedOnly && (!attacker || breakCount >= maxBreakHits))
+                continue;
             void* const* islands = islandArrays[arr];
             int32_t ic = islandCounts[arr];
             if (!islands || reinterpret_cast<uintptr_t>(islands) < 0x10000 || ic <= 0)
@@ -291,7 +398,7 @@ static int TryPushDynamicBodiesLocked(void* world, const PushPrimitive* prims, i
             if (ic > 2048)
                 ic = 2048;
 
-            for (int32_t ii = 0; ii < ic && hitCount < maxHits; ++ii) {
+            for (int32_t ii = 0; ii < ic; ++ii) {
                 const unsigned char* island = static_cast<const unsigned char*>(islands[ii]);
                 if (!island || reinterpret_cast<uintptr_t>(island) < 0x10000)
                     continue;
@@ -302,7 +409,7 @@ static int TryPushDynamicBodiesLocked(void* world, const PushPrimitive* prims, i
                 if (ec > 2048)
                     ec = 2048;
 
-                for (int32_t ei = 0; ei < ec && hitCount < maxHits; ++ei) {
+                for (int32_t ei = 0; ei < ec; ++ei) {
                     void* rbVoid = entities[ei];
                     if (!rbVoid || reinterpret_cast<uintptr_t>(rbVoid) < 0x10000)
                         continue;
@@ -311,6 +418,86 @@ static int TryPushDynamicBodiesLocked(void* world, const PushPrimitive* prims, i
                         continue;
 
                     const uint8_t mtype = *reinterpret_cast<const uint8_t*>(rb + 0xD8);
+
+                    if (attacker && breakCount < maxBreakHits) {
+                        void* userData = *reinterpret_cast<void* const*>(rb + 0x0C);
+                        UOmBreakHit_t breakFn = nullptr;
+                        if (userData && IsUnbrokenUOmBreak(userData, &breakFn)) {
+                            bool alreadyQueued = false;
+                            for (int bi = 0; bi < breakCount; ++bi) {
+                                if (breakHits[bi].omBreak == userData) {
+                                    alreadyQueued = true;
+                                    break;
+                                }
+                            }
+                            if (!alreadyQueued) {
+                                const float* bCom = reinterpret_cast<const float*>(rb + 0x130);
+                                if (!IsFinite3(bCom) || (bCom[0] == 0.0f && bCom[1] == 0.0f && bCom[2] == 0.0f))
+                                    bCom = reinterpret_cast<const float*>(rb + 0x110);
+                                float bRadius = *reinterpret_cast<const float*>(rb + 0x180);
+                                if (!std::isfinite(bRadius) || bRadius < 0.15f || bRadius > 3.5f)
+                                    bRadius = 0.85f;
+                                void* shape = *reinterpret_cast<void* const*>(rb + 0x10);
+                                if (IsFinite3(bCom) && shape && reinterpret_cast<uintptr_t>(shape) >= 0x10000) {
+                                    bool nearBreak = false;
+                                    for (int p = 0; p < primCount; ++p) {
+                                        const float dx = bCom[0] - prims[p].center[0];
+                                        const float dy = bCom[1] - prims[p].center[1];
+                                        const float dz = bCom[2] - prims[p].center[2];
+                                        const float maxD = prims[p].boundR + bRadius + 0.50f;
+                                        if (dx * dx + dy * dy + dz * dz <= maxD * maxD) {
+                                            nearBreak = true;
+                                            break;
+                                        }
+                                    }
+                                    if (nearBreak) {
+                                        const uintptr_t* shapeVtbl = *reinterpret_cast<const uintptr_t* const*>(shape);
+                                        if (shapeVtbl && reinterpret_cast<uintptr_t>(shapeVtbl) >= 0x10000
+                                            && IsValidHavokCodePtr(shapeVtbl[7])) {
+                                            alignas(16) HkAabbPod bAabb = {};
+                                            reinterpret_cast<HavokShapeGetAabb_t>(shapeVtbl[7])(shape, nullptr,
+                                                rb + 0xE0, 0.0f, &bAabb);
+                                            bool validBox = IsFinite3(bAabb.min) && IsFinite3(bAabb.max);
+                                            for (int k = 0; k < 3 && validBox; ++k) {
+                                                if (bAabb.min[k] > bAabb.max[k]
+                                                    || (bAabb.max[k] - bAabb.min[k]) > 8.0f)
+                                                    validBox = false;
+                                            }
+                                            if (validBox) {
+                                                BreakHitPod bestB = {};
+                                                bestB.omBreak = userData;
+                                                bestB.rb = rbVoid;
+                                                bestB.breakFn = breakFn;
+                                                bestB.mtype = mtype;
+                                                for (int p = 0; p < primCount; ++p) {
+                                                    bool gotB = false;
+                                                    alignas(16) float cImp[4] = {};
+                                                    alignas(16) float cPt[4] = {};
+                                                    float cSpd = 0.0f;
+                                                    EvaluatePusherBreakOnAabb(prims[p], bAabb, &gotB, cImp, cPt, &cSpd);
+                                                    if (gotB && cSpd > bestB.speed) {
+                                                        bestB.speed = cSpd;
+                                                        bestB.ctrlIdx = prims[p].ctrlIdx;
+                                                        bestB.tag = prims[p].tag;
+                                                        std::memcpy(bestB.imp, cImp, sizeof(bestB.imp));
+                                                        std::memcpy(bestB.pt, cPt, sizeof(bestB.pt));
+                                                    }
+                                                }
+                                                if (bestB.speed > 0.0f) {
+                                                    breakHits[breakCount++] = bestB;
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (fixedOnly || hitCount >= maxHits)
+                        continue;
+
                     const bool isDyn = (mtype >= 1 && mtype <= 5) || (mtype == 8);
                     if (!isDyn)
                         continue;
@@ -405,17 +592,25 @@ static int TryPushDynamicBodiesLocked(void* world, const PushPrimitive* prims, i
             g_entityActivate(hits[i].rb, nullptr);
             hits[i].applyFn(static_cast<unsigned char*>(hits[i].rb) + 0xD0, nullptr, hits[i].imp, hits[i].pt);
         }
+        for (int i = 0; i < breakCount; ++i) {
+            breakHits[i].breakFn(breakHits[i].omBreak, nullptr, breakHits[i].rb, breakHits[i].imp, breakHits[i].pt,
+                attacker, 1);
+        }
+        *outBreakCount = breakCount;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *outBreakCount = 0;
         return 0;
     }
     return hitCount;
 }
 
 static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry& geom, bool swapHands,
-    float outPulse[2])
+    float outPulse[2], bool outBreakPulse[2])
 {
     outPulse[0] = 0.0f;
     outPulse[1] = 0.0f;
+    outBreakPulse[0] = false;
+    outBreakPulse[1] = false;
     if (!world || !g_worldLock || !g_worldUnlock || !g_entityActivate)
         return;
 
@@ -467,10 +662,16 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
     if (primCount == 0)
         return;
 
+    void* attacker = ArmIk_GetLocalPlayerWeaponOrChar();
     constexpr int kMaxPushHits = 16;
+    constexpr int kMaxBreakHits = 2;
     alignas(16) PushHitPod hits[kMaxPushHits] = {};
+    alignas(16) BreakHitPod breakHits[kMaxBreakHits] = {};
+    int broken = 0;
+
     g_worldLock(world, nullptr);
-    const int applied = TryPushDynamicBodiesLocked(world, prims, primCount, hits, kMaxPushHits);
+    const int applied = TryPushDynamicBodiesLocked(world, attacker, prims, primCount, hits, kMaxPushHits, breakHits,
+        kMaxBreakHits, &broken);
     g_worldUnlock(world, nullptr);
 
     if (applied > 0) {
@@ -490,6 +691,15 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
             }
         }
     }
+
+    for (int i = 0; i < broken; ++i) {
+        const int c = breakHits[i].ctrlIdx;
+        if (c >= 0 && c <= 1)
+            outBreakPulse[c] = true;
+        Log_Printf("HandPhysics: BROKE uOmBreak=%p (rb=%p mtype=%u) via %s at %.2f m/s",
+            breakHits[i].omBreak, breakHits[i].rb, static_cast<unsigned>(breakHits[i].mtype),
+            breakHits[i].tag ? breakHits[i].tag : "hand", breakHits[i].speed);
+    }
 }
 
 void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
@@ -503,11 +713,15 @@ void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
             ArmIkPushGeometry geom = {};
             if (ArmIk_GetPushGeometry(geom)) {
                 float pulse[2] = {};
-                PushHavokObjectsWithHandsAndGun(hkpWorld, geom, settings.swapHands, pulse);
+                bool breakPulse[2] = {};
+                PushHavokObjectsWithHandsAndGun(hkpWorld, geom, settings.swapHands, pulse, breakPulse);
                 static ULONGLONG s_lastPulseMs[2] = {};
                 const ULONGLONG now = GetTickCount64();
                 for (int c = 0; c < 2; ++c) {
-                    if (pulse[c] > 0.25f && (now - s_lastPulseMs[c] >= 45ull)) {
+                    if (breakPulse[c]) {
+                        s_lastPulseMs[c] = now;
+                        XrInput_Pulse(c, 0.90f, 0.08f);
+                    } else if (pulse[c] > 0.25f && (now - s_lastPulseMs[c] >= 45ull)) {
                         s_lastPulseMs[c] = now;
                         XrInput_Pulse(c, std::clamp(pulse[c] * 0.14f, 0.08f, 0.55f), 0.025f);
                     }

@@ -14444,6 +14444,20 @@ bool ArmIk_GetPushGeometry(ArmIkPushGeometry& out)
     return fresh && (out.handValid[0] || out.handValid[1] || out.gunValid);
 }
 
+void* ArmIk_GetLocalPlayerWeaponOrChar()
+{
+    if (!g_haveBody || !g_body.character || reinterpret_cast<uintptr_t>(g_body.character) < 0x10000)
+        return nullptr;
+    if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed))
+        return nullptr;
+    unsigned char* activeWeapon = nullptr;
+    if (TryRead(&activeWeapon, g_body.character + 0x2634, sizeof(activeWeapon))
+        && reinterpret_cast<uintptr_t>(activeWeapon) >= 0x10000) {
+        return activeWeapon;
+    }
+    return g_body.character;
+}
+
 bool ArmIk_CheckGunMeleeHit(bool gunIsLeft, float* outDistCm, int* outMesId)
 {
     if (outDistCm)
