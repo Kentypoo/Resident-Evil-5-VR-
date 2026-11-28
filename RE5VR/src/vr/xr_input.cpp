@@ -1556,15 +1556,19 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             for (int r = 0; r < 3; ++r)
                 perp[r] = l[r] - b[r] * along;
             const float lateral = std::sqrt(perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2]);
-            constexpr float kCupReach = 0.22f;     // a pistol's cupping hand
-            constexpr float kCupOnlyReach = 0.24f; // pistol/magnum-only cup allowance
+            constexpr float kCupReach = 0.14f;     // a pistol's cupping hand
+            constexpr float kCupOnlyReach = 0.14f; // pistol/magnum-only cup allowance
             constexpr float kPistolLength = 0.22f; // closer than this is on a pistol
             constexpr float kSleeveRadius = 0.28f; // around the barrel: the grip does nothing else now
             constexpr float kSleeveFar = 0.85f;    // past the longest hold, the Ithaca's 52 cm
             bool accept = false;
             bool nextCupped = false;
             if (gripInfo.kind == ArmIkWeaponGrip::Cupped) {
-                accept = dist < kCupOnlyReach;
+                // Single tight grab zone right at the pistol grip: reject grabs far
+                // behind the slide or out in front of the muzzle.
+                accept = dist < kCupOnlyReach
+                    && l[2] > -0.06f && l[2] < 0.10f
+                    && along > -0.08f && along < 0.11f;
                 nextCupped = true;
             } else if (gripInfo.kind == ArmIkWeaponGrip::Forward) {
                 const float maxFar = gripInfo.barrelLenCm > 15.0f
@@ -1576,7 +1580,9 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 accept = along > 0.05f && along < 0.70f && lateral < 0.35f;
                 nextCupped = false;
             } else {
-                const bool cupped = dist < kCupReach;
+                const bool cupped = dist < kCupReach
+                    && l[2] > -0.06f && l[2] < 0.10f
+                    && along > -0.08f && along < 0.11f;
                 const bool alongBarrel = along > 0.0f && along < kSleeveFar && lateral < kSleeveRadius;
                 accept = cupped || alongBarrel;
                 nextCupped = !alongBarrel || dist < kPistolLength;
@@ -1663,15 +1669,16 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         // the gun takes its share. Measured against the grip, so nothing
         // jumps at the moment you take hold, and about the gun's REAL barrel
         // rather than the controller's forward, which is some twenty degrees
-        // away from it. A cupped pistol gets this even though it gets no
-        // steering: the gun hand still aims, your other hand just squares it
-        // up for the sights.
+        // away from it. A cupped pistol gets neither steering nor roll, so
+        // the gun hand keeps full control.
         static bool s_haveRoll = false;
         static float s_rollRef = 0.0f;
         static float s_rollTotal = 0.0f;
-        if (!s_held) {
+        static float s_rollWas = 0.0f;
+        if (!s_held || g_twoHandCupped) {
             s_haveRoll = false;
             s_rollTotal = 0.0f;
+            s_rollWas = 0.0f;
             g_haveSupportRoll = false;
         } else if (settings.twoHandRoll > 0.001f) {
             float* Rg = handPose[gi].rot;
@@ -1750,7 +1757,6 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     w = w > 1.0f ? 1.0f : w;
                     constexpr float kRollMost = 0.61f; // thirty five degrees
                     float a = kRollMost * std::tanh(s_rollTotal * w / kRollMost);
-                    static float s_rollWas = 0.0f;
                     const float step2 = a - s_rollWas;
                     constexpr float kRollStep = 0.035f; // two degrees a frame
                     if (step2 > kRollStep)
