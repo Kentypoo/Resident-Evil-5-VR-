@@ -47,8 +47,12 @@ constexpr uintptr_t kOffHavokUpdate            = 0x00908060; // sHavok::update (
 constexpr uintptr_t kOffHavokTlsSlot           = 0x00e0c7c4; // Havok TLS index slot
 constexpr uintptr_t kOffHavokWorldLock         = 0x00938350; // hkpWorld::lock
 constexpr uintptr_t kOffHavokWorldUnlock       = 0x00937130; // hkpWorld::unlock
-constexpr uintptr_t kOffHavokEntityActivate    = 0x0093eb20; // hkpEntity::activate
+constexpr uintptr_t kOffHavokEntityActivate    = 0x0093ef10; // hkpEntity::activate (0x00d3ef10)
 constexpr uintptr_t kOffUOmBreakDtiNamePtr     = 0x00df7ff4; // uOmBreak MtDTI name pointer (0x011f7ff4)
+constexpr uintptr_t kOffUOmBreakHit            = 0x006943b0; // uOmBreak::BreakOnHit (0x00a943b0)
+constexpr uintptr_t kOffUOmHavokBaseHit        = 0x006d7fa0; // uOmHavok::slot65 (0x00ad7fa0)
+constexpr uintptr_t kOffUOmRollHit             = 0x006ef320; // uOmRoll::slot65 (0x00aef320)
+constexpr uintptr_t kOffUOmPileHit             = 0x006ecb50; // uOmPile::slot65 (0x00aecb50)
 
 typedef void(__fastcall* RegisterContact_t)(void* thisNode, void* edxUnused, void* otherNode, void* contactData);
 typedef unsigned char(__fastcall* ObjAdjApply_t)(void* thisObjAdj, void* edxUnused, float* pos,
@@ -71,6 +75,7 @@ static HavokUpdate_t g_origHavokUpdate = nullptr;
 static HavokWorldLock_t g_worldLock = nullptr;
 static HavokWorldUnlock_t g_worldUnlock = nullptr;
 static HavokEntityActivate_t g_entityActivate = nullptr;
+static UOmBreakHit_t g_havokBaseHit = nullptr;
 static uintptr_t g_moduleBase = 0;
 static const DWORD* g_pHavokTlsIndex = nullptr;
 
@@ -95,6 +100,7 @@ struct PushPrimitive {
     float radius;
     int ctrlIdx;
     int samples;
+    bool isWeapon;
     const char* tag;
 };
 
@@ -105,6 +111,7 @@ struct alignas(16) HkAabbPod {
 
 struct alignas(16) PushHitPod {
     void* rb;
+    void* userData;
     alignas(16) float imp[4];
     alignas(16) float pt[4];
     HavokMotionApplyPointImpulse_t applyFn;
@@ -113,6 +120,8 @@ struct alignas(16) PushHitPod {
     float mass;
     float radius;
     uint8_t mtype;
+    bool useHavokBaseHit;
+    const char* dtiName;
     const char* tag;
 };
 
@@ -125,6 +134,7 @@ struct alignas(16) BreakHitPod {
     int ctrlIdx;
     float speed;
     uint8_t mtype;
+    const char* dtiName;
     const char* tag;
 };
 
@@ -138,8 +148,26 @@ static bool IsFinite3(const float v[3])
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
 }
 
-static bool IsUnbrokenUOmBreak(void* unit, UOmBreakHit_t* outBreakFn)
+static const char* GetUnitDtiName(void* unit)
 {
+    if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
+        return nullptr;
+    const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
+    if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000 || !IsValidHavokCodePtr(vtbl[4]))
+        return nullptr;
+    const unsigned char* dti = reinterpret_cast<MtObjGetDti_t>(vtbl[4])(unit, nullptr);
+    if (!dti || reinterpret_cast<uintptr_t>(dti) < 0x10000)
+        return nullptr;
+    const char* name = *reinterpret_cast<const char* const*>(dti + 4);
+    if (!name || reinterpret_cast<uintptr_t>(name) < 0x10000)
+        return nullptr;
+    return name;
+}
+
+static bool IsUnbrokenUOmBreak(void* unit, UOmBreakHit_t* outBreakFn, const char** outDtiName)
+{
+    if (outDtiName)
+        *outDtiName = nullptr;
     if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
         return false;
     const void* targetName = *reinterpret_cast<const void* const*>(g_moduleBase + kOffUOmBreakDtiNamePtr);
@@ -148,10 +176,13 @@ static bool IsUnbrokenUOmBreak(void* unit, UOmBreakHit_t* outBreakFn)
     const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
     if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000)
         return false;
-    if (!IsValidHavokCodePtr(vtbl[4]) || !IsValidHavokCodePtr(vtbl[65]))
+    if (!IsValidHavokCodePtr(vtbl[4]) || vtbl[65] != (g_moduleBase + kOffUOmBreakHit))
         return false;
 
     const unsigned char* dti = reinterpret_cast<MtObjGetDti_t>(vtbl[4])(unit, nullptr);
+    const char* dtiName = nullptr;
+    if (dti && reinterpret_cast<uintptr_t>(dti) >= 0x10000)
+        dtiName = *reinterpret_cast<const char* const*>(dti + 4);
     bool matched = false;
     for (int hop = 0; hop < 16 && dti && reinterpret_cast<uintptr_t>(dti) >= 0x10000; ++hop) {
         if (*reinterpret_cast<const void* const*>(dti + 4) == targetName) {
@@ -166,8 +197,23 @@ static bool IsUnbrokenUOmBreak(void* unit, UOmBreakHit_t* outBreakFn)
     if (*reinterpret_cast<const uint8_t*>(static_cast<const unsigned char*>(unit) + 0x19E0) != 0)
         return false;
 
+    if (outDtiName)
+        *outDtiName = dtiName;
     *outBreakFn = reinterpret_cast<UOmBreakHit_t>(vtbl[65]);
     return true;
+}
+
+static bool IsPushableUOmHavok(void* unit)
+{
+    if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
+        return false;
+    const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
+    if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000)
+        return false;
+    const uintptr_t fn65 = vtbl[65];
+    return fn65 == (g_moduleBase + kOffUOmRollHit)
+        || fn65 == (g_moduleBase + kOffUOmPileHit)
+        || fn65 == (g_moduleBase + kOffUOmHavokBaseHit);
 }
 
 static bool ComputeClosestAabbContact(const PushPrimitive& prim, const HkAabbPod& aabb, float maxRadius,
@@ -331,12 +377,15 @@ static void EvaluatePusherBreakOnAabb(const PushPrimitive& prim, const HkAabbPod
 
     float pushN[3] = {}, bestCp[3] = {}, vPusher[3] = {};
     float penetration = 0.0f;
-    if (!ComputeClosestAabbContact(prim, aabb, prim.radius + 0.04f, pushN, bestCp, vPusher, &penetration))
+    if (!ComputeClosestAabbContact(prim, aabb, prim.radius + 0.06f, pushN, bestCp, vPusher, &penetration))
         return;
 
     const float spd = std::sqrt(vPusher[0] * vPusher[0] + vPusher[1] * vPusher[1] + vPusher[2] * vPusher[2]);
     const float vInto = vPusher[0] * pushN[0] + vPusher[1] * pushN[1] + vPusher[2] * pushN[2];
-    if (!((spd >= 1.15f && vInto >= 0.45f) || spd >= 1.65f))
+    const bool fastEnough = prim.isWeapon
+        ? ((spd >= 0.80f && vInto >= 0.25f) || spd >= 1.15f)
+        : ((spd >= 1.05f && vInto >= 0.35f) || spd >= 1.45f);
+    if (!fastEnough)
         return;
 
     float dir[3] = {
@@ -389,7 +438,7 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
 
         for (int arr = 0; arr < 3 && (hitCount < maxHits || breakCount < maxBreakHits); ++arr) {
             const bool fixedOnly = (arr == 2);
-            if (fixedOnly && (!attacker || breakCount >= maxBreakHits))
+            if (fixedOnly && (!attacker || (breakCount >= maxBreakHits && hitCount >= maxHits)))
                 continue;
             void* const* islands = islandArrays[arr];
             int32_t ic = islandCounts[arr];
@@ -418,11 +467,14 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
                         continue;
 
                     const uint8_t mtype = *reinterpret_cast<const uint8_t*>(rb + 0xD8);
+                    void* userData = *reinterpret_cast<void* const*>(rb + 0x0C);
 
-                    if (attacker && breakCount < maxBreakHits) {
-                        void* userData = *reinterpret_cast<void* const*>(rb + 0x0C);
-                        UOmBreakHit_t breakFn = nullptr;
-                        if (userData && IsUnbrokenUOmBreak(userData, &breakFn)) {
+                    UOmBreakHit_t breakFn = nullptr;
+                    const char* breakDti = nullptr;
+                    if (userData && IsUnbrokenUOmBreak(userData, &breakFn, &breakDti)) {
+                        // Never raw-push unbroken uOmBreak rigid bodies (their planks/parts float apart
+                        // without shattering); only break them through uOmBreak::BreakOnHit.
+                        if (attacker && breakCount < maxBreakHits) {
                             bool alreadyQueued = false;
                             for (int bi = 0; bi < breakCount; ++bi) {
                                 if (breakHits[bi].omBreak == userData) {
@@ -469,6 +521,7 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
                                                 bestB.rb = rbVoid;
                                                 bestB.breakFn = breakFn;
                                                 bestB.mtype = mtype;
+                                                bestB.dtiName = breakDti;
                                                 for (int p = 0; p < primCount; ++p) {
                                                     bool gotB = false;
                                                     alignas(16) float cImp[4] = {};
@@ -483,33 +536,43 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
                                                         std::memcpy(bestB.pt, cPt, sizeof(bestB.pt));
                                                     }
                                                 }
-                                                if (bestB.speed > 0.0f) {
+                                                if (bestB.speed > 0.0f)
                                                     breakHits[breakCount++] = bestB;
-                                                    continue;
-                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+                        continue;
                     }
 
-                    if (fixedOnly || hitCount >= maxHits)
+                    if (hitCount >= maxHits)
                         continue;
 
-                    const bool isDyn = (mtype >= 1 && mtype <= 5) || (mtype == 8);
-                    if (!isDyn)
+                    const bool isDyn = !fixedOnly && ((mtype >= 1 && mtype <= 5) || (mtype == 8));
+                    const bool isWakeableProp = !isDyn && (mtype == 6 || mtype == 7)
+                        && attacker && g_havokBaseHit && IsPushableUOmHavok(userData);
+                    if (!isDyn && !isWakeableProp)
                         continue;
 
-                    const float invMass = *reinterpret_cast<const float*>(rb + 0x19C);
-                    const float objRadius = *reinterpret_cast<const float*>(rb + 0x180);
-                    if (!std::isfinite(invMass) || invMass <= 1e-4f || invMass >= 1e4f)
+                    float invMass = *reinterpret_cast<const float*>(rb + 0x19C);
+                    if (isWakeableProp) {
+                        invMass = 1.0f / 6.0f;
+                    } else if (!std::isfinite(invMass) || invMass <= 1e-4f || invMass >= 1e4f) {
                         continue;
-                    if (!std::isfinite(objRadius) || objRadius < 0.02f || objRadius > 3.5f)
-                        continue;
+                    }
+
+                    float objRadius = *reinterpret_cast<const float*>(rb + 0x180);
+                    if (!std::isfinite(objRadius) || objRadius < 0.02f || objRadius > 3.5f) {
+                        if (!isWakeableProp)
+                            continue;
+                        objRadius = 0.65f;
+                    }
 
                     const float* com = reinterpret_cast<const float*>(rb + 0x130);
+                    if (isWakeableProp && (!IsFinite3(com) || (com[0] == 0.0f && com[1] == 0.0f && com[2] == 0.0f)))
+                        com = reinterpret_cast<const float*>(rb + 0x110);
                     const float* linVel = reinterpret_cast<const float*>(rb + 0x1A0);
                     const float* angVel = reinterpret_cast<const float*>(rb + 0x1B0);
                     if (!IsFinite3(com) || !IsFinite3(linVel) || !IsFinite3(angVel))
@@ -533,17 +596,20 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
                     if (!shape || reinterpret_cast<uintptr_t>(shape) < 0x10000)
                         continue;
                     const uintptr_t* shapeVtbl = *reinterpret_cast<const uintptr_t* const*>(shape);
-                    const uintptr_t* motionVtbl = *reinterpret_cast<const uintptr_t* const*>(rb + 0xD0);
                     if (!shapeVtbl || reinterpret_cast<uintptr_t>(shapeVtbl) < 0x10000
-                        || !motionVtbl || reinterpret_cast<uintptr_t>(motionVtbl) < 0x10000)
+                        || !IsValidHavokCodePtr(shapeVtbl[7]))
                         continue;
-                    if (!IsValidHavokCodePtr(shapeVtbl[7]) || !IsValidHavokCodePtr(motionVtbl[19]))
-                        continue;
+
+                    HavokMotionApplyPointImpulse_t applyImpulse = nullptr;
+                    if (!isWakeableProp) {
+                        const uintptr_t* motionVtbl = *reinterpret_cast<const uintptr_t* const*>(rb + 0xD0);
+                        if (!motionVtbl || reinterpret_cast<uintptr_t>(motionVtbl) < 0x10000
+                            || !IsValidHavokCodePtr(motionVtbl[19]))
+                            continue;
+                        applyImpulse = reinterpret_cast<HavokMotionApplyPointImpulse_t>(motionVtbl[19]);
+                    }
 
                     const HavokShapeGetAabb_t getAabb = reinterpret_cast<HavokShapeGetAabb_t>(shapeVtbl[7]);
-                    const HavokMotionApplyPointImpulse_t applyImpulse =
-                        reinterpret_cast<HavokMotionApplyPointImpulse_t>(motionVtbl[19]);
-
                     alignas(16) HkAabbPod aabb = {};
                     getAabb(shape, nullptr, rb + 0xE0, 0.0f, &aabb);
                     if (!IsFinite3(aabb.min) || !IsFinite3(aabb.max))
@@ -560,10 +626,13 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
 
                     PushHitPod best = {};
                     best.rb = rbVoid;
+                    best.userData = userData;
                     best.applyFn = applyImpulse;
                     best.mass = 1.0f / invMass;
                     best.radius = objRadius;
                     best.mtype = mtype;
+                    best.useHavokBaseHit = isWakeableProp;
+                    best.dtiName = GetUnitDtiName(userData);
 
                     for (int p = 0; p < primCount; ++p) {
                         bool gotHit = false;
@@ -589,8 +658,12 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
         }
 
         for (int i = 0; i < hitCount; ++i) {
-            g_entityActivate(hits[i].rb, nullptr);
-            hits[i].applyFn(static_cast<unsigned char*>(hits[i].rb) + 0xD0, nullptr, hits[i].imp, hits[i].pt);
+            if (hits[i].useHavokBaseHit) {
+                g_havokBaseHit(hits[i].userData, nullptr, hits[i].rb, hits[i].imp, hits[i].pt, attacker, 1);
+            } else {
+                g_entityActivate(hits[i].rb, nullptr);
+                hits[i].applyFn(static_cast<unsigned char*>(hits[i].rb) + 0xD0, nullptr, hits[i].imp, hits[i].pt);
+            }
         }
         for (int i = 0; i < breakCount; ++i) {
             breakHits[i].breakFn(breakHits[i].omBreak, nullptr, breakHits[i].rb, breakHits[i].imp, breakHits[i].pt,
@@ -634,6 +707,7 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
         pr.boundR = pr.radius;
         pr.ctrlIdx = swapHands ? (1 - i) : i;
         pr.samples = 1;
+        pr.isWeapon = false;
         pr.tag = handTags[i];
     }
 
@@ -656,6 +730,7 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
         if (pr.ctrlIdx < 0 || pr.ctrlIdx > 1)
             pr.ctrlIdx = 1;
         pr.samples = 7;
+        pr.isWeapon = true;
         pr.tag = "gun";
     }
 
@@ -685,8 +760,9 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
             if (s_logCount < 5 || (now - s_lastLogMs >= 3000ull)) {
                 ++s_logCount;
                 s_lastLogMs = now;
-                Log_Printf("HandPhysics: pushed rb=%p via %s (type=%u mass=%.1fkg r=%.2fm dv=%.2f m/s)",
-                    hits[i].rb, hits[i].tag ? hits[i].tag : "hand",
+                Log_Printf("HandPhysics: pushed rb=%p (%s%s) via %s (type=%u mass=%.1fkg r=%.2fm dv=%.2f m/s)",
+                    hits[i].rb, hits[i].dtiName ? hits[i].dtiName : "unknown",
+                    hits[i].useHavokBaseHit ? " wake" : "", hits[i].tag ? hits[i].tag : "hand",
                     static_cast<unsigned>(hits[i].mtype), hits[i].mass, hits[i].radius, hits[i].dvMag);
             }
         }
@@ -696,9 +772,10 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
         const int c = breakHits[i].ctrlIdx;
         if (c >= 0 && c <= 1)
             outBreakPulse[c] = true;
-        Log_Printf("HandPhysics: BROKE uOmBreak=%p (rb=%p mtype=%u) via %s at %.2f m/s",
-            breakHits[i].omBreak, breakHits[i].rb, static_cast<unsigned>(breakHits[i].mtype),
-            breakHits[i].tag ? breakHits[i].tag : "hand", breakHits[i].speed);
+        Log_Printf("HandPhysics: BROKE %s=%p (rb=%p mtype=%u) via %s at %.2f m/s",
+            breakHits[i].dtiName ? breakHits[i].dtiName : "uOmBreak", breakHits[i].omBreak, breakHits[i].rb,
+            static_cast<unsigned>(breakHits[i].mtype), breakHits[i].tag ? breakHits[i].tag : "hand",
+            breakHits[i].speed);
     }
 }
 
@@ -959,7 +1036,7 @@ void PartnerCollisionPatch_Install()
         0x8B, 0x81, 0xAC, 0x00, 0x00, 0x00, 0x83, 0xC9, 0xFF
     };
     static const unsigned char kActivatePrologue[] = {
-        0x51, 0x56, 0x8B, 0xF1, 0x8B, 0x86, 0xB8, 0x00, 0x00, 0x00
+        0x51, 0x56, 0x8B, 0xF1, 0x8B, 0x8E, 0xB8, 0x00, 0x00, 0x00
     };
     if (std::memcmp(havokUpdateTarget, kHavokUpdatePrologue, sizeof(kHavokUpdatePrologue)) != 0
         || std::memcmp(worldLockTarget, kLockPrologue, sizeof(kLockPrologue)) != 0
@@ -972,6 +1049,7 @@ void PartnerCollisionPatch_Install()
         g_worldLock = reinterpret_cast<HavokWorldLock_t>(worldLockTarget);
         g_worldUnlock = reinterpret_cast<HavokWorldUnlock_t>(worldUnlockTarget);
         g_entityActivate = reinterpret_cast<HavokEntityActivate_t>(entityActivateTarget);
+        g_havokBaseHit = reinterpret_cast<UOmBreakHit_t>(base + kOffUOmHavokBaseHit);
         MH_STATUS st = MH_CreateHook(havokUpdateTarget, reinterpret_cast<void*>(&hkHavokUpdate),
             reinterpret_cast<void**>(&g_origHavokUpdate));
         if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
