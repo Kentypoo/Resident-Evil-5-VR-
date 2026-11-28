@@ -587,6 +587,10 @@ float XrInput_GetMenuScroll();
 // cursor, which is what makes a laser read as coming out of the controller.
 bool XrInput_GetMenuHand(float* xRad, float* yRad);
 
+// Gun hand's ray origin and forward direction in the recentered tracking
+// frame (meters), for intersecting a stationary world-locked VR menu quad.
+bool XrInput_GetMenuRayRef(float outOriginRef[3], float outDirRef[3], bool* click, bool* rightClick);
+
 // When the trigger last fired with the gun up (GetTickCount64), 0 if never.
 unsigned long long XrInput_LastShotMs();
 

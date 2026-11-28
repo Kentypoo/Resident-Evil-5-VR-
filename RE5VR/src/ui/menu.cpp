@@ -156,6 +156,7 @@ struct MenuPrefs {
     // (2026-09-13) that moving it reads as the two eyes' copies spreading
     // apart, not as the menu moving away - size is what sets felt distance.
     float vrMenuDistance = 1.5f;
+    bool vrMenuFollowsHead = false;
     bool padChord = true;        // a quick click of both sticks opens the menu
     bool startupHint = true;
     bool autoStartVr = true;
@@ -305,6 +306,7 @@ void ApplySettings(const AllSettings& in)
     X("Graphics", "SteadyHands", steadyHands)                        \
     X("VR", "StartInVR", menu.autoStartVr)                           \
     X("VR", "DesktopRightEye", menu.desktopRightEye)                 \
+    X("VR", "MenuFollowsHead", menu.vrMenuFollowsHead)               \
     X("VR", "FullResolutionPerEye", res.fullResPerEye)               \
     X("VR", "HeadTurnsCamera", cam.headFollow)                       \
     X("VR", "Stabilise", cam.vrStabilise)                            \
@@ -627,6 +629,35 @@ float g_lastRealX = -1e9f, g_lastRealY = -1e9f;
 int g_selectTab = -1;                     // set by the bumpers, applied next frame
 int g_currentTab = 0;
 
+IDirect3DTexture9* g_menuTex = nullptr;
+IDirect3DSurface9* g_menuSurf = nullptr;
+UINT g_menuTexW = 0, g_menuTexH = 0;
+
+struct MenuQuadVertex {
+    float x, y, z, rhw;
+    float u, v;
+};
+
+bool g_menuAnchored = false;
+float g_menuAnchorPos[3] = {};
+float g_menuAnchorFwd[3] = {};
+float g_menuAnchorRight[3] = {};
+float g_menuHalfWm = 0.8f;
+float g_menuHalfHm = 0.6f;
+
+void ReleaseMenuSurface()
+{
+    if (g_menuSurf) {
+        g_menuSurf->Release();
+        g_menuSurf = nullptr;
+    }
+    if (g_menuTex) {
+        g_menuTex->Release();
+        g_menuTex = nullptr;
+    }
+    g_menuTexW = g_menuTexH = 0;
+}
+
 // Window messages arrive on the game's window thread; ImGui is fed on the
 // render thread. Copy them across rather than touch ImGui from two threads.
 struct QueuedMsg {
@@ -844,6 +875,53 @@ Layout ComputeLayout(UINT bbW, UINT bbH)
     return L;
 }
 
+void UpdateMenuWorldAnchor(const Layout& L)
+{
+    if (!L.stereo || !g_open || g_prefs.vrMenuFollowsHead) {
+        g_menuAnchored = false;
+        return;
+    }
+
+    XRBridgeEyeView views[2];
+    float pFrame[9] = {};
+    if (!VRBridge_GetEyeViews(views[0], views[1]) || !VRBridge_GetTrackingFrame(pFrame))
+        return;
+
+    StereoPanelEye eyes[2];
+    StereoTest_GetPanelPlacement(g_prefs.vrMenuDistance, static_cast<UINT>(L.bbW), static_cast<UINT>(L.bbH), eyes);
+    const float pyt = eyes[0].pxPerTanY > 1.0f ? eyes[0].pxPerTanY : 600.0f;
+    const float dist = std::clamp(g_prefs.vrMenuDistance, 0.7f, 4.0f);
+    g_menuHalfWm = dist * (0.5f * L.unitsW / pyt);
+    g_menuHalfHm = dist * (0.5f * L.unitsH / pyt);
+
+    if (!g_menuAnchored) {
+        float headRaw[3] = {};
+        float headRef[3] = {};
+        for (int k = 0; k < 3; ++k)
+            headRaw[k] = 0.5f * (views[0].positionMeters[k] + views[1].positionMeters[k]);
+        for (int axis = 0; axis < 3; ++axis)
+            for (int k = 0; k < 3; ++k)
+                headRef[axis] += headRaw[k] * pFrame[axis * 3 + k];
+
+        const float* R = views[0].rotationDelta;
+        const float fx = R[6], fz = R[8];
+        const float rx = R[0], rz = R[2];
+        const float flen = std::sqrt(fx * fx + fz * fz);
+        const float rlen = std::sqrt(rx * rx + rz * rz);
+        if (flen > 0.01f && rlen > 0.01f) {
+            g_menuAnchorFwd[0] = fx / flen;
+            g_menuAnchorFwd[1] = 0.0f;
+            g_menuAnchorFwd[2] = fz / flen;
+            g_menuAnchorRight[0] = rx / rlen;
+            g_menuAnchorRight[1] = 0.0f;
+            g_menuAnchorRight[2] = rz / rlen;
+            for (int i = 0; i < 3; ++i)
+                g_menuAnchorPos[i] = headRef[i] + g_menuAnchorFwd[i] * dist;
+            g_menuAnchored = true;
+        }
+    }
+}
+
 // ---- Input into ImGui ---------------------------------------------------
 void FeedPad(ImGuiIO& io, const XINPUT_STATE* pad)
 {
@@ -1017,42 +1095,91 @@ void FeedMouseAndKeys(ImGuiIO& io, const Layout& L)
         if (m.wheel)
             io.AddMouseWheelEvent(0.0f, m.wheel / 120.0f);
     }
-    // The laser (2026-09-23). Where your gun hand points, as two angles from
-    // where your head is looking, turned into a place on this menu. The menu
-    // is drawn at a fixed place in the picture and the picture is fixed to
-    // your head, so a direction from your head IS a place on it - and the
-    // runtime tells us the real lens angles, so no tuning is needed: point at
-    // a checkbox and the cursor is on the checkbox.
+    // The laser (2026-09-23). Where your gun hand points, turned into a place
+    // on this menu (3D ray-plane intersection when the menu is stationary in
+    // space, or head-relative angles when it follows your head).
     //
     // Written after the mouse, so pointing wins while you are pointing, and
     // the mouse takes over the moment it moves because that happens after
     // this on the next frame round.
     {
-        float aimX = 0.0f, aimY = 0.0f;
+        bool gotLaser = false;
         bool click = false, rightClick = false;
-        XRBridgeEyeView laserL, laserR;
-        if (XrInput_GetMenuPointer(&aimX, &aimY, &click, &rightClick) && VRBridge_GetEyeViews(laserL, laserR)) {
-            const float tanX = (std::max)(std::fabs(std::tan(laserL.angleLeft)), std::fabs(std::tan(laserL.angleRight)));
-            const float tanY = (std::max)(std::fabs(std::tan(laserL.angleDown)), std::fabs(std::tan(laserL.angleUp)));
-            if (tanX > 0.05f && tanY > 0.05f) {
-                const float ndcX = std::tan(aimX) / tanX;
-                const float ndcY = std::tan(aimY) / tanY;
-                const float eyeW = L.stereo ? L.bbW * 0.5f : L.bbW;
-                const float px = (0.5f + 0.5f * ndcX) * eyeW;
-                const float py = (0.5f - 0.5f * ndcY) * L.bbH;
-                g_cursorX = (px - L.ox[0]) / L.sx;
-                g_cursorY = py - L.oy[0];
-                float handX = 0.0f, handY = 0.0f;
-                if (XrInput_GetMenuHand(&handX, &handY)) {
-                    const float hpx = (0.5f + 0.5f * std::tan(handX) / tanX) * eyeW;
-                    const float hpy = (0.5f - 0.5f * std::tan(handY) / tanY) * L.bbH;
-                    g_laserFromX = (hpx - L.ox[0]) / L.sx;
-                    g_laserFromY = hpy - L.oy[0];
-                    g_haveLaserFrom = true;
-                } else {
-                    g_haveLaserFrom = false;
+        if (L.stereo && g_menuAnchored && !g_prefs.vrMenuFollowsHead) {
+            float rayOrig[3] = {}, rayDir[3] = {};
+            if (XrInput_GetMenuRayRef(rayOrig, rayDir, &click, &rightClick)) {
+                gotLaser = true;
+                const float denom = rayDir[0] * g_menuAnchorFwd[0] + rayDir[1] * g_menuAnchorFwd[1]
+                    + rayDir[2] * g_menuAnchorFwd[2];
+                if (denom > 0.05f && g_menuHalfWm > 0.01f && g_menuHalfHm > 0.01f) {
+                    const float diff[3] = {
+                        g_menuAnchorPos[0] - rayOrig[0],
+                        g_menuAnchorPos[1] - rayOrig[1],
+                        g_menuAnchorPos[2] - rayOrig[2]
+                    };
+                    const float t = (diff[0] * g_menuAnchorFwd[0] + diff[1] * g_menuAnchorFwd[1]
+                        + diff[2] * g_menuAnchorFwd[2]) / denom;
+                    if (t > 0.05f && t < 10.0f) {
+                        const float hit[3] = {
+                            rayOrig[0] + rayDir[0] * t,
+                            rayOrig[1] + rayDir[1] * t,
+                            rayOrig[2] + rayDir[2] * t
+                        };
+                        const float dHit[3] = {
+                            hit[0] - g_menuAnchorPos[0],
+                            hit[1] - g_menuAnchorPos[1],
+                            hit[2] - g_menuAnchorPos[2]
+                        };
+                        const float u = (dHit[0] * g_menuAnchorRight[0] + dHit[1] * g_menuAnchorRight[1]
+                            + dHit[2] * g_menuAnchorRight[2]) / g_menuHalfWm;
+                        const float v = dHit[1] / g_menuHalfHm;
+                        g_cursorX = (0.5f + 0.5f * u) * L.unitsW;
+                        g_cursorY = (0.5f - 0.5f * v) * L.unitsH;
+
+                        const float dHand[3] = {
+                            rayOrig[0] - g_menuAnchorPos[0],
+                            rayOrig[1] - g_menuAnchorPos[1],
+                            rayOrig[2] - g_menuAnchorPos[2]
+                        };
+                        const float hu = (dHand[0] * g_menuAnchorRight[0] + dHand[1] * g_menuAnchorRight[1]
+                            + dHand[2] * g_menuAnchorRight[2]) / g_menuHalfWm;
+                        const float hv = dHand[1] / g_menuHalfHm;
+                        g_laserFromX = (0.5f + 0.5f * hu) * L.unitsW;
+                        g_laserFromY = (0.5f - 0.5f * hv) * L.unitsH;
+                        g_haveLaserFrom = true;
+                    }
                 }
             }
+        } else {
+            float aimX = 0.0f, aimY = 0.0f;
+            XRBridgeEyeView laserL, laserR;
+            if (XrInput_GetMenuPointer(&aimX, &aimY, &click, &rightClick) && VRBridge_GetEyeViews(laserL, laserR)) {
+                gotLaser = true;
+                const float tanX = (std::max)(std::fabs(std::tan(laserL.angleLeft)), std::fabs(std::tan(laserL.angleRight)));
+                const float tanY = (std::max)(std::fabs(std::tan(laserL.angleDown)), std::fabs(std::tan(laserL.angleUp)));
+                if (tanX > 0.05f && tanY > 0.05f) {
+                    const float ndcX = std::tan(aimX) / tanX;
+                    const float ndcY = std::tan(aimY) / tanY;
+                    const float eyeW = L.stereo ? L.bbW * 0.5f : L.bbW;
+                    const float px = (0.5f + 0.5f * ndcX) * eyeW;
+                    const float py = (0.5f - 0.5f * ndcY) * L.bbH;
+                    g_cursorX = (px - L.ox[0]) / L.sx;
+                    g_cursorY = py - L.oy[0];
+                    float handX = 0.0f, handY = 0.0f;
+                    if (XrInput_GetMenuHand(&handX, &handY)) {
+                        const float hpx = (0.5f + 0.5f * std::tan(handX) / tanX) * eyeW;
+                        const float hpy = (0.5f - 0.5f * std::tan(handY) / tanY) * L.bbH;
+                        g_laserFromX = (hpx - L.ox[0]) / L.sx;
+                        g_laserFromY = hpy - L.oy[0];
+                        g_haveLaserFrom = true;
+                    } else {
+                        g_haveLaserFrom = false;
+                    }
+                }
+            }
+        }
+
+        if (gotLaser) {
             static bool s_wasClick = false, s_wasRight = false;
             if (click != s_wasClick) {
                 s_wasClick = click;
@@ -1133,37 +1260,169 @@ void RenderToBackbuffer(IDirect3DDevice9* dev, const Layout& L)
 
     // The backend draws into a viewport at (0,0) the size of DisplaySize, so
     // make that the whole backbuffer and move the geometry instead.
-    dd->DisplayPos = ImVec2(0, 0);
-    dd->DisplaySize = ImVec2(L.bbW, L.bbH);
-    std::vector<ImVec4> clips;
-    for (int n = 0; n < dd->CmdListsCount; ++n)
-        for (const ImDrawCmd& cmd : dd->CmdLists[n]->CmdBuffer)
-            clips.push_back(cmd.ClipRect);
-
-    const int passes = L.stereo ? 2 : 1;
-    for (int e = 0; e < passes; ++e) {
-        size_t ci = 0;
-        for (int n = 0; n < dd->CmdListsCount; ++n) {
-            ImDrawList* list = dd->CmdLists[n];
-            for (ImDrawVert& v : list->VtxBuffer) {
-                if (e == 0) {
-                    v.pos.x = v.pos.x * L.sx + L.ox[0];
-                    v.pos.y = v.pos.y + L.oy[0];
-                } else {
-                    v.pos.x += L.ox[1] - L.ox[0];
-                    v.pos.y += L.oy[1] - L.oy[0];
-                }
-            }
-            for (ImDrawCmd& cmd : list->CmdBuffer) {
-                const ImVec4& c = clips[ci++];
-                const float x0 = L.stereo ? L.clipX0[e] : 0.0f, x1 = L.stereo ? L.clipX1[e] : L.bbW;
-                cmd.ClipRect.x = (std::max)(x0, c.x * L.sx + L.ox[e]);
-                cmd.ClipRect.z = (std::min)(x1, c.z * L.sx + L.ox[e]);
-                cmd.ClipRect.y = (std::max)(0.0f, c.y + L.oy[e]);
-                cmd.ClipRect.w = (std::min)(L.bbH, c.w + L.oy[e]);
+    bool drewWorldQuad = false;
+    if (L.stereo && g_open && g_menuAnchored && !g_prefs.vrMenuFollowsHead) {
+        const UINT texW = (std::max)(64u, static_cast<UINT>(std::ceil(L.unitsW)));
+        const UINT texH = (std::max)(64u, static_cast<UINT>(std::ceil(L.unitsH)));
+        if (!g_menuTex || g_menuTexW != texW || g_menuTexH != texH) {
+            ReleaseMenuSurface();
+            if (FAILED(dev->CreateTexture(texW, texH, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+                    D3DPOOL_DEFAULT, &g_menuTex, nullptr))
+                || !g_menuTex || FAILED(g_menuTex->GetSurfaceLevel(0, &g_menuSurf))) {
+                ReleaseMenuSurface();
+            } else {
+                g_menuTexW = texW;
+                g_menuTexH = texH;
             }
         }
-        ImGui_ImplDX9_RenderDrawData(dd);
+        XRBridgeEyeView views[2];
+        float pFrame[9] = {};
+        if (g_menuTex && g_menuSurf && VRBridge_GetEyeViews(views[0], views[1])
+            && VRBridge_GetTrackingFrame(pFrame)) {
+            dev->SetRenderTarget(0, g_menuSurf);
+            D3DVIEWPORT9 texVp = { 0, 0, texW, texH, 0.0f, 1.0f };
+            dev->SetViewport(&texVp);
+            dev->ColorFill(g_menuSurf, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
+            dd->DisplayPos = ImVec2(0, 0);
+            dd->DisplaySize = ImVec2(static_cast<float>(texW), static_cast<float>(texH));
+            ImGui_ImplDX9_RenderDrawData(dd);
+
+            dev->SetRenderTarget(0, bb);
+            IDirect3DStateBlock9* savedQuad = nullptr;
+            if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &savedQuad)))
+                savedQuad = nullptr;
+
+            D3DVIEWPORT9 wholeVp = { 0, 0, static_cast<DWORD>(L.bbW), static_cast<DWORD>(L.bbH), 0.0f, 1.0f };
+            dev->SetViewport(&wholeVp);
+            dev->SetVertexShader(nullptr);
+            dev->SetPixelShader(nullptr);
+            dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+            dev->SetTexture(0, g_menuTex);
+            dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+            dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+            dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+            dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+            dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+            dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+            dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+            dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+            dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+            dev->SetRenderState(D3DRS_COLORWRITEENABLE,
+                D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE
+                    | D3DCOLORWRITEENABLE_ALPHA);
+            dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+            dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+            dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+            dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+            dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+            dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+            dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+            dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+            dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+            dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+            dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+
+            const float fullW = L.bbW;
+            const float fullH = L.bbH;
+            const float halfW = fullW * 0.5f;
+            const float uvMaxU = L.unitsW / static_cast<float>(texW);
+            const float uvMaxV = L.unitsH / static_cast<float>(texH);
+
+            for (int eye = 0; eye < 2; ++eye) {
+                const XRBridgeEyeView& v = views[eye];
+                const float* E = v.rotationDelta;
+                const float tl = std::tan(v.angleLeft), tr = std::tan(v.angleRight);
+                const float tu = std::tan(v.angleUp), td = std::tan(v.angleDown);
+                if (tr - tl <= 1e-3f || tu - td <= 1e-3f)
+                    continue;
+                float eyePosRef[3] = {};
+                for (int axis = 0; axis < 3; ++axis)
+                    for (int k = 0; k < 3; ++k)
+                        eyePosRef[axis] += v.positionMeters[k] * pFrame[axis * 3 + k];
+                const float halfX0 = eye ? halfW : 0.0f;
+
+                MenuQuadVertex quad[4];
+                bool ok = true;
+                for (int c = 0; c < 4; ++c) {
+                    const float sx = (c == 0 || c == 2) ? -1.0f : 1.0f;
+                    const float sy = (c < 2) ? 1.0f : -1.0f;
+                    float p[3];
+                    for (int i = 0; i < 3; ++i)
+                        p[i] = g_menuAnchorPos[i] + g_menuAnchorRight[i] * (g_menuHalfWm * sx) - eyePosRef[i];
+                    p[1] += g_menuHalfHm * sy;
+                    const float vx = p[0] * E[0] + p[1] * E[1] + p[2] * E[2];
+                    const float vy = p[0] * E[3] + p[1] * E[4] + p[2] * E[5];
+                    const float vz = p[0] * E[6] + p[1] * E[7] + p[2] * E[8];
+                    if (vz < 0.05f) {
+                        ok = false;
+                        break;
+                    }
+                    const float ndcX = (2.0f * (vx / vz) - (tr + tl)) / (tr - tl);
+                    const float ndcY = (2.0f * (vy / vz) - (tu + td)) / (tu - td);
+                    quad[c].x = halfX0 + (ndcX + 1.0f) * 0.5f * halfW;
+                    quad[c].y = (1.0f - ndcY) * 0.5f * fullH;
+                    quad[c].z = 0.5f;
+                    quad[c].rhw = 1.0f / vz;
+                    quad[c].u = (c == 0 || c == 2) ? 0.0f : uvMaxU;
+                    quad[c].v = (c < 2) ? 0.0f : uvMaxV;
+                }
+                if (!ok)
+                    continue;
+
+                RECT half = { static_cast<LONG>(halfX0), 0, static_cast<LONG>(halfX0 + halfW),
+                    static_cast<LONG>(fullH) };
+                dev->SetScissorRect(&half);
+                dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+                dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(MenuQuadVertex));
+            }
+
+            dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+            dev->SetTexture(0, nullptr);
+            if (savedQuad) {
+                savedQuad->Apply();
+                savedQuad->Release();
+            }
+            drewWorldQuad = true;
+        }
+    }
+
+    if (!drewWorldQuad) {
+        dd->DisplayPos = ImVec2(0, 0);
+        dd->DisplaySize = ImVec2(L.bbW, L.bbH);
+        std::vector<ImVec4> clips;
+        for (int n = 0; n < dd->CmdListsCount; ++n)
+            for (const ImDrawCmd& cmd : dd->CmdLists[n]->CmdBuffer)
+                clips.push_back(cmd.ClipRect);
+
+        const int passes = L.stereo ? 2 : 1;
+        for (int e = 0; e < passes; ++e) {
+            size_t ci = 0;
+            for (int n = 0; n < dd->CmdListsCount; ++n) {
+                ImDrawList* list = dd->CmdLists[n];
+                for (ImDrawVert& v : list->VtxBuffer) {
+                    if (e == 0) {
+                        v.pos.x = v.pos.x * L.sx + L.ox[0];
+                        v.pos.y = v.pos.y + L.oy[0];
+                    } else {
+                        v.pos.x += L.ox[1] - L.ox[0];
+                        v.pos.y += L.oy[1] - L.oy[0];
+                    }
+                }
+                for (ImDrawCmd& cmd : list->CmdBuffer) {
+                    const ImVec4& c = clips[ci++];
+                    const float x0 = L.stereo ? L.clipX0[e] : 0.0f, x1 = L.stereo ? L.clipX1[e] : L.bbW;
+                    cmd.ClipRect.x = (std::max)(x0, c.x * L.sx + L.ox[e]);
+                    cmd.ClipRect.z = (std::min)(x1, c.z * L.sx + L.ox[e]);
+                    cmd.ClipRect.y = (std::max)(0.0f, c.y + L.oy[e]);
+                    cmd.ClipRect.w = (std::min)(L.bbH, c.w + L.oy[e]);
+                }
+            }
+            ImGui_ImplDX9_RenderDrawData(dd);
+        }
     }
 
     if (began)
@@ -1570,6 +1829,9 @@ void DrawVrTab(AllSettings& s, bool& changed)
         HelpMarker("Aim your controller at the menu and the cursor goes where you point, trigger to click and "
                    "grip for a right click. The mouse and the pad still work; whichever you used last is the "
                    "one in charge.");
+        changed |= ImGui::Checkbox("VR menu follows your head", &s.menu.vrMenuFollowsHead);
+        HelpMarker("Off (default) leaves this menu hanging still in space right where you opened it so you can "
+                   "look around freely. Turn on to lock the menu to your head.");
         changed |= ImGui::Checkbox("Tell the game where you are looking from", &s.xrInput.cameraFollowsEye);
         HelpMarker("The mod replaces the view the renderer draws with, but the game keeps its own camera "
                    "and sorts see-through surfaces, measures fade distances and picks detail levels from "
@@ -3095,6 +3357,7 @@ bool Menu_IsDrawing()
 
 void Menu_OnBeforeReset()
 {
+    ReleaseMenuSurface();
     if (g_imguiReady)
         ImGui_ImplDX9_InvalidateDeviceObjects();
 }
@@ -3316,6 +3579,8 @@ void Menu_OnPresent(IDirect3DDevice9* device)
     if (costumeMs && (g_calFiresAtMs || costumeAgeSec >= kCostumeSec))
         ArmIk_ClearCostumeChanged();
     const bool showCostume = costumeMs && !g_calFiresAtMs && costumeAgeSec < kCostumeSec;
+    if (!g_open)
+        g_menuAnchored = false;
     if (!g_open && !showHint && !showNotice && !showAimTuning && !g_calFiresAtMs && !showCostume)
         return;
     if (device->TestCooperativeLevel() != D3D_OK)
@@ -3333,6 +3598,7 @@ void Menu_OnPresent(IDirect3DDevice9* device)
     if (!EnsureImGui(device))
         return;
     const Layout L = ComputeLayout(desc.Width, desc.Height);
+    UpdateMenuWorldAnchor(L);
     EnsureFont(L.fontPx);
 
     ImGuiIO& io = ImGui::GetIO();

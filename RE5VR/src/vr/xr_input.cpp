@@ -263,6 +263,9 @@ volatile bool g_menuClick = false, g_menuRightClick = false;
 float g_menuScroll = 0.0f;
 float g_menuHandX = 0.0f, g_menuHandY = 0.0f;
 volatile bool g_haveMenuHand = false;
+volatile bool g_haveMenuRayRef = false;
+float g_menuRayOriginRef[3] = {};
+float g_menuRayDirRef[3] = {};
 
 const char* XrName(XrResult r)
 {
@@ -819,6 +822,21 @@ bool XrInput_GetMenuPointer(float* xRad, float* yRad, bool* click, bool* rightCl
         *xRad = g_menuPointX;
     if (yRad)
         *yRad = g_menuPointY;
+    if (click)
+        *click = g_menuClick;
+    if (rightClick)
+        *rightClick = g_menuRightClick;
+    return true;
+}
+
+bool XrInput_GetMenuRayRef(float outOriginRef[3], float outDirRef[3], bool* click, bool* rightClick)
+{
+    if (!g_haveMenuRayRef)
+        return false;
+    if (outOriginRef)
+        std::memcpy(outOriginRef, g_menuRayOriginRef, sizeof(g_menuRayOriginRef));
+    if (outDirRef)
+        std::memcpy(outDirRef, g_menuRayDirRef, sizeof(g_menuRayDirRef));
     if (click)
         *click = g_menuClick;
     if (rightClick)
@@ -1835,12 +1853,26 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         if (!settings.menuLaser || !handPose[pointHand].tracked || !VRBridge_GetEyeViews(pL, pR)
             || !VRBridge_GetTrackingFrame(pFrame)) {
             g_haveMenuPoint = false;
+            g_haveMenuRayRef = false;
         } else {
             const float* fwd = handPose[pointHand].rot + 6;
             float inRef[3] = {};
             for (int axis = 0; axis < 3; ++axis)
                 for (int k = 0; k < 3; ++k)
                     inRef[axis] += fwd[k] * pFrame[axis * 3 + k];
+            const float inLen = std::sqrt(inRef[0] * inRef[0] + inRef[1] * inRef[1] + inRef[2] * inRef[2]);
+            if (inLen > 1e-4f) {
+                float dirNorm[3] = { inRef[0] / inLen, inRef[1] / inLen, inRef[2] / inLen };
+                float handPosRef[3] = {};
+                for (int axis = 0; axis < 3; ++axis)
+                    for (int k = 0; k < 3; ++k)
+                        handPosRef[axis] += handPose[pointHand].posMeters[k] * pFrame[axis * 3 + k];
+                std::memcpy(g_menuRayOriginRef, handPosRef, sizeof(g_menuRayOriginRef));
+                std::memcpy(g_menuRayDirRef, dirNorm, sizeof(g_menuRayDirRef));
+                g_haveMenuRayRef = true;
+            } else {
+                g_haveMenuRayRef = false;
+            }
             const float* H = pL.rotationDelta; // rows: right, up, forward
             const float hx = H[0] * inRef[0] + H[1] * inRef[1] + H[2] * inRef[2];
             const float hy = H[3] * inRef[0] + H[4] * inRef[1] + H[5] * inRef[2];
@@ -2716,18 +2748,20 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 s_gripSince = 0;
             else if (!s_gripSince)
                 s_gripSince = nowMelee;
-            const bool ready = xrFocused && !teleported && s_gripSince && nowMelee - s_gripSince > 150;
+            const bool ready = xrFocused && !teleported && s_gripSince && nowMelee - s_gripSince > 60;
 
+            const int knifeIdx = gunIsLeft ? kLeft : kRight;
+            const float swingMetric = (std::max)(s_lead, s_own[knifeIdx] * 1.15f);
             const bool swinging = nowMelee < s_strikeUntil;
-            if (ready && !swinging && s_lead > settings.meleeSwingSpeed
-                && nowMelee - s_lastSwing > 400) {
+            if (ready && !swinging && swingMetric > settings.meleeSwingSpeed
+                && nowMelee - s_lastSwing > 250) {
                 s_lastSwing = nowMelee;
-                const float atSpeed = s_speed, atLead = s_lead;
-                s_strikeUntil = nowMelee + 140;
+                const float atSpeed = s_speed, atLead = swingMetric;
+                s_strikeUntil = nowMelee + 160;
                 s_speed = s_lead = 0.0f; // so the tail of one swing cannot start another
-                XrInput_Pulse(s_own[kRight] >= s_own[kLeft] ? kRight : kLeft, 0.8f, 0.07f);
+                XrInput_Pulse(knifeIdx, 0.8f, 0.07f);
                 // Both numbers, because the gap between them IS the head start.
-                Log_Printf("Melee: swing at %.1f m/s, heading for %.1f", atSpeed, atLead);
+                Log_Printf("Melee: swing at %.1f m/s, metric %.1f (own %.1f)", atSpeed, atLead, s_own[knifeIdx]);
             }
             // The grip is the player's own and already reaches the pad as the left
             // shoulder, so all that is added here is the trigger.

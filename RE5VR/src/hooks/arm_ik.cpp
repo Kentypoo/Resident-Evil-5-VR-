@@ -1738,8 +1738,15 @@ void UpdateActiveKnifeState(const ArmIkBody& body)
         ClearActiveKnifeState();
         g_activeKnifeFast.object = activeWeapon;
     }
-    if (inKnifeAttack)
+    if (inKnifeAttack) {
         g_activeKnifeFast.lastAttackMs = nowMs;
+        float curFrame = 0.0f;
+        if (TryRead(&curFrame, body.character + 0x398, sizeof(curFrame))
+            && std::isfinite(curFrame) && curFrame >= 0.0f && curFrame < 200.0f) {
+            float spd = (curFrame < 11.0f) ? 3.5f : (curFrame <= 24.0f ? 0.85f : 1.5f);
+            TryWrite(body.character + 0x3A4, &spd, sizeof(spd));
+        }
+    }
 
     const bool recWindow = (g_activeKnifeFast.lastAttackMs != 0)
         && (nowMs >= g_activeKnifeFast.lastAttackMs)
