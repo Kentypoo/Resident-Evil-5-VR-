@@ -2,11 +2,14 @@
 #include "arm_ik.h"
 #include "camera_rig_hook.h"
 #include "../util/log.h"
+#include "../vr/xr_input.h"
 
 #include <MinHook.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -41,20 +44,30 @@ constexpr uintptr_t kOffRegisterContact        = 0x00868ac0; // RVA: 0x00c68ac0 
 constexpr uintptr_t kOffObjAdjApply            = 0x00867640; // RVA: 0x00c67640 - 0x00400000
 constexpr uintptr_t kOffPlayerVtable0          = 0x0077fdf0; // RVA: 0x00b7fdf0 - 0x00400000
 constexpr uintptr_t kOffHavokUpdate            = 0x00908060; // sHavok::update (ret 0)
-constexpr uintptr_t kOffBioHavokAddPushSphere  = 0x00377ac0; // sBioHavok::AddPushSphere (ret 12)
 constexpr uintptr_t kOffHavokTlsSlot           = 0x00e0c7c4; // Havok TLS index slot
+constexpr uintptr_t kOffHavokWorldLock         = 0x00938350; // hkpWorld::lock
+constexpr uintptr_t kOffHavokWorldUnlock       = 0x00937130; // hkpWorld::unlock
+constexpr uintptr_t kOffHavokEntityActivate    = 0x0093eb20; // hkpEntity::activate
 
 typedef void(__fastcall* RegisterContact_t)(void* thisNode, void* edxUnused, void* otherNode, void* contactData);
 typedef unsigned char(__fastcall* ObjAdjApply_t)(void* thisObjAdj, void* edxUnused, float* pos,
     const float* prevPos, unsigned char useDelta, unsigned char allowY);
 typedef void(__fastcall* HavokUpdate_t)(void* sHavok, void* edxUnused);
-typedef void(__fastcall* BioHavokAddPushSphere_t)(void* sHavok, void* edxUnused,
-    const float pos[3], float radius, void* owner);
+typedef void(__fastcall* HavokWorldLock_t)(void* world, void* edxUnused);
+typedef void(__fastcall* HavokWorldUnlock_t)(void* world, void* edxUnused);
+typedef void(__fastcall* HavokEntityActivate_t)(void* entity, void* edxUnused);
+typedef void(__fastcall* HavokShapeGetAabb_t)(void* shape, void* edxUnused, const void* localToWorld, float tolerance,
+    void* outAabb);
+typedef void(__fastcall* HavokMotionApplyPointImpulse_t)(void* motion, void* edxUnused, const float imp[4],
+    const float pt[4]);
 
 static RegisterContact_t g_origRegisterContact = nullptr;
 static ObjAdjApply_t g_origObjAdjApply = nullptr;
 static HavokUpdate_t g_origHavokUpdate = nullptr;
-static BioHavokAddPushSphere_t g_addPushSphere = nullptr;
+static HavokWorldLock_t g_worldLock = nullptr;
+static HavokWorldUnlock_t g_worldUnlock = nullptr;
+static HavokEntityActivate_t g_entityActivate = nullptr;
+static uintptr_t g_moduleBase = 0;
 static const DWORD* g_pHavokTlsIndex = nullptr;
 
 bool ReadHavokWorldAndTls(void* sHavok, void** outWorld, DWORD* outTlsIdx)
@@ -68,26 +81,436 @@ bool ReadHavokWorldAndTls(void* sHavok, void** outWorld, DWORD* outTlsIdx)
     }
 }
 
-void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
+struct PushPrimitive {
+    float a[3];
+    float b[3];
+    float velA[3];
+    float velB[3];
+    float center[3];
+    float boundR;
+    float radius;
+    int ctrlIdx;
+    int samples;
+    const char* tag;
+};
+
+struct alignas(16) HkAabbPod {
+    float min[4];
+    float max[4];
+};
+
+struct alignas(16) PushHitPod {
+    void* rb;
+    alignas(16) float imp[4];
+    alignas(16) float pt[4];
+    HavokMotionApplyPointImpulse_t applyFn;
+    int ctrlIdx;
+    float dvMag;
+    float mass;
+    float radius;
+    uint8_t mtype;
+    const char* tag;
+};
+
+static bool IsValidHavokCodePtr(uintptr_t addr)
 {
-    static ULONGLONG s_lastPushMs = 0;
-    if (sHavok && g_addPushSphere && CameraRigHook_IsVrActive()
-        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
-        const ULONGLONG now = GetTickCount64();
-        if (now - s_lastPushMs >= 33ull) {
-            void* hkpWorld = nullptr;
-            DWORD tlsIdx = TLS_OUT_OF_INDEXES;
-            if (ReadHavokWorldAndTls(sHavok, &hkpWorld, &tlsIdx) && TlsGetValue(tlsIdx) != nullptr) {
-                float handPos[2][3] = {};
-                float handSpeed[2] = {};
-                bool handValid[2] = {};
-                if (ArmIk_GetHandWorldPositions(handPos, handSpeed, handValid)) {
-                    for (int i = 0; i < 2; ++i) {
-                        if (handValid[i] && handSpeed[i] > 8.0f) {
-                            g_addPushSphere(sHavok, nullptr, handPos[i], 15.0f, nullptr);
+    return g_moduleBase != 0 && addr >= (g_moduleBase + 0x1000u) && addr < (g_moduleBase + 0xB50000u);
+}
+
+static bool IsFinite3(const float v[3])
+{
+    return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+static void EvaluatePusherOnAabb(const PushPrimitive& prim, const HkAabbPod& aabb, const float com[3],
+    const float linVel[3], const float angVel[3], float invMass, bool* outHit, float outImp[4], float outPt[4],
+    float* outDvMag)
+{
+    *outHit = false;
+    *outDvMag = 0.0f;
+
+    bool foundSample = false;
+    bool bestInside = false;
+    float bestDist = 1e9f;
+    float bestFaceDepth = -1e9f;
+    float bestT = 0.0f;
+    float bestSeg[3] = {};
+    float bestCp[3] = {};
+    float bestInsideNormal[3] = { 0.0f, 1.0f, 0.0f };
+
+    const int n = prim.samples > 1 ? prim.samples : 1;
+    for (int s = 0; s < n; ++s) {
+        const float t = (n == 1) ? 0.0f : (static_cast<float>(s) / static_cast<float>(n - 1));
+        float pSeg[3] = {};
+        float cp[3] = {};
+        for (int k = 0; k < 3; ++k) {
+            pSeg[k] = prim.a[k] + (prim.b[k] - prim.a[k]) * t;
+            cp[k] = std::clamp(pSeg[k], aabb.min[k], aabb.max[k]);
+        }
+        const float dx = cp[0] - pSeg[0];
+        const float dy = cp[1] - pSeg[1];
+        const float dz = cp[2] - pSeg[2];
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+        if (dist <= 1e-4f) {
+            float minFaceDist = 1e9f;
+            float inN[3] = {};
+            for (int k = 0; k < 3; ++k) {
+                const float dMin = pSeg[k] - aabb.min[k];
+                if (dMin < minFaceDist) {
+                    minFaceDist = dMin;
+                    inN[0] = inN[1] = inN[2] = 0.0f;
+                    inN[k] = 1.0f;
+                }
+                const float dMax = aabb.max[k] - pSeg[k];
+                if (dMax < minFaceDist) {
+                    minFaceDist = dMax;
+                    inN[0] = inN[1] = inN[2] = 0.0f;
+                    inN[k] = -1.0f;
+                }
+            }
+            if (!foundSample || !bestInside || minFaceDist > bestFaceDepth) {
+                foundSample = true;
+                bestInside = true;
+                bestDist = 0.0f;
+                bestFaceDepth = minFaceDist;
+                bestT = t;
+                std::memcpy(bestSeg, pSeg, sizeof(bestSeg));
+                std::memcpy(bestCp, cp, sizeof(bestCp));
+                std::memcpy(bestInsideNormal, inN, sizeof(bestInsideNormal));
+            }
+        } else if (!bestInside && (!foundSample || dist < bestDist)) {
+            foundSample = true;
+            bestDist = dist;
+            bestT = t;
+            std::memcpy(bestSeg, pSeg, sizeof(bestSeg));
+            std::memcpy(bestCp, cp, sizeof(bestCp));
+        }
+    }
+
+    if (!foundSample || (!bestInside && bestDist >= prim.radius))
+        return;
+
+    float pushN[3] = {};
+    float penetration = 0.0f;
+    if (bestInside) {
+        std::memcpy(pushN, bestInsideNormal, sizeof(pushN));
+        penetration = (std::min)(prim.radius + bestFaceDepth, 0.14f);
+    } else {
+        const float invDist = 1.0f / bestDist;
+        pushN[0] = (bestCp[0] - bestSeg[0]) * invDist;
+        pushN[1] = (bestCp[1] - bestSeg[1]) * invDist;
+        pushN[2] = (bestCp[2] - bestSeg[2]) * invDist;
+        penetration = prim.radius - bestDist;
+    }
+
+    float vPusher[3] = {};
+    float rVec[3] = {};
+    for (int k = 0; k < 3; ++k) {
+        vPusher[k] = prim.velA[k] + (prim.velB[k] - prim.velA[k]) * bestT;
+        rVec[k] = bestCp[k] - com[k];
+    }
+
+    const float vBody[3] = {
+        linVel[0] + (angVel[1] * rVec[2] - angVel[2] * rVec[1]),
+        linVel[1] + (angVel[2] * rVec[0] - angVel[0] * rVec[2]),
+        linVel[2] + (angVel[0] * rVec[1] - angVel[1] * rVec[0])
+    };
+    const float vRel[3] = {
+        vPusher[0] - vBody[0],
+        vPusher[1] - vBody[1],
+        vPusher[2] - vBody[2]
+    };
+    const float vRelN = vRel[0] * pushN[0] + vRel[1] * pushN[1] + vRel[2] * pushN[2];
+    const float vSep = std::clamp(penetration * 8.0f, 0.0f, 2.2f);
+    const float dvN = std::clamp((vRelN > 0.0f ? vRelN * 1.15f : 0.0f) + vSep, 0.0f, 7.5f);
+
+    float vTan[3] = {
+        (vRel[0] - pushN[0] * vRelN) * 0.35f,
+        (vRel[1] - pushN[1] * vRelN) * 0.35f,
+        (vRel[2] - pushN[2] * vRelN) * 0.35f
+    };
+    const float tanMag = std::sqrt(vTan[0] * vTan[0] + vTan[1] * vTan[1] + vTan[2] * vTan[2]);
+    if (tanMag > 2.5f) {
+        const float s = 2.5f / tanMag;
+        vTan[0] *= s;
+        vTan[1] *= s;
+        vTan[2] *= s;
+    }
+
+    float dv[3] = {
+        pushN[0] * dvN + vTan[0],
+        pushN[1] * dvN + vTan[1],
+        pushN[2] * dvN + vTan[2]
+    };
+    float dvMag = std::sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]);
+    if (dvMag <= 0.08f)
+        return;
+    if (dvMag > 8.0f) {
+        const float s = 8.0f / dvMag;
+        dv[0] *= s;
+        dv[1] *= s;
+        dv[2] *= s;
+        dvMag = 8.0f;
+    }
+
+    const float mass = 1.0f / invMass;
+    const float effMass = (mass * 28.0f) / (mass + 28.0f);
+    outImp[0] = dv[0] * effMass;
+    outImp[1] = dv[1] * effMass;
+    outImp[2] = dv[2] * effMass;
+    outImp[3] = 0.0f;
+    outPt[0] = com[0] + rVec[0] * 0.65f;
+    outPt[1] = com[1] + rVec[1] * 0.65f;
+    outPt[2] = com[2] + rVec[2] * 0.65f;
+    outPt[3] = 0.0f;
+    *outDvMag = dvMag;
+    *outHit = true;
+}
+
+static int TryPushDynamicBodiesLocked(void* world, const PushPrimitive* prims, int primCount, PushHitPod* hits,
+    int maxHits)
+{
+    int hitCount = 0;
+    __try {
+        const unsigned char* w = static_cast<const unsigned char*>(world);
+        void* const* islandArrays[2] = {
+            *reinterpret_cast<void* const* const*>(w + 0x28),
+            *reinterpret_cast<void* const* const*>(w + 0x34)
+        };
+        int32_t islandCounts[2] = {
+            *reinterpret_cast<const int32_t*>(w + 0x2C),
+            *reinterpret_cast<const int32_t*>(w + 0x38)
+        };
+
+        for (int arr = 0; arr < 2 && hitCount < maxHits; ++arr) {
+            void* const* islands = islandArrays[arr];
+            int32_t ic = islandCounts[arr];
+            if (!islands || reinterpret_cast<uintptr_t>(islands) < 0x10000 || ic <= 0)
+                continue;
+            if (ic > 2048)
+                ic = 2048;
+
+            for (int32_t ii = 0; ii < ic && hitCount < maxHits; ++ii) {
+                const unsigned char* island = static_cast<const unsigned char*>(islands[ii]);
+                if (!island || reinterpret_cast<uintptr_t>(island) < 0x10000)
+                    continue;
+                void* const* entities = *reinterpret_cast<void* const* const*>(island + 0x48);
+                int32_t ec = *reinterpret_cast<const int32_t*>(island + 0x4C);
+                if (!entities || reinterpret_cast<uintptr_t>(entities) < 0x10000 || ec <= 0)
+                    continue;
+                if (ec > 2048)
+                    ec = 2048;
+
+                for (int32_t ei = 0; ei < ec && hitCount < maxHits; ++ei) {
+                    void* rbVoid = entities[ei];
+                    if (!rbVoid || reinterpret_cast<uintptr_t>(rbVoid) < 0x10000)
+                        continue;
+                    const unsigned char* rb = static_cast<const unsigned char*>(rbVoid);
+                    if (*reinterpret_cast<void* const*>(rb + 0x08) != world)
+                        continue;
+
+                    const uint8_t mtype = *reinterpret_cast<const uint8_t*>(rb + 0xD8);
+                    const bool isDyn = (mtype >= 1 && mtype <= 5) || (mtype == 8);
+                    if (!isDyn)
+                        continue;
+
+                    const float invMass = *reinterpret_cast<const float*>(rb + 0x19C);
+                    const float objRadius = *reinterpret_cast<const float*>(rb + 0x180);
+                    if (!std::isfinite(invMass) || invMass <= 1e-4f || invMass >= 1e4f)
+                        continue;
+                    if (!std::isfinite(objRadius) || objRadius < 0.02f || objRadius > 3.5f)
+                        continue;
+
+                    const float* com = reinterpret_cast<const float*>(rb + 0x130);
+                    const float* linVel = reinterpret_cast<const float*>(rb + 0x1A0);
+                    const float* angVel = reinterpret_cast<const float*>(rb + 0x1B0);
+                    if (!IsFinite3(com) || !IsFinite3(linVel) || !IsFinite3(angVel))
+                        continue;
+
+                    bool nearAny = false;
+                    for (int p = 0; p < primCount; ++p) {
+                        const float dx = com[0] - prims[p].center[0];
+                        const float dy = com[1] - prims[p].center[1];
+                        const float dz = com[2] - prims[p].center[2];
+                        const float maxD = prims[p].boundR + objRadius + 0.35f;
+                        if (dx * dx + dy * dy + dz * dz <= maxD * maxD) {
+                            nearAny = true;
+                            break;
                         }
                     }
-                    s_lastPushMs = now;
+                    if (!nearAny)
+                        continue;
+
+                    void* shape = *reinterpret_cast<void* const*>(rb + 0x10);
+                    if (!shape || reinterpret_cast<uintptr_t>(shape) < 0x10000)
+                        continue;
+                    const uintptr_t* shapeVtbl = *reinterpret_cast<const uintptr_t* const*>(shape);
+                    const uintptr_t* motionVtbl = *reinterpret_cast<const uintptr_t* const*>(rb + 0xD0);
+                    if (!shapeVtbl || reinterpret_cast<uintptr_t>(shapeVtbl) < 0x10000
+                        || !motionVtbl || reinterpret_cast<uintptr_t>(motionVtbl) < 0x10000)
+                        continue;
+                    if (!IsValidHavokCodePtr(shapeVtbl[7]) || !IsValidHavokCodePtr(motionVtbl[19]))
+                        continue;
+
+                    const HavokShapeGetAabb_t getAabb = reinterpret_cast<HavokShapeGetAabb_t>(shapeVtbl[7]);
+                    const HavokMotionApplyPointImpulse_t applyImpulse =
+                        reinterpret_cast<HavokMotionApplyPointImpulse_t>(motionVtbl[19]);
+
+                    alignas(16) HkAabbPod aabb = {};
+                    getAabb(shape, nullptr, rb + 0xE0, 0.0f, &aabb);
+                    if (!IsFinite3(aabb.min) || !IsFinite3(aabb.max))
+                        continue;
+                    bool badAabb = false;
+                    for (int k = 0; k < 3; ++k) {
+                        if (aabb.min[k] > aabb.max[k] || (aabb.max[k] - aabb.min[k]) > 8.0f) {
+                            badAabb = true;
+                            break;
+                        }
+                    }
+                    if (badAabb)
+                        continue;
+
+                    PushHitPod best = {};
+                    best.rb = rbVoid;
+                    best.applyFn = applyImpulse;
+                    best.mass = 1.0f / invMass;
+                    best.radius = objRadius;
+                    best.mtype = mtype;
+
+                    for (int p = 0; p < primCount; ++p) {
+                        bool gotHit = false;
+                        alignas(16) float candImp[4] = {};
+                        alignas(16) float candPt[4] = {};
+                        float candDv = 0.0f;
+                        EvaluatePusherOnAabb(prims[p], aabb, com, linVel, angVel, invMass, &gotHit, candImp, candPt,
+                            &candDv);
+                        if (gotHit && candDv > best.dvMag) {
+                            best.dvMag = candDv;
+                            best.ctrlIdx = prims[p].ctrlIdx;
+                            best.tag = prims[p].tag;
+                            std::memcpy(best.imp, candImp, sizeof(best.imp));
+                            std::memcpy(best.pt, candPt, sizeof(best.pt));
+                        }
+                    }
+
+                    if (best.dvMag > 0.0f) {
+                        hits[hitCount++] = best;
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < hitCount; ++i) {
+            g_entityActivate(hits[i].rb, nullptr);
+            hits[i].applyFn(static_cast<unsigned char*>(hits[i].rb) + 0xD0, nullptr, hits[i].imp, hits[i].pt);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return hitCount;
+}
+
+static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry& geom, bool swapHands,
+    float outPulse[2])
+{
+    outPulse[0] = 0.0f;
+    outPulse[1] = 0.0f;
+    if (!world || !g_worldLock || !g_worldUnlock || !g_entityActivate)
+        return;
+
+    PushPrimitive prims[3] = {};
+    int primCount = 0;
+    constexpr float kToMeters = 0.01f;
+
+    const char* handTags[2] = { "left hand", "right hand" };
+    for (int i = 0; i < 2; ++i) {
+        if (!geom.handValid[i] || !IsFinite3(geom.handPos[i]) || !IsFinite3(geom.handVel[i]))
+            continue;
+        PushPrimitive& pr = prims[primCount++];
+        for (int k = 0; k < 3; ++k) {
+            pr.a[k] = geom.handPos[i][k] * kToMeters;
+            pr.b[k] = pr.a[k];
+            pr.center[k] = pr.a[k];
+            pr.velA[k] = geom.handVel[i][k] * kToMeters;
+            pr.velB[k] = pr.velA[k];
+        }
+        pr.radius = 0.095f;
+        pr.boundR = pr.radius;
+        pr.ctrlIdx = swapHands ? (1 - i) : i;
+        pr.samples = 1;
+        pr.tag = handTags[i];
+    }
+
+    if (geom.gunValid && IsFinite3(geom.gunStart) && IsFinite3(geom.gunEnd)
+        && IsFinite3(geom.gunStartVel) && IsFinite3(geom.gunEndVel)) {
+        PushPrimitive& pr = prims[primCount++];
+        float halfSq = 0.0f;
+        for (int k = 0; k < 3; ++k) {
+            pr.a[k] = geom.gunStart[k] * kToMeters;
+            pr.b[k] = geom.gunEnd[k] * kToMeters;
+            pr.center[k] = (pr.a[k] + pr.b[k]) * 0.5f;
+            pr.velA[k] = geom.gunStartVel[k] * kToMeters;
+            pr.velB[k] = geom.gunEndVel[k] * kToMeters;
+            const float hk = (pr.b[k] - pr.a[k]) * 0.5f;
+            halfSq += hk * hk;
+        }
+        pr.radius = 0.060f;
+        pr.boundR = std::sqrt(halfSq) + pr.radius;
+        pr.ctrlIdx = swapHands ? (1 - geom.gunHandIdx) : geom.gunHandIdx;
+        if (pr.ctrlIdx < 0 || pr.ctrlIdx > 1)
+            pr.ctrlIdx = 1;
+        pr.samples = 7;
+        pr.tag = "gun";
+    }
+
+    if (primCount == 0)
+        return;
+
+    constexpr int kMaxPushHits = 16;
+    alignas(16) PushHitPod hits[kMaxPushHits] = {};
+    g_worldLock(world, nullptr);
+    const int applied = TryPushDynamicBodiesLocked(world, prims, primCount, hits, kMaxPushHits);
+    g_worldUnlock(world, nullptr);
+
+    if (applied > 0) {
+        static ULONGLONG s_lastLogMs = 0;
+        static int s_logCount = 0;
+        const ULONGLONG now = GetTickCount64();
+        for (int i = 0; i < applied; ++i) {
+            const int c = hits[i].ctrlIdx;
+            if (c >= 0 && c <= 1 && hits[i].dvMag > outPulse[c])
+                outPulse[c] = hits[i].dvMag;
+            if (s_logCount < 5 || (now - s_lastLogMs >= 3000ull)) {
+                ++s_logCount;
+                s_lastLogMs = now;
+                Log_Printf("HandPhysics: pushed rb=%p via %s (type=%u mass=%.1fkg r=%.2fm dv=%.2f m/s)",
+                    hits[i].rb, hits[i].tag ? hits[i].tag : "hand",
+                    static_cast<unsigned>(hits[i].mtype), hits[i].mass, hits[i].radius, hits[i].dvMag);
+            }
+        }
+    }
+}
+
+void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
+{
+    const XrInputSettings settings = XrInput_GetSettings();
+    if (sHavok && g_worldLock && settings.handPushObjects && CameraRigHook_IsVrActive()
+        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
+        void* hkpWorld = nullptr;
+        DWORD tlsIdx = TLS_OUT_OF_INDEXES;
+        if (ReadHavokWorldAndTls(sHavok, &hkpWorld, &tlsIdx) && TlsGetValue(tlsIdx) != nullptr) {
+            ArmIkPushGeometry geom = {};
+            if (ArmIk_GetPushGeometry(geom)) {
+                float pulse[2] = {};
+                PushHavokObjectsWithHandsAndGun(hkpWorld, geom, settings.swapHands, pulse);
+                static ULONGLONG s_lastPulseMs[2] = {};
+                const ULONGLONG now = GetTickCount64();
+                for (int c = 0; c < 2; ++c) {
+                    if (pulse[c] > 0.25f && (now - s_lastPulseMs[c] >= 45ull)) {
+                        s_lastPulseMs[c] = now;
+                        XrInput_Pulse(c, std::clamp(pulse[c] * 0.14f, 0.08f, 0.55f), 0.025f);
+                    }
                 }
             }
         }
@@ -307,26 +730,39 @@ void PartnerCollisionPatch_Install()
         }
     }
 
-    // sBioHavok hand push spheres for dynamic rigid bodies (loose crates/boxes) in VR
+    // Havok rigid-body hand & gun pushing for dynamic movable objects in VR
     void* havokUpdateTarget = reinterpret_cast<void*>(base + kOffHavokUpdate);
-    void* addPushTarget = reinterpret_cast<void*>(base + kOffBioHavokAddPushSphere);
+    void* worldLockTarget = reinterpret_cast<void*>(base + kOffHavokWorldLock);
+    void* worldUnlockTarget = reinterpret_cast<void*>(base + kOffHavokWorldUnlock);
+    void* entityActivateTarget = reinterpret_cast<void*>(base + kOffHavokEntityActivate);
     static const unsigned char kHavokUpdatePrologue[] = {
         0x56, 0x8B, 0xF1, 0x83, 0x7E, 0x24, 0x00, 0x74, 0x53
     };
-    static const unsigned char kAddPushPrologue[] = {
-        0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x28, 0x8B, 0x45, 0x08
+    static const unsigned char kLockPrologue[] = {
+        0x8B, 0x89, 0xAC, 0x00, 0x00, 0x00
+    };
+    static const unsigned char kUnlockPrologue[] = {
+        0x8B, 0x81, 0xAC, 0x00, 0x00, 0x00, 0x83, 0xC9, 0xFF
+    };
+    static const unsigned char kActivatePrologue[] = {
+        0x51, 0x56, 0x8B, 0xF1, 0x8B, 0x86, 0xB8, 0x00, 0x00, 0x00
     };
     if (std::memcmp(havokUpdateTarget, kHavokUpdatePrologue, sizeof(kHavokUpdatePrologue)) != 0
-        || std::memcmp(addPushTarget, kAddPushPrologue, sizeof(kAddPushPrologue)) != 0) {
-        Log_Printf("PartnerCollisionPatch_Install: sHavok::update or sBioHavok::AddPushSphere prologue mismatch");
+        || std::memcmp(worldLockTarget, kLockPrologue, sizeof(kLockPrologue)) != 0
+        || std::memcmp(worldUnlockTarget, kUnlockPrologue, sizeof(kUnlockPrologue)) != 0
+        || std::memcmp(entityActivateTarget, kActivatePrologue, sizeof(kActivatePrologue)) != 0) {
+        Log_Printf("PartnerCollisionPatch_Install: Havok prologue mismatch - hand/gun object push disabled");
     } else {
+        g_moduleBase = base;
         g_pHavokTlsIndex = reinterpret_cast<const DWORD*>(base + kOffHavokTlsSlot);
-        g_addPushSphere = reinterpret_cast<BioHavokAddPushSphere_t>(addPushTarget);
+        g_worldLock = reinterpret_cast<HavokWorldLock_t>(worldLockTarget);
+        g_worldUnlock = reinterpret_cast<HavokWorldUnlock_t>(worldUnlockTarget);
+        g_entityActivate = reinterpret_cast<HavokEntityActivate_t>(entityActivateTarget);
         MH_STATUS st = MH_CreateHook(havokUpdateTarget, reinterpret_cast<void*>(&hkHavokUpdate),
             reinterpret_cast<void**>(&g_origHavokUpdate));
         if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
             st = MH_EnableHook(havokUpdateTarget);
-        Log_Printf("PartnerCollisionPatch_Install: hooked sHavok::update for VR hand box collision -> %d",
+        Log_Printf("PartnerCollisionPatch_Install: hooked sHavok::update for VR hand/gun object pushing -> %d",
             static_cast<int>(st));
     }
 }

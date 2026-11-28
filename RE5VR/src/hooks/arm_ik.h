@@ -313,6 +313,19 @@ bool ArmIk_TransformWeaponEffectMatrix(const void* weapon, const float inMat[16]
 // VR-driven left (0) and right (1) hands, for Havok loose-object push spheres.
 bool ArmIk_GetHandWorldPositions(float outPos[2][3], float outSpeed[2], bool outValid[2]);
 
+struct ArmIkPushGeometry {
+    bool handValid[2];       // 0 = left, 1 = right
+    float handPos[2][3];     // RE5 world units (palm center)
+    float handVel[2][3];     // RE5 world units/sec
+    bool gunValid;           // true when player holds an active weapon
+    int gunHandIdx;          // 0 = left, 1 = right
+    float gunStart[3];       // RE5 world units (gun wrist/grip)
+    float gunEnd[3];         // RE5 world units (muzzle/tip)
+    float gunStartVel[3];    // RE5 world units/sec
+    float gunEndVel[3];      // RE5 world units/sec
+};
+bool ArmIk_GetPushGeometry(ArmIkPushGeometry& out);
+
 // Checks whether RE5 currently has an active contextual melee prompt (X) on a stunned
 // enemy for the local player AND whether the player's gun hand or weapon barrel is
 // physically colliding with that stunned enemy in 3D world space. Read-only.

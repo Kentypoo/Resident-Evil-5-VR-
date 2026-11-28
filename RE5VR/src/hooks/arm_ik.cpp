@@ -738,6 +738,29 @@ float g_handWorldPrevPos[2][3] = {};
 float g_handWorldSpeed[2] = {};
 bool g_handWorldValid[2] = {};
 ULONGLONG g_handWorldMs = 0;
+float g_handPalmPos[2][3] = {};
+float g_handPalmPrevPos[2][3] = {};
+float g_handWorldVel[2][3] = {};
+bool g_gunPushValid = false;
+int g_gunPushHandIdx = 1;
+float g_gunPushStart[3] = {};
+float g_gunPushEnd[3] = {};
+float g_gunPushPrevStart[3] = {};
+float g_gunPushPrevEnd[3] = {};
+float g_gunPushStartVel[3] = {};
+float g_gunPushEndVel[3] = {};
+static float g_activeLaserOrig[3] = {};
+static float g_activeLaserDir[3] = {};
+static float g_activeLaserIsPos[3] = {};
+static float g_activeLaserWantPos[3] = {};
+static float g_activeLaserMove[9] = {};
+static float g_activeLaserWantRot[9] = {};
+static float g_activeLaserMuzPos[3] = {};
+static float g_activeLaserMuzDir[3] = {};
+static bool g_activeLaserHaveMuz = false;
+static const void* g_activeLaserChar = nullptr;
+static const void* g_activeLaserWeapon = nullptr;
+static unsigned long long g_activeLaserMs = 0;
 float g_currentHipDrop = 0.0f;
 float g_currentHipBack = 0.0f;
 float g_currentTorsoPitchRad = 0.0f;
@@ -5671,30 +5694,181 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         const bool okL = body.left.valid && JointWorldPos(body.joints, body.left.wrist, lwWorld);
         const bool okR = body.right.valid && JointWorldPos(body.joints, body.right.wrist, rwWorld);
         const ULONGLONG nowHand = GetTickCount64();
+
+        auto computePalmPos = [&](const ArmIkArm& arm, bool wristOk, const float wristW[3], float outPalm[3]) {
+            if (!wristOk)
+                return;
+            std::memcpy(outPalm, wristW, sizeof(float) * 3);
+            float avgChild[3] = {};
+            int childCount = 0;
+            for (int j = 0; j < count; ++j) {
+                if (parents[j] != arm.wrist)
+                    continue;
+                float cp[3] = {};
+                if (!JointWorldPos(body.joints, j, cp))
+                    continue;
+                float d[3] = {};
+                Sub3(cp, wristW, d);
+                const float len = Length3(d);
+                if (len >= 1.0f && len <= 25.0f) {
+                    avgChild[0] += cp[0];
+                    avgChild[1] += cp[1];
+                    avgChild[2] += cp[2];
+                    ++childCount;
+                }
+            }
+            if (childCount > 0) {
+                const float invN = 1.0f / static_cast<float>(childCount);
+                float dir[3] = {
+                    avgChild[0] * invN - wristW[0],
+                    avgChild[1] * invN - wristW[1],
+                    avgChild[2] * invN - wristW[2]
+                };
+                if (Normalise3(dir)) {
+                    for (int k = 0; k < 3; ++k)
+                        outPalm[k] = wristW[k] + dir[k] * 7.0f;
+                    return;
+                }
+            }
+            float elbowW[3] = {};
+            if (arm.elbow >= 0 && JointWorldPos(body.joints, arm.elbow, elbowW)) {
+                float dir[3] = {};
+                Sub3(wristW, elbowW, dir);
+                if (Normalise3(dir)) {
+                    for (int k = 0; k < 3; ++k)
+                        outPalm[k] = wristW[k] + dir[k] * 7.0f;
+                }
+            }
+        };
+
+        float palmWorld[2][3] = {};
+        computePalmPos(body.left, okL, lwWorld, palmWorld[0]);
+        computePalmPos(body.right, okR, rwWorld, palmWorld[1]);
+
+        bool gunOk = false;
+        float gunS[3] = {}, gunE[3] = {};
+        const ArmIkWeaponGripInfo curGrip = ArmIk_GetWeaponGripInfo();
+        const bool laserFresh = (g_activeLaserMs != 0 && (nowHand - g_activeLaserMs) < 250ull);
+        const bool hasWeapon = (curGrip.weaponId >= 0) || (curGrip.kind != ArmIkWeaponGrip::None)
+            || (g_activeLaserHaveMuz && laserFresh);
+        const bool gunWristOk = haveGunWrist || (gunArm == 0 ? okL : okR);
+        if (hasWeapon && gunWristOk) {
+            if (haveGunWrist)
+                std::memcpy(gunS, gunWristPos, sizeof(gunS));
+            else
+                std::memcpy(gunS, gunArm == 0 ? lwWorld : rwWorld, sizeof(gunS));
+
+            bool gotEnd = false;
+            auto tryEndpoint = [&](const float cand[3]) -> bool {
+                if (!std::isfinite(cand[0]) || !std::isfinite(cand[1]) || !std::isfinite(cand[2]))
+                    return false;
+                float d[3] = {};
+                Sub3(cand, gunS, d);
+                const float len = Length3(d);
+                if (len >= 10.0f && len <= 130.0f) {
+                    std::memcpy(gunE, cand, sizeof(gunE));
+                    return true;
+                }
+                return false;
+            };
+            if (g_activeLaserHaveMuz && laserFresh && tryEndpoint(g_activeLaserMuzPos))
+                gotEnd = true;
+            else if (laserFresh && tryEndpoint(g_activeLaserOrig))
+                gotEnd = true;
+            else if (haveGunWrist) {
+                const float sign = (gunArm == 0) ? 1.0f : -1.0f;
+                float dir[3] = { sign * gunWristRot[0], sign * gunWristRot[1], sign * gunWristRot[2] };
+                if (Normalise3(dir)) {
+                    const float len = std::clamp(curGrip.barrelLenCm > 10.0f ? curGrip.barrelLenCm : 26.0f, 18.0f, 95.0f);
+                    for (int k = 0; k < 3; ++k)
+                        gunE[k] = gunS[k] + dir[k] * len;
+                    gotEnd = true;
+                }
+            }
+            if (gotEnd && std::isfinite(gunE[0]) && std::isfinite(gunE[1]) && std::isfinite(gunE[2])) {
+                float d[3] = {};
+                Sub3(gunE, gunS, d);
+                gunOk = (Length3(d) >= 8.0f);
+            }
+        }
+
         AcquireSRWLockExclusive(&g_handWorldLock);
         const double dtSec = g_handWorldMs ? static_cast<double>(nowHand - g_handWorldMs) * 0.001 : 0.0;
         const bool validDt = (dtSec >= 0.004 && dtSec <= 0.2);
-        const auto updateHand = [&](int idx, bool ok, const float cur[3]) {
+        const auto updateHand = [&](int idx, bool ok, const float cur[3], const float palm[3]) {
             if (!ok) {
                 g_handWorldValid[idx] = false;
                 g_handWorldSpeed[idx] = 0.0f;
+                std::memset(g_handWorldVel[idx], 0, sizeof(g_handWorldVel[idx]));
                 return;
             }
             float spd = 0.0f;
+            float newVel[3] = {};
             if (validDt && g_handWorldValid[idx]) {
                 const float dx = cur[0] - g_handWorldPrevPos[idx][0];
                 const float dy = cur[1] - g_handWorldPrevPos[idx][1];
                 const float dz = cur[2] - g_handWorldPrevPos[idx][2];
                 const float rawSpd = static_cast<float>(std::sqrt(dx * dx + dy * dy + dz * dz) / dtSec);
                 spd = (rawSpd <= 4000.0f) ? rawSpd : 0.0f;
+
+                const float invDt = static_cast<float>(1.0 / dtSec);
+                const float rawVel[3] = {
+                    (palm[0] - g_handPalmPrevPos[idx][0]) * invDt,
+                    (palm[1] - g_handPalmPrevPos[idx][1]) * invDt,
+                    (palm[2] - g_handPalmPrevPos[idx][2]) * invDt
+                };
+                if (Length3(rawVel) <= 4000.0f) {
+                    for (int k = 0; k < 3; ++k)
+                        newVel[k] = g_handWorldVel[idx][k] * 0.35f + rawVel[k] * 0.65f;
+                }
             }
             std::memcpy(g_handWorldPrevPos[idx], cur, sizeof(float) * 3);
             std::memcpy(g_handWorldPos[idx], cur, sizeof(float) * 3);
+            std::memcpy(g_handPalmPrevPos[idx], palm, sizeof(float) * 3);
+            std::memcpy(g_handPalmPos[idx], palm, sizeof(float) * 3);
+            std::memcpy(g_handWorldVel[idx], newVel, sizeof(float) * 3);
             g_handWorldSpeed[idx] = spd;
             g_handWorldValid[idx] = true;
         };
-        updateHand(0, okL, lwWorld);
-        updateHand(1, okR, rwWorld);
+        updateHand(0, okL, lwWorld, palmWorld[0]);
+        updateHand(1, okR, rwWorld, palmWorld[1]);
+
+        if (!gunOk) {
+            g_gunPushValid = false;
+            std::memset(g_gunPushStartVel, 0, sizeof(g_gunPushStartVel));
+            std::memset(g_gunPushEndVel, 0, sizeof(g_gunPushEndVel));
+        } else {
+            float newStartVel[3] = {}, newEndVel[3] = {};
+            if (validDt && g_gunPushValid) {
+                const float invDt = static_cast<float>(1.0 / dtSec);
+                const float rawSV[3] = {
+                    (gunS[0] - g_gunPushPrevStart[0]) * invDt,
+                    (gunS[1] - g_gunPushPrevStart[1]) * invDt,
+                    (gunS[2] - g_gunPushPrevStart[2]) * invDt
+                };
+                const float rawEV[3] = {
+                    (gunE[0] - g_gunPushPrevEnd[0]) * invDt,
+                    (gunE[1] - g_gunPushPrevEnd[1]) * invDt,
+                    (gunE[2] - g_gunPushPrevEnd[2]) * invDt
+                };
+                if (Length3(rawSV) <= 4000.0f) {
+                    for (int k = 0; k < 3; ++k)
+                        newStartVel[k] = g_gunPushStartVel[k] * 0.35f + rawSV[k] * 0.65f;
+                }
+                if (Length3(rawEV) <= 4000.0f) {
+                    for (int k = 0; k < 3; ++k)
+                        newEndVel[k] = g_gunPushEndVel[k] * 0.35f + rawEV[k] * 0.65f;
+                }
+            }
+            std::memcpy(g_gunPushPrevStart, gunS, sizeof(gunS));
+            std::memcpy(g_gunPushPrevEnd, gunE, sizeof(gunE));
+            std::memcpy(g_gunPushStart, gunS, sizeof(gunS));
+            std::memcpy(g_gunPushEnd, gunE, sizeof(gunE));
+            std::memcpy(g_gunPushStartVel, newStartVel, sizeof(newStartVel));
+            std::memcpy(g_gunPushEndVel, newEndVel, sizeof(newEndVel));
+            g_gunPushHandIdx = gunArm;
+            g_gunPushValid = true;
+        }
         g_handWorldMs = nowHand;
         ReleaseSRWLockExclusive(&g_handWorldLock);
 
@@ -7422,19 +7596,6 @@ struct GunSkeleton {
 };
 GunSkeleton g_gunSk[kMaxGunSkeletons];
 int g_gunSkCount = 0;
-
-static float g_activeLaserOrig[3] = {};
-static float g_activeLaserDir[3] = {};
-static float g_activeLaserIsPos[3] = {};
-static float g_activeLaserWantPos[3] = {};
-static float g_activeLaserMove[9] = {};
-static float g_activeLaserWantRot[9] = {};
-static float g_activeLaserMuzPos[3] = {};
-static float g_activeLaserMuzDir[3] = {};
-static bool g_activeLaserHaveMuz = false;
-static const void* g_activeLaserChar = nullptr;
-static const void* g_activeLaserWeapon = nullptr;
-static unsigned long long g_activeLaserMs = 0;
 
 // How many joints from the start of `joints` look like real ones: a unit
 // rotation, a parent that comes earlier (or is itself / 0xFF for a root), and a
@@ -14249,6 +14410,31 @@ bool ArmIk_GetHandWorldPositions(float outPos[2][3], float outSpeed[2], bool out
     }
     ReleaseSRWLockShared(&g_handWorldLock);
     return fresh && (outValid[0] || outValid[1]);
+}
+
+bool ArmIk_GetPushGeometry(ArmIkPushGeometry& out)
+{
+    std::memset(&out, 0, sizeof(out));
+    if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed))
+        return false;
+    const ULONGLONG now = GetTickCount64();
+    AcquireSRWLockShared(&g_handWorldLock);
+    const bool fresh = (g_handWorldMs != 0 && now - g_handWorldMs < 250ull);
+    if (fresh) {
+        for (int i = 0; i < 2; ++i) {
+            out.handValid[i] = g_handWorldValid[i];
+            std::memcpy(out.handPos[i], g_handPalmPos[i], sizeof(out.handPos[i]));
+            std::memcpy(out.handVel[i], g_handWorldVel[i], sizeof(out.handVel[i]));
+        }
+        out.gunValid = g_gunPushValid;
+        out.gunHandIdx = g_gunPushHandIdx;
+        std::memcpy(out.gunStart, g_gunPushStart, sizeof(out.gunStart));
+        std::memcpy(out.gunEnd, g_gunPushEnd, sizeof(out.gunEnd));
+        std::memcpy(out.gunStartVel, g_gunPushStartVel, sizeof(out.gunStartVel));
+        std::memcpy(out.gunEndVel, g_gunPushEndVel, sizeof(out.gunEndVel));
+    }
+    ReleaseSRWLockShared(&g_handWorldLock);
+    return fresh && (out.handValid[0] || out.handValid[1] || out.gunValid);
 }
 
 bool ArmIk_CheckGunMeleeHit(bool gunIsLeft, float* outDistCm, int* outMesId)

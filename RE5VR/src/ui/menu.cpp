@@ -335,6 +335,7 @@ void ApplySettings(const AllSettings& in)
     X("VR", "SwingToKnife", xrInput.meleeSwing)                      \
     X("VR", "SwingStrength", xrInput.meleeSwingSpeed)                \
     X("VR", "GunMelee", xrInput.gunMelee)                            \
+    X("VR", "HandPushObjects", xrInput.handPushObjects)              \
     X("VR", "ReachAllowance", xrInput.armIkReachAllowanceM)          \
     X("VR", "CharacterLeftHanded", xrInput.characterLeftHanded)      \
     X("VR", "StickPitch", xrInput.stickPitch)                        \
@@ -1737,6 +1738,9 @@ void DrawVrTab(AllSettings& s, bool& changed)
         HelpMarker("When a melee prompt (X) appears on a stunned enemy, step in and swing your gun or hand into them "
                    "to trigger the melee attack in 1st-person without playing the canned animation. Keeps full damage, "
                    "enemy blowback, and online co-op sync.");
+        changed |= ImGui::Checkbox("Push movable objects with hands & guns", &s.xrInput.handPushObjects);
+        HelpMarker("Physically shove Havok loose objects (crates, boxes, barrels, bottles, chairs, ragdolls) "
+                   "using either VR hand or your equipped weapon barrel.");
 #if RE5VR_DIAGNOSTICS
         changed |= ImGui::Checkbox("Measure holster spots", &s.xrInput.holsterMeasure);
         HelpMarker("Prints where your gun hand is, in body coordinates, every time you squeeze its grip. "
