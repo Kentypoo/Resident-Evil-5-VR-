@@ -14458,6 +14458,31 @@ void* ArmIk_GetLocalPlayerWeaponOrChar()
     return g_body.character;
 }
 
+bool ArmIk_GetLocalPlayerAndWeapon(void** outPlayer, void** outWeapon, int* outWeaponId)
+{
+    if (outPlayer)
+        *outPlayer = nullptr;
+    if (outWeapon)
+        *outWeapon = nullptr;
+    if (outWeaponId)
+        *outWeaponId = -1;
+    if (!g_haveBody || !g_body.character || reinterpret_cast<uintptr_t>(g_body.character) < 0x10000)
+        return false;
+    if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed))
+        return false;
+    unsigned char* activeWeapon = nullptr;
+    if (!TryRead(&activeWeapon, g_body.character + 0x2634, sizeof(activeWeapon))
+        || reinterpret_cast<uintptr_t>(activeWeapon) < 0x10000)
+        return false;
+    if (outPlayer)
+        *outPlayer = g_body.character;
+    if (outWeapon)
+        *outWeapon = activeWeapon;
+    if (outWeaponId)
+        *outWeaponId = ArmIk_GetWeaponGripInfo().weaponId;
+    return true;
+}
+
 bool ArmIk_CheckGunMeleeHit(bool gunIsLeft, float* outDistCm, int* outMesId)
 {
     if (outDistCm)

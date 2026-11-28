@@ -338,6 +338,7 @@ void ApplySettings(const AllSettings& in)
     X("VR", "SwingStrength", xrInput.meleeSwingSpeed)                \
     X("VR", "GunMelee", xrInput.gunMelee)                            \
     X("VR", "HandPushObjects", xrInput.handPushObjects)              \
+    X("VR", "GunBashEnemies", xrInput.gunBashEnemies)                \
     X("VR", "ReachAllowance", xrInput.armIkReachAllowanceM)          \
     X("VR", "CharacterLeftHanded", xrInput.characterLeftHanded)      \
     X("VR", "StickPitch", xrInput.stickPitch)                        \
@@ -2003,6 +2004,9 @@ void DrawVrTab(AllSettings& s, bool& changed)
         changed |= ImGui::Checkbox("Push movable objects with hands & guns", &s.xrInput.handPushObjects);
         HelpMarker("Physically shove Havok loose objects (crates, boxes, barrels, bottles, chairs, ragdolls) "
                    "and smash breakable crates/barrels/pots using either VR hand or your equipped weapon.");
+        changed |= ImGui::Checkbox("Freeform gun melee on enemies", &s.xrInput.gunBashEnemies);
+        HelpMarker("Physically pistol-whip or rifle-butt any live enemy at any time by swinging an equipped "
+                   "firearm into them (blunt stagger + light damage, online co-op synced).");
 #if RE5VR_DIAGNOSTICS
         changed |= ImGui::Checkbox("Measure holster spots", &s.xrInput.holsterMeasure);
         HelpMarker("Prints where your gun hand is, in body coordinates, every time you squeeze its grip. "

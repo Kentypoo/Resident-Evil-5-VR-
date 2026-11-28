@@ -53,6 +53,17 @@ constexpr uintptr_t kOffUOmBreakHit            = 0x006943b0; // uOmBreak::BreakO
 constexpr uintptr_t kOffUOmHavokBaseHit        = 0x006d7fa0; // uOmHavok::slot65 (0x00ad7fa0)
 constexpr uintptr_t kOffUOmRollHit             = 0x006ef320; // uOmRoll::slot65 (0x00aef320)
 constexpr uintptr_t kOffUOmPileHit             = 0x006ecb50; // uOmPile::slot65 (0x00aecb50)
+constexpr uintptr_t kOffSEnemyPtr              = 0x00db1fcc; // sEnemy* singleton (0x011b1fcc)
+constexpr uintptr_t kOffUEnemyDtiNamePtr       = 0x00df4f50; // uEnemy MtDTI name pointer (0x011f4f50)
+constexpr uintptr_t kOffWeaponBulletPoolPtr    = 0x00de86ac; // sWeaponBulletPool* singleton (0x011e86ac)
+constexpr uintptr_t kOffShellAlloc             = 0x003f0da0; // allocHitObj / uWpShellCommon alloc (0x007f0da0)
+constexpr uintptr_t kOffShellSetSegment        = 0x0079a670; // uWpShellCommon::setSegment (0x00b9a670)
+constexpr uintptr_t kOffShellSetWeaponOwner    = 0x007a32d0; // uWpShellCommon::setWeaponOwner (0x00ba32d0)
+constexpr uintptr_t kOffHitGetNode             = 0x00843dd0; // cHit::getNode (0x00c43dd0)
+constexpr uintptr_t kOffHitGetUniqueId         = 0x008440b0; // cHit::getUniqueId (0x00c440b0)
+constexpr uintptr_t kOffHitSetAttackId         = 0x00848e40; // cHitNode::setAttackId (0x00c48e40)
+constexpr uintptr_t kOffHitSetDamage           = 0x00848e00; // cHitNode::setDamage (0x00c48e00)
+constexpr uintptr_t kOffHitNodeGetInfo         = 0x003702a0; // cHitNode::getInfo (0x007702a0)
 
 typedef void(__fastcall* RegisterContact_t)(void* thisNode, void* edxUnused, void* otherNode, void* contactData);
 typedef unsigned char(__fastcall* ObjAdjApply_t)(void* thisObjAdj, void* edxUnused, float* pos,
@@ -68,6 +79,15 @@ typedef void(__fastcall* HavokMotionApplyPointImpulse_t)(void* motion, void* edx
 typedef const unsigned char*(__fastcall* MtObjGetDti_t)(void* obj, void* edxUnused);
 typedef void(__fastcall* UOmBreakHit_t)(void* omBreak, void* edxUnused, void* rb, const float imp[4], const float pt[4],
     void* attacker, uint8_t usePointImpulse);
+typedef void*(__fastcall* ShellAlloc_t)(void* pool, void* edxUnused);
+typedef void(__fastcall* ShellSetSegment_t)(void* shell, void* edxUnused, const float start[3], const float end[3],
+    float stepLen, void* player);
+typedef void(__fastcall* ShellSetWeaponOwner_t)(void* shell, void* edxUnused, void* weapon);
+typedef void*(__fastcall* HitGetNode_t)(void* cHit, void* edxUnused, uint32_t idx);
+typedef uint32_t(__fastcall* HitGetUniqueId_t)(void* cHit, void* edxUnused);
+typedef void(__fastcall* HitSetAttackId_t)(void* node, void* edxUnused, uint32_t atkId);
+typedef void(__fastcall* HitSetDamage_t)(void* node, void* edxUnused, int32_t dmg);
+typedef void*(__fastcall* HitNodeGetInfo_t)(void* node, void* edxUnused);
 
 static RegisterContact_t g_origRegisterContact = nullptr;
 static ObjAdjApply_t g_origObjAdjApply = nullptr;
@@ -76,6 +96,15 @@ static HavokWorldLock_t g_worldLock = nullptr;
 static HavokWorldUnlock_t g_worldUnlock = nullptr;
 static HavokEntityActivate_t g_entityActivate = nullptr;
 static UOmBreakHit_t g_havokBaseHit = nullptr;
+static ShellAlloc_t g_shellAlloc = nullptr;
+static ShellSetSegment_t g_shellSetSegment = nullptr;
+static ShellSetWeaponOwner_t g_shellSetWeaponOwner = nullptr;
+static HitGetNode_t g_hitGetNode = nullptr;
+static HitGetUniqueId_t g_hitGetUniqueId = nullptr;
+static HitSetAttackId_t g_hitSetAttackId = nullptr;
+static HitSetDamage_t g_hitSetDamage = nullptr;
+static HitNodeGetInfo_t g_hitNodeGetInfo = nullptr;
+static bool g_gunBashReady = false;
 static uintptr_t g_moduleBase = 0;
 static const DWORD* g_pHavokTlsIndex = nullptr;
 
@@ -779,30 +808,371 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
     }
 }
 
+static bool IsKnifeWeaponId(int wid)
+{
+    return wid == 0x01 || wid == 0x0E || wid == 0x14 || wid == 0x23 || wid == 0x24;
+}
+
+static bool IsUEnemyUnit(void* unit)
+{
+    if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
+        return false;
+    const void* targetName = *reinterpret_cast<const void* const*>(g_moduleBase + kOffUEnemyDtiNamePtr);
+    if (!targetName || reinterpret_cast<uintptr_t>(targetName) < 0x10000)
+        return false;
+    const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
+    if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000 || !IsValidHavokCodePtr(vtbl[4]))
+        return false;
+    const unsigned char* dti = reinterpret_cast<MtObjGetDti_t>(vtbl[4])(unit, nullptr);
+    for (int hop = 0; hop < 16 && dti && reinterpret_cast<uintptr_t>(dti) >= 0x10000; ++hop) {
+        if (*reinterpret_cast<const void* const*>(dti + 4) == targetName)
+            return true;
+        dti = *reinterpret_cast<const unsigned char* const*>(dti + 0x10);
+    }
+    return false;
+}
+
+struct GunBashCooldownEntry {
+    void* enemy;
+    ULONGLONG lastHitMs;
+};
+
+struct GunBashHitPod {
+    void* enemy;
+    int hp;
+    int dmg;
+    float speed;
+    float hitPt[3];
+    float segStart[3];
+    float segEnd[3];
+};
+
+static bool TryGunBashEnemiesLocked(void* player, void* weapon, const ArmIkPushGeometry& geom, ULONGLONG nowMs,
+    GunBashCooldownEntry* cooldowns, int maxCooldowns, GunBashHitPod* outHit)
+{
+    __try {
+        if (!player || !weapon || g_moduleBase == 0 || !g_gunBashReady)
+            return false;
+        void* sEnemy = *reinterpret_cast<void* const*>(g_moduleBase + kOffSEnemyPtr);
+        void* pool = *reinterpret_cast<void* const*>(g_moduleBase + kOffWeaponBulletPoolPtr);
+        if (!sEnemy || reinterpret_cast<uintptr_t>(sEnemy) < 0x10000
+            || !pool || reinterpret_cast<uintptr_t>(pool) < 0x10000)
+            return false;
+
+        uint32_t enemyCount = *reinterpret_cast<const uint32_t*>(static_cast<const unsigned char*>(sEnemy) + 0x24);
+        void* const* enemies = *reinterpret_cast<void* const* const*>(static_cast<const unsigned char*>(sEnemy) + 0x30);
+        if (!enemies || reinterpret_cast<uintptr_t>(enemies) < 0x10000 || enemyCount == 0)
+            return false;
+        if (enemyCount > 64u)
+            enemyCount = 64u;
+
+        const float gunMid[3] = {
+            (geom.gunStart[0] + geom.gunEnd[0]) * 0.5f,
+            (geom.gunStart[1] + geom.gunEnd[1]) * 0.5f,
+            (geom.gunStart[2] + geom.gunEnd[2]) * 0.5f
+        };
+
+        void* bestEnemy = nullptr;
+        int bestHp = 0;
+        float bestDistCm = 18.0f;
+        float bestSpeedMps = 0.0f;
+        float bestHitPt[3] = {};
+        float bestIntoDir[3] = {};
+        float bestVelDir[3] = {};
+
+        for (uint32_t ei = 0; ei < enemyCount; ++ei) {
+            void* enemy = enemies[ei];
+            if (!enemy || enemy == player || reinterpret_cast<uintptr_t>(enemy) < 0x10000)
+                continue;
+            if (!IsUEnemyUnit(enemy))
+                continue;
+            const unsigned char* eb = static_cast<const unsigned char*>(enemy);
+            const int16_t hp = *reinterpret_cast<const int16_t*>(eb + 0x1364);
+            if (hp <= 0 || *reinterpret_cast<const uint8_t*>(eb + 0x1E24) != 0)
+                continue;
+
+            bool onCooldown = false;
+            for (int ci = 0; ci < maxCooldowns; ++ci) {
+                if (cooldowns[ci].enemy == enemy && (nowMs - cooldowns[ci].lastHitMs) < 420ull) {
+                    onCooldown = true;
+                    break;
+                }
+            }
+            if (onCooldown)
+                continue;
+
+            const float* enemyRoot = reinterpret_cast<const float*>(eb + 0x30);
+            if (!IsFinite3(enemyRoot))
+                continue;
+            const float rdx = enemyRoot[0] - gunMid[0];
+            const float rdy = enemyRoot[1] - gunMid[1];
+            const float rdz = enemyRoot[2] - gunMid[2];
+            if ((rdx * rdx + rdy * rdy + rdz * rdz) > (240.0f * 240.0f))
+                continue;
+
+            float candPts[33][3] = {};
+            int candCount = 0;
+
+            const unsigned char* joints = *reinterpret_cast<const unsigned char* const*>(eb + 0x318);
+            if (joints && reinterpret_cast<uintptr_t>(joints) >= 0x10000) {
+                for (int j = 0; j < 32 && candCount < 32; ++j) {
+                    const float* wMat = reinterpret_cast<const float*>(joints + j * 0x90 + 0x50);
+                    if (std::fabs(wMat[15] - 1.0f) > 0.05f)
+                        break;
+                    const float jp[3] = { wMat[12], wMat[13], wMat[14] };
+                    if (!IsFinite3(jp))
+                        continue;
+                    const float jdx = jp[0] - enemyRoot[0];
+                    const float jdy = jp[1] - enemyRoot[1];
+                    const float jdz = jp[2] - enemyRoot[2];
+                    if ((jdx * jdx + jdy * jdy + jdz * jdz) > (220.0f * 220.0f))
+                        continue;
+                    std::memcpy(candPts[candCount++], jp, sizeof(float) * 3);
+                }
+            }
+
+            float eBestDist = 1e9f;
+            float eBestHitPt[3] = {};
+            float eBestIntoDir[3] = {};
+            float eBestVelDir[3] = {};
+            float eBestSpeedMps = 0.0f;
+
+            constexpr int kSamples = 7;
+            for (int s = 0; s < kSamples; ++s) {
+                const float t = static_cast<float>(s) / static_cast<float>(kSamples - 1);
+                float gPos[3] = {};
+                float gVelMps[3] = {};
+                for (int k = 0; k < 3; ++k) {
+                    gPos[k] = geom.gunStart[k] + (geom.gunEnd[k] - geom.gunStart[k]) * t;
+                    gVelMps[k] = (geom.gunStartVel[k] + (geom.gunEndVel[k] - geom.gunStartVel[k]) * t) * 0.01f;
+                }
+                const float spd = std::sqrt(gVelMps[0] * gVelMps[0] + gVelMps[1] * gVelMps[1] + gVelMps[2] * gVelMps[2]);
+
+                // 1. Live enemy skeleton joints
+                for (int c = 0; c < candCount; ++c) {
+                    const float dx = candPts[c][0] - gPos[0];
+                    const float dy = candPts[c][1] - gPos[1];
+                    const float dz = candPts[c][2] - gPos[2];
+                    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    if (dist < eBestDist) {
+                        eBestDist = dist;
+                        std::memcpy(eBestHitPt, candPts[c], sizeof(eBestHitPt));
+                        if (dist > 1e-3f) {
+                            const float inv = 1.0f / dist;
+                            eBestIntoDir[0] = dx * inv;
+                            eBestIntoDir[1] = dy * inv;
+                            eBestIntoDir[2] = dz * inv;
+                        }
+                        eBestSpeedMps = spd;
+                        if (spd > 1e-4f) {
+                            const float invS = 1.0f / spd;
+                            eBestVelDir[0] = gVelMps[0] * invS;
+                            eBestVelDir[1] = gVelMps[1] * invS;
+                            eBestVelDir[2] = gVelMps[2] * invS;
+                        }
+                    }
+                }
+
+                // 2. Vertical torso fallback segment (+25 cm .. +165 cm)
+                const float segA[3] = { enemyRoot[0], enemyRoot[1] + 25.0f, enemyRoot[2] };
+                const float segB[3] = { enemyRoot[0], enemyRoot[1] + 165.0f, enemyRoot[2] };
+                const float segTy = std::clamp((gPos[1] - segA[1]) / (segB[1] - segA[1]), 0.0f, 1.0f);
+                const float closest[3] = {
+                    segA[0],
+                    segA[1] + (segB[1] - segA[1]) * segTy,
+                    segA[2]
+                };
+                const float dx = closest[0] - gPos[0];
+                const float dy = closest[1] - gPos[1];
+                const float dz = closest[2] - gPos[2];
+                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (dist < eBestDist) {
+                    eBestDist = dist;
+                    std::memcpy(eBestHitPt, closest, sizeof(eBestHitPt));
+                    if (dist > 1e-3f) {
+                        const float inv = 1.0f / dist;
+                        eBestIntoDir[0] = dx * inv;
+                        eBestIntoDir[1] = dy * inv;
+                        eBestIntoDir[2] = dz * inv;
+                    }
+                    eBestSpeedMps = spd;
+                    if (spd > 1e-4f) {
+                        const float invS = 1.0f / spd;
+                        eBestVelDir[0] = gVelMps[0] * invS;
+                        eBestVelDir[1] = gVelMps[1] * invS;
+                        eBestVelDir[2] = gVelMps[2] * invS;
+                    }
+                }
+            }
+
+            if (eBestDist > bestDistCm)
+                continue;
+            const float vInto = (eBestVelDir[0] * eBestIntoDir[0] + eBestVelDir[1] * eBestIntoDir[1]
+                + eBestVelDir[2] * eBestIntoDir[2]) * eBestSpeedMps;
+            if (!((eBestSpeedMps >= 1.25f && vInto >= 0.45f) || eBestSpeedMps >= 1.75f))
+                continue;
+
+            bestDistCm = eBestDist;
+            bestEnemy = enemy;
+            bestHp = hp;
+            bestSpeedMps = eBestSpeedMps;
+            std::memcpy(bestHitPt, eBestHitPt, sizeof(bestHitPt));
+            std::memcpy(bestIntoDir, eBestIntoDir, sizeof(bestIntoDir));
+            std::memcpy(bestVelDir, eBestVelDir, sizeof(bestVelDir));
+        }
+
+        if (!bestEnemy)
+            return false;
+
+        float dir[3] = {
+            bestVelDir[0] * 0.7f + bestIntoDir[0] * 0.3f,
+            bestVelDir[1] * 0.7f + bestIntoDir[1] * 0.3f,
+            bestVelDir[2] * 0.7f + bestIntoDir[2] * 0.3f
+        };
+        float dirLen = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+        if (dirLen <= 1e-4f) {
+            std::memcpy(dir, bestIntoDir, sizeof(dir));
+            dirLen = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+        }
+        if (dirLen > 1e-4f) {
+            const float inv = 1.0f / dirLen;
+            dir[0] *= inv;
+            dir[1] *= inv;
+            dir[2] *= inv;
+        } else {
+            dir[0] = 0.0f;
+            dir[1] = 0.0f;
+            dir[2] = 1.0f;
+        }
+
+        float segStart[3] = {};
+        float segEnd[3] = {};
+        for (int k = 0; k < 3; ++k) {
+            segStart[k] = bestHitPt[k] - dir[k] * 20.0f;
+            segEnd[k] = bestHitPt[k] + dir[k] * 20.0f;
+        }
+
+        void* shell = g_shellAlloc(pool, nullptr);
+        if (!shell || reinterpret_cast<uintptr_t>(shell) < 0x10000)
+            return false;
+
+        g_shellSetSegment(shell, nullptr, segStart, segEnd, 200.0f, player);
+        *reinterpret_cast<uint8_t*>(static_cast<unsigned char*>(shell) + 0x1D10) = 1;
+        g_shellSetWeaponOwner(shell, nullptr, weapon);
+
+        unsigned char* shellBytes = static_cast<unsigned char*>(shell);
+        unsigned char* weaponBytes = static_cast<unsigned char*>(weapon);
+        const unsigned char* playerBytes = static_cast<const unsigned char*>(player);
+
+        void* node = g_hitGetNode(shellBytes + 0x1290, nullptr, 0);
+        if (!node || reinterpret_cast<uintptr_t>(node) < 0x10000)
+            return false;
+
+        unsigned char* nodeBytes = static_cast<unsigned char*>(node);
+        *reinterpret_cast<uint32_t*>(nodeBytes + 0xC8) = g_hitGetUniqueId(weaponBytes + 0x1290, nullptr);
+        *reinterpret_cast<uint32_t*>(nodeBytes + 0xCC) = *reinterpret_cast<const uint32_t*>(playerBytes + 0x1358);
+        *reinterpret_cast<uint32_t*>(nodeBytes + 0xD0) = *reinterpret_cast<const uint32_t*>(playerBytes + 0x135C);
+        *reinterpret_cast<void**>(nodeBytes + 0xD4) = shell;
+        *reinterpret_cast<void**>(nodeBytes + 0xD8) = *reinterpret_cast<void* const*>(weaponBytes + 0x129C);
+        *reinterpret_cast<uint32_t*>(nodeBytes + 0xDC) = 0;
+        *reinterpret_cast<uint32_t*>(nodeBytes + 0xE0) = 0;
+
+        constexpr uint32_t kAtkPlayerBluntMelee = 0x0A;
+        const int dmg = std::clamp(static_cast<int>(bestSpeedMps * 55.0f), 85, 160);
+        g_hitSetAttackId(node, nullptr, kAtkPlayerBluntMelee);
+        g_hitSetDamage(node, nullptr, dmg);
+
+        void* info = g_hitNodeGetInfo(node, nullptr);
+        if (info && reinterpret_cast<uintptr_t>(info) >= 0x10000)
+            *reinterpret_cast<uint8_t*>(static_cast<unsigned char*>(info) + 0x3F0) = 1;
+        void* param = *reinterpret_cast<void* const*>(nodeBytes + 0xC0);
+        if (param && reinterpret_cast<uintptr_t>(param) >= 0x10000)
+            *reinterpret_cast<float*>(static_cast<unsigned char*>(param) + 0x3C) = 0.0f;
+
+        int slot = 0;
+        ULONGLONG oldest = ~0ull;
+        for (int ci = 0; ci < maxCooldowns; ++ci) {
+            if (cooldowns[ci].enemy == bestEnemy) {
+                slot = ci;
+                break;
+            }
+            if (!cooldowns[ci].enemy || cooldowns[ci].lastHitMs < oldest) {
+                oldest = cooldowns[ci].lastHitMs;
+                slot = ci;
+            }
+        }
+        cooldowns[slot].enemy = bestEnemy;
+        cooldowns[slot].lastHitMs = nowMs;
+
+        outHit->enemy = bestEnemy;
+        outHit->hp = bestHp;
+        outHit->dmg = dmg;
+        outHit->speed = bestSpeedMps;
+        std::memcpy(outHit->hitPt, bestHitPt, sizeof(outHit->hitPt));
+        std::memcpy(outHit->segStart, segStart, sizeof(outHit->segStart));
+        std::memcpy(outHit->segEnd, segEnd, sizeof(outHit->segEnd));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static void TryGunBashEnemies(const ArmIkPushGeometry& geom, bool swapHands)
+{
+    if (!g_gunBashReady || !geom.gunValid || CameraRigHook_IsGunMeleeFirstPersonActive())
+        return;
+    if (!IsFinite3(geom.gunStart) || !IsFinite3(geom.gunEnd)
+        || !IsFinite3(geom.gunStartVel) || !IsFinite3(geom.gunEndVel))
+        return;
+
+    void* player = nullptr;
+    void* weapon = nullptr;
+    int weaponId = -1;
+    if (!ArmIk_GetLocalPlayerAndWeapon(&player, &weapon, &weaponId))
+        return;
+    if (IsKnifeWeaponId(weaponId))
+        return;
+
+    static GunBashCooldownEntry s_cooldowns[16] = {};
+    GunBashHitPod hit = {};
+    if (TryGunBashEnemiesLocked(player, weapon, geom, GetTickCount64(), s_cooldowns, 16, &hit)) {
+        int gunCtrl = swapHands ? (1 - geom.gunHandIdx) : geom.gunHandIdx;
+        if (gunCtrl < 0 || gunCtrl > 1)
+            gunCtrl = 1;
+        XrInput_Pulse(gunCtrl, 0.95f, 0.09f);
+        Log_Printf("HandPhysics: GUN BASH enemy=%p (hp=%d dmg=%d) at %.2f m/s",
+            hit.enemy, hit.hp, hit.dmg, hit.speed);
+    }
+}
+
 void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
 {
     const XrInputSettings settings = XrInput_GetSettings();
-    if (sHavok && g_worldLock && settings.handPushObjects && CameraRigHook_IsVrActive()
-        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
-        void* hkpWorld = nullptr;
-        DWORD tlsIdx = TLS_OUT_OF_INDEXES;
-        if (ReadHavokWorldAndTls(sHavok, &hkpWorld, &tlsIdx) && TlsGetValue(tlsIdx) != nullptr) {
-            ArmIkPushGeometry geom = {};
-            if (ArmIk_GetPushGeometry(geom)) {
-                float pulse[2] = {};
-                bool breakPulse[2] = {};
-                PushHavokObjectsWithHandsAndGun(hkpWorld, geom, settings.swapHands, pulse, breakPulse);
-                static ULONGLONG s_lastPulseMs[2] = {};
-                const ULONGLONG now = GetTickCount64();
-                for (int c = 0; c < 2; ++c) {
-                    if (breakPulse[c]) {
-                        s_lastPulseMs[c] = now;
-                        XrInput_Pulse(c, 0.90f, 0.08f);
-                    } else if (pulse[c] > 0.25f && (now - s_lastPulseMs[c] >= 45ull)) {
-                        s_lastPulseMs[c] = now;
-                        XrInput_Pulse(c, std::clamp(pulse[c] * 0.14f, 0.08f, 0.55f), 0.025f);
+    if (sHavok && CameraRigHook_IsVrActive() && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
+        ArmIkPushGeometry geom = {};
+        if (ArmIk_GetPushGeometry(geom)) {
+            if (g_worldLock && settings.handPushObjects) {
+                void* hkpWorld = nullptr;
+                DWORD tlsIdx = TLS_OUT_OF_INDEXES;
+                if (ReadHavokWorldAndTls(sHavok, &hkpWorld, &tlsIdx) && TlsGetValue(tlsIdx) != nullptr) {
+                    float pulse[2] = {};
+                    bool breakPulse[2] = {};
+                    PushHavokObjectsWithHandsAndGun(hkpWorld, geom, settings.swapHands, pulse, breakPulse);
+                    static ULONGLONG s_lastPulseMs[2] = {};
+                    const ULONGLONG now = GetTickCount64();
+                    for (int c = 0; c < 2; ++c) {
+                        if (breakPulse[c]) {
+                            s_lastPulseMs[c] = now;
+                            XrInput_Pulse(c, 0.90f, 0.08f);
+                        } else if (pulse[c] > 0.25f && (now - s_lastPulseMs[c] >= 45ull)) {
+                            s_lastPulseMs[c] = now;
+                            XrInput_Pulse(c, std::clamp(pulse[c] * 0.14f, 0.08f, 0.55f), 0.025f);
+                        }
                     }
                 }
+            }
+            if (settings.gunBashEnemies) {
+                TryGunBashEnemies(geom, settings.swapHands);
             }
         }
     }
@@ -1056,5 +1426,47 @@ void PartnerCollisionPatch_Install()
             st = MH_EnableHook(havokUpdateTarget);
         Log_Printf("PartnerCollisionPatch_Install: hooked sHavok::update for VR hand/gun object pushing -> %d",
             static_cast<int>(st));
+
+        // Freeform gun melee on NPCs (uEnemy) via uWpShellCommon / cHit pipeline
+        const unsigned char* shellAllocTarget = reinterpret_cast<const unsigned char*>(base + kOffShellAlloc);
+        const unsigned char* shellSetSegTarget = reinterpret_cast<const unsigned char*>(base + kOffShellSetSegment);
+        const unsigned char* shellSetOwnerTarget = reinterpret_cast<const unsigned char*>(base + kOffShellSetWeaponOwner);
+        const unsigned char* hitGetNodeTarget = reinterpret_cast<const unsigned char*>(base + kOffHitGetNode);
+        const unsigned char* hitGetUidTarget = reinterpret_cast<const unsigned char*>(base + kOffHitGetUniqueId);
+        const unsigned char* hitSetAtkTarget = reinterpret_cast<const unsigned char*>(base + kOffHitSetAttackId);
+        const unsigned char* hitSetDmgTarget = reinterpret_cast<const unsigned char*>(base + kOffHitSetDamage);
+        const unsigned char* hitGetInfoTarget = reinterpret_cast<const unsigned char*>(base + kOffHitNodeGetInfo);
+
+        static const unsigned char kShellAllocPro[] = { 0x55, 0x57, 0x8B, 0xF9, 0x33, 0xED, 0x80, 0x7F };
+        static const unsigned char kShellSetSegPro[] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x8B, 0x45 };
+        static const unsigned char kShellSetOwnerPro[] = { 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x0C, 0x85, 0xFF };
+        static const unsigned char kHitGetNodePro[] = { 0x8B, 0x44, 0x24, 0x04, 0x3B, 0x41, 0x14, 0x72 };
+        static const unsigned char kHitSetAtkPro[] = { 0x56, 0x8B, 0xF1, 0x83, 0xBE, 0xC4, 0x00, 0x00 };
+        static const unsigned char kHitSetDmgPro[] = { 0x83, 0xB9, 0xC4, 0x00, 0x00, 0x00, 0x00, 0x75 };
+        static const unsigned char kHitGetInfoPro[] = { 0x8B, 0x81, 0xC4, 0x00, 0x00, 0x00, 0x85, 0xC0 };
+
+        const bool uidOk = (hitGetUidTarget[0] == 0x56 && hitGetUidTarget[1] == 0x68
+            && hitGetUidTarget[6] == 0xFF && hitGetUidTarget[7] == 0x15);
+        if (std::memcmp(shellAllocTarget, kShellAllocPro, sizeof(kShellAllocPro)) == 0
+            && std::memcmp(shellSetSegTarget, kShellSetSegPro, sizeof(kShellSetSegPro)) == 0
+            && std::memcmp(shellSetOwnerTarget, kShellSetOwnerPro, sizeof(kShellSetOwnerPro)) == 0
+            && std::memcmp(hitGetNodeTarget, kHitGetNodePro, sizeof(kHitGetNodePro)) == 0
+            && uidOk
+            && std::memcmp(hitSetAtkTarget, kHitSetAtkPro, sizeof(kHitSetAtkPro)) == 0
+            && std::memcmp(hitSetDmgTarget, kHitSetDmgPro, sizeof(kHitSetDmgPro)) == 0
+            && std::memcmp(hitGetInfoTarget, kHitGetInfoPro, sizeof(kHitGetInfoPro)) == 0) {
+            g_shellAlloc = reinterpret_cast<ShellAlloc_t>(const_cast<unsigned char*>(shellAllocTarget));
+            g_shellSetSegment = reinterpret_cast<ShellSetSegment_t>(const_cast<unsigned char*>(shellSetSegTarget));
+            g_shellSetWeaponOwner = reinterpret_cast<ShellSetWeaponOwner_t>(const_cast<unsigned char*>(shellSetOwnerTarget));
+            g_hitGetNode = reinterpret_cast<HitGetNode_t>(const_cast<unsigned char*>(hitGetNodeTarget));
+            g_hitGetUniqueId = reinterpret_cast<HitGetUniqueId_t>(const_cast<unsigned char*>(hitGetUidTarget));
+            g_hitSetAttackId = reinterpret_cast<HitSetAttackId_t>(const_cast<unsigned char*>(hitSetAtkTarget));
+            g_hitSetDamage = reinterpret_cast<HitSetDamage_t>(const_cast<unsigned char*>(hitSetDmgTarget));
+            g_hitNodeGetInfo = reinterpret_cast<HitNodeGetInfo_t>(const_cast<unsigned char*>(hitGetInfoTarget));
+            g_gunBashReady = true;
+            Log_Printf("PartnerCollisionPatch_Install: freeform gun melee on enemies enabled (cHit/uWpShellCommon)");
+        } else {
+            Log_Printf("PartnerCollisionPatch_Install: cHit/uWpShellCommon prologue mismatch - freeform gun melee disabled");
+        }
     }
 }

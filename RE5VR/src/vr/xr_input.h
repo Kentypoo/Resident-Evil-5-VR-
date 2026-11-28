@@ -195,6 +195,9 @@ struct XrInputSettings {
     // Physical pushing of dynamic Havok objects (crates, barrels, bottles, chairs, ragdolls)
     // with both VR hands and the equipped weapon barrel.
     bool handPushObjects = true;
+    // Freeform gun melee on NPCs (uEnemy): physically striking an enemy with an
+    // equipped firearm dispatches RE5's native networked hit capsule (sHit/sNet).
+    bool gunBashEnemies = true;
     // Holsters (2026-09-19). Reach to a place on your body and squeeze the gun
     // hand's grip, and that place is a weapon: over the left shoulder is the
     // knife, the two hips and the right shoulder and the lower back are the
