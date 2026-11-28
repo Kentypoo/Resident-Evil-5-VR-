@@ -9374,9 +9374,12 @@ void HeadWatchdog_Tick()
 {
     if (!g_enabled || !g_lastPlayerHead || !g_lastPlayerHeadMs)
         return;
+    static unsigned long long s_awaySinceMs = 0;
     const unsigned long long now = GetTickCount64();
-    if (now - g_lastPlayerHeadMs < kHookQuietMs)
+    if (now - g_lastPlayerHeadMs < kHookQuietMs) {
+        s_awaySinceMs = 0;
         return; // the camera hook is alive; UpdateHead owns the head
+    }
     if (!HeadJointStillValid(g_lastPlayerJoints, g_lastPlayerHead)) {
         // Whoever that was is gone. Forget them rather than write into it.
         g_lastPlayerHead = nullptr;
@@ -9386,6 +9389,7 @@ void HeadWatchdog_Tick()
         g_lastPlayerHeadIdx = -1;
         headshadow::SetHidden(nullptr, nullptr, 0, -1, false);
         g_watchdogRestored = false;
+        s_awaySinceMs = 0;
         return;
     }
 
@@ -9418,23 +9422,32 @@ void HeadWatchdog_Tick()
         havePivot = TryRead(pivot, g_lastPlayerHead + kOffJointWorldPos, sizeof(pivot));
     }
 
-    bool wantVisible = true;
+    bool wantVisible = g_watchdogRestored;
     if (havePivot && LastCameraPosition(cam)) {
         const float d[3] = { pivot[0] - cam[0], pivot[1] - cam[1], pivot[2] - cam[2] };
         const float dist = Length3(d);
+        if (dist > 65.0f) {
+            if (s_awaySinceMs == 0)
+                s_awaySinceMs = now;
+        } else {
+            s_awaySinceMs = 0;
+        }
         // Hysteresis: if currently restored, camera must come inside 35 units to hide;
-        // if currently hidden, camera must move beyond 65 units to restore.
+        // if currently hidden, camera must remain beyond 65 units for 350ms to restore.
         if (g_watchdogRestored) {
             wantVisible = dist > 35.0f;
         } else {
-            wantVisible = dist > 65.0f;
+            wantVisible = (s_awaySinceMs != 0 && (now - s_awaySinceMs) >= 350ull);
         }
+    } else {
+        s_awaySinceMs = 0;
     }
+    const bool forceTpVisible = CameraRigHook_IsCurrentPlayerInThirdPersonAction();
     // The flicker guard outranks this: if two cameras are being read as one,
     // the watchdog would happily join in the strobing.
     if (HeadLockedHidden(now) || !g_showHeadDuringActions.load(std::memory_order_relaxed))
         wantVisible = false;
-    if (CameraRigHook_IsCurrentPlayerInThirdPersonAction())
+    if (forceTpVisible)
         wantVisible = true;
 
     if (wantVisible == g_watchdogRestored)
@@ -9445,6 +9458,10 @@ void HeadWatchdog_Tick()
     if (now - s_lastToggleMs < 250)
         return;
     s_lastToggleMs = now;
+    if (!forceTpVisible)
+        NoteHeadTransition(now);
+    if (!wantVisible)
+        s_awaySinceMs = 0;
     ApplyPlayerHeadVisibility(g_lastPlayerChar, g_lastPlayerHead, g_lastPlayerJoints, g_lastPlayerJointCount,
         g_lastPlayerHeadIdx, wantVisible);
     g_watchdogRestored = wantVisible;

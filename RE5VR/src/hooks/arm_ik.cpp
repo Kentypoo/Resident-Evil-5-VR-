@@ -1685,15 +1685,33 @@ struct ActiveKnifeState {
     bool active = false;
     bool attackingOrRec = false;
     bool inKnifeAction = false;
+    bool inKnifeReady = false;
     bool haveRestPose = false;
+    bool haveCalmRestPose = false;
+    bool havePrevCalmSample = false;
+    int calmStableFrames = 0;
+    int restBoneCount = 0;
+    float restQ[8][4] = {};
+    float restP[8][3] = {};
+    float restSc[8][3] = {};
+    float prevCalmQ[8][4] = {};
+    float prevCalmP[8][3] = {};
+    unsigned char restId[8] = {};
+    unsigned char restPar[8] = {};
+};
+struct ActiveKnifeCalmCache {
+    unsigned char* character = nullptr;
+    unsigned char* object = nullptr;
     int restBoneCount = 0;
     float restQ[8][4] = {};
     float restP[8][3] = {};
     float restSc[8][3] = {};
     unsigned char restId[8] = {};
     unsigned char restPar[8] = {};
+    bool valid = false;
 };
 ActiveKnifeState g_activeKnifeFast = {};
+static ActiveKnifeCalmCache g_knifeCalmCache = {};
 std::atomic<void*> g_activeKnifeObjFast{ nullptr };
 std::atomic<bool> g_activeKnifeActionFast{ false };
 
@@ -1707,6 +1725,7 @@ void ClearActiveKnifeState()
 void ResetGunRecoil()
 {
     g_armRecoil = {};
+    g_knifeCalmCache = {};
     ClearActiveKnifeState();
 }
 
@@ -1753,6 +1772,7 @@ void UpdateActiveKnifeState(const ArmIkBody& body)
         && ((nowMs - g_activeKnifeFast.lastAttackMs) < 900ull);
     const bool isKnifeNow = inAnyKnifeAct || IsKnifeWeaponId(wid) || recWindow;
 
+    g_activeKnifeFast.inKnifeReady = inKnifeReady && !inKnifeAttack;
     g_activeKnifeFast.inKnifeAction = inKnifeReady || inKnifeAttack;
     g_activeKnifeFast.attackingOrRec = inKnifeAttack || recWindow;
     g_activeKnifeFast.active = isKnifeNow && (inAnyKnifeAct || IsKnifeWeaponId(wid) || recWindow);
@@ -11617,10 +11637,97 @@ void SteadyGunNow()
                         }
                     }
 
-                    const bool canCaptureCalm = !g_activeKnifeFast.attackingOrRec
-                        && g_activeKnifeFast.inKnifeAction
-                        && (g_activeKnifeFast.lastAttackMs == 0 || (nowMs - g_activeKnifeFast.lastAttackMs) > 1200ull);
-                    if (g_activeKnifeFast.haveRestPose && g_activeKnifeFast.restBoneCount == recCount) {
+                    if (!g_activeKnifeFast.haveCalmRestPose && g_knifeCalmCache.valid
+                        && g_knifeCalmCache.character == g_body.character
+                        && g_knifeCalmCache.object == object
+                        && g_knifeCalmCache.restBoneCount == recCount && recCount > 0) {
+                        g_activeKnifeFast.restBoneCount = g_knifeCalmCache.restBoneCount;
+                        std::memcpy(g_activeKnifeFast.restId, g_knifeCalmCache.restId, sizeof(g_activeKnifeFast.restId));
+                        std::memcpy(g_activeKnifeFast.restPar, g_knifeCalmCache.restPar, sizeof(g_activeKnifeFast.restPar));
+                        std::memcpy(g_activeKnifeFast.restQ, g_knifeCalmCache.restQ, sizeof(g_activeKnifeFast.restQ));
+                        std::memcpy(g_activeKnifeFast.restP, g_knifeCalmCache.restP, sizeof(g_activeKnifeFast.restP));
+                        std::memcpy(g_activeKnifeFast.restSc, g_knifeCalmCache.restSc, sizeof(g_activeKnifeFast.restSc));
+                        g_activeKnifeFast.haveRestPose = true;
+                        g_activeKnifeFast.haveCalmRestPose = true;
+                    }
+
+                    const bool canCaptureCalm = g_activeKnifeFast.inKnifeReady
+                        && !g_activeKnifeFast.attackingOrRec
+                        && (g_activeKnifeFast.lastAttackMs == 0 || (nowMs - g_activeKnifeFast.lastAttackMs) > 900ull);
+                    if (canCaptureCalm && recCount > 0) {
+                        bool frameStable = g_activeKnifeFast.havePrevCalmSample;
+                        if (frameStable) {
+                            for (int i = 0; i < recCount; ++i) {
+                                if (curIds[i] >= 100)
+                                    continue;
+                                const float d[3] = {
+                                    curP[i][0] - g_activeKnifeFast.prevCalmP[i][0],
+                                    curP[i][1] - g_activeKnifeFast.prevCalmP[i][1],
+                                    curP[i][2] - g_activeKnifeFast.prevCalmP[i][2]
+                                };
+                                const float qDot = std::fabs(
+                                    curQ[i][0] * g_activeKnifeFast.prevCalmQ[i][0]
+                                    + curQ[i][1] * g_activeKnifeFast.prevCalmQ[i][1]
+                                    + curQ[i][2] * g_activeKnifeFast.prevCalmQ[i][2]
+                                    + curQ[i][3] * g_activeKnifeFast.prevCalmQ[i][3]);
+                                if (Length3(d) >= 0.25f || qDot < 0.9999f) {
+                                    frameStable = false;
+                                    break;
+                                }
+                            }
+                        }
+                        g_activeKnifeFast.calmStableFrames = frameStable ? (g_activeKnifeFast.calmStableFrames + 1) : 0;
+                        std::memcpy(g_activeKnifeFast.prevCalmQ, curQ, sizeof(curQ));
+                        std::memcpy(g_activeKnifeFast.prevCalmP, curP, sizeof(curP));
+                        g_activeKnifeFast.havePrevCalmSample = true;
+
+                        if (g_activeKnifeFast.calmStableFrames >= 6) {
+                            g_activeKnifeFast.restBoneCount = recCount;
+                            for (int i = 0; i < recCount; ++i) {
+                                g_activeKnifeFast.restId[i] = curIds[i];
+                                g_activeKnifeFast.restPar[i] = curPars[i];
+                                std::memcpy(g_activeKnifeFast.restQ[i], curQ[i], sizeof(curQ[i]));
+                                std::memcpy(g_activeKnifeFast.restP[i], curP[i], sizeof(curP[i]));
+                                std::memcpy(g_activeKnifeFast.restSc[i], curSc[i], sizeof(curSc[i]));
+                            }
+                            g_activeKnifeFast.haveRestPose = true;
+                            g_activeKnifeFast.haveCalmRestPose = true;
+
+                            g_knifeCalmCache.character = g_body.character;
+                            g_knifeCalmCache.object = object;
+                            g_knifeCalmCache.restBoneCount = recCount;
+                            std::memcpy(g_knifeCalmCache.restId, g_activeKnifeFast.restId, sizeof(g_knifeCalmCache.restId));
+                            std::memcpy(g_knifeCalmCache.restPar, g_activeKnifeFast.restPar, sizeof(g_knifeCalmCache.restPar));
+                            std::memcpy(g_knifeCalmCache.restQ, g_activeKnifeFast.restQ, sizeof(g_knifeCalmCache.restQ));
+                            std::memcpy(g_knifeCalmCache.restP, g_activeKnifeFast.restP, sizeof(g_knifeCalmCache.restP));
+                            std::memcpy(g_knifeCalmCache.restSc, g_activeKnifeFast.restSc, sizeof(g_knifeCalmCache.restSc));
+                            g_knifeCalmCache.valid = true;
+                            visualDrifted = false;
+                        }
+                    } else {
+                        g_activeKnifeFast.calmStableFrames = 0;
+                        g_activeKnifeFast.havePrevCalmSample = false;
+                    }
+
+                    if (!g_activeKnifeFast.haveRestPose && g_activeKnifeFast.attackingOrRec && recCount > 0) {
+                        g_activeKnifeFast.restBoneCount = recCount;
+                        for (int i = 0; i < recCount; ++i) {
+                            g_activeKnifeFast.restId[i] = curIds[i];
+                            g_activeKnifeFast.restPar[i] = curPars[i];
+                            g_activeKnifeFast.restQ[i][0] = 0.0f;
+                            g_activeKnifeFast.restQ[i][1] = 0.0f;
+                            g_activeKnifeFast.restQ[i][2] = 0.0f;
+                            g_activeKnifeFast.restQ[i][3] = 1.0f;
+                            std::memcpy(g_activeKnifeFast.restP[i], curBind[i], sizeof(g_activeKnifeFast.restP[i]));
+                            g_activeKnifeFast.restSc[i][0] = 1.0f;
+                            g_activeKnifeFast.restSc[i][1] = 1.0f;
+                            g_activeKnifeFast.restSc[i][2] = 1.0f;
+                        }
+                        g_activeKnifeFast.haveRestPose = true;
+                        g_activeKnifeFast.haveCalmRestPose = false;
+                    }
+
+                    if (g_activeKnifeFast.haveCalmRestPose && g_activeKnifeFast.restBoneCount == recCount) {
                         for (int i = 0; i < recCount; ++i) {
                             if (curIds[i] >= 100 || g_activeKnifeFast.restId[i] >= 100)
                                 continue;
@@ -11639,28 +11746,6 @@ void SteadyGunNow()
                                 break;
                             }
                         }
-                    }
-                    if ((!g_activeKnifeFast.haveRestPose || (canCaptureCalm && !visualDrifted)) && recCount > 0) {
-                        g_activeKnifeFast.restBoneCount = recCount;
-                        for (int i = 0; i < recCount; ++i) {
-                            g_activeKnifeFast.restId[i] = curIds[i];
-                            g_activeKnifeFast.restPar[i] = curPars[i];
-                            if (!g_activeKnifeFast.attackingOrRec) {
-                                std::memcpy(g_activeKnifeFast.restQ[i], curQ[i], sizeof(curQ[i]));
-                                std::memcpy(g_activeKnifeFast.restP[i], curP[i], sizeof(curP[i]));
-                                std::memcpy(g_activeKnifeFast.restSc[i], curSc[i], sizeof(curSc[i]));
-                            } else {
-                                g_activeKnifeFast.restQ[i][0] = 0.0f;
-                                g_activeKnifeFast.restQ[i][1] = 0.0f;
-                                g_activeKnifeFast.restQ[i][2] = 0.0f;
-                                g_activeKnifeFast.restQ[i][3] = 1.0f;
-                                std::memcpy(g_activeKnifeFast.restP[i], curBind[i], sizeof(g_activeKnifeFast.restP[i]));
-                                g_activeKnifeFast.restSc[i][0] = 1.0f;
-                                g_activeKnifeFast.restSc[i][1] = 1.0f;
-                                g_activeKnifeFast.restSc[i][2] = 1.0f;
-                            }
-                        }
-                        g_activeKnifeFast.haveRestPose = true;
                     }
                 }
 
@@ -11703,7 +11788,7 @@ void SteadyGunNow()
                 // Pin ONLY visual knife bones (id < 100) during attack + post-slash recovery,
                 // leaving hitbox capsule bones (id >= 100, 0x64..0x67) free so melee hits connect!
                 if (isActiveKnife && g_activeKnifeFast.haveRestPose
-                    && (g_activeKnifeFast.attackingOrRec || visualDrifted)) {
+                    && (g_activeKnifeFast.attackingOrRec || (g_activeKnifeFast.haveCalmRestPose && visualDrifted))) {
                     float visWorld[8][16] = {};
                     const int visCount = g_activeKnifeFast.restBoneCount < boneCount
                         ? g_activeKnifeFast.restBoneCount : boneCount;
