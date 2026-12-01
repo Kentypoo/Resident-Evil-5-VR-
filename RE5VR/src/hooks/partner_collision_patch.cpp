@@ -768,7 +768,7 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
 static bool SpawnGunWorldImpactVfxAndSe(const float hitPos[3], const float hitNormal[3], uint32_t matFlags)
 {
     __try {
-        if (!g_worldImpactReady || g_moduleBase == 0 || !g_spawnStageEff || !g_playMaterialSe)
+        if (!g_worldImpactReady || g_moduleBase == 0 || !g_spawnStageEff || !g_playMaterialSe || matFlags == 0u)
             return false;
         void* sEffMgr = *reinterpret_cast<void* const*>(g_moduleBase + kOffSEffMgrPtr);
         void* sMatSe = *reinterpret_cast<void* const*>(g_moduleBase + kOffSMatSePtr);
@@ -823,11 +823,13 @@ static bool SpawnGunWorldImpactVfxAndSe(const float hitPos[3], const float hitNo
             t2[0],     t2[1],     t2[2],     0.0f,
             hitPos[0], hitPos[1], hitPos[2], 1.0f
         };
-        // Effect cr0038 (0x38) = exact knife wall/floor impact smoke & sparks.
+        // Effect cr0038 (0x38) with spawnParam+0x04 = matFlags matches Capcom's
+        // exact knife world-impact filter (re5dx9.exe+79F172): sparks on metal,
+        // dust/smoke on stone/dirt, wood chips on wood, etc.
         const uint32_t effKey[4] = { 0u, 0u, 0u, 0x38u };
         alignas(16) unsigned char spawnParam[40] = {};
         *reinterpret_cast<uint32_t*>(spawnParam + 0x00) = 0xFFFFFFFFu;
-        *reinterpret_cast<uint32_t*>(spawnParam + 0x04) = 0xFFFFFFFFu;
+        *reinterpret_cast<uint32_t*>(spawnParam + 0x04) = matFlags;
         *reinterpret_cast<float*>(spawnParam + 0x10) = 1.0f;
         *reinterpret_cast<float*>(spawnParam + 0x14) = 1.0f;
         *reinterpret_cast<float*>(spawnParam + 0x18) = 1.0f;

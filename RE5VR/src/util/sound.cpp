@@ -196,29 +196,20 @@ BYTE* Synthesise(const char* name, DWORD& outBytes)
         h[nh++] = { 0.0495f, 0.40f, 0.0009f };
         h[nh++] = { 0.0545f, 0.17f, 0.0007f };
     } else if (_stricmp(name, "dryfire") == 0) {
-        // A TICK, NOT A PING (2026-09-26, user: "that sounds too synthesized.
-        // We just want that tick sound effect").
-        //
-        // The first one rang, and ringing is the giveaway. High Q resonators
-        // sustain, and a sustaining pitch at four kilohertz is a blip from a
-        // synthesiser - a gun frame is a lump of heavily damped steel and does
-        // not do that. So the Q comes down to where the resonances barely
-        // survive the strike, the frequencies come down out of the glassy
-        // region, and most of what you hear is DIRECT: unresonated noise, a
-        // millisecond of it, which is what a snap actually is. The resonances
-        // are left only to colour it.
-        //
-        // And it is short. The audible part of a real dry fire is about ten
-        // milliseconds. Sixty was three quarters tail.
-        seconds = 0.045f;
-        direct = 0.55f;
-        taps = 2;
-        r[nr++] = { 520.0f, 2.5f, 0.25f, 0, 0 };
-        r[nr++] = { 1150.0f, 3.0f, 0.35f, 0, 0 };
-        r[nr++] = { 2300.0f, 4.0f, 0.22f, 0, 0 };
-        r[nr++] = { 4200.0f, 5.0f, 0.10f, 0, 0 };
-        h[nh++] = { 0.00000f, 1.00f, 0.00035f };
-        h[nh++] = { 0.00160f, 0.25f, 0.00030f };
+        // Crisp metallic empty-trigger click (sear break + hammer/striker fall +
+        // rebound), matching magout's mechanical clarity so it cuts cleanly
+        // through game audio at low reload volume without ringing like a tone.
+        seconds = 0.075f;
+        direct = 0.30f;
+        taps = 3;
+        r[nr++] = { 880.0f, 3.5f, 0.30f, 0, 0 };
+        r[nr++] = { 1650.0f, 5.5f, 0.52f, 0, 0 };
+        r[nr++] = { 2750.0f, 7.5f, 0.60f, 0, 0 };
+        r[nr++] = { 4200.0f, 7.0f, 0.32f, 0, 0 };
+        r[nr++] = { 5800.0f, 8.0f, 0.14f, 0, 0 };
+        h[nh++] = { 0.0000f, 0.45f, 0.0008f };
+        h[nh++] = { 0.0045f, 1.00f, 0.0014f };
+        h[nh++] = { 0.0095f, 0.38f, 0.0012f };
     } else if (_stricmp(name, "magout") == 0) {
         seconds = 0.11f;
         // Lighter and higher: a catch letting go is a small part moving, and
