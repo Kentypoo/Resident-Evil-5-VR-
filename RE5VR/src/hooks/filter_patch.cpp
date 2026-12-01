@@ -1,4 +1,6 @@
 #include "filter_patch.h"
+#include "d3d9_hooks.h"
+#include "camera_rig_hook.h"
 #include "../util/log.h"
 
 #include <MinHook.h>
@@ -40,27 +42,98 @@ constexpr DWORD kRvaBioHazeDraw = 0x42C4C0;                   // uBioHazeFilter:
 constexpr BYTE kBioHazePrologue[11] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x54, 0x53, 0x56 };
 constexpr DWORD kRvaHazeDraw = 0x078010;                      // uHazeFilter::draw (ret 4)
 constexpr BYTE kHazePrologue[11] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x64, 0x53, 0x56 };
+constexpr DWORD kRvaVolumeNoiseDraw = 0x06B230;               // uVolumeNoiseFilter::draw (ret 4)
+constexpr BYTE kVolumeNoisePrologue[14] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x64, 0x53, 0x56, 0x8B, 0x75, 0x08 };
+constexpr DWORD kRvaNoiseFogDraw = 0x06C180;                  // uNoiseFogFilter::draw (ret 4)
+constexpr BYTE kNoiseFogPrologue[14] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x64, 0x53, 0x56, 0x8B, 0x75, 0x08 };
+constexpr DWORD kRvaMovieDraw = 0x23F4D0;                     // uMovie::draw (ret 4)
+constexpr BYTE kMoviePrologue[12] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x74, 0x53, 0x56, 0x57 };
+constexpr DWORD kRvaCinemaScopeDraw = 0x44F9F0;               // uCinemaScope::draw (ret 4)
+constexpr BYTE kCinemaScopePrologue[16] = { 0x83, 0xEC, 0x18, 0x53, 0x55, 0x8B, 0x6C, 0x24, 0x24, 0x8B, 0x45, 0x08, 0x56, 0x57, 0x8B, 0xF9 };
 
 using HazeDrawFn = void(__fastcall*)(void* self, void* edxUnused, void* arg);
 HazeDrawFn g_origBioHazeDraw = nullptr;
 HazeDrawFn g_origHazeDraw = nullptr;
+HazeDrawFn g_origVolumeNoiseDraw = nullptr;
+HazeDrawFn g_origNoiseFogDraw = nullptr;
+HazeDrawFn g_origMovieDraw = nullptr;
+HazeDrawFn g_origCinemaScopeDraw = nullptr;
 bool g_hazeAvailable = false;
 std::atomic<bool> g_hazeOff{ true };
+std::atomic<unsigned long long> g_lastMovieDrawMs{ 0 };
+std::atomic<unsigned long long> g_lastCinemaScopeMs{ 0 };
 
 void __fastcall hkBioHazeDraw(void* self, void* edxUnused, void* arg)
 {
-    if (g_hazeOff.load(std::memory_order_relaxed))
+    if (g_hazeOff.load(std::memory_order_relaxed)) {
+        static bool s_logged = false;
+        if (!s_logged) {
+            s_logged = true;
+            Log_Printf("FilterPatch: suppressed uBioHazeFilter::draw");
+        }
         return;
+    }
     if (g_origBioHazeDraw)
         g_origBioHazeDraw(self, edxUnused, arg);
 }
 
 void __fastcall hkHazeDraw(void* self, void* edxUnused, void* arg)
 {
-    if (g_hazeOff.load(std::memory_order_relaxed))
+    if (g_hazeOff.load(std::memory_order_relaxed)) {
+        static bool s_logged = false;
+        if (!s_logged) {
+            s_logged = true;
+            Log_Printf("FilterPatch: suppressed uHazeFilter::draw");
+        }
         return;
+    }
     if (g_origHazeDraw)
         g_origHazeDraw(self, edxUnused, arg);
+}
+
+void __fastcall hkVolumeNoiseDraw(void* self, void* edxUnused, void* arg)
+{
+    if (g_hazeOff.load(std::memory_order_relaxed)) {
+        static bool s_logged = false;
+        if (!s_logged) {
+            s_logged = true;
+            Log_Printf("FilterPatch: suppressed uVolumeNoiseFilter::draw (heat wave / desert mirage)");
+        }
+        return;
+    }
+    if (g_origVolumeNoiseDraw)
+        g_origVolumeNoiseDraw(self, edxUnused, arg);
+}
+
+void __fastcall hkNoiseFogDraw(void* self, void* edxUnused, void* arg)
+{
+    if (g_hazeOff.load(std::memory_order_relaxed)) {
+        static bool s_logged = false;
+        if (!s_logged) {
+            s_logged = true;
+            Log_Printf("FilterPatch: suppressed uNoiseFogFilter::draw");
+        }
+        return;
+    }
+    if (g_origNoiseFogDraw)
+        g_origNoiseFogDraw(self, edxUnused, arg);
+}
+
+void __fastcall hkMovieDraw(void* self, void* edxUnused, void* arg)
+{
+    g_lastMovieDrawMs.store(GetTickCount64(), std::memory_order_relaxed);
+    if (g_origMovieDraw)
+        g_origMovieDraw(self, edxUnused, arg);
+}
+
+void __fastcall hkCinemaScopeDraw(void* self, void* edxUnused, void* arg)
+{
+    g_lastCinemaScopeMs.store(GetTickCount64(), std::memory_order_relaxed);
+    // In VR, suppress RE5's black letterbox bars across top and bottom of cutscenes.
+    if (CameraRigHook_IsVrActive())
+        return;
+    if (g_origCinemaScopeDraw)
+        g_origCinemaScopeDraw(self, edxUnused, arg);
 }
 
 bool TryHookHazeFn(uintptr_t base, DWORD rva, const BYTE* expected, size_t expectedLen,
@@ -76,7 +149,7 @@ bool TryHookHazeFn(uintptr_t base, DWORD rva, const BYTE* expected, size_t expec
         Log_Printf("FilterPatch: MH_CreateHook(%s) failed -> %d", name, static_cast<int>(stCreate));
         return false;
     }
-    const MH_STATUS stEnable = MH_EnableHook(target);
+    const MH_STATUS stEnable = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
     if (stEnable != MH_OK && stEnable != MH_ERROR_ENABLED) {
         Log_Printf("FilterPatch: MH_EnableHook(%s) failed -> %d", name, static_cast<int>(stEnable));
         return false;
@@ -101,7 +174,15 @@ void InstallHazeHooks()
         reinterpret_cast<void*>(&hkBioHazeDraw), &g_origBioHazeDraw, "uBioHazeFilter::draw");
     const bool okHaze = TryHookHazeFn(base, kRvaHazeDraw, kHazePrologue, sizeof(kHazePrologue),
         reinterpret_cast<void*>(&hkHazeDraw), &g_origHazeDraw, "uHazeFilter::draw");
-    g_hazeAvailable = okBio || okHaze;
+    const bool okVol = TryHookHazeFn(base, kRvaVolumeNoiseDraw, kVolumeNoisePrologue, sizeof(kVolumeNoisePrologue),
+        reinterpret_cast<void*>(&hkVolumeNoiseDraw), &g_origVolumeNoiseDraw, "uVolumeNoiseFilter::draw");
+    const bool okFog = TryHookHazeFn(base, kRvaNoiseFogDraw, kNoiseFogPrologue, sizeof(kNoiseFogPrologue),
+        reinterpret_cast<void*>(&hkNoiseFogDraw), &g_origNoiseFogDraw, "uNoiseFogFilter::draw");
+    TryHookHazeFn(base, kRvaMovieDraw, kMoviePrologue, sizeof(kMoviePrologue),
+        reinterpret_cast<void*>(&hkMovieDraw), &g_origMovieDraw, "uMovie::draw");
+    TryHookHazeFn(base, kRvaCinemaScopeDraw, kCinemaScopePrologue, sizeof(kCinemaScopePrologue),
+        reinterpret_cast<void*>(&hkCinemaScopeDraw), &g_origCinemaScopeDraw, "uCinemaScope::draw");
+    g_hazeAvailable = okBio || okHaze || okVol || okFog;
 }
 constexpr int kJumpOffset = 4;                                // the je opcode within kOriginal
 constexpr BYTE kJmpShort = 0xEB;
@@ -187,4 +268,16 @@ void FilterPatch_SetHazeRemoved(bool removed)
     const bool prev = g_hazeOff.exchange(removed, std::memory_order_relaxed);
     if (prev != removed)
         Log_Printf("FilterPatch: heat haze now %s", removed ? "OFF" : "ON");
+}
+
+bool FilterPatch_IsMoviePlaying()
+{
+    const unsigned long long ms = g_lastMovieDrawMs.load(std::memory_order_relaxed);
+    return ms != 0 && (GetTickCount64() - ms) < 350ull;
+}
+
+bool FilterPatch_IsCinemaScopeActive()
+{
+    const unsigned long long ms = g_lastCinemaScopeMs.load(std::memory_order_relaxed);
+    return ms != 0 && (GetTickCount64() - ms) < 400ull;
 }

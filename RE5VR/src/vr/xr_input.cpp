@@ -10,6 +10,8 @@
 #include "../hooks/laser_patch.h"
 #include "../render/stereo_test.h"
 #include "../hooks/camera_rig_hook.h"
+#include "../ui/input_block.h"
+#include "../hooks/partner_collision_patch.h"
 
 #define XR_USE_PLATFORM_WIN32
 #include <windows.h>
@@ -1588,7 +1590,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             if (s_held)
                 Log_Printf("TwoHand: let go");
             s_held = false;
-        } else if (!s_wasGrip && dist > 0.01f) {
+        } else if (!s_wasGrip && dist > 0.01f && !PartnerCollisionPatch_IsOffHandGrabbingProp()) {
             float l[3];
             for (int r = 0; r < 3; ++r)
                 l[r] = R[r * 3] * d[0] + R[r * 3 + 1] * d[1] + R[r * 3 + 2] * d[2];
@@ -2421,7 +2423,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             };
 
             if (s_stage == 0) {
-                if (offGrip && !s_wasOffGrip && !g_twoHandHeld && atThePouch && (g_magOutAt != 0 || isShotgun)) {
+                if (offGrip && !s_wasOffGrip && !g_twoHandHeld && !PartnerCollisionPatch_IsOffHandGrabbingProp()
+                    && atThePouch && (g_magOutAt != 0 || isShotgun)) {
                     AmmoSlot mag;
                     if (!Ammo_Held(mag)) {
                         Log_Printf("Reload: nothing in hand that takes a magazine");
@@ -2490,7 +2493,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         portSpan[k] = handPose[offIdx].posMeters[k] - portPos[k];
                     distToSeat = std::sqrt(portSpan[0] * portSpan[0] + portSpan[1] * portSpan[1] + portSpan[2] * portSpan[2]);
                 }
-                const float seatMetres = s_shellMode ? 0.13f : kSeatMetres;
+                const float seatMetres = s_shellMode ? 0.065f : kSeatMetres;
                 const ULONGLONG debounceMs = s_shellMode ? 120ull : 180ull;
                 if (!offGrip) {
                     dropIt("let go before it got there");
@@ -3257,4 +3260,17 @@ bool XrInput_IsSlideLockedBack()
 bool XrInput_Mp5BoltLocked()
 {
     return g_mp5BoltLocked.load(std::memory_order_acquire);
+}
+
+bool XrInput_IsOffHandWorldGrabHeld()
+{
+    if (!CameraRigHook_IsVrActive() || InputBlock_IsBlocking())
+        return false;
+    const XrInputSettings settings = XrInput_GetSettings();
+    if (!settings.enabled)
+        return false;
+    if (g_twoHandHeld || g_reloadCarrying || g_knifeLatched || g_magInHand || g_shellInHand)
+        return false;
+    const int offIdx = XrInput_GunHandIsLeft() ? 1 : 0;
+    return g_gripNow[offIdx].load(std::memory_order_acquire) > 0.55f;
 }

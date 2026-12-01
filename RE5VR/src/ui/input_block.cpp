@@ -1,6 +1,7 @@
 #include "input_block.h"
 #include "../util/log.h"
 #include "../vr/xr_input.h"
+#include "../hooks/d3d9_hooks.h"
 #include "../hooks/camera_rig_hook.h"
 #include "../render/stereo_test.h"
 
@@ -494,14 +495,14 @@ void HookDeviceVtable(void* device, const char* what)
     if (!stateDone) {
         stState = MH_CreateHook(vt[9], reinterpret_cast<void*>(kStateDetours[free]), reinterpret_cast<void**>(&oState[free]));
         if (stState == MH_OK)
-            stState = MH_EnableHook(vt[9]);
+            stState = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(vt[9]) : MH_EnableHook(vt[9]);
         if (stState == MH_OK)
             g_diSlots[free].stateTarget = vt[9];
     }
     if (!dataDone) {
         stData = MH_CreateHook(vt[10], reinterpret_cast<void*>(kDataDetours[free]), reinterpret_cast<void**>(&oData[free]));
         if (stData == MH_OK)
-            stData = MH_EnableHook(vt[10]);
+            stData = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(vt[10]) : MH_EnableHook(vt[10]);
         if (stData == MH_OK)
             g_diSlots[free].dataTarget = vt[10];
     }
@@ -896,7 +897,7 @@ void InstallDirectInput()
         }
         MH_STATUS st = MH_CreateHook(diVt[3], reinterpret_cast<void*>(detour), reinterpret_cast<void**>(original));
         if (st == MH_OK)
-            st = MH_EnableHook(diVt[3]);
+            st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(diVt[3]) : MH_EnableHook(diVt[3]);
         Log_Printf("InputBlock: IDirectInput8%s::CreateDevice hook -> %d", flavour, static_cast<int>(st));
         di->Release();
     };
@@ -918,7 +919,7 @@ void InstallXInput()
         MH_STATUS st = MH_CreateHook(const_cast<void*>(target), reinterpret_cast<void*>(&hkXInputGetState),
             reinterpret_cast<void**>(&oXInputGetState));
         if (st == MH_OK)
-            st = MH_EnableHook(const_cast<void*>(target));
+            st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(const_cast<void*>(target)) : MH_EnableHook(const_cast<void*>(target));
         Log_Printf("InputBlock: xinput1_3 XInputGetState hook -> %d", static_cast<int>(st));
         if (st == MH_OK)
             g_padReader = oXInputGetState;
@@ -1414,7 +1415,7 @@ void HookExport(HMODULE module, const char* name, void* detour, void** original)
     if (target) {
         st = MH_CreateHook(target, detour, original);
         if (st == MH_OK)
-            st = MH_EnableHook(target);
+            st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
     }
     Log_Printf("InputBlock: %s hook -> %d", name, static_cast<int>(st));
 }

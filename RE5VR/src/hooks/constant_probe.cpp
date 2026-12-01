@@ -1,4 +1,5 @@
 #include "constant_probe.h"
+#include "d3d9_hooks.h"
 #include "camera_rig_hook.h"
 #include "fade_probe.h"
 #include "../render/stereo_test.h"
@@ -410,7 +411,7 @@ void ConstantProbe_Install(IDirect3DDevice9* pDevice)
             Log_Printf("ConstantProbe_Install: MH_CreateHook(%s) failed -> %d", spec.name, static_cast<int>(st));
             continue;
         }
-        st = MH_EnableHook(pTarget);
+        st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(pTarget) : MH_EnableHook(pTarget);
         Log_Printf("ConstantProbe_Install: %s hook enabled -> %d", spec.name, static_cast<int>(st));
     }
 }

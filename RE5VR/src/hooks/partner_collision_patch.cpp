@@ -1,4 +1,5 @@
 #include "partner_collision_patch.h"
+#include "d3d9_hooks.h"
 #include "arm_ik.h"
 #include "camera_rig_hook.h"
 #include "../util/log.h"
@@ -131,6 +132,7 @@ static bool g_gunBashReady = false;
 static bool g_worldImpactReady = false;
 static ULONGLONG g_lastGunWorldImpactMs = 0;
 static float g_lastGunWorldImpactPos[3] = {};
+static std::atomic<bool> g_offHandGrabbingProp{ false };
 static uintptr_t g_moduleBase = 0;
 static const DWORD* g_pHavokTlsIndex = nullptr;
 
@@ -489,7 +491,8 @@ static void EvaluatePusherBreakOnAabb(const PushPrimitive& prim, const HkAabbPod
 }
 
 static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPrimitive* prims, int primCount,
-    PushHitPod* hits, int maxHits, BreakHitPod* breakHits, int maxBreakHits, int* outBreakCount)
+    PushHitPod* hits, int maxHits, BreakHitPod* breakHits, int maxBreakHits, int* outBreakCount,
+    void* skipRb = nullptr)
 {
     int hitCount = 0;
     int breakCount = 0;
@@ -532,7 +535,7 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
 
                 for (int32_t ei = 0; ei < ec; ++ei) {
                     void* rbVoid = entities[ei];
-                    if (!rbVoid || reinterpret_cast<uintptr_t>(rbVoid) < 0x10000)
+                    if (!rbVoid || rbVoid == skipRb || reinterpret_cast<uintptr_t>(rbVoid) < 0x10000)
                         continue;
                     const unsigned char* rb = static_cast<const unsigned char*>(rbVoid);
                     if (*reinterpret_cast<void* const*>(rb + 0x08) != world)
@@ -899,13 +902,489 @@ static bool RaycastStageWorld(const float startPos[3], const float endPos[3], fl
     }
 }
 
+struct OffHandHeldProp {
+    bool active = false;
+    void* rb = nullptr;
+    void* world = nullptr;
+    float localOffset[3] = {};
+    float prevRot[9] = {};
+    bool haveRot = false;
+    ULONGLONG lastTickMs = 0;
+};
+
+static OffHandHeldProp g_heldProp = {};
+
+static float DistSqPointToAabb(const float p[3], const HkAabbPod& box)
+{
+    float d2 = 0.0f;
+    for (int k = 0; k < 3; ++k) {
+        const float c = std::clamp(p[k], box.min[k], box.max[k]);
+        const float d = p[k] - c;
+        d2 += d * d;
+    }
+    return d2;
+}
+
+static bool ReadRbPoseAndProps(const unsigned char* rb, uint8_t mtype, void* userData, void* attacker,
+    bool* outDyn, bool* outWakeable, float* outInvMass, const float** outCom)
+{
+    const bool isDyn = (mtype >= 1 && mtype <= 5) || (mtype == 8);
+    const bool isWakeable = !isDyn && (mtype == 6 || mtype == 7)
+        && attacker && g_havokBaseHit && IsPushableUOmHavok(userData);
+    if (!isDyn && !isWakeable)
+        return false;
+
+    float invMass = *reinterpret_cast<const float*>(rb + 0x19C);
+    if (isWakeable) {
+        invMass = 1.0f / 6.0f;
+    } else if (!std::isfinite(invMass) || invMass <= 1e-4f || invMass >= 1e4f) {
+        return false;
+    }
+
+    const float* com = reinterpret_cast<const float*>(rb + 0x130);
+    if (!IsFinite3(com) || (isWakeable && com[0] == 0.0f && com[1] == 0.0f && com[2] == 0.0f))
+        com = reinterpret_cast<const float*>(rb + 0x110);
+    const float* linVel = reinterpret_cast<const float*>(rb + 0x1A0);
+    const float* angVel = reinterpret_cast<const float*>(rb + 0x1B0);
+    if (!IsFinite3(com) || !IsFinite3(linVel) || !IsFinite3(angVel))
+        return false;
+
+    *outDyn = isDyn;
+    *outWakeable = isWakeable;
+    *outInvMass = invMass;
+    *outCom = com;
+    return true;
+}
+
+static bool FindRigidBodyInWorldLocked(void* world, void* targetRb, uint8_t* outMtype, void** outUserData)
+{
+    if (!world || !targetRb)
+        return false;
+    __try {
+        const unsigned char* w = static_cast<const unsigned char*>(world);
+        void* fixedArr[1] = { *reinterpret_cast<void* const*>(w + 0x20) };
+        void* const* islandArrays[3] = {
+            *reinterpret_cast<void* const* const*>(w + 0x28),
+            *reinterpret_cast<void* const* const*>(w + 0x34),
+            fixedArr
+        };
+        int32_t islandCounts[3] = {
+            *reinterpret_cast<const int32_t*>(w + 0x2C),
+            *reinterpret_cast<const int32_t*>(w + 0x38),
+            (fixedArr[0] != nullptr) ? 1 : 0
+        };
+        for (int arr = 0; arr < 3; ++arr) {
+            void* const* islands = islandArrays[arr];
+            int32_t ic = islandCounts[arr];
+            if (!islands || reinterpret_cast<uintptr_t>(islands) < 0x10000 || ic <= 0)
+                continue;
+            if (ic > 2048)
+                ic = 2048;
+            for (int32_t ii = 0; ii < ic; ++ii) {
+                const unsigned char* island = static_cast<const unsigned char*>(islands[ii]);
+                if (!island || reinterpret_cast<uintptr_t>(island) < 0x10000)
+                    continue;
+                void* const* entities = *reinterpret_cast<void* const* const*>(island + 0x48);
+                int32_t ec = *reinterpret_cast<const int32_t*>(island + 0x4C);
+                if (!entities || reinterpret_cast<uintptr_t>(entities) < 0x10000 || ec <= 0)
+                    continue;
+                if (ec > 2048)
+                    ec = 2048;
+                for (int32_t ei = 0; ei < ec; ++ei) {
+                    void* rbVoid = entities[ei];
+                    if (rbVoid != targetRb || reinterpret_cast<uintptr_t>(rbVoid) < 0x10000)
+                        continue;
+                    const unsigned char* rb = static_cast<const unsigned char*>(rbVoid);
+                    if (*reinterpret_cast<void* const*>(rb + 0x08) != world)
+                        return false;
+                    *outMtype = *reinterpret_cast<const uint8_t*>(rb + 0xD8);
+                    *outUserData = *reinterpret_cast<void* const*>(rb + 0x0C);
+                    return true;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return false;
+}
+
+static bool FindNearestGrabbableRbLocked(void* world, void* attacker, const float palmMeters[3], void** outRb,
+    uint8_t* outMtype, void** outUserData, float outCom[3])
+{
+    constexpr float kGrabRadiusSq = 0.18f * 0.18f;
+    float bestD2 = kGrabRadiusSq;
+    void* bestRb = nullptr;
+    uint8_t bestMtype = 0;
+    void* bestUserData = nullptr;
+    float bestCom[3] = {};
+
+    __try {
+        const unsigned char* w = static_cast<const unsigned char*>(world);
+        void* fixedArr[1] = { *reinterpret_cast<void* const*>(w + 0x20) };
+        void* const* islandArrays[3] = {
+            *reinterpret_cast<void* const* const*>(w + 0x28),
+            *reinterpret_cast<void* const* const*>(w + 0x34),
+            fixedArr
+        };
+        int32_t islandCounts[3] = {
+            *reinterpret_cast<const int32_t*>(w + 0x2C),
+            *reinterpret_cast<const int32_t*>(w + 0x38),
+            (fixedArr[0] != nullptr) ? 1 : 0
+        };
+        for (int arr = 0; arr < 3; ++arr) {
+            void* const* islands = islandArrays[arr];
+            int32_t ic = islandCounts[arr];
+            if (!islands || reinterpret_cast<uintptr_t>(islands) < 0x10000 || ic <= 0)
+                continue;
+            if (ic > 2048)
+                ic = 2048;
+            for (int32_t ii = 0; ii < ic; ++ii) {
+                const unsigned char* island = static_cast<const unsigned char*>(islands[ii]);
+                if (!island || reinterpret_cast<uintptr_t>(island) < 0x10000)
+                    continue;
+                void* const* entities = *reinterpret_cast<void* const* const*>(island + 0x48);
+                int32_t ec = *reinterpret_cast<const int32_t*>(island + 0x4C);
+                if (!entities || reinterpret_cast<uintptr_t>(entities) < 0x10000 || ec <= 0)
+                    continue;
+                if (ec > 2048)
+                    ec = 2048;
+                for (int32_t ei = 0; ei < ec; ++ei) {
+                    void* rbVoid = entities[ei];
+                    if (!rbVoid || reinterpret_cast<uintptr_t>(rbVoid) < 0x10000)
+                        continue;
+                    const unsigned char* rb = static_cast<const unsigned char*>(rbVoid);
+                    if (*reinterpret_cast<void* const*>(rb + 0x08) != world)
+                        continue;
+                    void* userData = *reinterpret_cast<void* const*>(rb + 0x0C);
+                    if (userData && IsUnbrokenUOmBreak(userData, nullptr, nullptr))
+                        continue;
+                    const uint8_t mtype = *reinterpret_cast<const uint8_t*>(rb + 0xD8);
+                    bool isDyn = false, isWakeable = false;
+                    float invMass = 0.0f;
+                    const float* com = nullptr;
+                    if (!ReadRbPoseAndProps(rb, mtype, userData, attacker, &isDyn, &isWakeable, &invMass, &com))
+                        continue;
+                    if (arr == 2 && !isWakeable)
+                        continue;
+
+                    float objRadius = *reinterpret_cast<const float*>(rb + 0x180);
+                    if (!std::isfinite(objRadius) || objRadius < 0.02f || objRadius > 2.5f) {
+                        if (!isWakeable)
+                            continue;
+                        objRadius = 0.65f;
+                    }
+                    const float dx = com[0] - palmMeters[0];
+                    const float dy = com[1] - palmMeters[1];
+                    const float dz = com[2] - palmMeters[2];
+                    const float broadR = objRadius + 0.35f;
+                    if (dx * dx + dy * dy + dz * dz > broadR * broadR)
+                        continue;
+
+                    void* shape = *reinterpret_cast<void* const*>(rb + 0x10);
+                    if (!shape || reinterpret_cast<uintptr_t>(shape) < 0x10000)
+                        continue;
+                    const uintptr_t* shapeVtbl = *reinterpret_cast<const uintptr_t* const*>(shape);
+                    if (!shapeVtbl || reinterpret_cast<uintptr_t>(shapeVtbl) < 0x10000
+                        || !IsValidHavokCodePtr(shapeVtbl[7]))
+                        continue;
+
+                    alignas(16) HkAabbPod aabb = {};
+                    reinterpret_cast<HavokShapeGetAabb_t>(shapeVtbl[7])(shape, nullptr, rb + 0xE0, 0.0f, &aabb);
+                    if (!IsFinite3(aabb.min) || !IsFinite3(aabb.max))
+                        continue;
+                    bool bad = false;
+                    for (int k = 0; k < 3; ++k) {
+                        if (aabb.min[k] > aabb.max[k] || (aabb.max[k] - aabb.min[k]) > 5.0f) {
+                            bad = true;
+                            break;
+                        }
+                    }
+                    if (bad)
+                        continue;
+
+                    const float d2 = DistSqPointToAabb(palmMeters, aabb);
+                    if (d2 <= bestD2) {
+                        bestD2 = d2;
+                        bestRb = rbVoid;
+                        bestMtype = mtype;
+                        bestUserData = userData;
+                        bestCom[0] = (isWakeable && com == reinterpret_cast<const float*>(rb + 0x110))
+                            ? (aabb.min[0] + aabb.max[0]) * 0.5f : com[0];
+                        bestCom[1] = (isWakeable && com == reinterpret_cast<const float*>(rb + 0x110))
+                            ? (aabb.min[1] + aabb.max[1]) * 0.5f : com[1];
+                        bestCom[2] = (isWakeable && com == reinterpret_cast<const float*>(rb + 0x110))
+                            ? (aabb.min[2] + aabb.max[2]) * 0.5f : com[2];
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        bestRb = nullptr;
+    }
+
+    if (!bestRb)
+        return false;
+    *outRb = bestRb;
+    *outMtype = bestMtype;
+    *outUserData = bestUserData;
+    std::memcpy(outCom, bestCom, sizeof(bestCom));
+    return true;
+}
+
+static void ClearOffHandHeldProp()
+{
+    g_heldProp = {};
+    g_offHandGrabbingProp.store(false, std::memory_order_release);
+}
+
+static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bool swapHands, bool charLeftHanded)
+{
+    if (!world || !g_worldLock || !g_worldUnlock || !g_entityActivate) {
+        ClearOffHandHeldProp();
+        return;
+    }
+
+    const int armIdx = charLeftHanded ? 1 : 0;
+    const int ctrlIdx = swapHands ? (1 - armIdx) : armIdx;
+    const bool grabHeld = XrInput_IsOffHandWorldGrabHeld();
+    const bool handOk = geom.handValid[armIdx] && IsFinite3(geom.handPos[armIdx]) && IsFinite3(geom.handVel[armIdx]);
+
+    if (g_heldProp.active && g_heldProp.world != world)
+        ClearOffHandHeldProp();
+
+    if (!grabHeld || !handOk) {
+        if (g_heldProp.active && g_heldProp.rb && g_heldProp.world == world) {
+            float throwPulse = 0.0f;
+            const float handVelM[3] = {
+                handOk ? geom.handVel[armIdx][0] * 0.01f : 0.0f,
+                handOk ? geom.handVel[armIdx][1] * 0.01f : 0.0f,
+                handOk ? geom.handVel[armIdx][2] * 0.01f : 0.0f
+            };
+            g_worldLock(world, nullptr);
+            uint8_t mtype = 0;
+            void* userData = nullptr;
+            if (FindRigidBodyInWorldLocked(world, g_heldProp.rb, &mtype, &userData)) {
+                const bool isDyn = (mtype >= 1 && mtype <= 5) || (mtype == 8);
+                if (isDyn) {
+                    __try {
+                        unsigned char* rb = static_cast<unsigned char*>(g_heldProp.rb);
+                        float* linVel = reinterpret_cast<float*>(rb + 0x1A0);
+                        float* angVel = reinterpret_cast<float*>(rb + 0x1B0);
+                        if (IsFinite3(linVel) && IsFinite3(angVel)) {
+                            const float spd = std::sqrt(
+                                handVelM[0] * handVelM[0] + handVelM[1] * handVelM[1] + handVelM[2] * handVelM[2]);
+                            if (spd < 0.45f) {
+                                // Gentle release/stack: settle velocity so placed objects don't bounce or tip.
+                                linVel[0] = handVelM[0] * 0.35f;
+                                linVel[1] = (std::min)(handVelM[1] * 0.35f, 0.10f);
+                                linVel[2] = handVelM[2] * 0.35f;
+                                angVel[0] *= 0.25f;
+                                angVel[1] *= 0.25f;
+                                angVel[2] *= 0.25f;
+                            } else {
+                                float vx = handVelM[0] * 1.15f;
+                                float vy = handVelM[1] * 1.15f;
+                                float vz = handVelM[2] * 1.15f;
+                                const float vMag = std::sqrt(vx * vx + vy * vy + vz * vz);
+                                if (vMag > 14.0f) {
+                                    const float s = 14.0f / vMag;
+                                    vx *= s;
+                                    vy *= s;
+                                    vz *= s;
+                                }
+                                linVel[0] = vx;
+                                linVel[1] = vy;
+                                linVel[2] = vz;
+                                throwPulse = std::clamp(spd * 0.08f, 0.08f, 0.35f);
+                            }
+                            g_entityActivate(g_heldProp.rb, nullptr);
+                        }
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    }
+                }
+            }
+            g_worldUnlock(world, nullptr);
+            if (throwPulse > 0.0f)
+                XrInput_Pulse(ctrlIdx, throwPulse, 0.025f);
+            ClearOffHandHeldProp();
+        }
+        return;
+    }
+
+    const float palmM[3] = {
+        geom.handPos[armIdx][0] * 0.01f,
+        geom.handPos[armIdx][1] * 0.01f,
+        geom.handPos[armIdx][2] * 0.01f
+    };
+    const float handVelM[3] = {
+        geom.handVel[armIdx][0] * 0.01f,
+        geom.handVel[armIdx][1] * 0.01f,
+        geom.handVel[armIdx][2] * 0.01f
+    };
+    void* attacker = ArmIk_GetLocalPlayerWeaponOrChar();
+    const ULONGLONG now = GetTickCount64();
+
+    if (!g_heldProp.active) {
+        void* candRb = nullptr;
+        uint8_t mtype = 0;
+        void* userData = nullptr;
+        float candCom[3] = {};
+        g_worldLock(world, nullptr);
+        const bool found = FindNearestGrabbableRbLocked(world, attacker, palmM, &candRb, &mtype, &userData, candCom);
+        if (found) {
+            if ((mtype == 6 || mtype == 7) && attacker && g_havokBaseHit && IsPushableUOmHavok(userData)) {
+                alignas(16) float zeroImp[4] = { 0.0f, 0.05f, 0.0f, 0.0f };
+                alignas(16) float hitPt[4] = { candCom[0], candCom[1], candCom[2], 0.0f };
+                g_havokBaseHit(userData, nullptr, candRb, zeroImp, hitPt, attacker, 1);
+            } else {
+                g_entityActivate(candRb, nullptr);
+            }
+        }
+        g_worldUnlock(world, nullptr);
+
+        if (found) {
+            float off[3] = { candCom[0] - palmM[0], candCom[1] - palmM[1], candCom[2] - palmM[2] };
+            const float offLen = std::sqrt(off[0] * off[0] + off[1] * off[1] + off[2] * off[2]);
+            if (offLen > 0.28f) {
+                const float s = 0.28f / offLen;
+                off[0] *= s;
+                off[1] *= s;
+                off[2] *= s;
+            }
+            g_heldProp.active = true;
+            g_heldProp.rb = candRb;
+            g_heldProp.world = world;
+            g_heldProp.lastTickMs = now;
+            if (geom.handRotValid[armIdx]) {
+                const float* r = geom.handRot[armIdx];
+                g_heldProp.localOffset[0] = off[0] * r[0] + off[1] * r[1] + off[2] * r[2];
+                g_heldProp.localOffset[1] = off[0] * r[3] + off[1] * r[4] + off[2] * r[5];
+                g_heldProp.localOffset[2] = off[0] * r[6] + off[1] * r[7] + off[2] * r[8];
+                std::memcpy(g_heldProp.prevRot, r, sizeof(g_heldProp.prevRot));
+                g_heldProp.haveRot = true;
+            } else {
+                std::memcpy(g_heldProp.localOffset, off, sizeof(g_heldProp.localOffset));
+                g_heldProp.haveRot = false;
+            }
+            g_offHandGrabbingProp.store(true, std::memory_order_release);
+            XrInput_Pulse(ctrlIdx, 0.35f, 0.03f);
+            Log_Printf("HandPhysics: OFF-HAND GRABBED rb=%p (%s)", candRb, GetUnitDtiName(userData));
+        }
+        return;
+    }
+
+    bool stillValid = true;
+    g_worldLock(world, nullptr);
+    uint8_t mtype = 0;
+    void* userData = nullptr;
+    if (!FindRigidBodyInWorldLocked(world, g_heldProp.rb, &mtype, &userData)) {
+        stillValid = false;
+    } else if ((mtype == 6 || mtype == 7) && attacker && g_havokBaseHit && IsPushableUOmHavok(userData)) {
+        alignas(16) float wakeImp[4] = { 0.0f, 0.05f, 0.0f, 0.0f };
+        alignas(16) float wakePt[4] = { palmM[0], palmM[1], palmM[2], 0.0f };
+        g_havokBaseHit(userData, nullptr, g_heldProp.rb, wakeImp, wakePt, attacker, 1);
+    } else if ((mtype >= 1 && mtype <= 5) || mtype == 8) {
+        __try {
+            unsigned char* rb = static_cast<unsigned char*>(g_heldProp.rb);
+            const float* com = reinterpret_cast<const float*>(rb + 0x130);
+            float* linVel = reinterpret_cast<float*>(rb + 0x1A0);
+            float* angVel = reinterpret_cast<float*>(rb + 0x1B0);
+            if (!IsFinite3(com) || !IsFinite3(linVel) || !IsFinite3(angVel)) {
+                stillValid = false;
+            } else {
+                const float dPalmX = com[0] - palmM[0];
+                const float dPalmY = com[1] - palmM[1];
+                const float dPalmZ = com[2] - palmM[2];
+                if (dPalmX * dPalmX + dPalmY * dPalmY + dPalmZ * dPalmZ > 1.5f * 1.5f) {
+                    stillValid = false;
+                } else {
+                    float worldOff[3] = { g_heldProp.localOffset[0], g_heldProp.localOffset[1], g_heldProp.localOffset[2] };
+                    if (g_heldProp.haveRot && geom.handRotValid[armIdx]) {
+                        const float* r = geom.handRot[armIdx];
+                        for (int k = 0; k < 3; ++k) {
+                            worldOff[k] = g_heldProp.localOffset[0] * r[0 + k]
+                                + g_heldProp.localOffset[1] * r[3 + k]
+                                + g_heldProp.localOffset[2] * r[6 + k];
+                        }
+                    }
+                    const float targetCom[3] = {
+                        palmM[0] + worldOff[0],
+                        palmM[1] + worldOff[1],
+                        palmM[2] + worldOff[2]
+                    };
+                    float vx = handVelM[0] + (targetCom[0] - com[0]) * 18.0f;
+                    float vy = handVelM[1] + (targetCom[1] - com[1]) * 18.0f;
+                    float vz = handVelM[2] + (targetCom[2] - com[2]) * 18.0f;
+                    const float vMag = std::sqrt(vx * vx + vy * vy + vz * vz);
+                    if (vMag > 18.0f) {
+                        const float s = 18.0f / vMag;
+                        vx *= s;
+                        vy *= s;
+                        vz *= s;
+                    }
+                    linVel[0] = vx;
+                    linVel[1] = vy;
+                    linVel[2] = vz;
+
+                    const float dt = std::clamp(static_cast<float>(now - g_heldProp.lastTickMs) * 0.001f, 0.004f, 0.05f);
+                    if (g_heldProp.haveRot && geom.handRotValid[armIdx]) {
+                        const float* p = g_heldProp.prevRot;
+                        const float* c = geom.handRot[armIdx];
+                        float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+                        for (int row = 0; row < 3; ++row) {
+                            const float* a = p + row * 3;
+                            const float* b = c + row * 3;
+                            wx += a[1] * b[2] - a[2] * b[1];
+                            wy += a[2] * b[0] - a[0] * b[2];
+                            wz += a[0] * b[1] - a[1] * b[0];
+                        }
+                        const float inv2Dt = 0.5f / dt;
+                        wx *= inv2Dt;
+                        wy *= inv2Dt;
+                        wz *= inv2Dt;
+                        const float wMag = std::sqrt(wx * wx + wy * wy + wz * wz);
+                        if (wMag > 15.0f) {
+                            const float s = 15.0f / wMag;
+                            wx *= s;
+                            wy *= s;
+                            wz *= s;
+                        }
+                        angVel[0] = angVel[0] * 0.55f + wx * 0.45f;
+                        angVel[1] = angVel[1] * 0.55f + wy * 0.45f;
+                        angVel[2] = angVel[2] * 0.55f + wz * 0.45f;
+                        std::memcpy(g_heldProp.prevRot, c, sizeof(g_heldProp.prevRot));
+                    } else {
+                        angVel[0] *= 0.85f;
+                        angVel[1] *= 0.85f;
+                        angVel[2] *= 0.85f;
+                        if (geom.handRotValid[armIdx]) {
+                            std::memcpy(g_heldProp.prevRot, geom.handRot[armIdx], sizeof(g_heldProp.prevRot));
+                            g_heldProp.haveRot = true;
+                        }
+                    }
+                    g_heldProp.lastTickMs = now;
+                    g_entityActivate(g_heldProp.rb, nullptr);
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            stillValid = false;
+        }
+    } else {
+        stillValid = false;
+    }
+    g_worldUnlock(world, nullptr);
+
+    if (!stillValid)
+        ClearOffHandHeldProp();
+}
+
 static bool IsKnifeWeaponId(int wid)
 {
     return wid == 0x01 || wid == 0x0E || wid == 0x14 || wid == 0x23 || wid == 0x24;
 }
 
 static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry& geom, bool swapHands,
-    float outPulse[2], bool outBreakPulse[2])
+    float outPulse[2], bool outBreakPulse[2], void* skipRb = nullptr)
 {
     outPulse[0] = 0.0f;
     outPulse[1] = 0.0f;
@@ -973,7 +1452,7 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
 
     g_worldLock(world, nullptr);
     const int applied = TryPushDynamicBodiesLocked(world, attacker, prims, primCount, hits, kMaxPushHits, breakHits,
-        kMaxBreakHits, &broken);
+        kMaxBreakHits, &broken, skipRb);
     g_worldUnlock(world, nullptr);
 
     void* player = nullptr;
@@ -1481,9 +1960,11 @@ void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
                 void* hkpWorld = nullptr;
                 DWORD tlsIdx = TLS_OUT_OF_INDEXES;
                 if (ReadHavokWorldAndTls(sHavok, &hkpWorld, &tlsIdx) && TlsGetValue(tlsIdx) != nullptr) {
+                    UpdateOffHandHeldProp(hkpWorld, geom, settings.swapHands, settings.characterLeftHanded);
                     float pulse[2] = {};
                     bool breakPulse[2] = {};
-                    PushHavokObjectsWithHandsAndGun(hkpWorld, geom, settings.swapHands, pulse, breakPulse);
+                    PushHavokObjectsWithHandsAndGun(hkpWorld, geom, settings.swapHands, pulse, breakPulse,
+                        g_heldProp.active ? g_heldProp.rb : nullptr);
                     static ULONGLONG s_lastPulseMs[2] = {};
                     const ULONGLONG now = GetTickCount64();
                     for (int c = 0; c < 2; ++c) {
@@ -1497,11 +1978,17 @@ void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
                     }
                 }
                 TryGunWorldImpact(geom, settings.swapHands);
+            } else {
+                ClearOffHandHeldProp();
             }
             if (settings.gunBashEnemies) {
                 TryGunBashEnemies(geom, settings.swapHands);
             }
+        } else {
+            ClearOffHandHeldProp();
         }
+    } else {
+        ClearOffHandHeldProp();
     }
     g_origHavokUpdate(sHavok, edxUnused);
 }
@@ -1651,6 +2138,11 @@ bool PartnerCollision_GetDisabled()
     return g_disablePartnerCollision.load(std::memory_order_relaxed);
 }
 
+bool PartnerCollisionPatch_IsOffHandGrabbingProp()
+{
+    return g_offHandGrabbingProp.load(std::memory_order_acquire);
+}
+
 void PartnerCollision_SetDisabled(bool disabled)
 {
     g_disablePartnerCollision.store(disabled, std::memory_order_relaxed);
@@ -1684,7 +2176,7 @@ void PartnerCollisionPatch_Install()
             Log_Printf("PartnerCollisionPatch_Install: MH_CreateHook(RegisterContact) failed -> %d",
                 static_cast<int>(st));
         } else {
-            st = MH_EnableHook(target);
+            st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
             if (st != MH_OK) {
                 Log_Printf("PartnerCollisionPatch_Install: MH_EnableHook(RegisterContact) failed -> %d",
                     static_cast<int>(st));
@@ -1707,7 +2199,7 @@ void PartnerCollisionPatch_Install()
             Log_Printf("PartnerCollisionPatch_Install: MH_CreateHook(ObjAdj_Apply) failed -> %d",
                 static_cast<int>(st));
         } else {
-            st = MH_EnableHook(applyTarget);
+            st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(applyTarget) : MH_EnableHook(applyTarget);
             if (st != MH_OK) {
                 Log_Printf("PartnerCollisionPatch_Install: MH_EnableHook(ObjAdj_Apply) failed -> %d",
                     static_cast<int>(st));
@@ -1750,7 +2242,7 @@ void PartnerCollisionPatch_Install()
         MH_STATUS st = MH_CreateHook(havokUpdateTarget, reinterpret_cast<void*>(&hkHavokUpdate),
             reinterpret_cast<void**>(&g_origHavokUpdate));
         if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
-            st = MH_EnableHook(havokUpdateTarget);
+            st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(havokUpdateTarget) : MH_EnableHook(havokUpdateTarget);
         Log_Printf("PartnerCollisionPatch_Install: hooked sHavok::update for VR hand/gun object pushing -> %d",
             static_cast<int>(st));
 

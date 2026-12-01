@@ -1,4 +1,5 @@
 #include "laser_patch.h"
+#include "d3d9_hooks.h"
 #include "arm_ik.h"
 #include "../util/log.h"
 
@@ -164,7 +165,10 @@ void LaserPatch_Install()
     void* traceTarget = exe + kLaserTraceRva;
     MH_STATUS st = MH_CreateHook(traceTarget, reinterpret_cast<void*>(&LaserTrace_Hook), reinterpret_cast<void**>(&g_origLaserTrace));
     if (st == MH_OK) {
-        MH_EnableHook(traceTarget);
+        if (Hooks_IsBatchHookInstall())
+            MH_QueueEnableHook(traceTarget);
+        else
+            MH_EnableHook(traceTarget);
         Log_Printf("LaserPatch: hooked mouse laser collision trace at re5dx9.exe+%lX", kLaserTraceRva);
     } else {
         Log_Printf("LaserPatch: failed to hook mouse laser trace (%d)", static_cast<int>(st));

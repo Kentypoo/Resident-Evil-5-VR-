@@ -5788,7 +5788,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         float gunS[3] = {}, gunE[3] = {};
         float kbStart[3] = {}, kbEnd[3] = {};
         bool kbFresh = false;
-        if (g_activeKnifeActionFast.load(std::memory_order_relaxed)) {
+        if (g_activeKnifeObjFast.load(std::memory_order_relaxed) != nullptr) {
             AcquireSRWLockShared(&g_handWorldLock);
             kbFresh = (g_knifeBladeMs != 0 && (nowHand - g_knifeBladeMs) < 250ull);
             if (kbFresh) {
@@ -8738,12 +8738,21 @@ void ArmIk_OnJointBuilt(unsigned char* joint)
                         g_poseQuatJoints[kPlayerBody], g_body.joints);
                 }
 #endif
-            } else if (g_playerAttacked.load(std::memory_order_relaxed)
-                || g_playerTpAction.load(std::memory_order_relaxed)) {
-                std::memset(g_poseQuatValid[kPlayerBody], 0, sizeof(g_poseQuatValid[kPlayerBody]));
-                std::memset(g_posePosValid[kPlayerBody], 0, sizeof(g_posePosValid[kPlayerBody]));
-                g_poseQuatMs[kPlayerBody] = 0;
             } else {
+                const bool liveAttacked = g_body.character && CameraRigHook_IsPlayerAttacked(g_body.character);
+                const bool liveTp = g_body.character && CameraRigHook_IsThirdPersonAction(g_body.character);
+                const bool liveScripted = CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera();
+                if (liveAttacked || liveTp || liveScripted
+                    || g_playerAttacked.load(std::memory_order_relaxed)
+                    || g_playerTpAction.load(std::memory_order_relaxed)) {
+                    g_playerAttacked.store(liveAttacked, std::memory_order_relaxed);
+                    g_playerTpAction.store(liveTp || liveScripted, std::memory_order_relaxed);
+                    PoseGuard_Clear();
+                    ClearVrHandAttachState();
+                    std::memset(g_poseQuatValid[kPlayerBody], 0, sizeof(g_poseQuatValid[kPlayerBody]));
+                    std::memset(g_posePosValid[kPlayerBody], 0, sizeof(g_posePosValid[kPlayerBody]));
+                    g_poseQuatMs[kPlayerBody] = 0;
+                } else {
                 for (int i = 0; i < kMaxJoints && i < g_body.jointCount; ++i) {
                     if (g_poseQuatValid[kPlayerBody][i])
                         TryWrite(g_body.joints + i * kJointStride + kOffJointLocalRot,
@@ -8751,6 +8760,7 @@ void ArmIk_OnJointBuilt(unsigned char* joint)
                     if (g_posePosValid[kPlayerBody][i])
                         TryWrite(g_body.joints + i * kJointStride + kOffJointLocalPos,
                             g_posePos[kPlayerBody][i], sizeof(g_posePos[kPlayerBody][i]));
+                }
                 }
             }
         }
@@ -8932,16 +8942,29 @@ void ArmIk_OnPoseComplete(unsigned char* joint)
         return;
     }
 
-    if (whose == kPlayerBody && (g_playerAttacked.load(std::memory_order_relaxed)
-        || g_playerTpAction.load(std::memory_order_relaxed))) {
-        std::memset(g_poseQuatValid[kPlayerBody], 0, sizeof(g_poseQuatValid[kPlayerBody]));
-        std::memset(g_posePosValid[kPlayerBody], 0, sizeof(g_posePosValid[kPlayerBody]));
-        g_poseQuatMs[kPlayerBody] = 0;
-        return;
+    if (whose == kPlayerBody) {
+        const bool liveAttacked = g_body.character && CameraRigHook_IsPlayerAttacked(g_body.character);
+        const bool liveTp = g_body.character && CameraRigHook_IsThirdPersonAction(g_body.character);
+        const bool liveScripted = CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera();
+        if (liveAttacked || liveTp || liveScripted
+            || g_playerAttacked.load(std::memory_order_relaxed)
+            || g_playerTpAction.load(std::memory_order_relaxed)) {
+            g_playerAttacked.store(liveAttacked, std::memory_order_relaxed);
+            g_playerTpAction.store(liveTp || liveScripted, std::memory_order_relaxed);
+            PoseGuard_Clear();
+            ClearVrHandAttachState();
+            std::memset(g_poseQuatValid[kPlayerBody], 0, sizeof(g_poseQuatValid[kPlayerBody]));
+            std::memset(g_posePosValid[kPlayerBody], 0, sizeof(g_posePosValid[kPlayerBody]));
+            g_poseQuatMs[kPlayerBody] = 0;
+            return;
+        }
     }
-    if (GetTickCount64() - g_poseQuatMs[whose] > 500) {
+    const ULONGLONG staleCutoffMs = (whose == kPlayerBody) ? 250ull : 500ull;
+    if (GetTickCount64() - g_poseQuatMs[whose] > staleCutoffMs) {
         // The solve has stopped; give the animation its arm back rather than
         // hold the character in the last pose we happened to write.
+        if (whose == kPlayerBody)
+            PoseGuard_Clear();
         std::memset(g_poseQuatValid[whose], 0, sizeof(g_poseQuatValid[whose]));
         std::memset(g_posePosValid[whose], 0, sizeof(g_posePosValid[whose]));
         g_poseQuatMs[whose] = 0;
@@ -14766,6 +14789,9 @@ bool ArmIk_GetPushGeometry(ArmIkPushGeometry& out)
             out.handValid[i] = g_handWorldValid[i];
             std::memcpy(out.handPos[i], g_handPalmPos[i], sizeof(out.handPos[i]));
             std::memcpy(out.handVel[i], g_handWorldVel[i], sizeof(out.handVel[i]));
+            out.handRotValid[i] = g_handWristRotValid[i];
+            if (g_handWristRotValid[i])
+                std::memcpy(out.handRot[i], g_handWristRot[i], sizeof(out.handRot[i]));
         }
         out.gunValid = g_gunPushValid;
         out.gunHandIdx = g_gunPushHandIdx;

@@ -1,5 +1,6 @@
 #include "ammo.h"
 
+#include "d3d9_hooks.h"
 #include "aim_finder.h"
 #include "camera_rig_hook.h"
 
@@ -197,7 +198,7 @@ void Ammo_Install()
     void* target = exe + kCallRva;
     MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&AmmoHook_Stub), &g_trampoline);
     if (st == MH_OK)
-        st = MH_EnableHook(target);
+        st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
     if (st != MH_OK) {
         Log_Printf("Ammo: the hook at re5dx9.exe+%lX would not go on (%d)", kCallRva, static_cast<int>(st));
         return;

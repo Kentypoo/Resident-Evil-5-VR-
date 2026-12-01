@@ -1,4 +1,5 @@
 #include "hud_shaders.h"
+#include "../hooks/d3d9_hooks.h"
 #include "../util/log.h"
 
 #include <MinHook.h>
@@ -196,26 +197,29 @@ void* VTableEntry(void* pInterface, size_t index)
 
 void HudShaders_Install(IDirect3DDevice9* device)
 {
+    const auto enableHook = [](void* target) -> MH_STATUS {
+        return Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
+    };
     MH_STATUS st = MH_CreateHook(VTableEntry(device, kIDirect3DDevice9_CreateVertexShader),
         reinterpret_cast<void*>(&hkCreateVertexShader), reinterpret_cast<void**>(&oCreateVertexShader));
     if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
-        st = MH_EnableHook(VTableEntry(device, kIDirect3DDevice9_CreateVertexShader));
+        st = enableHook(VTableEntry(device, kIDirect3DDevice9_CreateVertexShader));
     Log_Printf("HudShaders_Install: CreateVertexShader hook -> %d", static_cast<int>(st));
 
     st = MH_CreateHook(VTableEntry(device, kIDirect3DDevice9_CreatePixelShader),
         reinterpret_cast<void*>(&hkCreatePixelShader), reinterpret_cast<void**>(&oCreatePixelShader));
     if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
-        st = MH_EnableHook(VTableEntry(device, kIDirect3DDevice9_CreatePixelShader));
+        st = enableHook(VTableEntry(device, kIDirect3DDevice9_CreatePixelShader));
     Log_Printf("HudShaders_Install: CreatePixelShader hook -> %d", static_cast<int>(st));
 
     MH_STATUS stVs = MH_CreateHook(VTableEntry(device, kIDirect3DDevice9_SetVertexShader),
         reinterpret_cast<void*>(&hkSetVertexShader), reinterpret_cast<void**>(&oSetVertexShader));
     if (stVs == MH_OK || stVs == MH_ERROR_ALREADY_CREATED)
-        stVs = MH_EnableHook(VTableEntry(device, kIDirect3DDevice9_SetVertexShader));
+        stVs = enableHook(VTableEntry(device, kIDirect3DDevice9_SetVertexShader));
     MH_STATUS stPs = MH_CreateHook(VTableEntry(device, kIDirect3DDevice9_SetPixelShader),
         reinterpret_cast<void*>(&hkSetPixelShader), reinterpret_cast<void**>(&oSetPixelShader));
     if (stPs == MH_OK || stPs == MH_ERROR_ALREADY_CREATED)
-        stPs = MH_EnableHook(VTableEntry(device, kIDirect3DDevice9_SetPixelShader));
+        stPs = enableHook(VTableEntry(device, kIDirect3DDevice9_SetPixelShader));
     g_setShaderHooksOk = (stVs == MH_OK && stPs == MH_OK);
     Log_Printf("HudShaders_Install: SetVertexShader/SetPixelShader cache hooks -> %d / %d",
         static_cast<int>(stVs), static_cast<int>(stPs));

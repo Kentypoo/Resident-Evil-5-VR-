@@ -347,7 +347,7 @@ void EnsureTimingHookInstalled()
     MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&hkSMainUpdateTimer),
         reinterpret_cast<void**>(&oSMainUpdateTimer));
     if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
-        st = MH_EnableHook(target);
+        st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
     if (st == MH_OK) {
         g_smainTimerHooked = true;
         Log_Printf("FramePacer: sMain::updateTimer hook at exe+26E60 enabled (attempt %d)", g_smainTimerAttempts);
@@ -502,6 +502,13 @@ HRESULT WINAPI hkEndScene(IDirect3DDevice9* This)
 
 } // namespace
 
+static bool g_batchHookInstall = false;
+
+bool Hooks_IsBatchHookInstall()
+{
+    return g_batchHookInstall;
+}
+
 void Hooks_OnD3D9ExCreated(IDirect3D9Ex* pD3D9Ex)
 {
     EnsureMinHookInitialized();
@@ -531,29 +538,33 @@ void Hooks_OnDeviceCreated(IDirect3DDevice9* pDevice)
     if (!g_minHookInitialized)
         return;
 
+    const unsigned long long t0 = GetTickCount64();
+    g_batchHookInstall = true;
+
     void* pTarget = VTableEntry(pDevice, kIDirect3DDevice9_EndScene);
     MH_STATUS st = MH_CreateHook(pTarget, reinterpret_cast<void*>(&hkEndScene),
         reinterpret_cast<void**>(&oEndScene));
     if (st != MH_OK && st != MH_ERROR_ALREADY_CREATED) {
+        g_batchHookInstall = false;
         Log_Printf("Hooks_OnDeviceCreated: MH_CreateHook(EndScene) failed -> %d", static_cast<int>(st));
         return;
     }
 
-    st = MH_EnableHook(pTarget);
-    Log_Printf("Hooks_OnDeviceCreated: EndScene hook enabled -> %d", static_cast<int>(st));
+    st = MH_QueueEnableHook(pTarget);
+    Log_Printf("Hooks_OnDeviceCreated: EndScene hook queued -> %d", static_cast<int>(st));
 
     void* pPresent = VTableEntry(pDevice, kIDirect3DDevice9_Present);
     st = MH_CreateHook(pPresent, reinterpret_cast<void*>(&hkPresent), reinterpret_cast<void**>(&oPresent));
     if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
-        st = MH_EnableHook(pPresent);
-    Log_Printf("Hooks_OnDeviceCreated: Present hook enabled -> %d", static_cast<int>(st));
+        st = MH_QueueEnableHook(pPresent);
+    Log_Printf("Hooks_OnDeviceCreated: Present hook queued -> %d", static_cast<int>(st));
 
     // Reset: the menu has to release its D3DPOOL_DEFAULT resources around it.
     void* pReset = VTableEntry(pDevice, kIDirect3DDevice9_Reset);
     st = MH_CreateHook(pReset, reinterpret_cast<void*>(&hkReset), reinterpret_cast<void**>(&oReset));
     if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
-        st = MH_EnableHook(pReset);
-    Log_Printf("Hooks_OnDeviceCreated: Reset hook enabled -> %d", static_cast<int>(st));
+        st = MH_QueueEnableHook(pReset);
+    Log_Printf("Hooks_OnDeviceCreated: Reset hook queued -> %d", static_cast<int>(st));
 
     ConstantProbe_Install(pDevice);
 #if RE5VR_DIAGNOSTICS
@@ -578,5 +589,11 @@ void Hooks_OnDeviceCreated(IDirect3DDevice9* pDevice)
 #endif
     // Last: loading re5vr.ini applies settings through everything above.
     InputBlock_Install();
+
+    g_batchHookInstall = false;
+    const MH_STATUS applySt = MH_ApplyQueued();
+    Log_Printf("Hooks_OnDeviceCreated: MH_ApplyQueued -> %d in %llu ms",
+        static_cast<int>(applySt), GetTickCount64() - t0);
+
     Menu_Install(pDevice);
 }

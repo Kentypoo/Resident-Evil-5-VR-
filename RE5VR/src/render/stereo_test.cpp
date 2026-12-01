@@ -1,5 +1,7 @@
 #include "stereo_test.h"
+#include "../hooks/d3d9_hooks.h"
 #include "../hooks/camera_rig_hook.h"
+#include "../hooks/filter_patch.h"
 #include "../hooks/arm_ik.h"
 #include "../hooks/constant_probe.h"
 #include "../hooks/fade_probe.h"
@@ -281,6 +283,31 @@ XRBridgePoseId g_frameViewsPoseId = 0;
 // instead of the latch (see OnRigsReady). 0 when not in that mode.
 XRBridgePoseId g_frameCameraPoseId = 0;
 unsigned long long g_lastPresentMs = 0;
+
+void SyncSpaceTurnLeanReference(const float headMeters[3], XRBridgePoseId poseId)
+{
+    static bool s_havePrev = false;
+    static XRBridgePoseId s_lastPoseId = 0;
+    static float s_lastHeadMeters[3] = {};
+    if (poseId != 0 && poseId == s_lastPoseId)
+        return;
+    if (!s_havePrev || !g_leanReferenceSet) {
+        std::memcpy(s_lastHeadMeters, headMeters, sizeof(s_lastHeadMeters));
+        s_lastPoseId = poseId;
+        s_havePrev = true;
+        return;
+    }
+    float deltaYawDeg = 0.0f;
+    if (VRBridge_IsSpaceTurnActive(&deltaYawDeg)) {
+        // OVRAS SpaceTurn pivots STAGE around a room point, shifting headMeters in
+        // STAGE space without physical walking. Absorb horizontal stage drift into
+        // g_leanReference so roomscale lean doesn't yank or jitter during rotation.
+        g_leanReference[0] += headMeters[0] - s_lastHeadMeters[0];
+        g_leanReference[2] += headMeters[2] - s_lastHeadMeters[2];
+    }
+    std::memcpy(s_lastHeadMeters, headMeters, sizeof(s_lastHeadMeters));
+    s_lastPoseId = poseId;
+}
 unsigned g_presentCount = 0;
 UINT g_backBufferWidth = 0;
 UINT g_backBufferHeight = 0;
@@ -823,7 +850,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             return true;
         }
     }
-    const bool tpNow = CameraRigHook_IsCurrentPlayerInThirdPersonAction() || !CameraRigHook_IsEnabled();
+    const bool inCutscene = CameraRigHook_InScriptedCamera() || FilterPatch_IsCinemaScopeActive();
+    const bool tpNow = (CameraRigHook_IsCurrentPlayerInThirdPersonAction() && !inCutscene) || !CameraRigHook_IsEnabled();
     if (g_stereoCacheValid && g_stereoCachePresentCount == g_presentCount
         && g_stereoCacheEnabled == g_enabled && g_stereoCacheInTheatre == g_inTheatre
         && g_stereoCacheTp == tpNow && g_stereoCacheFrameFixes == g_frameFixes
@@ -933,7 +961,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             }
             s_wasInThirdPerson = inThirdPerson;
         }
-        if (flatLen > 1e-4f && rgtLen > 1e-4f && s_haveFrameHeading && !inThirdPerson) {
+        if (flatLen > 1e-4f && rgtLen > 1e-4f && s_haveFrameHeading && !inThirdPerson && !inCutscene) {
             constexpr float kPiF = 3.14159265358979f;
             const float want = (s_frameHeadingDeg - 90.0f) * kPiF / 180.0f;
             const float have = std::atan2(baseBasis.forward[0], baseBasis.forward[2]);
@@ -1073,7 +1101,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         }
     }
     const bool tpAction = CameraRigHook_IsCurrentPlayerInThirdPersonAction();
-    bool haveBodyEye = !tpAction && s_haveFrameBodyEye;
+    bool haveBodyEye = !tpAction && !inCutscene && s_haveFrameBodyEye;
     float bodyEye[3] = { s_frameBodyEye[0], s_frameBodyEye[1], s_frameBodyEye[2] };
     float awayUnits = 0.0f;
     if (haveBodyEye) {
@@ -1425,7 +1453,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         // your head's movement is measured in the room, so lean left and you
         // go left relative to the character, whichever way you happen to be
         // looking at the time. OpenXR is +X right, +Y up, -Z forward.
-        if (g_headPositionTracking) {
+        if (g_headPositionTracking && !inCutscene) {
             // The reference has to come from a pose that means something
             // (2026-09-17, user: "lean and peek has my camera way high in the
             // air"). It was taken on the very first call, which can land before
@@ -1475,6 +1503,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             }
             if (!g_leanReferenceSet)
                 return basis;
+            if (leftEye)
+                SyncSpaceTurnLeanReference(headMeters, g_frameViewsPoseId);
             float ref[3];
             std::memcpy(ref, g_leanReference, sizeof(ref));
             // RE5 world scale: 1 game unit = 1 cm, so 1 physical metre = 100.0 units.
@@ -2119,7 +2149,10 @@ bool TheatreNow()
             return true;
         }
     }
-    if (!g_theatre || !g_enabled || g_suppressed || CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
+    const bool moviePlaying = FilterPatch_IsMoviePlaying();
+    const bool cinemaScope = FilterPatch_IsCinemaScopeActive();
+    if (!g_theatre || !g_enabled || g_suppressed
+        || (CameraRigHook_IsCurrentPlayerInThirdPersonAction() && !moviePlaying && !cinemaScope)) {
         s_on = false;
         s_quietSince = 0;
         g_haveScreenAnchor = false;
@@ -2255,7 +2288,7 @@ bool TheatreNow()
     (void)quietFor;
     (void)hudGone;
     (void)acted;
-    const bool want = nobodyPlaying;
+    const bool want = nobodyPlaying || moviePlaying || cinemaScope;
 #if RE5VR_DIAGNOSTICS
     // WHAT A PRE-RENDERED FILM LOOKS LIKE FROM IN HERE (2026-09-25, user: "the
     // theater mode still isn't catching pre-rendered cutscenes").
@@ -2284,8 +2317,10 @@ bool TheatreNow()
         s_leaveAt = 0;
         if (!s_on) {
             s_on = true;
-            Log_Printf("Theatre: on the screen now - %s",
-                "nobody is the player, so this is a menu or a film");
+            const char* why = moviePlaying ? "pre-rendered video cutscene playing"
+                : (cinemaScope ? "in-engine cutscene active"
+                               : "nobody is the player, so this is a menu or a film");
+            Log_Printf("Theatre: on the screen now - %s", why);
         }
     } else if (s_on) {
         if (!s_leaveAt)
@@ -2560,7 +2595,7 @@ void StereoTest_Install(IDirect3DDevice9* pDevice)
             Log_Printf("StereoTest_Install: MH_CreateHook(%s) failed -> %d", spec.name, static_cast<int>(st));
             continue;
         }
-        st = MH_EnableHook(pTarget);
+        st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(pTarget) : MH_EnableHook(pTarget);
         Log_Printf("StereoTest_Install: %s hook enabled -> %d", spec.name, static_cast<int>(st));
     }
 }
@@ -2662,8 +2697,11 @@ void ComposeTheatreNow(IDirect3DDevice9* dev)
     }
     const float dist = g_theatreDistanceMeters;
     const float halfWm = dist * spanX * g_theatreScale * 0.5f;
-    // The picture's own shape, kept: the back buffer is the whole frame.
-    const float halfHm = halfWm * (static_cast<float>(desc.Height) / static_cast<float>(desc.Width));
+    // Preserve native 16:9 cinema aspect when a pre-rendered movie fills a wide SBS backbuffer
+    // (e.g. 4144x2072 where width/height > 1.85), or when in-engine cutscenes play at wide aspect.
+    const float bbAspect = desc.Height ? (static_cast<float>(desc.Width) / static_cast<float>(desc.Height)) : (16.0f / 9.0f);
+    const float screenAspect = (FilterPatch_IsMoviePlaying() && bbAspect > 1.85f) ? (16.0f / 9.0f) : bbAspect;
+    const float halfHm = halfWm / screenAspect;
 
     // Black first. Whatever is not the screen is the dark of the room.
     dev->ColorFill(bb, nullptr, D3DCOLOR_ARGB(255, 0, 0, 0));
@@ -2920,6 +2958,11 @@ void StereoTest_ToggleTheatre()
 bool StereoTest_TheatreHeld()
 {
     return g_theatreForced;
+}
+
+bool StereoTest_IsInTheatre()
+{
+    return g_inTheatre;
 }
 
 void StereoTest_RecenterTheatre()
@@ -3276,6 +3319,7 @@ void StereoTest_OnPresent()
             (g_frameViews[0].positionMeters[1] + g_frameViews[1].positionMeters[1]) * 0.5f,
             (g_frameViews[0].positionMeters[2] + g_frameViews[1].positionMeters[2]) * 0.5f
         };
+        SyncSpaceTurnLeanReference(headMeters, viewsPoseId);
         const float scale = 100.0f * g_leanScale;
         float trackFrame[9] = {};
         float relX = headMeters[0] - g_leanReference[0];

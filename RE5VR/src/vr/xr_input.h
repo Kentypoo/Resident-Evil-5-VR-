@@ -561,6 +561,7 @@ bool XrInput_GripHeld(int hand);
 // while it does.
 bool XrInput_ReloadCarrying();
 bool XrInput_ShellInHand();
+bool XrInput_IsOffHandWorldGrabHeld();
 
 // What the magazine should be doing: 0 the game's business, 1 out of the gun
 // and falling, 2 in your off hand, 3 held still in the weapon while the game

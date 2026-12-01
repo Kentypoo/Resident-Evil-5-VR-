@@ -290,6 +290,8 @@ struct CameraRigSettings {
     bool tpLadders = true;
     bool tpPickups = true;
     bool tpJumping = true;
+    bool tpDoorsAndChests = false;
+    bool tpKnockdown = true;
     // Developer: how an aim-walk step is committed so a co-op partner sees it.
     // An AimWalkCommit, kept as an int. See the enum in camera_rig_hook.cpp -
     // this was a bool, and being a bool is why the co-op fault has gone

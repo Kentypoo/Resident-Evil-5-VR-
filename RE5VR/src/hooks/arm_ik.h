@@ -317,6 +317,8 @@ struct ArmIkPushGeometry {
     bool handValid[2];       // 0 = left, 1 = right
     float handPos[2][3];     // RE5 world units (palm center)
     float handVel[2][3];     // RE5 world units/sec
+    bool handRotValid[2];    // 0 = left, 1 = right
+    float handRot[2][9];     // row-major 3x3 world wrist rotation
     bool gunValid;           // true when player holds an active weapon
     int gunHandIdx;          // 0 = left, 1 = right
     float gunStart[3];       // RE5 world units (gun wrist/grip)

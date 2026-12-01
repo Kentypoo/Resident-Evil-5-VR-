@@ -1,4 +1,5 @@
 #include "query_probe.h"
+#include "d3d9_hooks.h"
 #include "camera_rig_hook.h"
 #include "../util/log.h"
 
@@ -142,7 +143,7 @@ void QueryProbe_Install(IDirect3DDevice9* pDevice)
         Log_Printf("QueryProbe_Install: MH_CreateHook(CreateQuery) failed -> %d", static_cast<int>(st));
         return;
     }
-    st = MH_EnableHook(target);
+    st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
     Log_Printf("QueryProbe_Install: CreateQuery hook enabled -> %d", static_cast<int>(st));
 }
 

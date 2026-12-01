@@ -1,4 +1,5 @@
 #include "culling_patch.h"
+#include "d3d9_hooks.h"
 #include "aim_finder.h"
 #include "camera_rig_hook.h"
 #include "../render/stereo_test.h"
@@ -196,7 +197,7 @@ int __fastcall hkBioModelCullFrustum(void* model, void* edxUnused, void* renderC
 
 void __fastcall hkShadowDraw(void* shadow, void* edxUnused, void* renderCtx)
 {
-    if (!CameraRigHook_IsVrActive() || !renderCtx) {
+    if (!CameraRigHook_IsVrActive() || StereoTest_IsInTheatre() || !renderCtx) {
         g_origShadowDraw(shadow, edxUnused, renderCtx);
         return;
     }
@@ -222,7 +223,7 @@ void __fastcall hkShadowDraw(void* shadow, void* edxUnused, void* renderCtx)
 
 void* __fastcall hkCameraGetProjectionMatrix(void* camera, void* edxUnused, float* outMatrix)
 {
-    if (CameraRigHook_IsVrActive() && camera && g_exeBase != 0) {
+    if (CameraRigHook_IsVrActive() && !StereoTest_IsInTheatre() && camera && g_exeBase != 0) {
         const uintptr_t retOff = reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_exeBase;
         if (retOff == kRetOffShadowBuildCascadeProj) {
             float savedFov = 0.0f;
@@ -714,7 +715,7 @@ __declspec(naked) void SCameraViewportsBuiltHook_Stub()
 //      while pushing high-poly LOD0 ~4x further out than flat-screen vanilla RE5.
 extern "C" void __cdecl RenderViewBuilt(void* renderCtx)
 {
-    if (!renderCtx || !CameraRigHook_IsVrActive())
+    if (!renderCtx || !CameraRigHook_IsVrActive() || StereoTest_IsInTheatre())
         return;
     const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
     float delta[3] = {};
@@ -778,7 +779,7 @@ __declspec(naked) void RenderViewBuiltHook_Stub()
 
 extern "C" void __cdecl ShadowRecvPrepared(void* renderCtx)
 {
-    if (!renderCtx || !CameraRigHook_IsVrActive())
+    if (!renderCtx || !CameraRigHook_IsVrActive() || StereoTest_IsInTheatre())
         return;
     const uintptr_t base = g_exeBase ? g_exeBase : reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
     __try {
@@ -846,7 +847,10 @@ void CullingPatch_Install()
         Log_Printf("CullingPatch_Install: MH_CreateHook failed -> %d", static_cast<int>(st));
         return;
     }
-    st = MH_EnableHook(target);
+    const auto enableHook = [](void* hTarget) -> MH_STATUS {
+        return Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(hTarget) : MH_EnableHook(hTarget);
+    };
+    st = enableHook(target);
     Log_Printf("CullingPatch_Install: frustum sphere-test hook enabled -> %d (target=%p), active while VR is on",
         static_cast<int>(st), target);
 
@@ -861,7 +865,7 @@ void CullingPatch_Install()
     }
     MH_STATUS fst = MH_CreateHook(frustumEnd, reinterpret_cast<void*>(&FrustumBuiltHook_Stub), &g_frustumTrampoline);
     if (fst == MH_OK || fst == MH_ERROR_ALREADY_CREATED)
-        fst = MH_EnableHook(frustumEnd);
+        fst = enableHook(frustumEnd);
     g_frustumHooked = fst == MH_OK;
     Log_Printf("CullingPatch_Install: frustum builder hook at exe+437C10 -> %s (%d)",
         g_frustumHooked ? "OK" : "FAILED", static_cast<int>(fst));
@@ -873,7 +877,7 @@ void CullingPatch_Install()
         MH_STATUS sst = MH_CreateHook(sCamSphere, reinterpret_cast<void*>(&hkSCameraSphereVisible),
             reinterpret_cast<void**>(&g_origSCameraSphereVisible));
         if (sst == MH_OK || sst == MH_ERROR_ALREADY_CREATED)
-            sst = MH_EnableHook(sCamSphere);
+            sst = enableHook(sCamSphere);
         Log_Printf("CullingPatch_Install: sCamera::IsSphereVisible hook at exe+42190 -> %d", static_cast<int>(sst));
     }
 
@@ -883,7 +887,7 @@ void CullingPatch_Install()
         MH_STATUS ast = MH_CreateHook(sCamAABB, reinterpret_cast<void*>(&hkSCameraAABBVisible),
             reinterpret_cast<void**>(&g_origSCameraAABBVisible));
         if (ast == MH_OK || ast == MH_ERROR_ALREADY_CREATED)
-            ast = MH_EnableHook(sCamAABB);
+            ast = enableHook(sCamAABB);
         Log_Printf("CullingPatch_Install: sCamera::IsAABBVisible hook at exe+42300 -> %d", static_cast<int>(ast));
     }
 
@@ -894,7 +898,7 @@ void CullingPatch_Install()
         MH_STATUS vst = MH_CreateHook(sCamVpEnd, reinterpret_cast<void*>(&SCameraViewportsBuiltHook_Stub),
             &g_sCameraViewportsTrampoline);
         if (vst == MH_OK || vst == MH_ERROR_ALREADY_CREATED)
-            vst = MH_EnableHook(sCamVpEnd);
+            vst = enableHook(sCamVpEnd);
         g_sCameraViewportsHooked = vst == MH_OK;
         Log_Printf("CullingPatch_Install: sCamera::UpdateViewports hook at exe+41F8C -> %s (%d)",
             g_sCameraViewportsHooked ? "OK" : "FAILED", static_cast<int>(vst));
@@ -909,7 +913,7 @@ void CullingPatch_Install()
         MH_STATUS rst = MH_CreateHook(sRenderEnd, reinterpret_cast<void*>(&RenderViewBuiltHook_Stub),
             &g_sRenderMatricesTrampoline);
         if (rst == MH_OK || rst == MH_ERROR_ALREADY_CREATED)
-            rst = MH_EnableHook(sRenderEnd);
+            rst = enableHook(sRenderEnd);
         g_sRenderMatricesHooked = rst == MH_OK;
         Log_Printf("CullingPatch_Install: sRender::SetCameraMatrices hook at exe+1F2C72 (submesh/sky frustum + LOD fix) -> %s (%d)",
             g_sRenderMatricesHooked ? "OK" : "FAILED", static_cast<int>(rst));
@@ -927,7 +931,7 @@ void CullingPatch_Install()
         MH_STATUS bst = MH_CreateHook(bioCullTarget, reinterpret_cast<void*>(&hkBioModelCullFrustum),
             reinterpret_cast<void**>(&g_origBioModelCullFrustum));
         if (bst == MH_OK || bst == MH_ERROR_ALREADY_CREATED)
-            bst = MH_EnableHook(bioCullTarget);
+            bst = enableHook(bioCullTarget);
         Log_Printf("CullingPatch_Install: uBioModel::CullFrustum hook at exe+430DA0 -> %d", static_cast<int>(bst));
     } else {
         Log_Printf("CullingPatch_Install: uBioModel::CullFrustum prologue at exe+430DA0 doesn't match");
@@ -942,7 +946,7 @@ void CullingPatch_Install()
         MH_STATUS sst = MH_CreateHook(shadowDrawTarget, reinterpret_cast<void*>(&hkShadowDraw),
             reinterpret_cast<void**>(&g_origShadowDraw));
         if (sst == MH_OK || sst == MH_ERROR_ALREADY_CREATED)
-            sst = MH_EnableHook(shadowDrawTarget);
+            sst = enableHook(shadowDrawTarget);
         Log_Printf("CullingPatch_Install: uShadow::draw hook at exe+22D230 -> %d", static_cast<int>(sst));
     } else {
         Log_Printf("CullingPatch_Install: uShadow::draw prologue at exe+22D230 doesn't match");
@@ -957,7 +961,7 @@ void CullingPatch_Install()
         MH_STATUS srt = MH_CreateHook(shadowRecvTarget, reinterpret_cast<void*>(&ShadowRecvPreparedHook_Stub),
             &g_shadowRecvTrampoline);
         if (srt == MH_OK || srt == MH_ERROR_ALREADY_CREATED)
-            srt = MH_EnableHook(shadowRecvTarget);
+            srt = enableHook(shadowRecvTarget);
         g_shadowRecvHooked = (srt == MH_OK);
         Log_Printf("CullingPatch_Install: uShadow::RenderShadowMap hook at exe+237E51 -> %s (%d)",
             g_shadowRecvHooked ? "OK" : "FAILED", static_cast<int>(srt));
@@ -974,7 +978,7 @@ void CullingPatch_Install()
         MH_STATUS gpt = MH_CreateHook(getProjTarget, reinterpret_cast<void*>(&hkCameraGetProjectionMatrix),
             reinterpret_cast<void**>(&g_origCameraGetProj));
         if (gpt == MH_OK || gpt == MH_ERROR_ALREADY_CREATED)
-            gpt = MH_EnableHook(getProjTarget);
+            gpt = enableHook(getProjTarget);
         Log_Printf("CullingPatch_Install: cCamera::GetProjectionMatrix shadow-FOV hook at exe+435C50 -> %d",
             static_cast<int>(gpt));
     } else {

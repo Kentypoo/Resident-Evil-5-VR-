@@ -213,3 +213,4 @@ void StereoTest_ComposeTheatre(IDirect3DDevice9* pDevice);
 // whether it is being held. F10, or the button in the menu.
 void StereoTest_ToggleTheatre();
 bool StereoTest_TheatreHeld();
+bool StereoTest_IsInTheatre();

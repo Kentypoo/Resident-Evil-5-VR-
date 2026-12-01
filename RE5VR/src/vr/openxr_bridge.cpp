@@ -255,6 +255,31 @@ constexpr float kHeadGainMax = 3.0f;
 // why it can cancel drag without the overshoot-at-the-end that gain causes.
 // Home / End tune it; 0 is off.
 std::atomic<float> g_headPredictMs{ 0.0f };
+std::atomic<ULONGLONG> g_lastSpaceTurnMs{ 0 };
+std::atomic<float> g_lastSpaceTurnDeltaYawDeg{ 0.0f };
+
+bool ExtractYawDegFromMat3(const float m[9], float* outDeg)
+{
+    const float fx = m[6], fz = m[8];
+    const float flSq = fx * fx + fz * fz;
+    if (flSq > 0.16f) {
+        *outDeg = std::atan2(fx, fz) * 57.2957795f;
+        return true;
+    }
+    const float rx = m[0], rz = m[2];
+    if (rx * rx + rz * rz > 0.04f) {
+        *outDeg = std::atan2(-rz, rx) * 57.2957795f;
+        return true;
+    }
+    return false;
+}
+
+float WrapDeg180Bridge(float d)
+{
+    while (d > 180.0f) d -= 360.0f;
+    while (d < -180.0f) d += 360.0f;
+    return d;
+}
 constexpr float kHeadPredictStep = 5.0f;
 constexpr float kHeadPredictMax = 60.0f;
 
@@ -2343,6 +2368,82 @@ void XrSubmitOneFrame()
                 XrInput_Sync(g_xrSession, g_xrLocalSpace, frameState.predictedDisplayTime);
                 syncedInputThisFrame = true;
 
+                // Detect OVRAS / external STAGE rotation (SpaceTurn) by checking whether HMD + tracked
+                // controllers rotate rigidly by the same STAGE yaw delta this frame.
+                {
+                    static bool s_haveStPrev = false;
+                    static float s_stPrevHmdYaw = 0.0f;
+                    static float s_stPrevHeadPos[3] = {};
+                    static bool s_stHavePrevHand[2] = { false, false };
+                    static float s_stPrevHandYaw[2] = { 0.0f, 0.0f };
+
+                    float curHmdYaw = 0.0f;
+                    const bool haveHmdYaw = eyePoseUsable[0] && ExtractYawDegFromMat3(eyeMat[0].m, &curHmdYaw);
+                    const float curHeadP[3] = {
+                        (eyePos[0][0] + eyePos[rightIdx][0]) * 0.5f,
+                        (eyePos[0][1] + eyePos[rightIdx][1]) * 0.5f,
+                        (eyePos[0][2] + eyePos[rightIdx][2]) * 0.5f
+                    };
+                    XrHandPose hp[2] = {};
+                    float curHandYaw[2] = {};
+                    bool haveHandYaw[2] = {};
+                    for (int h = 0; h < 2; ++h)
+                        haveHandYaw[h] = XrInput_GetHandPose(h, hp[h]) && hp[h].tracked && ExtractYawDegFromMat3(hp[h].rot, &curHandYaw[h]);
+
+                    if (recenteredThisFrame || g_dashCompActive || !haveHmdYaw || !positionValid) {
+                        s_haveStPrev = haveHmdYaw && positionValid && !recenteredThisFrame && !g_dashCompActive;
+                        s_stPrevHmdYaw = curHmdYaw;
+                        std::memcpy(s_stPrevHeadPos, curHeadP, sizeof(s_stPrevHeadPos));
+                        for (int h = 0; h < 2; ++h) {
+                            s_stHavePrevHand[h] = haveHandYaw[h];
+                            s_stPrevHandYaw[h] = curHandYaw[h];
+                        }
+                    } else {
+                        if (s_haveStPrev) {
+                            const float dYawHmd = WrapDeg180Bridge(curHmdYaw - s_stPrevHmdYaw);
+                            bool spaceTurn = false;
+                            if (std::fabs(dYawHmd) > 0.35f) {
+                                int agree = 0, disagree = 0;
+                                for (int h = 0; h < 2; ++h) {
+                                    if (haveHandYaw[h] && s_stHavePrevHand[h]) {
+                                        const float dH = WrapDeg180Bridge(curHandYaw[h] - s_stPrevHandYaw[h]);
+                                        if (std::fabs(WrapDeg180Bridge(dH - dYawHmd)) < 0.85f)
+                                            ++agree;
+                                        else
+                                            ++disagree;
+                                    }
+                                }
+                                if (agree > 0 && disagree == 0) {
+                                    spaceTurn = true;
+                                } else if (agree == 0 && disagree == 0 && std::fabs(dYawHmd) > 0.5f) {
+                                    // Fallback when controllers are idle/untracked: check orbital rotation around STAGE origin.
+                                    const float rad = dYawHmd * 0.0174532925f;
+                                    const float c = std::cos(rad), s = std::sin(rad);
+                                    const float predX = s_stPrevHeadPos[0] * c + s_stPrevHeadPos[2] * s;
+                                    const float predZ = -s_stPrevHeadPos[0] * s + s_stPrevHeadPos[2] * c;
+                                    const float errX = curHeadP[0] - predX, errZ = curHeadP[2] - predZ;
+                                    const float dpx = curHeadP[0] - s_stPrevHeadPos[0], dpz = curHeadP[2] - s_stPrevHeadPos[2];
+                                    if ((dpx * dpx + dpz * dpz) > 0.004f * 0.004f
+                                        && (errX * errX + errZ * errZ) < 0.015f * 0.015f) {
+                                        spaceTurn = true;
+                                    }
+                                }
+                            }
+                            if (spaceTurn) {
+                                g_lastSpaceTurnMs.store(GetTickCount64(), std::memory_order_relaxed);
+                                g_lastSpaceTurnDeltaYawDeg.store(dYawHmd, std::memory_order_relaxed);
+                            }
+                        }
+                        s_haveStPrev = true;
+                        s_stPrevHmdYaw = curHmdYaw;
+                        std::memcpy(s_stPrevHeadPos, curHeadP, sizeof(s_stPrevHeadPos));
+                        for (int h = 0; h < 2; ++h) {
+                            s_stHavePrevHand[h] = haveHandYaw[h];
+                            s_stPrevHandYaw[h] = curHandYaw[h];
+                        }
+                    }
+                }
+
                 for (int eye = 0; eye < static_cast<int>(viewCount); ++eye) {
                     if (positionValid) {
                         const float px = eyePos[eye][0];
@@ -4049,4 +4150,13 @@ void VRBridge_ApplyDashboardStageComp(float posMeters[3], float rotMat3[9])
     snap = g_dashCompPublished;
     ReleaseSRWLockShared(&g_dashCompLock);
     ApplyDashCompTransform(snap, posMeters, rotMat3);
+}
+
+bool VRBridge_IsSpaceTurnActive(float* outDeltaYawDeg)
+{
+    const ULONGLONG last = g_lastSpaceTurnMs.load(std::memory_order_relaxed);
+    const bool active = last != 0 && (GetTickCount64() - last) < 100ull;
+    if (outDeltaYawDeg)
+        *outDeltaYawDeg = active ? g_lastSpaceTurnDeltaYawDeg.load(std::memory_order_relaxed) : 0.0f;
+    return active;
 }

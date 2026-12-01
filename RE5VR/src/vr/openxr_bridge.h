@@ -215,3 +215,7 @@ void VRBridge_WaitForNextFrameTick();
 // (Right/Up/Forward rows) into the compensated gameplay STAGE space so HMD,
 // controllers, and trackers stay in one consistent coordinate frame.
 void VRBridge_ApplyDashboardStageComp(float posMeters[3], float rotMat3[9]);
+
+// True while OVRAS SpaceTurn (or similar external STAGE playspace rotation) is
+// actively rotating the STAGE coordinate system around the player.
+bool VRBridge_IsSpaceTurnActive(float* outDeltaYawDeg = nullptr);

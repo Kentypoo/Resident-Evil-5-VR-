@@ -1,4 +1,5 @@
 #include "fade_patch.h"
+#include "d3d9_hooks.h"
 #include "../util/log.h"
 #include "../render/stereo_test.h"
 
@@ -328,7 +329,7 @@ void FadePatch_Install()
         Log_Printf("FadePatch_Install: MH_CreateHook failed -> %d", static_cast<int>(st));
         return;
     }
-    st = MH_EnableHook(target);
+    st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
     Log_Printf("FadePatch_Install: SetVisibility hook enabled -> %d (target=%p)", static_cast<int>(st), target);
 
     // ApplyVisibility. Expected prologue: mov eax,ds:[0123457Ch] - an
@@ -349,7 +350,7 @@ void FadePatch_Install()
         Log_Printf("FadePatch_Install: MH_CreateHook(ApplyVisibility) failed -> %d", static_cast<int>(st));
         return;
     }
-    st = MH_EnableHook(applyTarget);
+    st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(applyTarget) : MH_EnableHook(applyTarget);
     Log_Printf("FadePatch_Install: ApplyVisibility hook enabled -> %d (target=%p)", static_cast<int>(st), applyTarget);
 
     void* proxTarget = reinterpret_cast<void*>(g_moduleBase + kOffUpdateCameraProximityFade);
@@ -369,7 +370,7 @@ void FadePatch_Install()
         Log_Printf("FadePatch_Install: MH_CreateHook(UpdateCameraProximityFade) failed -> %d", static_cast<int>(st));
         return;
     }
-    st = MH_EnableHook(proxTarget);
+    st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(proxTarget) : MH_EnableHook(proxTarget);
     Log_Printf("FadePatch_Install: UpdateCameraProximityFade hook enabled -> %d (target=%p)", static_cast<int>(st),
         proxTarget);
 }

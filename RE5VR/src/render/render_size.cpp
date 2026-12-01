@@ -176,24 +176,31 @@ BYTE* FindCutsceneAspect()
     const HMODULE exe = GetModuleHandleA(nullptr);
     const auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(exe);
     const auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(reinterpret_cast<BYTE*>(exe) + dos->e_lfanew);
-    BYTE* p = reinterpret_cast<BYTE*>(exe);
-    const BYTE* end = p + nt->OptionalHeader.SizeOfImage;
-    constexpr BYTE kPattern[] = { 0x00, 0x00, 0x10, 0x3F, 0xAC };
-    while (p < end) {
-        MEMORY_BASIC_INFORMATION mbi = {};
-        if (!VirtualQuery(p, &mbi, sizeof(mbi)))
-            break;
-        BYTE* rb = static_cast<BYTE*>(mbi.BaseAddress);
-        BYTE* re = (std::min)(rb + mbi.RegionSize, const_cast<BYTE*>(end));
-        const bool readable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
-        if (readable) {
-            for (BYTE* q = (std::max)(rb, p); q + sizeof(kPattern) <= re; ++q)
-                if (memcmp(q, kPattern, sizeof(kPattern)) == 0)
-                    return q;
+    BYTE* base = reinterpret_cast<BYTE*>(exe);
+    const BYTE* end = base + nt->OptionalHeader.SizeOfImage;
+    constexpr BYTE kLegacyPattern[] = { 0x00, 0x00, 0x10, 0x3F, 0xAC };
+    constexpr BYTE kSteamPattern[] = { 0x00, 0x00, 0x10, 0x3F, 0x00, 0x60, 0xEA, 0x46 };
+    const auto scan = [&](const BYTE* pat, size_t len) -> BYTE* {
+        BYTE* p = base;
+        while (p < end) {
+            MEMORY_BASIC_INFORMATION mbi = {};
+            if (!VirtualQuery(p, &mbi, sizeof(mbi)))
+                break;
+            BYTE* rb = static_cast<BYTE*>(mbi.BaseAddress);
+            BYTE* re = (std::min)(rb + mbi.RegionSize, const_cast<BYTE*>(end));
+            const bool readable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
+            if (readable) {
+                for (BYTE* q = (std::max)(rb, p); q + len <= re; ++q)
+                    if (memcmp(q, pat, len) == 0)
+                        return q;
+            }
+            p = re;
         }
-        p = re;
-    }
-    return nullptr;
+        return nullptr;
+    };
+    if (BYTE* hit = scan(kLegacyPattern, sizeof(kLegacyPattern)))
+        return hit;
+    return scan(kSteamPattern, sizeof(kSteamPattern));
 }
 
 void SetCutsceneInvAspect(float value)

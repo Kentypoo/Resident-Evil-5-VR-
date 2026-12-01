@@ -293,6 +293,8 @@ void ApplySettings(const AllSettings& in)
     X("Camera", "ThirdPersonLadders", cam.tpLadders)                 \
     X("Camera", "ThirdPersonPickups", cam.tpPickups)                 \
     X("Camera", "ThirdPersonJumping", cam.tpJumping)                 \
+    X("Camera", "ThirdPersonDoorsAndChests", cam.tpDoorsAndChests)   \
+    X("Camera", "ThirdPersonKnockdown", cam.tpKnockdown)             \
     X("Camera", "FlatFov", cam.flatFovDeg)                           \
     X("Camera", "FlatEyeHeight", cam.flatEyeUp)                      \
     X("Camera", "FlatEyeForward", cam.flatEyeAhead)                  \
@@ -2071,6 +2073,8 @@ void DrawVrTab(AllSettings& s, bool& changed)
     changed |= ImGui::Checkbox("Ladders", &s.cam.tpLadders);
     changed |= ImGui::Checkbox("Picking up items", &s.cam.tpPickups);
     changed |= ImGui::Checkbox("Jumping / climbing", &s.cam.tpJumping);
+    changed |= ImGui::Checkbox("Doors & chests", &s.cam.tpDoorsAndChests);
+    changed |= ImGui::Checkbox("When knocked down", &s.cam.tpKnockdown);
     ImGui::Unindent();
     ImGui::EndDisabled();
 
