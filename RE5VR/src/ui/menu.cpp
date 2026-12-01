@@ -1348,39 +1348,80 @@ void RenderToBackbuffer(IDirect3DDevice9* dev, const Layout& L)
                         eyePosRef[axis] += v.positionMeters[k] * pFrame[axis * 3 + k];
                 const float halfX0 = eye ? halfW : 0.0f;
 
-                MenuQuadVertex quad[4];
-                bool ok = true;
+                constexpr float kNearZ = 0.05f;
+                struct ClipVert {
+                    float vx, vy, vz, u, v;
+                };
+                const float kSx[4] = { -1.0f,  1.0f,  1.0f, -1.0f };
+                const float kSy[4] = {  1.0f,  1.0f, -1.0f, -1.0f };
+                const float kU[4]  = {  0.0f, uvMaxU, uvMaxU,  0.0f };
+                const float kV[4]  = {  0.0f,  0.0f, uvMaxV, uvMaxV };
+                ClipVert poly[4];
                 for (int c = 0; c < 4; ++c) {
-                    const float sx = (c == 0 || c == 2) ? -1.0f : 1.0f;
-                    const float sy = (c < 2) ? 1.0f : -1.0f;
                     float p[3];
                     for (int i = 0; i < 3; ++i)
-                        p[i] = g_menuAnchorPos[i] + g_menuAnchorRight[i] * (g_menuHalfWm * sx) - eyePosRef[i];
-                    p[1] += g_menuHalfHm * sy;
-                    const float vx = p[0] * E[0] + p[1] * E[1] + p[2] * E[2];
-                    const float vy = p[0] * E[3] + p[1] * E[4] + p[2] * E[5];
-                    const float vz = p[0] * E[6] + p[1] * E[7] + p[2] * E[8];
-                    if (vz < 0.05f) {
-                        ok = false;
-                        break;
-                    }
-                    const float ndcX = (2.0f * (vx / vz) - (tr + tl)) / (tr - tl);
-                    const float ndcY = (2.0f * (vy / vz) - (tu + td)) / (tu - td);
-                    quad[c].x = halfX0 + (ndcX + 1.0f) * 0.5f * halfW;
-                    quad[c].y = (1.0f - ndcY) * 0.5f * fullH;
-                    quad[c].z = 0.5f;
-                    quad[c].rhw = 1.0f / vz;
-                    quad[c].u = (c == 0 || c == 2) ? 0.0f : uvMaxU;
-                    quad[c].v = (c < 2) ? 0.0f : uvMaxV;
+                        p[i] = g_menuAnchorPos[i] + g_menuAnchorRight[i] * (g_menuHalfWm * kSx[c]) - eyePosRef[i];
+                    p[1] += g_menuHalfHm * kSy[c];
+                    poly[c] = {
+                        p[0] * E[0] + p[1] * E[1] + p[2] * E[2],
+                        p[0] * E[3] + p[1] * E[4] + p[2] * E[5],
+                        p[0] * E[6] + p[1] * E[7] + p[2] * E[8],
+                        kU[c],
+                        kV[c]
+                    };
                 }
-                if (!ok)
+
+                ClipVert clipped[8];
+                int outCount = 0;
+                for (int i = 0; i < 4; ++i) {
+                    const ClipVert& a = poly[i];
+                    const ClipVert& b = poly[(i + 1) & 3];
+                    const bool aIn = a.vz >= kNearZ;
+                    const bool bIn = b.vz >= kNearZ;
+                    if (aIn && bIn) {
+                        clipped[outCount++] = b;
+                    } else if (aIn && !bIn) {
+                        const float t = (kNearZ - a.vz) / (b.vz - a.vz);
+                        clipped[outCount++] = {
+                            a.vx + (b.vx - a.vx) * t,
+                            a.vy + (b.vy - a.vy) * t,
+                            kNearZ,
+                            a.u + (b.u - a.u) * t,
+                            a.v + (b.v - a.v) * t
+                        };
+                    } else if (!aIn && bIn) {
+                        const float t = (kNearZ - a.vz) / (b.vz - a.vz);
+                        clipped[outCount++] = {
+                            a.vx + (b.vx - a.vx) * t,
+                            a.vy + (b.vy - a.vy) * t,
+                            kNearZ,
+                            a.u + (b.u - a.u) * t,
+                            a.v + (b.v - a.v) * t
+                        };
+                        clipped[outCount++] = b;
+                    }
+                }
+                if (outCount < 3)
                     continue;
+
+                MenuQuadVertex fan[8];
+                for (int c = 0; c < outCount; ++c) {
+                    const ClipVert& cv = clipped[c];
+                    const float ndcX = (2.0f * (cv.vx / cv.vz) - (tr + tl)) / (tr - tl);
+                    const float ndcY = (2.0f * (cv.vy / cv.vz) - (tu + td)) / (tu - td);
+                    fan[c].x = halfX0 + (ndcX + 1.0f) * 0.5f * halfW;
+                    fan[c].y = (1.0f - ndcY) * 0.5f * fullH;
+                    fan[c].z = 0.5f;
+                    fan[c].rhw = 1.0f / cv.vz;
+                    fan[c].u = cv.u;
+                    fan[c].v = cv.v;
+                }
 
                 RECT half = { static_cast<LONG>(halfX0), 0, static_cast<LONG>(halfX0 + halfW),
                     static_cast<LONG>(fullH) };
                 dev->SetScissorRect(&half);
                 dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
-                dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(MenuQuadVertex));
+                dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, outCount - 2, fan, sizeof(MenuQuadVertex));
             }
 
             dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);

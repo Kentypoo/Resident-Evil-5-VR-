@@ -55,9 +55,9 @@ constexpr uintptr_t kOffCameraGetProjectionMatrix = 0x435C50;
 constexpr uintptr_t kRetOffShadowBuildCascadeProj = 0x2398C6;
 
 constexpr float kVrMainEffectiveProj22 = 3.2f;
-constexpr float kShadowCascadeEffectiveProj22 = 1.732f; // cot(60 deg / 2), matches shadow FOV
-constexpr float kShadowCascadeMaxFovDeg = 60.0f;        // tight crisp cascades (~2.65x smaller area than 80 deg @ 2.0)
-constexpr float kShadowCascadeMaxAspect = 1.45f;        // replaces bogus 2.000 SBS double-wide backbuffer aspect
+constexpr float kShadowCascadeEffectiveProj22 = 1.150f; // cot(82 deg / 2), matches shadow FOV
+constexpr float kShadowCascadeMaxFovDeg = 82.0f;        // covers downward pitch off ledges & across feet
+constexpr float kShadowCascadeMaxAspect = 1.60f;        // replaces bogus 2.000 SBS double-wide backbuffer aspect
 
 typedef bool(__fastcall* SphereVisible_t)(void* camera, void* edxUnused, const float* sphere);
 SphereVisible_t g_origSphereVisible = nullptr;
@@ -798,9 +798,9 @@ extern "C" void __cdecl ShadowRecvPrepared(void* renderCtx)
         }
         *reinterpret_cast<float*>(renderView + 0x1F0) = vrLodScale;
 
-        // Pad the 6 shadow-receiver planes by 3m around the pulled-back Cascade 0 view
-        // so floor directly below Chris never culls or flickers during fast head turns.
-        ExpandPlanesInPlace(reinterpret_cast<float(*)[4]>(renderView + 0x180), 300.0f);
+        // Pad the 6 shadow-receiver planes by 1.2m around the Cascade 0 view
+        // so floor directly below Chris stays covered without drawing 3m outside Cascade 0 UVs.
+        ExpandPlanesInPlace(reinterpret_cast<float(*)[4]>(renderView + 0x180), 120.0f);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }

@@ -43,6 +43,7 @@ void StereoTest_NotePresented();
 // Call right after every IDirect3DDevice9::Present: latches the head pose
 // that every draw of the next frame will use.
 void StereoTest_OnPresent();
+unsigned StereoTest_GetPresentCount();
 
 // Hold the camera matrix to a human turning speed, in place, before anything
 // downstream sees it. Called from the shader constant hook for register 0,

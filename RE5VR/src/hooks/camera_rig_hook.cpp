@@ -7656,6 +7656,7 @@ bool IsShadowFrustumViewCaller(DWORD exeOffset)
     case 0x22EBC6: // uShadow mode 0 |dot(camFwd, lightDir)| split
     case 0x2301E7: // uShadow mode 2 camFwd
     case 0x23023C: // uShadow mode 2 eye
+    case 0x23850E: // uShadow receiver dot(camFwd, lightDir)^2
     case 0x2396E7: // uShadow::BuildCascadeProj eye
     case 0x2397FC: // uShadow::BuildCascadeProj camFwd
     case 0x2398D9: // uShadow::BuildCascadeProj view*proj corners
@@ -8940,6 +8941,16 @@ bool BuildShadowCascadeView(void* self, float* out)
     if (!g_vrActive.load(std::memory_order_relaxed) || !self || !out || CameraRigHook_InScriptedCamera())
         return false;
 
+    static void* s_cachedSelf = nullptr;
+    static unsigned s_cachedFrame = ~0u;
+    static bool s_haveCachedMat = false;
+    static float s_cachedShadowMat[16] = {};
+    const unsigned frameNow = StereoTest_GetPresentCount();
+    if (s_haveCachedMat && s_cachedSelf == self && s_cachedFrame == frameNow) {
+        std::memcpy(out, s_cachedShadowMat, sizeof(s_cachedShadowMat));
+        return true;
+    }
+
     float eye[3] = {};
     float fwd[3] = { 0.0f, 0.0f, 1.0f };
     bool haveCached = false;
@@ -8989,15 +9000,15 @@ bool BuildShadowCascadeView(void* self, float* out)
     float hx = s_lastShadowHx;
     float hz = s_lastShadowHz;
     const float flatLen = std::sqrt(fwd[0] * fwd[0] + fwd[2] * fwd[2]);
-    if (flatLen > 0.15f) {
+    if (flatLen > 0.30f) {
         hx = fwd[0] / flatLen;
         hz = fwd[2] / flatLen;
         s_lastShadowHx = hx;
         s_lastShadowHz = hz;
     }
 
-    const float pullBack = (CameraRigHook_IsCurrentPlayerInThirdPersonAction() || !g_enabled) ? 65.0f : 260.0f;
-    const float py = (std::max)(-0.309f, (std::min)(0.259f, fwd[1]));
+    const float pullBack = (CameraRigHook_IsCurrentPlayerInThirdPersonAction() || !g_enabled) ? 65.0f : 160.0f;
+    const float py = (std::max)(-0.707f, (std::min)(0.259f, fwd[1]));
     const float cosP = std::sqrt((std::max)(0.0f, 1.0f - py * py));
     const float shadowDir[3] = { hx * cosP, py, hz * cosP };
     const float shadowEye[3] = { eye[0] - hx * pullBack, eye[1] + 25.0f, eye[2] - hz * pullBack };
@@ -9012,6 +9023,10 @@ bool BuildShadowCascadeView(void* self, float* out)
     std::memcpy(fake + 0x40, worldUp, sizeof(worldUp));
     std::memcpy(fake + 0x50, shadowTarget, sizeof(shadowTarget));
     g_origGetViewMatrix(fake, out);
+    std::memcpy(s_cachedShadowMat, out, sizeof(s_cachedShadowMat));
+    s_cachedSelf = self;
+    s_cachedFrame = frameNow;
+    s_haveCachedMat = true;
     return true;
 }
 

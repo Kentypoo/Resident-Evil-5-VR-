@@ -2753,33 +2753,74 @@ void ComposeTheatreNow(IDirect3DDevice9* dev)
             E[2] * side + E[8] * kNeckForwardMeters
         };
 
-        TheatreVertex quad[4];
-        bool ok = true;
+        constexpr float kNearZ = 0.05f;
+        struct ClipVert {
+            float vx, vy, vz, u, v;
+        };
+        constexpr float kSx[4] = { -1.0f,  1.0f,  1.0f, -1.0f };
+        constexpr float kSy[4] = {  1.0f,  1.0f, -1.0f, -1.0f };
+        constexpr float kU[4]  = {  0.0f,  1.0f,  1.0f,  0.0f };
+        constexpr float kV[4]  = {  0.0f,  0.0f,  1.0f,  1.0f };
+        ClipVert poly[4];
         for (int c = 0; c < 4; ++c) {
-            const float sx = (c == 0 || c == 2) ? -1.0f : 1.0f;
-            const float sy = (c < 2) ? 1.0f : -1.0f;
             float p[3];
             for (int i = 0; i < 3; ++i)
-                p[i] = g_screenFwd[i] * (dist + kNeckForwardMeters) + g_screenRight[i] * (halfWm * sx) - eyeAt[i];
-            p[1] += halfHm * sy;
-            const float vx = p[0] * E[0] + p[1] * E[1] + p[2] * E[2];
-            const float vy = p[0] * E[3] + p[1] * E[4] + p[2] * E[5];
-            const float vz = p[0] * E[6] + p[1] * E[7] + p[2] * E[8];
-            if (vz < 0.05f) { // a corner level with or behind the eye
-                ok = false;
-                break;
-            }
-            const float ndcX = (2.0f * (vx / vz) - (tr + tl)) / (tr - tl);
-            const float ndcY = (2.0f * (vy / vz) - (tu + td)) / (tu - td);
-            quad[c].x = halfX0 + (ndcX + 1.0f) * 0.5f * halfW;
-            quad[c].y = (1.0f - ndcY) * 0.5f * fullH;
-            quad[c].z = 0.5f;
-            quad[c].rhw = 1.0f / vz;
-            quad[c].u = (c == 0 || c == 2) ? 0.0f : 1.0f;
-            quad[c].v = (c < 2) ? 0.0f : 1.0f;
+                p[i] = g_screenFwd[i] * (dist + kNeckForwardMeters) + g_screenRight[i] * (halfWm * kSx[c]) - eyeAt[i];
+            p[1] += halfHm * kSy[c];
+            poly[c] = {
+                p[0] * E[0] + p[1] * E[1] + p[2] * E[2],
+                p[0] * E[3] + p[1] * E[4] + p[2] * E[5],
+                p[0] * E[6] + p[1] * E[7] + p[2] * E[8],
+                kU[c],
+                kV[c]
+            };
         }
-        if (!ok)
+
+        ClipVert clipped[8];
+        int outCount = 0;
+        for (int i = 0; i < 4; ++i) {
+            const ClipVert& a = poly[i];
+            const ClipVert& b = poly[(i + 1) & 3];
+            const bool aIn = a.vz >= kNearZ;
+            const bool bIn = b.vz >= kNearZ;
+            if (aIn && bIn) {
+                clipped[outCount++] = b;
+            } else if (aIn && !bIn) {
+                const float t = (kNearZ - a.vz) / (b.vz - a.vz);
+                clipped[outCount++] = {
+                    a.vx + (b.vx - a.vx) * t,
+                    a.vy + (b.vy - a.vy) * t,
+                    kNearZ,
+                    a.u + (b.u - a.u) * t,
+                    a.v + (b.v - a.v) * t
+                };
+            } else if (!aIn && bIn) {
+                const float t = (kNearZ - a.vz) / (b.vz - a.vz);
+                clipped[outCount++] = {
+                    a.vx + (b.vx - a.vx) * t,
+                    a.vy + (b.vy - a.vy) * t,
+                    kNearZ,
+                    a.u + (b.u - a.u) * t,
+                    a.v + (b.v - a.v) * t
+                };
+                clipped[outCount++] = b;
+            }
+        }
+        if (outCount < 3)
             continue;
+
+        TheatreVertex fan[8];
+        for (int c = 0; c < outCount; ++c) {
+            const ClipVert& cv = clipped[c];
+            const float ndcX = (2.0f * (cv.vx / cv.vz) - (tr + tl)) / (tr - tl);
+            const float ndcY = (2.0f * (cv.vy / cv.vz) - (tu + td)) / (tu - td);
+            fan[c].x = halfX0 + (ndcX + 1.0f) * 0.5f * halfW;
+            fan[c].y = (1.0f - ndcY) * 0.5f * fullH;
+            fan[c].z = 0.5f;
+            fan[c].rhw = 1.0f / cv.vz;
+            fan[c].u = cv.u;
+            fan[c].v = cv.v;
+        }
 
         // Its own half and nothing else, so a screen at the edge of your view
         // cannot spill into the other eye.
@@ -2787,7 +2828,7 @@ void ComposeTheatreNow(IDirect3DDevice9* dev)
             static_cast<LONG>(fullH) };
         dev->SetScissorRect(&half);
         dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
-        dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(TheatreVertex));
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, outCount - 2, fan, sizeof(TheatreVertex));
     }
 
     dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
@@ -2946,6 +2987,11 @@ bool StereoTest_TheatreHeld()
 bool StereoTest_IsInTheatre()
 {
     return g_inTheatre;
+}
+
+unsigned StereoTest_GetPresentCount()
+{
+    return g_presentCount;
 }
 
 void StereoTest_RecenterTheatre()
