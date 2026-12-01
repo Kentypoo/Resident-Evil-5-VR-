@@ -51,6 +51,9 @@ constexpr uintptr_t kOffHavokWorldLock         = 0x00938350; // hkpWorld::lock
 constexpr uintptr_t kOffHavokWorldUnlock       = 0x00937130; // hkpWorld::unlock
 constexpr uintptr_t kOffHavokEntityActivate    = 0x0093ef10; // hkpEntity::activate (0x00d3ef10)
 constexpr uintptr_t kOffUOmBreakDtiNamePtr     = 0x00df7ff4; // uOmBreak MtDTI name pointer (0x011f7ff4)
+constexpr uintptr_t kOffUOmHavokDtiNamePtr     = 0x00dfca10; // uOmHavok MtDTI name pointer (0x011fca10)
+constexpr uintptr_t kOffUObjModelDtiNamePtr    = 0x00df74d0; // uObjModel MtDTI name pointer (0x011f74d0)
+constexpr uintptr_t kOffSUnitPtr               = 0x00e340b0; // sUnit* singleton (0x012340b0)
 constexpr uintptr_t kOffUOmBreakHit            = 0x006943b0; // uOmBreak::BreakOnHit (0x00a943b0)
 constexpr uintptr_t kOffUOmHavokBaseHit        = 0x006d7fa0; // uOmHavok::slot65 (0x00ad7fa0)
 constexpr uintptr_t kOffUOmRollHit             = 0x006ef320; // uOmRoll::slot65 (0x00aef320)
@@ -174,6 +177,7 @@ struct alignas(16) PushHitPod {
     float worldPt[3];
     float hitNormal[3];
     HavokMotionApplyPointImpulse_t applyFn;
+    UOmBreakHit_t specialHitFn;
     int ctrlIdx;
     float dvMag;
     float pusherSpeed;
@@ -228,6 +232,25 @@ static const char* GetUnitDtiName(void* unit)
     return name;
 }
 
+static bool UnitInheritsFromDtiNamePtr(void* unit, uintptr_t dtiNamePtrRva)
+{
+    if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
+        return false;
+    const void* targetName = *reinterpret_cast<const void* const*>(g_moduleBase + dtiNamePtrRva);
+    if (!targetName || reinterpret_cast<uintptr_t>(targetName) < 0x10000)
+        return false;
+    const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
+    if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000 || !IsValidHavokCodePtr(vtbl[4]))
+        return false;
+    const unsigned char* dti = reinterpret_cast<MtObjGetDti_t>(vtbl[4])(unit, nullptr);
+    for (int hop = 0; hop < 16 && dti && reinterpret_cast<uintptr_t>(dti) >= 0x10000; ++hop) {
+        if (*reinterpret_cast<const void* const*>(dti + 4) == targetName)
+            return true;
+        dti = *reinterpret_cast<const unsigned char* const*>(dti + 0x10);
+    }
+    return false;
+}
+
 static bool IsUnbrokenUOmBreak(void* unit, UOmBreakHit_t* outBreakFn, const char** outDtiName)
 {
     if (outDtiName)
@@ -263,7 +286,8 @@ static bool IsUnbrokenUOmBreak(void* unit, UOmBreakHit_t* outBreakFn, const char
 
     if (outDtiName)
         *outDtiName = dtiName;
-    *outBreakFn = reinterpret_cast<UOmBreakHit_t>(vtbl[65]);
+    if (outBreakFn)
+        *outBreakFn = reinterpret_cast<UOmBreakHit_t>(vtbl[65]);
     return true;
 }
 
@@ -271,6 +295,10 @@ static bool IsPushableUOmHavok(void* unit)
 {
     if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
         return false;
+    if (IsUnbrokenUOmBreak(unit, nullptr, nullptr))
+        return false;
+    if (UnitInheritsFromDtiNamePtr(unit, kOffUOmHavokDtiNamePtr))
+        return true;
     const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
     if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000)
         return false;
@@ -278,6 +306,21 @@ static bool IsPushableUOmHavok(void* unit)
     return fn65 == (g_moduleBase + kOffUOmRollHit)
         || fn65 == (g_moduleBase + kOffUOmPileHit)
         || fn65 == (g_moduleBase + kOffUOmHavokBaseHit);
+}
+
+static UOmBreakHit_t GetPileOrRollHitFn(void* unit, bool requireUnexposed)
+{
+    if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
+        return nullptr;
+    const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
+    if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000)
+        return nullptr;
+    const uintptr_t fn65 = vtbl[65];
+    if (fn65 != (g_moduleBase + kOffUOmPileHit) && fn65 != (g_moduleBase + kOffUOmRollHit))
+        return nullptr;
+    if (requireUnexposed && *reinterpret_cast<const uint8_t*>(static_cast<const unsigned char*>(unit) + 0x19E0) != 0)
+        return nullptr;
+    return reinterpret_cast<UOmBreakHit_t>(fn65);
 }
 
 static bool ComputeClosestAabbContact(const PushPrimitive& prim, const HkAabbPod& aabb, float maxRadius,
@@ -709,6 +752,7 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
                     best.rb = rbVoid;
                     best.userData = userData;
                     best.applyFn = applyImpulse;
+                    best.specialHitFn = nullptr;
                     best.mass = 1.0f / invMass;
                     best.radius = objRadius;
                     best.mtype = mtype;
@@ -739,6 +783,12 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
                     }
 
                     if (best.dvMag > 0.0f) {
+                        if (attacker && userData) {
+                            if (isWakeableProp)
+                                best.specialHitFn = GetPileOrRollHitFn(userData, false);
+                            else if (best.isWeapon || best.dvMag >= 0.8f)
+                                best.specialHitFn = GetPileOrRollHitFn(userData, true);
+                        }
                         hits[hitCount++] = best;
                     }
                 }
@@ -746,7 +796,9 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
         }
 
         for (int i = 0; i < hitCount; ++i) {
-            if (hits[i].useHavokBaseHit) {
+            if (hits[i].specialHitFn && attacker) {
+                hits[i].specialHitFn(hits[i].userData, nullptr, hits[i].rb, hits[i].imp, hits[i].pt, attacker, 1);
+            } else if (hits[i].useHavokBaseHit) {
                 g_havokBaseHit(hits[i].userData, nullptr, hits[i].rb, hits[i].imp, hits[i].pt, attacker, 1);
             } else {
                 g_entityActivate(hits[i].rb, nullptr);
@@ -1013,7 +1065,7 @@ static bool FindRigidBodyInWorldLocked(void* world, void* targetRb, uint8_t* out
 static bool FindNearestGrabbableRbLocked(void* world, void* attacker, const float palmMeters[3], void** outRb,
     uint8_t* outMtype, void** outUserData, float outCom[3])
 {
-    constexpr float kGrabRadiusSq = 0.18f * 0.18f;
+    constexpr float kGrabRadiusSq = 0.26f * 0.26f;
     float bestD2 = kGrabRadiusSq;
     void* bestRb = nullptr;
     uint8_t bestMtype = 0;
@@ -1078,7 +1130,7 @@ static bool FindNearestGrabbableRbLocked(void* world, void* attacker, const floa
                     const float dx = com[0] - palmMeters[0];
                     const float dy = com[1] - palmMeters[1];
                     const float dz = com[2] - palmMeters[2];
-                    const float broadR = objRadius + 0.35f;
+                    const float broadR = objRadius + 0.50f;
                     if (dx * dx + dy * dy + dz * dz > broadR * broadR)
                         continue;
 
@@ -1149,12 +1201,18 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
     const int armIdx = charLeftHanded ? 1 : 0;
     const int ctrlIdx = swapHands ? (1 - armIdx) : armIdx;
     const bool grabHeld = XrInput_IsOffHandWorldGrabHeld();
+    static bool s_prevGrabHeld = false;
+    const bool grabRising = grabHeld && !s_prevGrabHeld;
+    s_prevGrabHeld = grabHeld;
     const bool handOk = geom.handValid[armIdx] && IsFinite3(geom.handPos[armIdx]) && IsFinite3(geom.handVel[armIdx]);
 
     if (g_heldProp.active && g_heldProp.world != world)
         ClearOffHandHeldProp();
 
     if (!grabHeld || !handOk) {
+        if (grabRising && !handOk) {
+            Log_Printf("HandPhysics: OFF-HAND GRAB MISS (handOk=0 arm=%d)", armIdx);
+        }
         if (g_heldProp.active && g_heldProp.rb && g_heldProp.world == world) {
             float throwPulse = 0.0f;
             const float handVelM[3] = {
@@ -1235,9 +1293,9 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
         const bool found = FindNearestGrabbableRbLocked(world, attacker, palmM, &candRb, &mtype, &userData, candCom);
         if (found) {
             if ((mtype == 6 || mtype == 7) && attacker && g_havokBaseHit && IsPushableUOmHavok(userData)) {
-                alignas(16) float zeroImp[4] = { 0.0f, 0.05f, 0.0f, 0.0f };
+                alignas(16) float wakeImp[4] = { 0.0f, 0.25f, 0.0f, 0.0f };
                 alignas(16) float hitPt[4] = { candCom[0], candCom[1], candCom[2], 0.0f };
-                g_havokBaseHit(userData, nullptr, candRb, zeroImp, hitPt, attacker, 1);
+                g_havokBaseHit(userData, nullptr, candRb, wakeImp, hitPt, attacker, 1);
             } else {
                 g_entityActivate(candRb, nullptr);
             }
@@ -1271,6 +1329,9 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
             g_offHandGrabbingProp.store(true, std::memory_order_release);
             XrInput_Pulse(ctrlIdx, 0.35f, 0.03f);
             Log_Printf("HandPhysics: OFF-HAND GRABBED rb=%p (%s)", candRb, GetUnitDtiName(userData));
+        } else if (grabRising) {
+            Log_Printf("HandPhysics: OFF-HAND GRAB MISS (handOk=1 palm=%.2f,%.2f,%.2f)",
+                palmM[0], palmM[1], palmM[2]);
         }
         return;
     }
@@ -1282,7 +1343,7 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
     if (!FindRigidBodyInWorldLocked(world, g_heldProp.rb, &mtype, &userData)) {
         stillValid = false;
     } else if ((mtype == 6 || mtype == 7) && attacker && g_havokBaseHit && IsPushableUOmHavok(userData)) {
-        alignas(16) float wakeImp[4] = { 0.0f, 0.05f, 0.0f, 0.0f };
+        alignas(16) float wakeImp[4] = { 0.0f, 0.25f, 0.0f, 0.0f };
         alignas(16) float wakePt[4] = { palmM[0], palmM[1], palmM[2], 0.0f };
         g_havokBaseHit(userData, nullptr, g_heldProp.rb, wakeImp, wakePt, attacker, 1);
     } else if ((mtype >= 1 && mtype <= 5) || mtype == 8) {
@@ -1386,7 +1447,7 @@ static bool IsKnifeWeaponId(int wid)
 }
 
 static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry& geom, bool swapHands,
-    float outPulse[2], bool outBreakPulse[2], void* skipRb = nullptr)
+    float outPulse[2], bool outBreakPulse[2], void* skipRb = nullptr, int skipHandArm = -1)
 {
     outPulse[0] = 0.0f;
     outPulse[1] = 0.0f;
@@ -1401,6 +1462,8 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
 
     const char* handTags[2] = { "left hand", "right hand" };
     for (int i = 0; i < 2; ++i) {
+        if (i == skipHandArm)
+            continue;
         if (!geom.handValid[i] || !IsFinite3(geom.handPos[i]) || !IsFinite3(geom.handVel[i]))
             continue;
         PushPrimitive& pr = prims[primCount++];
@@ -1457,12 +1520,6 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
         kMaxBreakHits, &broken, skipRb);
     g_worldUnlock(world, nullptr);
 
-    void* player = nullptr;
-    void* weapon = nullptr;
-    int weaponId = -1;
-    const bool haveGun = ArmIk_GetLocalPlayerAndWeapon(&player, &weapon, &weaponId)
-        && !IsKnifeWeaponId(weaponId);
-
     if (applied > 0) {
         static ULONGLONG s_lastLogMs = 0;
         static int s_logCount = 0;
@@ -1471,13 +1528,6 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
             const int c = hits[i].ctrlIdx;
             if (c >= 0 && c <= 1 && hits[i].dvMag > outPulse[c])
                 outPulse[c] = hits[i].dvMag;
-            if (haveGun && hits[i].isWeapon && hits[i].pusherSpeed >= 0.55f
-                && (now - g_lastGunWorldImpactMs >= 190ull)) {
-                if (SpawnGunWorldImpactVfxAndSe(hits[i].worldPt, hits[i].hitNormal, 0x10u)) {
-                    g_lastGunWorldImpactMs = now;
-                    std::memcpy(g_lastGunWorldImpactPos, hits[i].worldPt, sizeof(g_lastGunWorldImpactPos));
-                }
-            }
             if (s_logCount < 5 || (now - s_lastLogMs >= 3000ull)) {
                 ++s_logCount;
                 s_lastLogMs = now;
@@ -1489,18 +1539,10 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
         }
     }
 
-    const ULONGLONG nowBreak = GetTickCount64();
     for (int i = 0; i < broken; ++i) {
         const int c = breakHits[i].ctrlIdx;
         if (c >= 0 && c <= 1)
             outBreakPulse[c] = true;
-        if (haveGun && breakHits[i].isWeapon && breakHits[i].speed >= 0.55f
-            && (nowBreak - g_lastGunWorldImpactMs >= 190ull)) {
-            if (SpawnGunWorldImpactVfxAndSe(breakHits[i].worldPt, breakHits[i].hitNormal, 0x20u)) {
-                g_lastGunWorldImpactMs = nowBreak;
-                std::memcpy(g_lastGunWorldImpactPos, breakHits[i].worldPt, sizeof(g_lastGunWorldImpactPos));
-            }
-        }
         Log_Printf("HandPhysics: BROKE %s=%p (rb=%p mtype=%u) via %s at %.2f m/s",
             breakHits[i].dtiName ? breakHits[i].dtiName : "uOmBreak", breakHits[i].omBreak, breakHits[i].rb,
             static_cast<unsigned>(breakHits[i].mtype), breakHits[i].tag ? breakHits[i].tag : "hand",
@@ -1510,21 +1552,7 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
 
 static bool IsUEnemyUnit(void* unit)
 {
-    if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
-        return false;
-    const void* targetName = *reinterpret_cast<const void* const*>(g_moduleBase + kOffUEnemyDtiNamePtr);
-    if (!targetName || reinterpret_cast<uintptr_t>(targetName) < 0x10000)
-        return false;
-    const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
-    if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000 || !IsValidHavokCodePtr(vtbl[4]))
-        return false;
-    const unsigned char* dti = reinterpret_cast<MtObjGetDti_t>(vtbl[4])(unit, nullptr);
-    for (int hop = 0; hop < 16 && dti && reinterpret_cast<uintptr_t>(dti) >= 0x10000; ++hop) {
-        if (*reinterpret_cast<const void* const*>(dti + 4) == targetName)
-            return true;
-        dti = *reinterpret_cast<const unsigned char* const*>(dti + 0x10);
-    }
-    return false;
+    return UnitInheritsFromDtiNamePtr(unit, kOffUEnemyDtiNamePtr);
 }
 
 struct GunBashCooldownEntry {
@@ -1840,6 +1868,470 @@ static void TryGunBashEnemies(const ArmIkPushGeometry& geom, bool swapHands)
     }
 }
 
+static bool IsUObjModelUnit(void* unit)
+{
+    return UnitInheritsFromDtiNamePtr(unit, kOffUObjModelDtiNamePtr);
+}
+
+static float DistSqSegmentToPoint(const float a[3], const float b[3], const float p[3], float outSegPt[3])
+{
+    const float ab[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+    const float abLenSq = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    float t = 0.0f;
+    if (abLenSq > 1e-6f) {
+        t = ((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1] + (p[2] - a[2]) * ab[2]) / abLenSq;
+        t = std::clamp(t, 0.0f, 1.0f);
+    }
+    outSegPt[0] = a[0] + ab[0] * t;
+    outSegPt[1] = a[1] + ab[1] * t;
+    outSegPt[2] = a[2] + ab[2] * t;
+    const float dx = p[0] - outSegPt[0];
+    const float dy = p[1] - outSegPt[1];
+    const float dz = p[2] - outSegPt[2];
+    return dx * dx + dy * dy + dz * dz;
+}
+
+static float DistSqSegmentToSegment(const float p1[3], const float q1[3], const float p2[3], const float q2[3],
+    float outC1[3], float outC2[3])
+{
+    const float d1[3] = { q1[0] - p1[0], q1[1] - p1[1], q1[2] - p1[2] };
+    const float d2[3] = { q2[0] - p2[0], q2[1] - p2[1], q2[2] - p2[2] };
+    const float r[3] = { p1[0] - p2[0], p1[1] - p2[1], p1[2] - p2[2] };
+    const float a = d1[0] * d1[0] + d1[1] * d1[1] + d1[2] * d1[2];
+    const float e = d2[0] * d2[0] + d2[1] * d2[1] + d2[2] * d2[2];
+    const float f = d2[0] * r[0] + d2[1] * r[1] + d2[2] * r[2];
+    float s = 0.0f, t = 0.0f;
+
+    if (a <= 1e-6f && e <= 1e-6f) {
+        std::memcpy(outC1, p1, sizeof(float) * 3);
+        std::memcpy(outC2, p2, sizeof(float) * 3);
+        return r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+    }
+    if (a <= 1e-6f) {
+        t = std::clamp(f / e, 0.0f, 1.0f);
+    } else {
+        const float c = d1[0] * r[0] + d1[1] * r[1] + d1[2] * r[2];
+        if (e <= 1e-6f) {
+            s = std::clamp(-c / a, 0.0f, 1.0f);
+        } else {
+            const float b = d1[0] * d2[0] + d1[1] * d2[1] + d1[2] * d2[2];
+            const float denom = a * e - b * b;
+            s = (denom != 0.0f) ? std::clamp((b * f - c * e) / denom, 0.0f, 1.0f) : 0.0f;
+            t = (b * s + f) / e;
+            if (t < 0.0f) {
+                t = 0.0f;
+                s = std::clamp(-c / a, 0.0f, 1.0f);
+            } else if (t > 1.0f) {
+                t = 1.0f;
+                s = std::clamp((b - c) / a, 0.0f, 1.0f);
+            }
+        }
+    }
+    for (int k = 0; k < 3; ++k) {
+        outC1[k] = p1[k] + d1[k] * s;
+        outC2[k] = p2[k] + d2[k] * t;
+    }
+    const float dx = outC1[0] - outC2[0];
+    const float dy = outC1[1] - outC2[1];
+    const float dz = outC1[2] - outC2[2];
+    return dx * dx + dy * dy + dz * dz;
+}
+
+static bool TestSegVsHitPrim(const float segA[3], const float segB[3], float padCm, const unsigned char* prim,
+    float outHitPt[3], float* outDistCm, uint32_t* outPrimType)
+{
+    if (!prim || reinterpret_cast<uintptr_t>(prim) < 0x10000)
+        return false;
+    const uint32_t primType = *reinterpret_cast<const uint32_t*>(prim + 0x04);
+    *outPrimType = primType;
+
+    if (primType == 5u) { // Sphere: center +0x10, radius +0x1C
+        const float* center = reinterpret_cast<const float*>(prim + 0x10);
+        const float radius = *reinterpret_cast<const float*>(prim + 0x1C);
+        if (!IsFinite3(center) || !std::isfinite(radius) || radius <= 0.0f || radius > 400.0f)
+            return false;
+        float segPt[3] = {};
+        const float d = std::sqrt(DistSqSegmentToPoint(segA, segB, center, segPt));
+        if (d > radius + padCm)
+            return false;
+        std::memcpy(outHitPt, center, sizeof(float) * 3);
+        *outDistCm = (std::max)(0.0f, d - radius);
+        return true;
+    }
+
+    if (primType == 6u) { // Capsule: p0 +0x10, p1 +0x20, radius +0x30
+        const float* p0 = reinterpret_cast<const float*>(prim + 0x10);
+        const float* p1 = reinterpret_cast<const float*>(prim + 0x20);
+        const float radius = *reinterpret_cast<const float*>(prim + 0x30);
+        if (!IsFinite3(p0) || !IsFinite3(p1) || !std::isfinite(radius) || radius <= 0.0f || radius > 400.0f)
+            return false;
+        float ptA[3] = {}, ptB[3] = {};
+        const float d = std::sqrt(DistSqSegmentToSegment(segA, segB, p0, p1, ptA, ptB));
+        if (d > radius + padCm)
+            return false;
+        std::memcpy(outHitPt, ptB, sizeof(float) * 3);
+        *outDistCm = (std::max)(0.0f, d - radius);
+        return true;
+    }
+
+    if (primType == 7u) { // AABB: min +0x10, max +0x20
+        const float* bMin = reinterpret_cast<const float*>(prim + 0x10);
+        const float* bMax = reinterpret_cast<const float*>(prim + 0x20);
+        if (!IsFinite3(bMin) || !IsFinite3(bMax))
+            return false;
+        for (int k = 0; k < 3; ++k) {
+            if (bMin[k] > bMax[k] || (bMax[k] - bMin[k]) > 800.0f)
+                return false;
+        }
+        float bestD2 = 1e12f;
+        float bestCp[3] = {};
+        constexpr int kSamples = 7;
+        for (int s = 0; s < kSamples; ++s) {
+            const float t = static_cast<float>(s) / static_cast<float>(kSamples - 1);
+            float cp[3] = {};
+            float d2 = 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                const float pk = segA[k] + (segB[k] - segA[k]) * t;
+                cp[k] = std::clamp(pk, bMin[k], bMax[k]);
+                const float dk = pk - cp[k];
+                d2 += dk * dk;
+            }
+            if (d2 < bestD2) {
+                bestD2 = d2;
+                std::memcpy(bestCp, cp, sizeof(bestCp));
+            }
+        }
+        const float d = std::sqrt(bestD2);
+        if (d > padCm)
+            return false;
+        std::memcpy(outHitPt, bestCp, sizeof(float) * 3);
+        *outDistCm = d;
+        return true;
+    }
+
+    if (primType == 8u) { // OBB: axes +0x10/+0x20/+0x30, center +0x40, halfExt +0x50
+        const float* axisX = reinterpret_cast<const float*>(prim + 0x10);
+        const float* axisY = reinterpret_cast<const float*>(prim + 0x20);
+        const float* axisZ = reinterpret_cast<const float*>(prim + 0x30);
+        const float* center = reinterpret_cast<const float*>(prim + 0x40);
+        const float* halfExt = reinterpret_cast<const float*>(prim + 0x50);
+        if (!IsFinite3(axisX) || !IsFinite3(axisY) || !IsFinite3(axisZ)
+            || !IsFinite3(center) || !IsFinite3(halfExt))
+            return false;
+        for (int k = 0; k < 3; ++k) {
+            if (halfExt[k] <= 0.0f || halfExt[k] > 600.0f)
+                return false;
+        }
+        float bestD2 = 1e12f;
+        float bestClamped[3] = {};
+        constexpr int kSamples = 7;
+        for (int s = 0; s < kSamples; ++s) {
+            const float t = static_cast<float>(s) / static_cast<float>(kSamples - 1);
+            float d[3] = {};
+            for (int k = 0; k < 3; ++k)
+                d[k] = (segA[k] + (segB[k] - segA[k]) * t) - center[k];
+            const float local[3] = {
+                d[0] * axisX[0] + d[1] * axisX[1] + d[2] * axisX[2],
+                d[0] * axisY[0] + d[1] * axisY[1] + d[2] * axisY[2],
+                d[0] * axisZ[0] + d[1] * axisZ[1] + d[2] * axisZ[2]
+            };
+            float clamped[3] = {};
+            float d2 = 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                clamped[k] = std::clamp(local[k], -halfExt[k], halfExt[k]);
+                const float dk = local[k] - clamped[k];
+                d2 += dk * dk;
+            }
+            if (d2 < bestD2) {
+                bestD2 = d2;
+                std::memcpy(bestClamped, clamped, sizeof(bestClamped));
+            }
+        }
+        const float dist = std::sqrt(bestD2);
+        if (dist > padCm)
+            return false;
+        for (int k = 0; k < 3; ++k) {
+            outHitPt[k] = center[k]
+                + bestClamped[0] * axisX[k]
+                + bestClamped[1] * axisY[k]
+                + bestClamped[2] * axisZ[k];
+        }
+        *outDistCm = dist;
+        return true;
+    }
+
+    return false;
+}
+
+struct BreakableHitPod {
+    void* unit;
+    const char* dtiName;
+    uint32_t primType;
+    float speed;
+};
+
+static int TryGunBashBreakablesLocked(void* player, void* weapon, const ArmIkPushGeometry& geom, bool hasSweep,
+    const float prevEnd[3], ULONGLONG nowMs, GunBashCooldownEntry* cooldowns, int maxCooldowns,
+    BreakableHitPod* outHits, int maxOutHits)
+{
+    int outCount = 0;
+    __try {
+        if (!player || !weapon || g_moduleBase == 0 || !g_gunBashReady)
+            return 0;
+        void* sUnit = *reinterpret_cast<void* const*>(g_moduleBase + kOffSUnitPtr);
+        void* pool = *reinterpret_cast<void* const*>(g_moduleBase + kOffWeaponBulletPoolPtr);
+        if (!sUnit || reinterpret_cast<uintptr_t>(sUnit) < 0x10000
+            || !pool || reinterpret_cast<uintptr_t>(pool) < 0x10000)
+            return 0;
+
+        const float startSpd = std::sqrt(geom.gunStartVel[0] * geom.gunStartVel[0]
+            + geom.gunStartVel[1] * geom.gunStartVel[1] + geom.gunStartVel[2] * geom.gunStartVel[2]) * 0.01f;
+        const float endSpd = std::sqrt(geom.gunEndVel[0] * geom.gunEndVel[0]
+            + geom.gunEndVel[1] * geom.gunEndVel[1] + geom.gunEndVel[2] * geom.gunEndVel[2]) * 0.01f;
+        const float peakSpeedMps = (std::max)(startSpd, endSpd);
+        if (peakSpeedMps < 0.85f)
+            return 0;
+
+        const float gunMid[3] = {
+            (geom.gunStart[0] + geom.gunEnd[0]) * 0.5f,
+            (geom.gunStart[1] + geom.gunEnd[1]) * 0.5f,
+            (geom.gunStart[2] + geom.gunEnd[2]) * 0.5f
+        };
+
+        float atkDir[3] = { geom.gunEndVel[0], geom.gunEndVel[1], geom.gunEndVel[2] };
+        float dirLen = std::sqrt(atkDir[0] * atkDir[0] + atkDir[1] * atkDir[1] + atkDir[2] * atkDir[2]);
+        if (dirLen <= 1e-3f) {
+            atkDir[0] = geom.gunEnd[0] - geom.gunStart[0];
+            atkDir[1] = geom.gunEnd[1] - geom.gunStart[1];
+            atkDir[2] = geom.gunEnd[2] - geom.gunStart[2];
+            dirLen = std::sqrt(atkDir[0] * atkDir[0] + atkDir[1] * atkDir[1] + atkDir[2] * atkDir[2]);
+        }
+        if (dirLen > 1e-4f) {
+            const float inv = 1.0f / dirLen;
+            atkDir[0] *= inv;
+            atkDir[1] *= inv;
+            atkDir[2] *= inv;
+        } else {
+            atkDir[0] = 0.0f;
+            atkDir[1] = 0.0f;
+            atkDir[2] = 1.0f;
+        }
+
+        const unsigned char* sUnitBytes = static_cast<const unsigned char*>(sUnit);
+        const unsigned char* weaponBytes = static_cast<const unsigned char*>(weapon);
+        const unsigned char* playerBytes = static_cast<const unsigned char*>(player);
+        const uint32_t weaponUniqueId = g_hitGetUniqueId(const_cast<unsigned char*>(weaponBytes) + 0x1290, nullptr);
+        constexpr float kPadCm = 8.0f;
+
+        for (int line = 0; line < 32 && outCount < maxOutHits; ++line) {
+            const unsigned char* entry = sUnitBytes + (line + 1) * 0x20;
+            void* unit = *reinterpret_cast<void* const*>(entry + 0x0C);
+            for (int iter = 0; iter < 512 && unit && reinterpret_cast<uintptr_t>(unit) >= 0x10000
+                && outCount < maxOutHits; ++iter) {
+                const unsigned char* ub = static_cast<const unsigned char*>(unit);
+                void* nextUnit = *reinterpret_cast<void* const*>(ub + 0x08);
+                if (unit == player || unit == weapon) {
+                    unit = nextUnit;
+                    continue;
+                }
+
+                bool onCooldown = false;
+                for (int ci = 0; ci < maxCooldowns; ++ci) {
+                    if (cooldowns[ci].enemy == unit && (nowMs - cooldowns[ci].lastHitMs) < 350ull) {
+                        onCooldown = true;
+                        break;
+                    }
+                }
+                if (onCooldown) {
+                    unit = nextUnit;
+                    continue;
+                }
+
+                const float* unitPos = reinterpret_cast<const float*>(ub + 0x30);
+                if (IsFinite3(unitPos)) {
+                    const float dx = unitPos[0] - gunMid[0];
+                    const float dy = unitPos[1] - gunMid[1];
+                    const float dz = unitPos[2] - gunMid[2];
+                    if (dx * dx + dy * dy + dz * dz > (450.0f * 450.0f)) {
+                        unit = nextUnit;
+                        continue;
+                    }
+                }
+
+                if (!IsUObjModelUnit(unit)) {
+                    unit = nextUnit;
+                    continue;
+                }
+
+                const unsigned char* cHit = ub + 0x1290;
+                uint32_t nodeCount = *reinterpret_cast<const uint32_t*>(cHit + 0x14);
+                void* const* nodes = *reinterpret_cast<void* const* const*>(cHit + 0x04);
+                if (!nodes || reinterpret_cast<uintptr_t>(nodes) < 0x10000 || nodeCount == 0u) {
+                    unit = nextUnit;
+                    continue;
+                }
+                if (nodeCount > 64u)
+                    nodeCount = 64u;
+
+                bool hitUnit = false;
+                float bestHitPt[3] = {};
+                uint32_t bestPrimType = 0u;
+                float bestDistCm = 1e9f;
+
+                for (uint32_t ni = 0; ni < nodeCount; ++ni) {
+                    const unsigned char* node = static_cast<const unsigned char*>(nodes[ni]);
+                    if (!node || reinterpret_cast<uintptr_t>(node) < 0x10000)
+                        continue;
+                    if (*reinterpret_cast<const uint32_t*>(node + 0xC4) != 1u)
+                        continue;
+                    if (*reinterpret_cast<const uint32_t*>(node + 0x38) == 0u)
+                        continue;
+                    void* const* primArr = *reinterpret_cast<void* const* const*>(node + 0x3C);
+                    if (!primArr || reinterpret_cast<uintptr_t>(primArr) < 0x10000)
+                        continue;
+                    const unsigned char* prim = static_cast<const unsigned char*>(primArr[0]);
+                    if (!prim || reinterpret_cast<uintptr_t>(prim) < 0x10000)
+                        continue;
+
+                    float candPt[3] = {};
+                    float candDist = 0.0f;
+                    uint32_t candType = 0u;
+                    bool got = TestSegVsHitPrim(geom.gunStart, geom.gunEnd, kPadCm, prim, candPt, &candDist, &candType);
+                    if (!got && hasSweep) {
+                        got = TestSegVsHitPrim(prevEnd, geom.gunEnd, kPadCm, prim, candPt, &candDist, &candType);
+                    }
+                    if (got && (!hitUnit || candDist < bestDistCm)) {
+                        hitUnit = true;
+                        bestDistCm = candDist;
+                        bestPrimType = candType;
+                        std::memcpy(bestHitPt, candPt, sizeof(bestHitPt));
+                    }
+                }
+
+                if (hitUnit) {
+                    void* shell = g_shellAlloc(pool, nullptr);
+                    if (shell && reinterpret_cast<uintptr_t>(shell) >= 0x10000) {
+                        float segStart[3] = {};
+                        float segEnd[3] = {};
+                        for (int k = 0; k < 3; ++k) {
+                            segStart[k] = bestHitPt[k] - atkDir[k] * 20.0f;
+                            segEnd[k] = bestHitPt[k] + atkDir[k] * 20.0f;
+                        }
+                        g_shellSetSegment(shell, nullptr, segStart, segEnd, 200.0f, player);
+                        *reinterpret_cast<uint8_t*>(static_cast<unsigned char*>(shell) + 0x1D10) = 1;
+                        g_shellSetWeaponOwner(shell, nullptr, weapon);
+
+                        unsigned char* shellBytes = static_cast<unsigned char*>(shell);
+                        void* hitNode = g_hitGetNode(shellBytes + 0x1290, nullptr, 0);
+                        if (hitNode && reinterpret_cast<uintptr_t>(hitNode) >= 0x10000) {
+                            unsigned char* nodeBytes = static_cast<unsigned char*>(hitNode);
+                            *reinterpret_cast<uint32_t*>(nodeBytes + 0xC8) = weaponUniqueId;
+                            *reinterpret_cast<uint32_t*>(nodeBytes + 0xCC) = *reinterpret_cast<const uint32_t*>(playerBytes + 0x1358);
+                            *reinterpret_cast<uint32_t*>(nodeBytes + 0xD0) = *reinterpret_cast<const uint32_t*>(playerBytes + 0x135C);
+                            *reinterpret_cast<void**>(nodeBytes + 0xD4) = shell;
+                            *reinterpret_cast<void**>(nodeBytes + 0xD8) = *reinterpret_cast<void* const*>(weaponBytes + 0x129C);
+                            *reinterpret_cast<uint32_t*>(nodeBytes + 0xDC) = 0;
+                            *reinterpret_cast<uint32_t*>(nodeBytes + 0xE0) = 0;
+
+                            constexpr uint32_t kAtkKnife = 0x01u;
+                            g_hitSetAttackId(hitNode, nullptr, kAtkKnife);
+                            g_hitSetDamage(hitNode, nullptr, 80);
+
+                            void* info = g_hitNodeGetInfo(hitNode, nullptr);
+                            if (info && reinterpret_cast<uintptr_t>(info) >= 0x10000)
+                                *reinterpret_cast<uint8_t*>(static_cast<unsigned char*>(info) + 0x3F0) = 1;
+                            void* param = *reinterpret_cast<void* const*>(nodeBytes + 0xC0);
+                            if (param && reinterpret_cast<uintptr_t>(param) >= 0x10000)
+                                *reinterpret_cast<float*>(static_cast<unsigned char*>(param) + 0x3C) = 0.0f;
+
+                            int slot = 0;
+                            ULONGLONG oldest = ~0ull;
+                            for (int ci = 0; ci < maxCooldowns; ++ci) {
+                                if (cooldowns[ci].enemy == unit) {
+                                    slot = ci;
+                                    break;
+                                }
+                                if (!cooldowns[ci].enemy || cooldowns[ci].lastHitMs < oldest) {
+                                    oldest = cooldowns[ci].lastHitMs;
+                                    slot = ci;
+                                }
+                            }
+                            cooldowns[slot].enemy = unit;
+                            cooldowns[slot].lastHitMs = nowMs;
+
+                            outHits[outCount].unit = unit;
+                            outHits[outCount].dtiName = GetUnitDtiName(unit);
+                            outHits[outCount].primType = bestPrimType;
+                            outHits[outCount].speed = peakSpeedMps;
+                            ++outCount;
+                        }
+                    }
+                }
+
+                unit = nextUnit;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return outCount;
+}
+
+static void TryGunBashBreakables(const ArmIkPushGeometry& geom, bool swapHands)
+{
+    if (!g_gunBashReady || !geom.gunValid || CameraRigHook_IsGunMeleeFirstPersonActive())
+        return;
+    if (!IsFinite3(geom.gunStart) || !IsFinite3(geom.gunEnd)
+        || !IsFinite3(geom.gunStartVel) || !IsFinite3(geom.gunEndVel))
+        return;
+
+    void* player = nullptr;
+    void* weapon = nullptr;
+    int weaponId = -1;
+    if (!ArmIk_GetLocalPlayerAndWeapon(&player, &weapon, &weaponId))
+        return;
+    if (IsKnifeWeaponId(weaponId))
+        return;
+
+    static bool s_prevValid = false;
+    static void* s_prevWeapon = nullptr;
+    static ULONGLONG s_prevMs = 0;
+    static float s_prevEnd[3] = {};
+
+    const ULONGLONG now = GetTickCount64();
+    bool hasSweep = false;
+    float prevEnd[3] = {};
+    if (s_prevValid && s_prevWeapon == weapon && (now - s_prevMs) <= 120ull) {
+        std::memcpy(prevEnd, s_prevEnd, sizeof(prevEnd));
+        const float dx = geom.gunEnd[0] - prevEnd[0];
+        const float dy = geom.gunEnd[1] - prevEnd[1];
+        const float dz = geom.gunEnd[2] - prevEnd[2];
+        const float sweepLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+        hasSweep = (sweepLen >= 1.0f && sweepLen < 120.0f);
+    }
+    s_prevValid = true;
+    s_prevWeapon = weapon;
+    s_prevMs = now;
+    std::memcpy(s_prevEnd, geom.gunEnd, sizeof(s_prevEnd));
+
+    static GunBashCooldownEntry s_cooldowns[32] = {};
+    constexpr int kMaxBreakableHits = 2;
+    BreakableHitPod hits[kMaxBreakableHits] = {};
+    const int hitCount = TryGunBashBreakablesLocked(player, weapon, geom, hasSweep, prevEnd, now,
+        s_cooldowns, 32, hits, kMaxBreakableHits);
+    if (hitCount > 0) {
+        g_lastGunWorldImpactMs = now;
+        int gunCtrl = swapHands ? (1 - geom.gunHandIdx) : geom.gunHandIdx;
+        if (gunCtrl < 0 || gunCtrl > 1)
+            gunCtrl = 1;
+        XrInput_Pulse(gunCtrl, 0.70f, 0.055f);
+        for (int i = 0; i < hitCount; ++i) {
+            Log_Printf("HandPhysics: GUN BREAK %s=%p (prim=%u) at %.2f m/s",
+                hits[i].dtiName ? hits[i].dtiName : "uObjModel", hits[i].unit,
+                static_cast<unsigned>(hits[i].primType), hits[i].speed);
+        }
+    }
+}
+
 static void TryGunWorldImpact(const ArmIkPushGeometry& geom, bool swapHands)
 {
     if (!g_worldImpactReady || !geom.gunValid || CameraRigHook_IsGunMeleeFirstPersonActive())
@@ -1958,6 +2450,9 @@ void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
     if (sHavok && CameraRigHook_IsVrActive() && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
         ArmIkPushGeometry geom = {};
         if (ArmIk_GetPushGeometry(geom)) {
+            if (settings.handPushObjects || settings.gunBashEnemies) {
+                TryGunBashBreakables(geom, settings.swapHands);
+            }
             if (g_worldLock && settings.handPushObjects) {
                 void* hkpWorld = nullptr;
                 DWORD tlsIdx = TLS_OUT_OF_INDEXES;
@@ -1965,8 +2460,10 @@ void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
                     UpdateOffHandHeldProp(hkpWorld, geom, settings.swapHands, settings.characterLeftHanded);
                     float pulse[2] = {};
                     bool breakPulse[2] = {};
+                    const int skipHandArm = XrInput_IsOffHandWorldGrabHeld()
+                        ? (settings.characterLeftHanded ? 1 : 0) : -1;
                     PushHavokObjectsWithHandsAndGun(hkpWorld, geom, settings.swapHands, pulse, breakPulse,
-                        g_heldProp.active ? g_heldProp.rb : nullptr);
+                        g_heldProp.active ? g_heldProp.rb : nullptr, skipHandArm);
                     static ULONGLONG s_lastPulseMs[2] = {};
                     const ULONGLONG now = GetTickCount64();
                     for (int c = 0; c < 2; ++c) {

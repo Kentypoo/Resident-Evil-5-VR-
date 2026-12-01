@@ -3323,5 +3323,5 @@ bool XrInput_IsOffHandWorldGrabHeld()
     if (g_twoHandHeld || g_reloadCarrying || g_knifeLatched || g_magInHand || g_shellInHand)
         return false;
     const int offIdx = XrInput_GunHandIsLeft() ? 1 : 0;
-    return g_gripNow[offIdx].load(std::memory_order_acquire) > 0.55f;
+    return g_gripNow[offIdx].load(std::memory_order_acquire) > 0.45f;
 }
