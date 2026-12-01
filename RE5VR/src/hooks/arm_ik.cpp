@@ -8680,6 +8680,32 @@ void ArmIk_SetBody(const ArmIkBody& body)
     SolvePartner();
 }
 
+namespace {
+bool CheckLivePlayerBlockedCached(unsigned char* character, bool* outAttacked, bool* outTpOrScripted)
+{
+    thread_local unsigned char* tl_ch = nullptr;
+    thread_local ULONGLONG tl_ms = 0;
+    thread_local bool tl_attacked = false;
+    thread_local bool tl_tpOrScripted = false;
+    const ULONGLONG now = GetTickCount64();
+    if (character == tl_ch && (now - tl_ms) < 2ull) {
+        *outAttacked = tl_attacked;
+        *outTpOrScripted = tl_tpOrScripted;
+        return tl_attacked || tl_tpOrScripted;
+    }
+    const bool liveAttacked = character && CameraRigHook_IsPlayerAttacked(character);
+    const bool liveTp = character && CameraRigHook_IsThirdPersonAction(character);
+    const bool liveScripted = CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera();
+    tl_ch = character;
+    tl_ms = now;
+    tl_attacked = liveAttacked;
+    tl_tpOrScripted = (liveTp || liveScripted);
+    *outAttacked = tl_attacked;
+    *outTpOrScripted = tl_tpOrScripted;
+    return tl_attacked || tl_tpOrScripted;
+}
+} // namespace
+
 void ArmIk_OnJointBuilt(unsigned char* joint)
 {
     ++g_jbCalls;
@@ -8768,14 +8794,13 @@ void ArmIk_OnJointBuilt(unsigned char* joint)
                 }
 #endif
             } else {
-                const bool liveAttacked = g_body.character && CameraRigHook_IsPlayerAttacked(g_body.character);
-                const bool liveTp = g_body.character && CameraRigHook_IsThirdPersonAction(g_body.character);
-                const bool liveScripted = CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera();
-                if (liveAttacked || liveTp || liveScripted
+                bool liveAttacked = false;
+                bool liveTpOrScripted = false;
+                if (CheckLivePlayerBlockedCached(g_body.character, &liveAttacked, &liveTpOrScripted)
                     || g_playerAttacked.load(std::memory_order_relaxed)
                     || g_playerTpAction.load(std::memory_order_relaxed)) {
                     g_playerAttacked.store(liveAttacked, std::memory_order_relaxed);
-                    g_playerTpAction.store(liveTp || liveScripted, std::memory_order_relaxed);
+                    g_playerTpAction.store(liveTpOrScripted, std::memory_order_relaxed);
                     PoseGuard_Clear();
                     ClearVrHandAttachState();
                     std::memset(g_poseQuatValid[kPlayerBody], 0, sizeof(g_poseQuatValid[kPlayerBody]));
@@ -8972,14 +8997,13 @@ void ArmIk_OnPoseComplete(unsigned char* joint)
     }
 
     if (whose == kPlayerBody) {
-        const bool liveAttacked = g_body.character && CameraRigHook_IsPlayerAttacked(g_body.character);
-        const bool liveTp = g_body.character && CameraRigHook_IsThirdPersonAction(g_body.character);
-        const bool liveScripted = CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera();
-        if (liveAttacked || liveTp || liveScripted
+        bool liveAttacked = false;
+        bool liveTpOrScripted = false;
+        if (CheckLivePlayerBlockedCached(g_body.character, &liveAttacked, &liveTpOrScripted)
             || g_playerAttacked.load(std::memory_order_relaxed)
             || g_playerTpAction.load(std::memory_order_relaxed)) {
             g_playerAttacked.store(liveAttacked, std::memory_order_relaxed);
-            g_playerTpAction.store(liveTp || liveScripted, std::memory_order_relaxed);
+            g_playerTpAction.store(liveTpOrScripted, std::memory_order_relaxed);
             PoseGuard_Clear();
             ClearVrHandAttachState();
             std::memset(g_poseQuatValid[kPlayerBody], 0, sizeof(g_poseQuatValid[kPlayerBody]));

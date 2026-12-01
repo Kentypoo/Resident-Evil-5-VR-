@@ -2102,6 +2102,69 @@ bool IsNormalRecoverableActionName(const char* actName)
         || std::strstr(actName, "pl_act_ready_wait") != nullptr;
 }
 
+struct ActionClassFlags {
+    bool valid = false;
+    bool attacked = false;
+    bool normalRecoverable = false;
+    bool contextualMelee = false;
+    bool ladder = false;
+    bool pickup = false;
+    bool jumping = false;
+    bool doorOrChest = false;
+    bool knockdownOrHeal = false;
+    bool actionSequence = false;
+};
+
+bool ReadPlayerActionVtable(const unsigned char* character, uintptr_t* outVt)
+{
+    if (!character || !outVt)
+        return false;
+    *outVt = 0;
+    __try {
+        void* curAct = *reinterpret_cast<void* const*>(character + 0x10f8);
+        if (!curAct)
+            return false;
+        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(curAct);
+        if (!vt)
+            return false;
+        *outVt = vt;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+ActionClassFlags GetPlayerActionFlags(const unsigned char* character)
+{
+    uintptr_t vt = 0;
+    if (!ReadPlayerActionVtable(character, &vt))
+        return {};
+    thread_local uintptr_t tl_lastVt = 0;
+    thread_local ActionClassFlags tl_lastFlags = {};
+    if (vt == tl_lastVt)
+        return tl_lastFlags;
+
+    ActionClassFlags flags = {};
+    char actName[96] = {};
+    if (!ReadPlayerActionName(character, actName, sizeof(actName)))
+        return flags;
+
+    flags.valid = true;
+    flags.attacked = IsAttackedActionName(actName);
+    flags.normalRecoverable = IsNormalRecoverableActionName(actName);
+    flags.contextualMelee = IsContextualMeleeActionName(actName);
+    flags.ladder = IsLadderActionName(actName);
+    flags.pickup = IsPickupActionName(actName);
+    flags.jumping = IsJumpingActionName(actName);
+    flags.doorOrChest = IsDoorOrChestActionName(actName);
+    flags.knockdownOrHeal = IsKnockdownOrHealActionName(actName);
+    flags.actionSequence = !flags.doorOrChest && !flags.knockdownOrHeal && IsActionSequenceName(actName);
+
+    tl_lastVt = vt;
+    tl_lastFlags = flags;
+    return flags;
+}
+
 bool IsPlayerAttackedImpl(const unsigned char* character)
 {
     static SRWLOCK s_attackLock = SRWLOCK_INIT;
@@ -2113,28 +2176,28 @@ bool IsPlayerAttackedImpl(const unsigned char* character)
     if (!character)
         return false;
 
+    const unsigned long long now = GetTickCount64();
+    thread_local const unsigned char* tl_atkChar = nullptr;
+    thread_local unsigned long long tl_atkMs = 0;
+    thread_local bool tl_atkRes = false;
+    if (character == tl_atkChar && now == tl_atkMs)
+        return tl_atkRes;
+
     int16_t hpPair[2] = {};
     const bool haveHp = TryRead(hpPair, character + 0x1364, sizeof(hpPair));
     const int16_t curHp = hpPair[0];
     const int16_t maxHp = hpPair[1];
 
-    float dmgTimer = 0.0f;
-    TryRead(&dmgTimer, character + 0x1368, sizeof(dmgTimer));
-    float bleedTimer = 0.0f;
-    TryRead(&bleedTimer, character + 0x1bac, sizeof(bleedTimer));
     uint8_t actionCamFlag = 0;
     TryRead(&actionCamFlag, character + 0x1078, sizeof(actionCamFlag));
 
-    char actName[96] = {};
-    ReadPlayerActionName(character, actName, sizeof(actName));
-    const bool actionAttacked = IsAttackedActionName(actName);
-    const bool normalAction = IsNormalRecoverableActionName(actName);
+    const ActionClassFlags af = GetPlayerActionFlags(character);
+    const bool actionAttacked = af.valid && af.attacked;
+    const bool normalAction = af.valid && af.normalRecoverable;
     const bool hpCritical = haveHp && maxHp > 0 && maxHp <= 10000 && curHp <= 1;
-    const bool gunMelee1p = CameraRigHook_IsGunMeleeFirstPersonActive() && IsContextualMeleeActionName(actName);
+    const bool gunMelee1p = CameraRigHook_IsGunMeleeFirstPersonActive() && af.valid && af.contextualMelee;
     const bool scriptedAction = !gunMelee1p && (actionCamFlag != 0 && CameraRigHook_InScriptedCamera());
     const bool attackedNow = actionAttacked || hpCritical || scriptedAction;
-
-    const unsigned long long now = GetTickCount64();
 
     AcquireSRWLockExclusive(&s_attackLock);
     if (character != s_prevChar) {
@@ -2155,11 +2218,21 @@ bool IsPlayerAttackedImpl(const unsigned char* character)
     const bool result = attackedNow || (now < s_attackedUntilMs);
     if (result != s_wasAttacked) {
         s_wasAttacked = result;
+        float dmgTimer = 0.0f;
+        TryRead(&dmgTimer, character + 0x1368, sizeof(dmgTimer));
+        float bleedTimer = 0.0f;
+        TryRead(&bleedTimer, character + 0x1bac, sizeof(bleedTimer));
+        char actName[96] = {};
+        ReadPlayerActionName(character, actName, sizeof(actName));
         Log_Printf("ArmIk: player attacked=%d (%s, hp=%d/%d, dmg=%.2f, bleed=%.2f)",
             result ? 1 : 0, actName[0] ? actName : "unknown",
             static_cast<int>(curHp), static_cast<int>(maxHp), dmgTimer, bleedTimer);
     }
     ReleaseSRWLockExclusive(&s_attackLock);
+
+    tl_atkChar = character;
+    tl_atkMs = now;
+    tl_atkRes = result;
     return result;
 }
 
@@ -12916,8 +12989,8 @@ bool CameraRigHook_IsPlayerAttacked(const unsigned char* character)
 
 bool CameraRigHook_IsPlayerInPickupAction(const unsigned char* character)
 {
-    char actName[96] = {};
-    return ReadPlayerActionName(character, actName, sizeof(actName)) && IsPickupActionName(actName);
+    const ActionClassFlags af = GetPlayerActionFlags(character);
+    return af.valid && af.pickup;
 }
 
 bool CameraRigHook_IsCurrentPlayerInPickupAction()
@@ -12972,23 +13045,23 @@ bool CameraRigHook_IsThirdPersonAction(const unsigned char* character)
 {
     if (!g_thirdPersonActions.load(std::memory_order_relaxed) || !character)
         return false;
-    char actName[96] = {};
-    if (!ReadPlayerActionName(character, actName, sizeof(actName)))
+    const ActionClassFlags af = GetPlayerActionFlags(character);
+    if (!af.valid)
         return false;
-    if (CameraRigHook_IsGunMeleeFirstPersonActive() && IsContextualMeleeActionName(actName))
+    if (CameraRigHook_IsGunMeleeFirstPersonActive() && af.contextualMelee)
         return false;
-    if (g_tpLadders.load(std::memory_order_relaxed) && IsLadderActionName(actName))
+    if (g_tpLadders.load(std::memory_order_relaxed) && af.ladder)
         return true;
-    if (g_tpPickups.load(std::memory_order_relaxed) && IsPickupActionName(actName))
+    if (g_tpPickups.load(std::memory_order_relaxed) && af.pickup)
         return true;
-    if (g_tpJumping.load(std::memory_order_relaxed) && IsJumpingActionName(actName))
+    if (g_tpJumping.load(std::memory_order_relaxed) && af.jumping)
         return true;
-    if (IsDoorOrChestActionName(actName))
+    if (af.doorOrChest)
         return g_tpDoorsAndChests.load(std::memory_order_relaxed);
-    if (IsKnockdownOrHealActionName(actName))
+    if (af.knockdownOrHeal)
         return g_tpKnockdown.load(std::memory_order_relaxed);
     if (g_tpActionSequences.load(std::memory_order_relaxed)
-        && (IsActionSequenceName(actName) || IsAttackedActionName(actName)))
+        && (af.actionSequence || af.attacked))
         return true;
     return false;
 }

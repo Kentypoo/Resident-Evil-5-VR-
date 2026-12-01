@@ -825,8 +825,18 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             return true;
         }
     }
-    const bool inCutscene = CameraRigHook_InScriptedCamera() || FilterPatch_IsCinemaScopeActive();
-    const bool tpNow = (CameraRigHook_IsCurrentPlayerInThirdPersonAction() && !inCutscene) || !CameraRigHook_IsEnabled();
+    static unsigned s_statePresentCount = ~0u;
+    static bool s_frameInCutscene = false;
+    static bool s_frameTpAction = false;
+    static bool s_frameTpNow = false;
+    if (g_presentCount != s_statePresentCount) {
+        s_statePresentCount = g_presentCount;
+        s_frameInCutscene = CameraRigHook_InScriptedCamera() || FilterPatch_IsCinemaScopeActive();
+        s_frameTpAction = CameraRigHook_IsCurrentPlayerInThirdPersonAction();
+        s_frameTpNow = (s_frameTpAction && !s_frameInCutscene) || !CameraRigHook_IsEnabled();
+    }
+    const bool inCutscene = s_frameInCutscene;
+    const bool tpNow = s_frameTpNow;
     if (g_stereoCacheValid && g_stereoCachePresentCount == g_presentCount
         && g_stereoCacheEnabled == g_enabled && g_stereoCacheInTheatre == g_inTheatre
         && g_stereoCacheTp == tpNow && g_stereoCacheFrameFixes == g_frameFixes
@@ -1075,7 +1085,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             s_haveFrameBodyEye = false;
         }
     }
-    const bool tpAction = CameraRigHook_IsCurrentPlayerInThirdPersonAction();
+    const bool tpAction = s_frameTpAction;
     bool haveBodyEye = !tpAction && !inCutscene && s_haveFrameBodyEye;
     float bodyEye[3] = { s_frameBodyEye[0], s_frameBodyEye[1], s_frameBodyEye[2] };
     float awayUnits = 0.0f;
