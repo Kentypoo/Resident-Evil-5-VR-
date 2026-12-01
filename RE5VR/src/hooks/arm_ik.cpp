@@ -14,6 +14,7 @@
 #include "../render/stereo_test.h"
 
 #include <windows.h>
+#include <intrin.h>
 #include <MinHook.h>
 
 #include <algorithm>
@@ -1403,14 +1404,20 @@ bool OrientJointWorldByDelta(unsigned char* joints, int idx, const float M[9], c
 
 void BlendRot(const float a[9], const float b[9], float t, float out[9]);
 
-int ReadEquippedWeaponId(unsigned char* character)
+void ReadEquippedWeaponSlot(unsigned char* character, int* outWid, int* outLoaded, int* outCapacity,
+    const void** outOwner)
 {
+    if (outWid) *outWid = -1;
+    if (outLoaded) *outLoaded = -1;
+    if (outCapacity) *outCapacity = 0;
+    if (outOwner) *outOwner = nullptr;
     if (!character || reinterpret_cast<uintptr_t>(character) < 0x10000)
-        return -1;
+        return;
     // Matches Capcom's 0x00C4B700(0xE) + 0x00B699B1 equipped weapon lookup in [character + 0x21A0].
     for (int i = 0; i < 24; ++i) {
+        const unsigned char* slotAddr = character + 0x21A0 + 4 + i * 0x30;
         unsigned char slot[0x30] = {};
-        if (!TryRead(slot, character + 0x21A0 + 4 + i * 0x30, sizeof(slot)))
+        if (!TryRead(slot, slotAddr, sizeof(slot)))
             break;
         unsigned int eq = 0;
         std::memcpy(&eq, slot + 0x1C, sizeof(eq));
@@ -1418,10 +1425,29 @@ int ReadEquippedWeaponId(unsigned char* character)
             continue;
         unsigned int itemId = 0;
         std::memcpy(&itemId, slot + 0x04, sizeof(itemId));
-        if ((itemId & 0xFF00u) == 0x0100u)
-            return static_cast<int>(itemId & 0xFFu);
+        if ((itemId & 0xFF00u) == 0x0100u) {
+            if (outWid) *outWid = static_cast<int>(itemId & 0xFFu);
+            if (outLoaded) {
+                int loaded = -1;
+                std::memcpy(&loaded, slot + 0x08, sizeof(loaded));
+                *outLoaded = loaded;
+            }
+            if (outCapacity) {
+                int cap = 0;
+                std::memcpy(&cap, slot + 0x0C, sizeof(cap));
+                *outCapacity = cap;
+            }
+            if (outOwner) *outOwner = slotAddr;
+            return;
+        }
     }
-    return -1;
+}
+
+int ReadEquippedWeaponId(unsigned char* character)
+{
+    int wid = -1;
+    ReadEquippedWeaponSlot(character, &wid, nullptr, nullptr, nullptr);
+    return wid;
 }
 
 ArmIkWeaponGrip ClassifyWeaponId(int wid)
@@ -1537,7 +1563,8 @@ void PublishWeaponGripInfo(unsigned char* character, const float gunWristPos[3],
             info.weaponId = 0x01;
             info.barrelLenCm = 0.0f;
         } else {
-            info.weaponId = ReadEquippedWeaponId(character);
+            ReadEquippedWeaponSlot(character, &info.weaponId, &info.equippedLoaded,
+                &info.equippedCapacity, &info.equippedOwner);
             info.kind = ClassifyWeaponId(info.weaponId);
             float barrelLenCm = 0.0f;
             if (MeasureWeaponForegripRef(character, gunWristPos, gunWristRot, cmPerUnit, &barrelLenCm, nullptr, nullptr))
@@ -1547,6 +1574,8 @@ void PublishWeaponGripInfo(unsigned char* character, const float gunWristPos[3],
             }
         }
     }
+
+    Ammo_PreferOwner(info.equippedOwner);
 
     AcquireSRWLockExclusive(&g_weaponGripLock);
     g_weaponGripInfo = info;
@@ -9995,14 +10024,37 @@ bool ExtractBasisAndLen(const float mat[16], float outRot[9], float outLen[3])
 float* __fastcall GetJointMatrixByRemap_Hook(void* thisPtr, void* edxUnused, int remapId)
 {
     (void)edxUnused;
+    void* const retAddr = _ReturnAddress();
     float* origMat = g_origGetJointMat ? g_origGetJointMat(thisPtr, remapId) : nullptr;
-    if (!origMat || !thisPtr || g_gunSourceState != 1)
+    if (!origMat || !thisPtr || g_gunSourceState != 1) {
+        if (origMat && thisPtr && (remapId == 0x65 || thisPtr == g_activeLaserWeapon)) {
+            static int s_skipLogs = 0;
+            if (s_skipLogs < 12) {
+                ++s_skipLogs;
+                const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+                const uintptr_t rva = reinterpret_cast<uintptr_t>(retAddr) - base;
+                Log_Printf("MuzzleMatHook: SKIPPED obj=%p active=%p remap=0x%X state=%d caller=re5+0x%X",
+                    thisPtr, g_activeLaserWeapon, remapId, g_gunSourceState, static_cast<unsigned>(rva));
+            }
+        }
         return origMat;
+    }
 
     unsigned char* const obj = static_cast<unsigned char*>(thisPtr);
     float targetWorld[16] = {};
-    if (!ComputeVrTargetWorldForObject(obj, true, targetWorld))
+    if (!ComputeVrTargetWorldForObject(obj, true, targetWorld)) {
+        if (remapId == 0x65 || thisPtr == g_activeLaserWeapon) {
+            static int s_noTargetLogs = 0;
+            if (s_noTargetLogs < 12) {
+                ++s_noTargetLogs;
+                const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+                const uintptr_t rva = reinterpret_cast<uintptr_t>(retAddr) - base;
+                Log_Printf("MuzzleMatHook: NO_VR_TARGET obj=%p active=%p remap=0x%X caller=re5+0x%X",
+                    thisPtr, g_activeLaserWeapon, remapId, static_cast<unsigned>(rva));
+            }
+        }
         return origMat;
+    }
 
     static thread_local float s_ring[8][16];
     static thread_local unsigned s_ringIdx = 0;
@@ -10058,23 +10110,46 @@ float* __fastcall GetJointMatrixByRemap_Hook(void* thisPtr, void* edxUnused, int
         out[12 + k] = targetWorld[12 + k] + (d[0] * move[k] + d[1] * move[3 + k] + d[2] * move[6 + k]) * scaleRatio;
     out[15] = 1.0f;
 
-    if (remapId == 0x65) {
+    if (remapId == 0x65 || thisPtr == g_activeLaserWeapon) {
         static const void* s_lastLoggedObj = nullptr;
         static int s_logCount = 0;
         static int s_driftLogs = 0;
+        static int s_seenRemap[12] = {};
+        static uintptr_t s_seenRva[12] = {};
+        static int s_seenCount = 0;
         if (thisPtr != s_lastLoggedObj) {
             s_lastLoggedObj = thisPtr;
             s_logCount = 0;
+            s_seenCount = 0;
+        }
+        const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+        const uintptr_t rva = reinterpret_cast<uintptr_t>(retAddr) - base;
+        bool isNewCaller = true;
+        for (int i = 0; i < s_seenCount; ++i) {
+            if (s_seenRemap[i] == remapId && s_seenRva[i] == rva) {
+                isNewCaller = false;
+                break;
+            }
+        }
+        if (isNewCaller && s_seenCount < 12) {
+            s_seenRemap[s_seenCount] = remapId;
+            s_seenRva[s_seenCount] = rva;
+            ++s_seenCount;
+        } else {
+            isNewCaller = false;
         }
         const float delta[3] = { out[12] - orig[12], out[13] - orig[13], out[14] - orig[14] };
         const float upm = g_solvedUpm > 1.0f ? g_solvedUpm : 85.8f;
         const float distCm = Length3(delta) * 100.0f / upm;
-        if (s_logCount < 6 || (distCm > 1.5f && s_driftLogs < 8)) {
-            ++s_logCount;
-            if (distCm > 1.5f)
-                ++s_driftLogs;
-            Log_Printf("MuzzleMatHook: obj=%p remap=0x65 orig=(%.1f,%.1f,%.1f) vr=(%.1f,%.1f,%.1f) delta=(%+.1f,%+.1f,%+.1f) cm (%.1f cm)",
-                thisPtr, orig[12], orig[13], orig[14], out[12], out[13], out[14],
+        if (isNewCaller || (remapId == 0x65 && (s_logCount < 6 || (distCm > 1.5f && s_driftLogs < 8)))) {
+            if (remapId == 0x65) {
+                ++s_logCount;
+                if (distCm > 1.5f)
+                    ++s_driftLogs;
+            }
+            Log_Printf("MuzzleMatHook: obj=%p remap=0x%X caller=re5+0x%X orig=(%.1f,%.1f,%.1f) vr=(%.1f,%.1f,%.1f) tgt=(%.1f,%.1f,%.1f) delta=(%+.1f,%+.1f,%+.1f) cm (%.1f cm)",
+                thisPtr, remapId, static_cast<unsigned>(rva), orig[12], orig[13], orig[14],
+                out[12], out[13], out[14], targetWorld[12], targetWorld[13], targetWorld[14],
                 delta[0] * 100.0f / upm, delta[1] * 100.0f / upm, delta[2] * 100.0f / upm, distCm);
         }
     }
@@ -13678,8 +13753,12 @@ void ArmIk_UntwistTorso()
     if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed)
         || (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
         || CameraRigHook_IsPlayerAttacked(g_body.character)
-        || CameraRigHook_IsThirdPersonAction(g_body.character))
+        || CameraRigHook_IsThirdPersonAction(g_body.character)) {
+        ReleaseJointPos(g_body.joints, 0);
+        ReleaseJointPos(g_body.joints, 1);
+        ReleaseJointPose(g_body.joints, 1);
         return;
+    }
     // Once per frame only: the second call (the camera hook's, after the solve)
     // would rotate the neck again and move the hands the solve just placed.
     if (g_untwistedThisFrame)
@@ -13931,6 +14010,8 @@ void ArmIk_UntwistTorso()
                     + charForward[k] * rootLpos[2];
             }
             WriteJointWorldBasisPos(g_body.joints, 0, charBasis, rootWorldPos);
+        } else {
+            ReleaseJointPos(g_body.joints, 0);
         }
 
         // Stabilize waist (Joint 1 / pelvis) height and horizontal centering:
@@ -13998,11 +14079,33 @@ void ArmIk_UntwistTorso()
                     unsigned char* const prevSolvingJoints = g_solvingJoints;
                     g_solvingBody = kPlayerBody;
                     g_solvingJoints = g_body.joints;
-                    WriteLocalRotation(g_body.joints, 1, chestWantBasis, charBasis);
+                    float j0Pos[3], j0Rot[9];
+                    if (JointWorldPos(g_body.joints, 0, j0Pos) && WorldRot(g_body.joints, 0, j0Rot)) {
+                        const float dw[3] = {
+                            targetWaistPos[0] - j0Pos[0],
+                            targetWaistPos[1] - j0Pos[1],
+                            targetWaistPos[2] - j0Pos[2]
+                        };
+                        const float localWaistPos[3] = {
+                            dw[0] * j0Rot[0] + dw[1] * j0Rot[1] + dw[2] * j0Rot[2],
+                            dw[0] * j0Rot[3] + dw[1] * j0Rot[4] + dw[2] * j0Rot[5],
+                            dw[0] * j0Rot[6] + dw[1] * j0Rot[7] + dw[2] * j0Rot[8]
+                        };
+                        WriteLocalPos(g_body.joints, 1, localWaistPos);
+                        WriteLocalRotation(g_body.joints, 1, chestWantBasis, j0Rot);
+                    } else {
+                        WriteLocalRotation(g_body.joints, 1, chestWantBasis, charBasis);
+                    }
                     g_solvingBody = prevSolvingBody;
                     g_solvingJoints = prevSolvingJoints;
                 }
+            } else {
+                ReleaseJointPos(g_body.joints, 1);
+                ReleaseJointPose(g_body.joints, 1);
             }
+        } else {
+            ReleaseJointPos(g_body.joints, 1);
+            ReleaseJointPose(g_body.joints, 1);
         }
 
         // Lock all spine joints between pelvis (Joint 1) and chestPivot (e.g. Joint 2) to chestWantBasis:

@@ -827,7 +827,7 @@ static bool SpawnGunWorldImpactVfxAndSe(const float hitPos[3], const float hitNo
         const uint32_t effKey[4] = { 0u, 0u, 0u, 0x38u };
         alignas(16) unsigned char spawnParam[40] = {};
         *reinterpret_cast<uint32_t*>(spawnParam + 0x00) = 0xFFFFFFFFu;
-        *reinterpret_cast<uint32_t*>(spawnParam + 0x04) = 0u;
+        *reinterpret_cast<uint32_t*>(spawnParam + 0x04) = 0xFFFFFFFFu;
         *reinterpret_cast<float*>(spawnParam + 0x10) = 1.0f;
         *reinterpret_cast<float*>(spawnParam + 0x14) = 1.0f;
         *reinterpret_cast<float*>(spawnParam + 0x18) = 1.0f;
@@ -835,7 +835,10 @@ static bool SpawnGunWorldImpactVfxAndSe(const float hitPos[3], const float hitNo
         g_spawnStageEff(sEffMgr, nullptr, effKey, hitMat, spawnParam);
 
         // seId 0x0F = exact knife world-impact material clunk/clank at hitPos.
-        g_playMaterialSe(sMatSe, nullptr, matFlags ? matFlags : 1u, 0x0Fu, hitPos);
+        // Slot bit 0 (0x01) is NULL in sMatSe+0x588; fall back to bit 4 (0x10) if no valid bit is set.
+        constexpr uint32_t kValidMatSeBits = 0x0414E3F6u;
+        const uint32_t seMatFlags = (matFlags & kValidMatSeBits) ? matFlags : (matFlags | 0x10u);
+        g_playMaterialSe(sMatSe, nullptr, seMatFlags, 0x0Fu, hitPos);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -847,13 +850,12 @@ static bool RaycastStageWorld(const float startPos[3], const float endPos[3], fl
 {
     *outMatFlags = 0;
     __try {
-        if (!g_worldImpactReady || g_moduleBase == 0 || !g_scrFilterCtor || !g_scrFilterDtor || !g_scrRayCast)
+        if (!g_worldImpactReady || g_moduleBase == 0 || !g_scrRayCast)
             return false;
         void* sScr = *reinterpret_cast<void* const*>(g_moduleBase + kOffSScrPtr);
         if (!sScr || reinterpret_cast<uintptr_t>(sScr) < 0x10000)
             return false;
 
-        alignas(16) unsigned char filterObj[0x80] = {};
         alignas(16) unsigned char queryParam[0x60] = {};
         alignas(16) unsigned char outResult[0x120] = {};
         uint32_t matAttr[6] = {};
@@ -862,13 +864,12 @@ static bool RaycastStageWorld(const float startPos[3], const float endPos[3], fl
             endPos[0],   endPos[1],   endPos[2],   0.0f
         };
 
-        g_scrFilterCtor(filterObj, nullptr, 0u);
         *reinterpret_cast<uint32_t*>(queryParam + 0x00) = 2u;
-        *reinterpret_cast<uint32_t*>(queryParam + 0x04) = 0x00004000u; // stage geometry mask
+        *reinterpret_cast<uint32_t*>(queryParam + 0x04) = 0x80005C00u; // stage geometry mask (0x80005400 | 0x80005800)
         *reinterpret_cast<uint32_t*>(queryParam + 0x08) = 0xFFFFFFFFu;
         *reinterpret_cast<uint32_t*>(queryParam + 0x0C) = 0xFFFFFFFFu;
         *reinterpret_cast<uint8_t*>(queryParam + 0x10) = 1u;
-        *reinterpret_cast<void**>(queryParam + 0x14) = filterObj;
+        *reinterpret_cast<void**>(queryParam + 0x14) = nullptr;
         *reinterpret_cast<void**>(queryParam + 0x18) = sScr;
         *reinterpret_cast<void**>(queryParam + 0x1C) = reinterpret_cast<void*>(g_moduleBase + kOffScrRayCallback);
         *reinterpret_cast<uint32_t**>(queryParam + 0x20) = matAttr;
@@ -889,7 +890,6 @@ static bool RaycastStageWorld(const float startPos[3], const float endPos[3], fl
         *reinterpret_cast<uint32_t*>(queryParam + 0x50) = 0u;
 
         const uint32_t hit = g_scrRayCast(sScr, nullptr, seg, 0u, outResult, queryParam);
-        g_scrFilterDtor(filterObj, nullptr);
 
         if (hit == 0u)
             return false;
@@ -1469,7 +1469,7 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
             const int c = hits[i].ctrlIdx;
             if (c >= 0 && c <= 1 && hits[i].dvMag > outPulse[c])
                 outPulse[c] = hits[i].dvMag;
-            if (haveGun && hits[i].isWeapon && hits[i].pusherSpeed >= 0.85f
+            if (haveGun && hits[i].isWeapon && hits[i].pusherSpeed >= 0.55f
                 && (now - g_lastGunWorldImpactMs >= 190ull)) {
                 if (SpawnGunWorldImpactVfxAndSe(hits[i].worldPt, hits[i].hitNormal, 0x10u)) {
                     g_lastGunWorldImpactMs = now;
@@ -1492,7 +1492,7 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
         const int c = breakHits[i].ctrlIdx;
         if (c >= 0 && c <= 1)
             outBreakPulse[c] = true;
-        if (haveGun && breakHits[i].isWeapon && breakHits[i].speed >= 0.80f
+        if (haveGun && breakHits[i].isWeapon && breakHits[i].speed >= 0.55f
             && (nowBreak - g_lastGunWorldImpactMs >= 190ull)) {
             if (SpawnGunWorldImpactVfxAndSe(breakHits[i].worldPt, breakHits[i].hitNormal, 0x20u)) {
                 g_lastGunWorldImpactMs = nowBreak;
@@ -1883,7 +1883,7 @@ static void TryGunWorldImpact(const ArmIkPushGeometry& geom, bool swapHands)
     };
     const float midSpeed = std::sqrt(midV[0] * midV[0] + midV[1] * midV[1] + midV[2] * midV[2]);
     const float peakSpeed = (std::max)(tipSpeed, midSpeed);
-    if (peakSpeed < 85.0f) {
+    if (peakSpeed < 65.0f) {
         s_wasEmbedded = false;
         return;
     }
@@ -1928,7 +1928,7 @@ static void TryGunWorldImpact(const ArmIkPushGeometry& geom, bool swapHands)
     }
 
     const float vDotN = hitVel[0] * hitNormal[0] + hitVel[1] * hitNormal[1] + hitVel[2] * hitNormal[2];
-    if (vDotN >= -30.0f)
+    if (vDotN >= -15.0f && peakSpeed < 85.0f)
         return;
 
     const float distPrev = std::sqrt((hitPos[0] - g_lastGunWorldImpactPos[0]) * (hitPos[0] - g_lastGunWorldImpactPos[0])

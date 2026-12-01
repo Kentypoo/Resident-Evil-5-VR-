@@ -276,6 +276,7 @@ int Ammo_Slots(AmmoSlot* out, int max)
 
 unsigned g_preferId = 0;
 bool g_havePreferId = false;
+const void* g_preferOwner = nullptr;
 
 void Ammo_PreferWeaponId(unsigned id, bool have)
 {
@@ -283,18 +284,29 @@ void Ammo_PreferWeaponId(unsigned id, bool have)
     g_havePreferId = have && id != 0;
 }
 
+void Ammo_PreferOwner(const void* ownerSlot)
+{
+    g_preferOwner = ownerSlot;
+}
+
 bool Ammo_Held(AmmoSlot& out)
 {
     AmmoSlot all[kMaxSlots];
     const int n = Ammo_Slots(all, kMaxSlots);
     const AmmoSlot* best = nullptr;
-    // Two passes when a weapon is pinned: its own magazine first, and only if
-    // nothing carries that id does the old "busiest with spare rounds" rule
-    // get a say. See Ammo_PreferWeaponId.
-    for (int pass = 0; pass < (g_havePreferId ? 2 : 1) && !best; ++pass) {
-        const bool mineOnly = g_havePreferId && pass == 0;
+    // Prefer exact equipped inventory slot owner first, then weapon id, and
+    // fall back to the busiest live slot with spare rounds if neither matched.
+    for (int pass = 0; pass < 3 && !best; ++pass) {
+        if (pass == 0 && !g_preferOwner)
+            continue;
+        if (pass == 1 && !g_havePreferId)
+            continue;
+        const bool ownerOnly = (pass == 0);
+        const bool mineOnly = (pass == 1);
     for (int i = 0; i < n; ++i) {
         const AmmoSlot& s = all[i];
+        if (ownerOnly && s.owner != g_preferOwner)
+            continue;
         if (mineOnly && s.id != g_preferId)
             continue;
         // A magazine, rather than whatever else shares this code path: it has

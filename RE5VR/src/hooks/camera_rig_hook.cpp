@@ -4914,9 +4914,6 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         s_lastVertMoveMs = nowHook;
 
     static unsigned long long s_postTraversalUntil = 0;
-    static float s_prevIdlePushX = 0.0f;
-    static float s_prevIdlePushZ = 0.0f;
-    static int s_idlePushFrames = 0;
     const bool isLadder = IsLadderActionName(actName);
     const bool normalRecoverable = IsNormalRecoverableActionName(actName);
     if (isLadder || isTraversal || isTp || isAttacked) {
@@ -4932,7 +4929,6 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         || !g_keepCameraOnHead.load(std::memory_order_relaxed)
         || isTraversal || isTp || isAttacked || (nowHook < s_postTraversalUntil);
     if (inCutscene) {
-        s_idlePushFrames = 0;
         g_rsWorldX = pos[0] + neckOffsetX;
         g_rsWorldZ = pos[2] + neckOffsetZ;
         g_rsLastWrittenX = pos[0];
@@ -4977,7 +4973,6 @@ void UpdateRoomscaleCapsule(unsigned char* character)
             // Discontinuity, spawn, or level load (> 1.2m in one frame): snap cleanly at new position!
             g_rsWorldX = pos[0] + neckOffsetX;
             g_rsWorldZ = pos[2] + neckOffsetZ;
-            s_idlePushFrames = 0;
             if (haveLean) {
                 s_prevRoomDx = roomDx;
                 s_prevRoomDz = roomDz;
@@ -4986,10 +4981,8 @@ void UpdateRoomscaleCapsule(unsigned char* character)
                 s_prevLeanValid = false;
             }
         } else if (aimingNow) {
-            s_idlePushFrames = 0;
             // Never absorb root motion while aiming (AimWalk updates g_rsWorld explicitly).
         } else if (inWeaponAnim || inWeaponGrace) {
-            s_idlePushFrames = 0;
             if (stickActive || isAttacked) {
                 g_rsWorldX += gameMovedX;
                 g_rsWorldZ += gameMovedZ;
@@ -4997,38 +4990,9 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         } else if (stickActive || (s_lastStickMs != 0 && nowHook - s_lastStickMs < 250ull)
             || isAttacked || isTraversal || recentVertMove
             || (actName[0] != '\0' && !isIdleWait && !inPickup)) {
-            s_idlePushFrames = 0;
             g_rsWorldX += gameMovedX;
             g_rsWorldZ += gameMovedZ;
-        } else if (!inPickup) {
-            // Accept cScrAdj wall/step collision pushback so the capsule doesn't oscillate
-            // back and forth between two positions, while ignoring <2mm idle animation noise.
-            const float pushMag = std::sqrt(gameMovedX * gameMovedX + gameMovedZ * gameMovedZ);
-            if (pushMag >= 1.25f) {
-                g_rsWorldX += gameMovedX;
-                g_rsWorldZ += gameMovedZ;
-                s_idlePushFrames = 0;
-            } else if (pushMag >= 0.20f) {
-                const float prevMag = std::sqrt(s_prevIdlePushX * s_prevIdlePushX + s_prevIdlePushZ * s_prevIdlePushZ);
-                const float dot = gameMovedX * s_prevIdlePushX + gameMovedZ * s_prevIdlePushZ;
-                if (s_idlePushFrames > 0 && prevMag > 0.10f && dot > 0.35f * prevMag * pushMag) {
-                    if (++s_idlePushFrames >= 2) {
-                        g_rsWorldX += gameMovedX;
-                        g_rsWorldZ += gameMovedZ;
-                    }
-                } else {
-                    s_idlePushFrames = 1;
-                }
-                s_prevIdlePushX = gameMovedX;
-                s_prevIdlePushZ = gameMovedZ;
-            } else {
-                s_idlePushFrames = 0;
-            }
-        } else {
-            s_idlePushFrames = 0;
         }
-    } else {
-        s_idlePushFrames = 0;
     }
 
     if (!haveLean) {
@@ -8484,40 +8448,22 @@ bool BuildHeadLockedView(void* self, float* out)
         pivot[1] + eyeAbove,
         g_havePlayerWorld ? g_playerWorldZ : (pivot[2] + aheadZ * kEyeAheadOfPivot),
     };
-    // Keep sRender's view matrix anchored to the playspace yaw when head turns
-    // rotate Chris's body, so billboarded smoke/steam/dust in the air does not
-    // spin with head turns. Only slew if true body facing diverges past 65 deg.
+    // Keep sRender's view matrix anchored horizontally to the playspace yaw so
+    // billboarded smoke/steam/dust in the air does not rotate with head turns
+    // or aiming regardless of picture-turn mode.
     float viewDir[3] = { dir[0], dir[1], dir[2] };
     if (g_vrActive.load(std::memory_order_relaxed) && StereoTest_IsEnabled()
-        && StereoTest_GetPictureTurnMode() == kPictureTurnModeCompositorOnly
         && !StereoTest_IsInTheatre() && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
-        && !CameraRigHook_InScriptedCamera() && !CameraRigHook_IsPlayerAiming(g_playerController)) {
+        && !CameraRigHook_InScriptedCamera()) {
         float playYawDeg = 0.0f;
         if (CameraRigHook_GetPlayspaceYawDeg(&playYawDeg)) {
-            static float s_steadyViewYaw = 0.0f;
-            static bool s_haveSteadyYaw = false;
-            constexpr float kMaxBillboardLagRad = 65.0f * (kPi / 180.0f);
             const float wantYaw = (playYawDeg - 90.0f) * (kPi / 180.0f);
-            const float bodyYaw = std::atan2(dir[0], dir[2]);
-            s_steadyViewYaw = wantYaw;
-            s_haveSteadyYaw = true;
-            float diff = bodyYaw - s_steadyViewYaw;
-            while (diff > kPi)
-                diff -= 2.0f * kPi;
-            while (diff < -kPi)
-                diff += 2.0f * kPi;
-            if (diff > kMaxBillboardLagRad)
-                s_steadyViewYaw = bodyYaw - kMaxBillboardLagRad;
-            else if (diff < -kMaxBillboardLagRad)
-                s_steadyViewYaw = bodyYaw + kMaxBillboardLagRad;
-            (void)s_haveSteadyYaw;
-            viewDir[0] = std::sin(s_steadyViewYaw);
-            viewDir[1] = dir[1];
-            viewDir[2] = std::cos(s_steadyViewYaw);
+            viewDir[0] = std::sin(wantYaw);
+            viewDir[1] = 0.0f;
+            viewDir[2] = std::cos(wantYaw);
             const float vl = Length3(viewDir);
             if (vl > 1e-4f) {
                 viewDir[0] /= vl;
-                viewDir[1] /= vl;
                 viewDir[2] /= vl;
             }
         }

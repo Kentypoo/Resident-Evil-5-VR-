@@ -74,6 +74,7 @@ int Ammo_Slots(AmmoSlot* out, int max);
 // back. An id that matches nothing falls back too rather than failing: a
 // weapon with no id-shaped field must still be reloadable.
 void Ammo_PreferWeaponId(unsigned id, bool have);
+void Ammo_PreferOwner(const void* ownerSlot);
 
 // The one the game is working on: the pinned weapon if there is one, and
 // otherwise the most recently written, which while you are shooting alone is

@@ -166,6 +166,9 @@ struct ArmIkWeaponGripInfo {
     ArmIkWeaponGrip kind = ArmIkWeaponGrip::Unknown;
     int weaponId = -1;
     float barrelLenCm = 0.0f;
+    int equippedLoaded = -1;
+    int equippedCapacity = 0;
+    const void* equippedOwner = nullptr;
 };
 
 ArmIkWeaponGripInfo ArmIk_GetWeaponGripInfo();

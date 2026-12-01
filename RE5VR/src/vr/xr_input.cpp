@@ -2962,24 +2962,27 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         const ULONGLONG nowPad = GetTickCount64();
         {
             const ArmIkWeaponGripInfo curGrip = ArmIk_GetWeaponGripInfo();
+            const bool curIsFirearm = IsFirearmGrip(curGrip.kind);
             if (g_magOutAt != 0) {
                 const int outWid = g_magOutWeaponId.load(std::memory_order_relaxed);
-                if (outWid >= 0 && curGrip.weaponId >= 0 && curGrip.weaponId != outWid)
+                if (!curIsFirearm || (outWid >= 0 && curGrip.weaponId >= 0 && curGrip.weaponId != outWid))
                     ClearMagOut();
             }
             if (g_slideLockedBack.load(std::memory_order_relaxed)) {
-                if ((curGrip.weaponId >= 0 && !IsSlideHandgun(curGrip.weaponId))
+                if (!curIsFirearm
+                    || (curGrip.weaponId >= 0 && !IsSlideHandgun(curGrip.weaponId))
                     || (g_slideLockedWeaponId >= 0 && curGrip.weaponId >= 0 && curGrip.weaponId != g_slideLockedWeaponId)) {
                     g_slideLockedBack.store(false, std::memory_order_release);
                     g_slideLockedWeaponId = -1;
                 }
             }
             if (g_mp5BoltLocked.load(std::memory_order_relaxed)
-                && curGrip.weaponId >= 0 && curGrip.weaponId != 0x13) {
+                && (!curIsFirearm || (curGrip.weaponId >= 0 && curGrip.weaponId != 0x13))) {
                 g_mp5BoltLocked.store(false, std::memory_order_release);
             }
             AmmoSlot curMag;
-            if (Ammo_Held(curMag) && curMag.capacity > 0) {
+            if (curIsFirearm && Ammo_Held(curMag) && curMag.capacity > 0
+                && (!curGrip.equippedOwner || !curMag.owner || curMag.owner == curGrip.equippedOwner)) {
                 if (g_magOutAt != 0 && g_magOutMag && curMag.mag != g_magOutMag)
                     ClearMagOut();
                 if (!g_slideLockedBack.load(std::memory_order_relaxed)
@@ -3113,9 +3116,13 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         // is why it takes a magazine the finder is confident about - one with a
         // real capacity and a sane count - and why it only ever touches the
         // trigger while you are aiming, which is the only time RE5 fires.
-        {
+        if (IsFirearmGrip(gripInfo.kind)) {
             AmmoSlot mag;
-            const bool empty = Ammo_Held(mag) && mag.capacity > 0 && mag.loaded <= 0;
+            const bool haveMag = Ammo_Held(mag) && mag.capacity > 0
+                && (!gripInfo.equippedOwner || !mag.owner || mag.owner == gripInfo.equippedOwner);
+            const bool empty = (gripInfo.equippedCapacity > 0 && gripInfo.equippedLoaded >= 0)
+                ? (gripInfo.equippedLoaded <= 0)
+                : (haveMag && mag.loaded <= 0);
             const bool slideHeld = g_slideLockedBack.load(std::memory_order_acquire) || g_mp5BoltLocked.load(std::memory_order_acquire);
             if ((empty || slideHeld) && aiming) {
                 const bool pulling = pad.bRightTrigger > 128;
