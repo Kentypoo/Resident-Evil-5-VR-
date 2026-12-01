@@ -107,6 +107,11 @@ bool CameraRigHook_IsVrActive();
 // Signal roomscale capsule tracking to re-anchor cleanly on next tick
 void CameraRigHook_RecenterRoomscale();
 
+// Publishes the active uShadow instance and its normalized world light direction
+// (read from uShadow + 0x100) for the current shadow pass so BuildShadowCascadeView
+// keeps |dot(shadowDir, lightDir)| bounded away from 1.0 (avoiding LiSPSM poles).
+void CameraRigHook_SetActiveShadowLight(void* shadowObj, const float lightDir[3]);
+
 // The heading the VR view, the hands and the walking direction are measured
 // from while the body follows the head, in the body's own degrees (the ones
 // BodyFacingDegrees reports; turning right lowers it). False when it is not in

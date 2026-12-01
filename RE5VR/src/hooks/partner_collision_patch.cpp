@@ -490,14 +490,14 @@ static void EvaluatePusherBreakOnAabb(const PushPrimitive& prim, const HkAabbPod
 
     float pushN[3] = {}, bestCp[3] = {}, vPusher[3] = {};
     float penetration = 0.0f;
-    if (!ComputeClosestAabbContact(prim, aabb, prim.radius + 0.06f, pushN, bestCp, vPusher, &penetration))
+    if (!ComputeClosestAabbContact(prim, aabb, prim.radius + 0.025f, pushN, bestCp, vPusher, &penetration))
         return;
 
     const float spd = std::sqrt(vPusher[0] * vPusher[0] + vPusher[1] * vPusher[1] + vPusher[2] * vPusher[2]);
     const float vInto = vPusher[0] * pushN[0] + vPusher[1] * pushN[1] + vPusher[2] * pushN[2];
     const bool fastEnough = prim.isWeapon
-        ? ((spd >= 0.80f && vInto >= 0.25f) || spd >= 1.15f)
-        : ((spd >= 1.05f && vInto >= 0.35f) || spd >= 1.45f);
+        ? ((spd >= 1.55f && vInto >= 0.65f) || spd >= 2.05f)
+        : ((spd >= 1.65f && vInto >= 0.70f) || spd >= 2.20f);
     if (!fastEnough)
         return;
 
@@ -784,10 +784,12 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
 
                     if (best.dvMag > 0.0f) {
                         if (attacker && userData) {
-                            if (isWakeableProp)
-                                best.specialHitFn = GetPileOrRollHitFn(userData, false);
-                            else if (best.isWeapon || best.dvMag >= 0.8f)
+                            if (isWakeableProp) {
+                                if ((best.isWeapon && best.pusherSpeed >= 1.35f) || best.dvMag >= 1.45f)
+                                    best.specialHitFn = GetPileOrRollHitFn(userData, false);
+                            } else if ((best.isWeapon && best.pusherSpeed >= 1.45f) || best.dvMag >= 1.55f) {
                                 best.specialHitFn = GetPileOrRollHitFn(userData, true);
+                            }
                         }
                         hits[hitCount++] = best;
                     }
@@ -1474,7 +1476,7 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
             pr.velA[k] = geom.handVel[i][k] * kToMeters;
             pr.velB[k] = pr.velA[k];
         }
-        pr.radius = 0.095f;
+        pr.radius = 0.055f;
         pr.boundR = pr.radius;
         pr.ctrlIdx = swapHands ? (1 - i) : i;
         pr.samples = 1;
@@ -1495,7 +1497,7 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
             const float hk = (pr.b[k] - pr.a[k]) * 0.5f;
             halfSq += hk * hk;
         }
-        pr.radius = 0.060f;
+        pr.radius = 0.032f;
         pr.boundR = std::sqrt(halfSq) + pr.radius;
         pr.ctrlIdx = swapHands ? (1 - geom.gunHandIdx) : geom.gunHandIdx;
         if (pr.ctrlIdx < 0 || pr.ctrlIdx > 1)
@@ -1597,7 +1599,7 @@ static bool TryGunBashEnemiesLocked(void* player, void* weapon, const ArmIkPushG
 
         void* bestEnemy = nullptr;
         int bestHp = 0;
-        float bestDistCm = 18.0f;
+        float bestDistCm = 11.0f;
         float bestSpeedMps = 0.0f;
         float bestHitPt[3] = {};
         float bestIntoDir[3] = {};
@@ -1732,7 +1734,7 @@ static bool TryGunBashEnemiesLocked(void* player, void* weapon, const ArmIkPushG
                 continue;
             const float vInto = (eBestVelDir[0] * eBestIntoDir[0] + eBestVelDir[1] * eBestIntoDir[1]
                 + eBestVelDir[2] * eBestIntoDir[2]) * eBestSpeedMps;
-            if (!((eBestSpeedMps >= 1.25f && vInto >= 0.45f) || eBestSpeedMps >= 1.75f))
+            if (!((eBestSpeedMps >= 1.65f && vInto >= 0.70f) || eBestSpeedMps >= 2.20f))
                 continue;
 
             bestDistCm = eBestDist;
@@ -2089,7 +2091,7 @@ static int TryGunBashBreakablesLocked(void* player, void* weapon, const ArmIkPus
         const float endSpd = std::sqrt(geom.gunEndVel[0] * geom.gunEndVel[0]
             + geom.gunEndVel[1] * geom.gunEndVel[1] + geom.gunEndVel[2] * geom.gunEndVel[2]) * 0.01f;
         const float peakSpeedMps = (std::max)(startSpd, endSpd);
-        if (peakSpeedMps < 0.85f)
+        if (peakSpeedMps < 1.55f)
             return 0;
 
         const float gunMid[3] = {
@@ -2121,7 +2123,7 @@ static int TryGunBashBreakablesLocked(void* player, void* weapon, const ArmIkPus
         const unsigned char* weaponBytes = static_cast<const unsigned char*>(weapon);
         const unsigned char* playerBytes = static_cast<const unsigned char*>(player);
         const uint32_t weaponUniqueId = g_hitGetUniqueId(const_cast<unsigned char*>(weaponBytes) + 0x1290, nullptr);
-        constexpr float kPadCm = 8.0f;
+        constexpr float kPadCm = 3.5f;
 
         for (int line = 0; line < 32 && outCount < maxOutHits; ++line) {
             const unsigned char* entry = sUnitBytes + (line + 1) * 0x20;
@@ -2377,7 +2379,7 @@ static void TryGunWorldImpact(const ArmIkPushGeometry& geom, bool swapHands)
     };
     const float midSpeed = std::sqrt(midV[0] * midV[0] + midV[1] * midV[1] + midV[2] * midV[2]);
     const float peakSpeed = (std::max)(tipSpeed, midSpeed);
-    if (peakSpeed < 65.0f) {
+    if (peakSpeed < 135.0f) {
         s_wasEmbedded = false;
         return;
     }
@@ -2422,7 +2424,7 @@ static void TryGunWorldImpact(const ArmIkPushGeometry& geom, bool swapHands)
     }
 
     const float vDotN = hitVel[0] * hitNormal[0] + hitVel[1] * hitNormal[1] + hitVel[2] * hitNormal[2];
-    if (vDotN >= -15.0f && peakSpeed < 85.0f)
+    if (vDotN >= -35.0f && peakSpeed < 165.0f)
         return;
 
     const float distPrev = std::sqrt((hitPos[0] - g_lastGunWorldImpactPos[0]) * (hitPos[0] - g_lastGunWorldImpactPos[0])

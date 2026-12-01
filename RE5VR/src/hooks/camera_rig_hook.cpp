@@ -8833,6 +8833,11 @@ float g_lastMainShadowEye[3] = {};
 float g_lastMainShadowFwd[3] = { 0.0f, 0.0f, 1.0f };
 unsigned long long g_lastMainShadowMs = 0;
 
+SRWLOCK g_activeShadowLock = SRWLOCK_INIT;
+void* g_activeShadowObj = nullptr;
+float g_activeShadowLightDir[3] = { 0.0f, -1.0f, 0.0f };
+bool g_haveActiveShadowLight = false;
+
 void CacheMainShadowViewFromMatrix(const float out[16])
 {
     if (!out)
@@ -8977,12 +8982,22 @@ bool BuildShadowCascadeView(void* self, float* out)
         || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying() || StereoTest_IsInTheatre())
         return false;
 
+    void* activeShadow = nullptr;
+    bool haveLight = false;
+    float lightDir[3] = { 0.0f, -1.0f, 0.0f };
+    AcquireSRWLockShared(&g_activeShadowLock);
+    activeShadow = g_activeShadowObj;
+    haveLight = g_haveActiveShadowLight;
+    std::memcpy(lightDir, g_activeShadowLightDir, sizeof(lightDir));
+    ReleaseSRWLockShared(&g_activeShadowLock);
+
     static void* s_cachedSelf = nullptr;
+    static void* s_cachedShadowObj = nullptr;
     static unsigned s_cachedFrame = ~0u;
     static bool s_haveCachedMat = false;
     static float s_cachedShadowMat[16] = {};
     const unsigned frameNow = StereoTest_GetPresentCount();
-    if (s_haveCachedMat && s_cachedSelf == self && s_cachedFrame == frameNow) {
+    if (s_haveCachedMat && s_cachedSelf == self && s_cachedFrame == frameNow && s_cachedShadowObj == activeShadow) {
         std::memcpy(out, s_cachedShadowMat, sizeof(s_cachedShadowMat));
         return true;
     }
@@ -9046,7 +9061,71 @@ bool BuildShadowCascadeView(void* self, float* out)
     const float pullBack = (CameraRigHook_IsCurrentPlayerInThirdPersonAction() || !g_enabled) ? 65.0f : 160.0f;
     const float py = (std::max)(-0.707f, (std::min)(0.259f, fwd[1]));
     const float cosP = std::sqrt((std::max)(0.0f, 1.0f - py * py));
-    const float shadowDir[3] = { hx * cosP, py, hz * cosP };
+    float shadowDir[3] = { hx * cosP, py, hz * cosP };
+    if (haveLight) {
+        constexpr float kMaxCosGamma = 0.78f; // guarantees sin(gamma) >= 0.625 for LiSPSM
+        const float dotL = shadowDir[0] * lightDir[0] + shadowDir[1] * lightDir[1] + shadowDir[2] * lightDir[2];
+        if (std::fabs(dotL) > kMaxCosGamma) {
+            const float signL = (dotL >= 0.0f) ? 1.0f : -1.0f;
+            float perp[3] = {
+                shadowDir[0] - dotL * lightDir[0],
+                shadowDir[1] - dotL * lightDir[1],
+                shadowDir[2] - dotL * lightDir[2]
+            };
+            const float perpLen = Length3(perp);
+
+            float refUp[3] = { 0.0f, 1.0f, 0.0f };
+            if (std::fabs(lightDir[1]) >= 0.92f) {
+                refUp[0] = 1.0f;
+                refUp[1] = 0.0f;
+            }
+            const float refDot = refUp[0] * lightDir[0] + refUp[1] * lightDir[1] + refUp[2] * lightDir[2];
+            float upPerp[3] = {
+                refUp[0] - refDot * lightDir[0],
+                refUp[1] - refDot * lightDir[1],
+                refUp[2] - refDot * lightDir[2]
+            };
+            const float upPerpLen = Length3(upPerp);
+            if (upPerpLen > 1e-4f) {
+                upPerp[0] /= upPerpLen;
+                upPerp[1] /= upPerpLen;
+                upPerp[2] /= upPerpLen;
+            }
+
+            float dirPerp[3] = { upPerp[0], upPerp[1], upPerp[2] };
+            if (perpLen > 1e-4f) {
+                const float pUnit[3] = { perp[0] / perpLen, perp[1] / perpLen, perp[2] / perpLen };
+                const float w = std::clamp(perpLen / 0.25f, 0.0f, 1.0f);
+                dirPerp[0] = pUnit[0] * w + upPerp[0] * (1.0f - w);
+                dirPerp[1] = pUnit[1] * w + upPerp[1] * (1.0f - w);
+                dirPerp[2] = pUnit[2] * w + upPerp[2] * (1.0f - w);
+                const float dLen = Length3(dirPerp);
+                if (dLen > 1e-4f) {
+                    dirPerp[0] /= dLen;
+                    dirPerp[1] /= dLen;
+                    dirPerp[2] /= dLen;
+                } else {
+                    std::memcpy(dirPerp, upPerp, sizeof(dirPerp));
+                }
+            }
+
+            const float sinSafe = std::sqrt(1.0f - kMaxCosGamma * kMaxCosGamma);
+            for (int i = 0; i < 3; ++i)
+                shadowDir[i] = lightDir[i] * (signL * kMaxCosGamma) + dirPerp[i] * sinSafe;
+        }
+    }
+    if (std::fabs(shadowDir[1]) > 0.92f) {
+        shadowDir[1] = (shadowDir[1] >= 0.0f) ? 0.92f : -0.92f;
+        const float horizLen = std::sqrt(shadowDir[0] * shadowDir[0] + shadowDir[2] * shadowDir[2]);
+        const float targetHoriz = std::sqrt(1.0f - 0.92f * 0.92f);
+        if (horizLen > 1e-4f) {
+            shadowDir[0] = (shadowDir[0] / horizLen) * targetHoriz;
+            shadowDir[2] = (shadowDir[2] / horizLen) * targetHoriz;
+        } else {
+            shadowDir[0] = hx * targetHoriz;
+            shadowDir[2] = hz * targetHoriz;
+        }
+    }
     const float shadowEye[3] = { eye[0] - hx * pullBack, eye[1] + 25.0f, eye[2] - hz * pullBack };
     const float shadowTarget[3] = {
         shadowEye[0] + shadowDir[0] * 1000.0f,
@@ -9061,6 +9140,7 @@ bool BuildShadowCascadeView(void* self, float* out)
     g_origGetViewMatrix(fake, out);
     std::memcpy(s_cachedShadowMat, out, sizeof(s_cachedShadowMat));
     s_cachedSelf = self;
+    s_cachedShadowObj = activeShadow;
     s_cachedFrame = frameNow;
     s_haveCachedMat = true;
     return true;
@@ -10842,6 +10922,22 @@ bool IsAvailable()
 } // namespace meleecam
 
 } // namespace
+
+void CameraRigHook_SetActiveShadowLight(void* shadowObj, const float lightDir[3])
+{
+    if (!shadowObj || !lightDir)
+        return;
+    const float len = Length3(lightDir);
+    if (!(len > 0.05f) || !std::isfinite(lightDir[0]) || !std::isfinite(lightDir[1]) || !std::isfinite(lightDir[2]))
+        return;
+    AcquireSRWLockExclusive(&g_activeShadowLock);
+    g_activeShadowObj = shadowObj;
+    g_activeShadowLightDir[0] = lightDir[0] / len;
+    g_activeShadowLightDir[1] = lightDir[1] / len;
+    g_activeShadowLightDir[2] = lightDir[2] / len;
+    g_haveActiveShadowLight = true;
+    ReleaseSRWLockExclusive(&g_activeShadowLock);
+}
 
 // Defined further down, beside the disassembly that explains it. EndScene
 // calls it and EndScene comes first in the file.

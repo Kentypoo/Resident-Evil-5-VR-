@@ -1507,6 +1507,38 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 relZ = (headMeters[0] - ref[0]) * trackFrame[6] + (headMeters[1] - ref[1]) * trackFrame[7] + (headMeters[2] - ref[2]) * trackFrame[8];
             }
 
+            // One-Euro low-pass on vertical roomscale displacement (relY) only:
+            // softens concrete heel-strike shock while leaving X/Z and HMD orientation 1:1.
+            {
+                static unsigned s_vertFilterFrame = ~0u;
+                static ULONGLONG s_vertFilterMs = 0;
+                static bool s_vertFilterInit = false;
+                static float s_vertFilteredY = 0.0f;
+                static float s_vertDerivY = 0.0f;
+                if (g_presentCount != s_vertFilterFrame) {
+                    const ULONGLONG nowV = GetTickCount64();
+                    if (!s_vertFilterInit || (nowV - s_vertFilterMs) > 250ull || std::fabs(relY - s_vertFilteredY) > 0.25f) {
+                        s_vertFilteredY = relY;
+                        s_vertDerivY = 0.0f;
+                        s_vertFilterInit = true;
+                    } else {
+                        const float dt = std::clamp(static_cast<float>(nowV - s_vertFilterMs) * 0.001f, 0.002f, 0.05f);
+                        constexpr float kTwoPi = 6.2831853f;
+                        const auto oeAlpha = [dt, kTwoPi](float cutoffHz) {
+                            const float r = kTwoPi * cutoffHz * dt;
+                            return r / (r + 1.0f);
+                        };
+                        const float rawDeriv = (relY - s_vertFilteredY) / dt;
+                        s_vertDerivY += (rawDeriv - s_vertDerivY) * oeAlpha(1.0f);
+                        const float cutoff = 5.5f + 22.0f * std::fabs(s_vertDerivY);
+                        s_vertFilteredY += (relY - s_vertFilteredY) * oeAlpha(cutoff);
+                    }
+                    s_vertFilterFrame = g_presentCount;
+                    s_vertFilterMs = nowV;
+                }
+                relY = s_vertFilteredY;
+            }
+
             const float dx = relX * scale;
             const float dy = relY * scale;
             const float dz = relZ * scale;
@@ -1941,7 +1973,8 @@ float MeasuredIpd(bool haveViews, const XRBridgeEyeView* views)
 // Where a point straight ahead at distanceMeters lands in one eye's half of a
 // frame at (x0, y0, w, h) - see the explanation above.
 void EyeCentreForDistance(const XRBridgeEyeView* views, bool haveViews, float ipd, int eye, float distanceMeters,
-    float x0, float y0, float w, float h, float& centreX, float& centreY)
+    float x0, float y0, float w, float h, float& centreX, float& centreY,
+    float tanOffX = 0.0f, float tanOffY = 0.0f)
 {
     const float halfW = w * 0.5f;
     const float halfX0 = x0 + (eye ? halfW : 0.0f);
@@ -1956,11 +1989,74 @@ void EyeCentreForDistance(const XRBridgeEyeView* views, bool haveViews, float ip
         return;
     // Left eye is ipd/2 to the left, so a point ahead of the head centre is
     // to its RIGHT (positive tangent), and vice versa.
-    const float t = (eye == 0 ? 0.5f : -0.5f) * ipd / distanceMeters;
+    const float t = (eye == 0 ? 0.5f : -0.5f) * ipd / distanceMeters + tanOffX;
     const float ndcX = (2.0f * t - (tr + tl)) / (tr - tl);
-    const float ndcY = -(tu + td) / (tu - td); // straight ahead vertically
+    const float ndcY = (2.0f * tanOffY - (tu + td)) / (tu - td);
     centreX = halfX0 + (ndcX + 1.0f) * 0.5f * halfW;
     centreY = y0 + (1.0f - ndcY) * 0.5f * h;
+}
+
+void UpdateAndGetHudAngularOffset(const XRBridgeEyeView views[2], bool haveViews, int eye,
+    float& outTanX, float& outTanY)
+{
+    outTanX = 0.0f;
+    outTanY = 0.0f;
+    if (!haveViews || eye < 0 || eye > 1)
+        return;
+
+    static unsigned s_lastHudFrame = ~0u;
+    static ULONGLONG s_lastHudMs = 0;
+    static float s_hudSmoothFwd[3] = { 0.0f, 0.0f, 1.0f };
+    static bool s_hudSmoothInit = false;
+
+    if (g_presentCount != s_lastHudFrame) {
+        const ULONGLONG now = GetTickCount64();
+        float curFwd[3] = {
+            (views[0].rotationDelta[6] + views[1].rotationDelta[6]) * 0.5f,
+            (views[0].rotationDelta[7] + views[1].rotationDelta[7]) * 0.5f,
+            (views[0].rotationDelta[8] + views[1].rotationDelta[8]) * 0.5f
+        };
+        const float curLen = std::sqrt(curFwd[0] * curFwd[0] + curFwd[1] * curFwd[1] + curFwd[2] * curFwd[2]);
+        if (curLen > 1e-4f) {
+            curFwd[0] /= curLen;
+            curFwd[1] /= curLen;
+            curFwd[2] /= curLen;
+            if (!s_hudSmoothInit || (now - s_lastHudMs) > 250ull) {
+                std::memcpy(s_hudSmoothFwd, curFwd, sizeof(s_hudSmoothFwd));
+                s_hudSmoothInit = true;
+            } else {
+                const float dt = std::clamp(static_cast<float>(now - s_lastHudMs) * 0.001f, 0.001f, 0.05f);
+                const float alpha = 1.0f - std::exp(-dt / 0.095f);
+                s_hudSmoothFwd[0] += (curFwd[0] - s_hudSmoothFwd[0]) * alpha;
+                s_hudSmoothFwd[1] += (curFwd[1] - s_hudSmoothFwd[1]) * alpha;
+                s_hudSmoothFwd[2] += (curFwd[2] - s_hudSmoothFwd[2]) * alpha;
+                const float sLen = std::sqrt(s_hudSmoothFwd[0] * s_hudSmoothFwd[0]
+                    + s_hudSmoothFwd[1] * s_hudSmoothFwd[1]
+                    + s_hudSmoothFwd[2] * s_hudSmoothFwd[2]);
+                if (sLen > 1e-4f) {
+                    s_hudSmoothFwd[0] /= sLen;
+                    s_hudSmoothFwd[1] /= sLen;
+                    s_hudSmoothFwd[2] /= sLen;
+                } else {
+                    std::memcpy(s_hudSmoothFwd, curFwd, sizeof(s_hudSmoothFwd));
+                }
+            }
+            s_lastHudFrame = g_presentCount;
+            s_lastHudMs = now;
+        }
+    }
+
+    if (!s_hudSmoothInit)
+        return;
+
+    const float* m = views[eye].rotationDelta;
+    const float relX = s_hudSmoothFwd[0] * m[0] + s_hudSmoothFwd[1] * m[1] + s_hudSmoothFwd[2] * m[2];
+    const float relY = s_hudSmoothFwd[0] * m[3] + s_hudSmoothFwd[1] * m[4] + s_hudSmoothFwd[2] * m[5];
+    const float relZ = s_hudSmoothFwd[0] * m[6] + s_hudSmoothFwd[1] * m[7] + s_hudSmoothFwd[2] * m[8];
+    if (relZ > 0.25f) {
+        outTanX = std::clamp(relX / relZ, -0.12f, 0.12f);
+        outTanY = std::clamp(relY / relZ, -0.10f, 0.10f);
+    }
 }
 
 template <typename DrawFn>
@@ -1986,9 +2082,12 @@ HRESULT DrawHudPerEye(IDirect3DDevice9* pDevice, DrawFn draw)
     HRESULT hr = D3D_OK;
     for (int eye = 0; eye < 2; ++eye) {
         const float halfX0 = vp.X + (eye ? halfW : 0.0f);
+        float tanOffX = 0.0f, tanOffY = 0.0f;
+        UpdateAndGetHudAngularOffset(views, haveViews, eye, tanOffX, tanOffY);
         float centreX = 0.0f, centreY = 0.0f;
         EyeCentreForDistance(views, haveViews, ipd, eye, g_hudDistanceMeters, static_cast<float>(vp.X),
-            static_cast<float>(vp.Y), static_cast<float>(vp.Width), static_cast<float>(vp.Height), centreX, centreY);
+            static_cast<float>(vp.Y), static_cast<float>(vp.Width), static_cast<float>(vp.Height), centreX, centreY,
+            tanOffX, tanOffY);
 
         // D3D9 rejects a viewport that leaves the render target, so clamp to
         // the frame; the scissor keeps any overhang out of the other eye.

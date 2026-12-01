@@ -195,12 +195,36 @@ int __fastcall hkBioModelCullFrustum(void* model, void* edxUnused, void* renderC
     return g_origBioModelCullFrustum(model, edxUnused, renderCtx);
 }
 
+bool ReadShadowLightDirSafe(void* shadow, float outDir[3])
+{
+    if (!shadow || !outDir)
+        return false;
+    __try {
+        const float* ld = reinterpret_cast<const float*>(static_cast<const unsigned char*>(shadow) + 0x100);
+        if (!std::isfinite(ld[0]) || !std::isfinite(ld[1]) || !std::isfinite(ld[2]))
+            return false;
+        const float len = std::sqrt(ld[0] * ld[0] + ld[1] * ld[1] + ld[2] * ld[2]);
+        if (!(len > 0.05f && len < 1e3f))
+            return false;
+        outDir[0] = ld[0] / len;
+        outDir[1] = ld[1] / len;
+        outDir[2] = ld[2] / len;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 void __fastcall hkShadowDraw(void* shadow, void* edxUnused, void* renderCtx)
 {
     if (!CameraRigHook_IsVrActive() || StereoTest_IsInTheatre() || !renderCtx) {
         g_origShadowDraw(shadow, edxUnused, renderCtx);
         return;
     }
+
+    float lightDir[3] = {};
+    if (ReadShadowLightDirSafe(shadow, lightDir))
+        CameraRigHook_SetActiveShadowLight(shadow, lightDir);
 
     unsigned char viewType = 0;
     unsigned char* renderView = ReadRenderViewSafe(renderCtx, &viewType);
