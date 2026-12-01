@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr int kMaxSounds = 4;
+constexpr int kMaxSounds = 8;
 constexpr DWORD kMaxBytes = 4u * 1024u * 1024u; // a reload noise, not a soundtrack
 // Only the synthesised fallbacks use this. A file brings its own rate, which
 // is read from its header and passed through untouched - 48 kHz, 44.1, or
@@ -244,6 +244,18 @@ BYTE* Synthesise(const char* name, DWORD& outBytes)
         h[nh++] = { 0.000f, 0.40f, 0.0012f };
         h[nh++] = { 0.012f, 1.00f, 0.0010f };
         h[nh++] = { 0.017f, 0.32f, 0.0008f };
+    } else if (_stricmp(name, "laserclick") == 0) {
+        // Crisp two-stage tactical flashlight / laser paddle switch click.
+        seconds = 0.038f;
+        direct = 0.62f;
+        taps = 2;
+        r[nr++] = { 1450.0f, 2.2f, 0.28f, 0, 0 };
+        r[nr++] = { 2850.0f, 3.2f, 0.42f, 0, 0 };
+        r[nr++] = { 4600.0f, 3.8f, 0.34f, 0, 0 };
+        r[nr++] = { 6400.0f, 3.0f, 0.16f, 0, 0 };
+        h[nh++] = { 0.0000f, 0.45f, 0.00025f };
+        h[nh++] = { 0.0075f, 1.00f, 0.00032f };
+        h[nh++] = { 0.0110f, 0.22f, 0.00022f };
     } else {
         return nullptr;
     }

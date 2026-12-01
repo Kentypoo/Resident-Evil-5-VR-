@@ -3,6 +3,7 @@
 #include "../util/log.h"
 
 #include <windows.h>
+#include <atomic>
 #include <cstring>
 #include <MinHook.h>
 
@@ -27,6 +28,18 @@ namespace {
 constexpr DWORD kLaserTraceRva = 0x768E10;
 typedef int (__thiscall *LaserTraceFn)(void* thisPtr);
 LaserTraceFn g_origLaserTrace = nullptr;
+std::atomic<bool> g_userLaserOn { true };
+
+void ClearLaserSightVisible(unsigned char* character)
+{
+    __try {
+        unsigned char* laserObj = *reinterpret_cast<unsigned char* const*>(character + 0x26DC);
+        if (reinterpret_cast<uintptr_t>(laserObj) >= 0x10000) {
+            *reinterpret_cast<unsigned char*>(laserObj + 0x204) = 0;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
 
 int __fastcall LaserTrace_Hook(void* thisPtr, void* dummyEdx)
 {
@@ -71,6 +84,9 @@ int __fastcall LaserTrace_Hook(void* thisPtr, void* dummyEdx)
         unsigned char* c = static_cast<unsigned char*>(thisPtr);
         // Ensure visual hit point reflects the collision trace result without lag:
         std::memcpy(c + 0x2740, c + 0x2720, 12);
+        if (!g_userLaserOn.load(std::memory_order_relaxed)) {
+            ClearLaserSightVisible(c);
+        }
     }
     return res;
 }
@@ -174,4 +190,23 @@ void LaserPatch_SetForcedOn(bool on)
         return;
     SetJumps(on);
     Log_Printf("LaserPatch: laser sight %s", on ? "forced on" : "left to the game and to any other mod");
+}
+
+bool LaserPatch_IsUserLaserOn()
+{
+    return g_userLaserOn.load(std::memory_order_relaxed);
+}
+
+void LaserPatch_SetUserLaserOn(bool on)
+{
+    g_userLaserOn.store(on, std::memory_order_relaxed);
+    Log_Printf("LaserPatch: tactical laser switch -> %s", on ? "ON" : "OFF");
+}
+
+bool LaserPatch_ToggleUserLaser()
+{
+    const bool next = !g_userLaserOn.load(std::memory_order_relaxed);
+    g_userLaserOn.store(next, std::memory_order_relaxed);
+    Log_Printf("LaserPatch: tactical laser switch toggled -> %s", next ? "ON" : "OFF");
+    return next;
 }

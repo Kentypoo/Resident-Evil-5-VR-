@@ -4,6 +4,7 @@
 #include "ammo.h"
 #include "../render/bone_palette.h"
 #include "camera_rig_hook.h"
+#include "laser_patch.h"
 #include "pose_guard.h"
 #include "../util/build_config.h"
 #include "../util/log.h"
@@ -764,6 +765,7 @@ static float g_activeLaserWantRot[9] = {};
 static float g_activeLaserMuzPos[3] = {};
 static float g_activeLaserMuzDir[3] = {};
 static bool g_activeLaserHaveMuz = false;
+static bool g_activeLaserHasEmitter = false;
 static const void* g_activeLaserChar = nullptr;
 static const void* g_activeLaserWeapon = nullptr;
 static unsigned long long g_activeLaserMs = 0;
@@ -9721,10 +9723,12 @@ bool GetVrHandAttachSnap(VrHandAttachSnap& out)
 //   - bone 0x67 (id 103) = rear backpoint (collision ray back-start)
 //   - bore axis = -Row0 of bone 0x64 for all standard laser weapons (table +0x94 == 0).
 bool ReadWeaponLaserRay(unsigned char* weapon, float outOrig[3], float outDir[3], float outBack[3],
-    bool* outHaveBack = nullptr)
+    bool* outHaveBack = nullptr, bool* outHasLaser64 = nullptr)
 {
     if (outHaveBack)
         *outHaveBack = false;
+    if (outHasLaser64)
+        *outHasLaser64 = false;
     if (!weapon || reinterpret_cast<uintptr_t>(weapon) < 0x10000)
         return false;
     unsigned char* wJoints = nullptr;
@@ -9746,6 +9750,8 @@ bool ReadWeaponLaserRay(unsigned char* weapon, float outOrig[3], float outDir[3]
         if (id64 != 0xFF && id64 < kMaxGunJoints) {
             emitterIdx = id64;
             isLaserBone64 = true;
+            if (outHasLaser64)
+                *outHasLaser64 = true;
         } else if (id11 != 0xFF && id11 < kMaxGunJoints) {
             emitterIdx = id11;
         } else if (id65 != 0xFF && id65 < kMaxGunJoints) {
@@ -9839,25 +9845,26 @@ bool ReadWeaponLaserRay(unsigned char* weapon, float outOrig[3], float outDir[3]
     return true;
 }
 
-void __cdecl GunWriteAfter(unsigned char* object)
+// Shared helper that computes the authoritative VR hand world matrix for a held object
+// (gun, knife, grenade, herb, etc.). Holstered items return false so they stay untouched.
+bool ComputeVrTargetWorldForObject(unsigned char* object, bool applyNativeScale, float outTarget[16],
+    int* outMatchedHand = nullptr)
 {
-    if (g_gunSourceState != 1 || !object)
-        return;
-
-    // Fast reject: 99.9% of uCoord::calcWorldMatrix calls are not attached to the player.
+    if (!object)
+        return false;
     void* const fastChar = g_vrAttachCharFast.load(std::memory_order_acquire);
     if (!fastChar)
-        return;
+        return false;
     unsigned char* parent = nullptr;
     if (!TryRead(&parent, object + 0x18, sizeof(parent)) || parent != fastChar)
-        return;
+        return false;
     int parJointId = -1;
     if (!TryRead(&parJointId, object + 0x1C, sizeof(parJointId)) || parJointId < 0)
-        return;
+        return false;
 
     VrHandAttachSnap snap = {};
     if (!GetVrHandAttachSnap(snap) || snap.character != parent)
-        return;
+        return false;
 
     void* const knifeObj = g_activeKnifeObjFast.load(std::memory_order_acquire);
     const bool isActiveKnife = (knifeObj != nullptr && object == knifeObj);
@@ -9876,16 +9883,13 @@ void __cdecl GunWriteAfter(unsigned char* object)
             && snap.hand[snap.gunHandIdx].valid) {
             matchedHand = snap.gunHandIdx;
         } else {
-            return; // Holstered items (e.g. shotgun on back, parJointId=117) stay untouched!
+            return false; // Holstered items (e.g. parJointId=117 on back) stay untouched!
         }
     }
 
-    // Compose [object+0xA0] directly from the item's own authored local matrix [object+0x60]
-    // and Chris/Sheva's authoritative VR hand world matrix. RE5's own epilogue at 0x48BFA6
-    // runs immediately after us and multiplies rows 0..2 by [object+0x50..0x58] (native item scale).
     float localMat[16];
     if (!TryRead(localMat, object + 0x60, sizeof(localMat)) || std::fabs(localMat[15] - 1.0f) > 1e-3f)
-        return;
+        return false;
     if (isActiveKnife) {
         const float lp[3] = { localMat[12], localMat[13], localMat[14] };
         if (Length3(lp) > 2.0f) {
@@ -9899,21 +9903,159 @@ void __cdecl GunWriteAfter(unsigned char* object)
         }
     }
 
-    float worldMat[16];
-    Mul4x4RowMajor(localMat, snap.hand[matchedHand].worldMat, worldMat);
-
-    // Apply user GunScale slider cleanly on top of Capcom's native item scale:
-    if (matchedHand == snap.gunHandIdx && std::fabs(g_gunScaleWanted - 1.0f) > 0.005f) {
+    float nativeSc[3] = { 1.0f, 1.0f, 1.0f };
+    if (applyNativeScale && TryRead(nativeSc, object + 0x50, sizeof(nativeSc))) {
         for (int r = 0; r < 3; ++r) {
-            worldMat[r * 4 + 0] *= g_gunScaleWanted;
-            worldMat[r * 4 + 1] *= g_gunScaleWanted;
-            worldMat[r * 4 + 2] *= g_gunScaleWanted;
+            if (!std::isfinite(nativeSc[r]) || nativeSc[r] < 0.05f || nativeSc[r] > 20.0f)
+                nativeSc[r] = 1.0f;
         }
+    }
+    const float extraScale = (matchedHand == snap.gunHandIdx) ? g_gunScaleWanted : 1.0f;
+
+    Mul4x4RowMajor(localMat, snap.hand[matchedHand].worldMat, outTarget);
+    for (int r = 0; r < 3; ++r) {
+        const float sc = nativeSc[r] * extraScale;
+        if (std::fabs(sc - 1.0f) > 1e-4f) {
+            outTarget[r * 4 + 0] *= sc;
+            outTarget[r * 4 + 1] *= sc;
+            outTarget[r * 4 + 2] *= sc;
+        }
+    }
+    if (outMatchedHand)
+        *outMatchedHand = matchedHand;
+    return true;
+}
+
+void __cdecl GunWriteAfter(unsigned char* object)
+{
+    if (g_gunSourceState != 1 || !object)
+        return;
+
+    float worldMat[16] = {};
+    int matchedHand = -1;
+    if (!ComputeVrTargetWorldForObject(object, false, worldMat, &matchedHand))
+        return;
+
+    if (matchedHand == (g_attachLeftHanded ? 0 : 1) && std::fabs(g_gunScaleWanted - 1.0f) > 0.005f) {
         InterlockedIncrement(&g_gunScaleWrites);
     }
 
     if (TryWrite(object + kOffAttachCurrent, worldMat, sizeof(worldMat)))
         InterlockedIncrement(&g_sourceWrites);
+}
+
+// Authoritative hook on cModel::getJointMatrixByRemapId (0x0058B300 / re5dx9.exe+18B300).
+// Every RE5 weapon effect caller (muzzle flash 0x65, shell ejection 0x66, laser emitter 0x64)
+// queries bone world matrices through this method. Returning the bone rigidly transformed from
+// its current skeleton root into the authoritative VR targetWorld prevents stale Capcom-pose
+// muzzle flashes when effects spawn mid-frame before SteadyGunNow/skeleton rebuilds catch up.
+constexpr DWORD kGetJointMatrixRva = 0x18B300;
+typedef float* (__thiscall* GetJointMatrixByRemapFn)(void* thisPtr, int remapId);
+GetJointMatrixByRemapFn g_origGetJointMat = nullptr;
+volatile LONG g_getJointMatState = 0; // 0 not tried, 1 installed, -1 failed
+
+bool ExtractBasisAndLen(const float mat[16], float outRot[9], float outLen[3])
+{
+    if (std::fabs(mat[15] - 1.0f) > 1e-2f || !std::isfinite(mat[12]) || !std::isfinite(mat[13])
+        || !std::isfinite(mat[14]))
+        return false;
+    for (int r = 0; r < 3; ++r) {
+        float v[3] = { mat[r * 4 + 0], mat[r * 4 + 1], mat[r * 4 + 2] };
+        outLen[r] = Length3(v);
+        if (!(outLen[r] > 0.005f) || !Normalise3(v))
+            return false;
+        std::memcpy(outRot + r * 3, v, sizeof(v));
+    }
+    return true;
+}
+
+float* __fastcall GetJointMatrixByRemap_Hook(void* thisPtr, void* edxUnused, int remapId)
+{
+    (void)edxUnused;
+    float* origMat = g_origGetJointMat ? g_origGetJointMat(thisPtr, remapId) : nullptr;
+    if (!origMat || !thisPtr || g_gunSourceState != 1)
+        return origMat;
+
+    unsigned char* const obj = static_cast<unsigned char*>(thisPtr);
+    float targetWorld[16] = {};
+    if (!ComputeVrTargetWorldForObject(obj, true, targetWorld))
+        return origMat;
+
+    static thread_local float s_ring[8][16];
+    static thread_local unsigned s_ringIdx = 0;
+    const unsigned slot = (s_ringIdx++) & 7u;
+    float* const out = s_ring[slot];
+
+    if (remapId < 0) {
+        std::memcpy(out, targetWorld, sizeof(targetWorld));
+        return out;
+    }
+
+    float orig[16] = {};
+    if (!TryRead(orig, origMat, sizeof(orig)))
+        return origMat;
+
+    float skRoot[16] = {};
+    bool haveSkRoot = false;
+    unsigned char* wJoints = nullptr;
+    if (TryRead(&wJoints, obj + kOffModelJoints, sizeof(wJoints))
+        && reinterpret_cast<uintptr_t>(wJoints) >= 0x10000) {
+        haveSkRoot = TryRead(skRoot, wJoints + kOffJointWorldMatrix, sizeof(skRoot))
+            && std::fabs(skRoot[15] - 1.0f) <= 1e-2f;
+    }
+    if (!haveSkRoot) {
+        if (!TryRead(skRoot, obj + kOffAttachCurrent, sizeof(skRoot)))
+            return origMat;
+    }
+
+    float skR[9], skLen[3], tgtR[9], tgtLen[3], origR[9], origLen[3];
+    if (!ExtractBasisAndLen(skRoot, skR, skLen)
+        || !ExtractBasisAndLen(targetWorld, tgtR, tgtLen)
+        || !ExtractBasisAndLen(orig, origR, origLen))
+        return origMat;
+
+    float scaleRatio = tgtLen[0] / skLen[0];
+    if (!std::isfinite(scaleRatio) || scaleRatio < 0.25f || scaleRatio > 4.0f)
+        scaleRatio = 1.0f;
+
+    float skRT[9], move[9], newRows[9];
+    Transpose3(skR, skRT);
+    Mul3(skRT, tgtR, move);
+    Mul3(origR, move, newRows);
+
+    const float d[3] = { orig[12] - skRoot[12], orig[13] - skRoot[13], orig[14] - skRoot[14] };
+    for (int r = 0; r < 3; ++r) {
+        const float sl = origLen[r] * scaleRatio;
+        out[r * 4 + 0] = newRows[r * 3 + 0] * sl;
+        out[r * 4 + 1] = newRows[r * 3 + 1] * sl;
+        out[r * 4 + 2] = newRows[r * 3 + 2] * sl;
+        out[r * 4 + 3] = 0.0f;
+    }
+    for (int k = 0; k < 3; ++k)
+        out[12 + k] = targetWorld[12 + k] + (d[0] * move[k] + d[1] * move[3 + k] + d[2] * move[6 + k]) * scaleRatio;
+    out[15] = 1.0f;
+
+    if (remapId == 0x65) {
+        static const void* s_lastLoggedObj = nullptr;
+        static int s_logCount = 0;
+        static int s_driftLogs = 0;
+        if (thisPtr != s_lastLoggedObj) {
+            s_lastLoggedObj = thisPtr;
+            s_logCount = 0;
+        }
+        const float delta[3] = { out[12] - orig[12], out[13] - orig[13], out[14] - orig[14] };
+        const float upm = g_solvedUpm > 1.0f ? g_solvedUpm : 85.8f;
+        const float distCm = Length3(delta) * 100.0f / upm;
+        if (s_logCount < 6 || (distCm > 1.5f && s_driftLogs < 8)) {
+            ++s_logCount;
+            if (distCm > 1.5f)
+                ++s_driftLogs;
+            Log_Printf("MuzzleMatHook: obj=%p remap=0x65 orig=(%.1f,%.1f,%.1f) vr=(%.1f,%.1f,%.1f) delta=(%+.1f,%+.1f,%+.1f) cm (%.1f cm)",
+                thisPtr, orig[12], orig[13], orig[14], out[12], out[13], out[14],
+                delta[0] * 100.0f / upm, delta[1] * 100.0f / upm, delta[2] * 100.0f / upm, distCm);
+        }
+    }
+    return out;
 }
 } // namespace
 
@@ -11476,6 +11618,25 @@ void SteadyGunNow()
         Log_Printf("GunAttach: source hook switched back ON");
     }
 
+    if (g_getJointMatState == 0) {
+        unsigned char* const target = reinterpret_cast<unsigned char*>(GetModuleHandleA(nullptr)) + kGetJointMatrixRva;
+        static const unsigned char kExpected[17] = {
+            0x8B, 0x44, 0x24, 0x04, 0x85, 0xC0, 0x7D, 0x09,
+            0x8D, 0x81, 0xA0, 0x00, 0x00, 0x00, 0xC2, 0x04, 0x00
+        };
+        unsigned char code[17] = {};
+        MH_STATUS st = MH_ERROR_UNSUPPORTED_FUNCTION;
+        if (TryRead(code, target, sizeof(code)) && std::memcmp(code, kExpected, sizeof(kExpected)) == 0) {
+            st = MH_CreateHook(target, reinterpret_cast<void*>(&GetJointMatrixByRemap_Hook),
+                reinterpret_cast<void**>(&g_origGetJointMat));
+            if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+                st = MH_EnableHook(target);
+        }
+        InterlockedExchange(&g_getJointMatState, st == MH_OK ? 1 : -1);
+        Log_Printf("MuzzleMatHook: cModel::getJointMatrixByRemapId at re5dx9.exe+%lX -> %s (%d)",
+            static_cast<unsigned long>(kGetJointMatrixRva), st == MH_OK ? "ON" : "FAILED", static_cast<int>(st));
+    }
+
     VrHandAttachSnap snap = {};
     if (!GetVrHandAttachSnap(snap) || snap.character != g_body.character)
         return;
@@ -11800,6 +11961,30 @@ void SteadyGunNow()
                     }
                 }
 
+                // Compute skeleton transform relative to bone 0 (the matrix RE5's last updateJoints()
+                // actually used to build bones 0..N-1), rather than [object+0xA0] which GunWriteAfter
+                // may have already updated mid-frame without rebuilding the child bones yet.
+                float skMove[9];
+                float skPivot[3] = { pivotFrom[0], pivotFrom[1], pivotFrom[2] };
+                float skScaleRatio = scaleRatio;
+                std::memcpy(skMove, move, sizeof(skMove));
+                {
+                    float skRoot[16] = {}, skR[9], skLen[3];
+                    if (TryRead(skRoot, wJoints + kOffJointWorldMatrix, sizeof(skRoot))
+                        && ExtractBasisAndLen(skRoot, skR, skLen)) {
+                        float srRatio = wantLen[0] / skLen[0];
+                        if (std::isfinite(srRatio) && srRatio >= 0.25f && srRatio <= 4.0f) {
+                            float skRT[9];
+                            Transpose3(skR, skRT);
+                            Mul3(skRT, wantR, skMove);
+                            skPivot[0] = skRoot[12];
+                            skPivot[1] = skRoot[13];
+                            skPivot[2] = skRoot[14];
+                            skScaleRatio = srRatio;
+                        }
+                    }
+                }
+
                 for (int i = 0; i < boneCount; ++i) {
                     float w[16];
                     if (!TryRead(w, wJoints + i * kJointStride + kOffJointWorldMatrix, sizeof(w))
@@ -11816,14 +12001,14 @@ void SteadyGunNow()
                     if (!rok)
                         continue;
                     float newRows[9];
-                    Mul3(rows, move, newRows);
-                    const float d[3] = { w[12] - pivotFrom[0], w[13] - pivotFrom[1], w[14] - pivotFrom[2] };
+                    Mul3(rows, skMove, newRows);
+                    const float d[3] = { w[12] - skPivot[0], w[13] - skPivot[1], w[14] - skPivot[2] };
                     float pos[3];
                     for (int k = 0; k < 3; ++k) {
-                        pos[k] = wantP[k] + (d[0] * move[k] + d[1] * move[3 + k] + d[2] * move[6 + k]) * scaleRatio;
+                        pos[k] = wantP[k] + (d[0] * skMove[k] + d[1] * skMove[3 + k] + d[2] * skMove[6 + k]) * skScaleRatio;
                     }
                     for (int r = 0; r < 3; ++r) {
-                        const float sl = rlen[r] * scaleRatio;
+                        const float sl = rlen[r] * skScaleRatio;
                         w[r * 4 + 0] = newRows[r * 3 + 0] * sl;
                         w[r * 4 + 1] = newRows[r * 3 + 1] * sl;
                         w[r * 4 + 2] = newRows[r * 3 + 2] * sl;
@@ -11915,12 +12100,14 @@ void SteadyGunNow()
     // the exact collision ray length from LaserTrace_Hook (0xB68E10).
     if (activeWeapon && reinterpret_cast<uintptr_t>(activeWeapon) >= 0x10000) {
         float muzPos[3], muzDir[3], backPos[3];
-        if (ReadWeaponLaserRay(activeWeapon, muzPos, muzDir, backPos, nullptr)) {
+        bool hasLaser64 = false;
+        if (ReadWeaponLaserRay(activeWeapon, muzPos, muzDir, backPos, nullptr, &hasLaser64)) {
             std::memcpy(g_activeLaserOrig, muzPos, sizeof(muzPos));
             std::memcpy(g_activeLaserDir, muzDir, sizeof(muzDir));
             std::memcpy(g_activeLaserMuzPos, muzPos, sizeof(muzPos));
             std::memcpy(g_activeLaserMuzDir, muzDir, sizeof(muzDir));
             g_activeLaserHaveMuz = true;
+            g_activeLaserHasEmitter = hasLaser64;
             g_activeLaserChar = g_body.character;
             g_activeLaserWeapon = activeWeapon;
             g_activeLaserMs = nowMs;
@@ -11928,35 +12115,46 @@ void SteadyGunNow()
             unsigned char* laserObj = nullptr;
             if (TryRead(&laserObj, g_body.character + 0x26DC, sizeof(laserObj))
                 && reinterpret_cast<uintptr_t>(laserObj) >= 0x10000) {
-                unsigned char enabled = 0;
-                if (TryRead(&enabled, laserObj + 0x204, 1) && enabled != 0) {
-                    float oldStart[3] = {}, oldEnd[3] = {};
-                    if (TryRead(oldStart, laserObj + 0x210, sizeof(oldStart))
-                        && TryRead(oldEnd, laserObj + 0x220, sizeof(oldEnd))) {
-                        const float diff[3] = {
-                            oldEnd[0] - oldStart[0],
-                            oldEnd[1] - oldStart[1],
-                            oldEnd[2] - oldStart[2]
-                        };
-                        const float beamLen = Length3(diff);
-                        if (std::isfinite(beamLen) && beamLen > 0.5f && beamLen < 50000.0f) {
-                            const float newEnd[3] = {
-                                muzPos[0] + muzDir[0] * beamLen,
-                                muzPos[1] + muzDir[1] * beamLen,
-                                muzPos[2] + muzDir[2] * beamLen
+                if (!LaserPatch_IsUserLaserOn()) {
+                    unsigned char off = 0;
+                    TryWrite(laserObj + 0x204, &off, 1);
+                    TryWrite(laserObj + 0x210, muzPos, sizeof(muzPos));
+                    TryWrite(laserObj + 0x220, muzPos, sizeof(muzPos));
+                } else {
+                    unsigned char enabled = 0;
+                    if (TryRead(&enabled, laserObj + 0x204, 1) && enabled != 0) {
+                        float oldStart[3] = {}, oldEnd[3] = {};
+                        if (TryRead(oldStart, laserObj + 0x210, sizeof(oldStart))
+                            && TryRead(oldEnd, laserObj + 0x220, sizeof(oldEnd))) {
+                            const float diff[3] = {
+                                oldEnd[0] - oldStart[0],
+                                oldEnd[1] - oldStart[1],
+                                oldEnd[2] - oldStart[2]
                             };
-                            TryWrite(laserObj + 0x210, muzPos, sizeof(muzPos));
-                            TryWrite(laserObj + 0x220, newEnd, sizeof(newEnd));
+                            const float beamLen = Length3(diff);
+                            if (std::isfinite(beamLen) && beamLen > 0.5f && beamLen < 50000.0f) {
+                                const float newEnd[3] = {
+                                    muzPos[0] + muzDir[0] * beamLen,
+                                    muzPos[1] + muzDir[1] * beamLen,
+                                    muzPos[2] + muzDir[2] * beamLen
+                                };
+                                TryWrite(laserObj + 0x210, muzPos, sizeof(muzPos));
+                                TryWrite(laserObj + 0x220, newEnd, sizeof(newEnd));
+                            }
                         }
-                    }
-                    float wMat[16];
-                    if (TryRead(wMat, activeWeapon + kOffAttachCurrent, sizeof(wMat))
-                        && std::fabs(wMat[15] - 1.0f) < 1e-2f) {
-                        TryWrite(laserObj + 0x310, wMat, sizeof(wMat));
+                        float wMat[16];
+                        if (TryRead(wMat, activeWeapon + kOffAttachCurrent, sizeof(wMat))
+                            && std::fabs(wMat[15] - 1.0f) < 1e-2f) {
+                            TryWrite(laserObj + 0x310, wMat, sizeof(wMat));
+                        }
                     }
                 }
             }
+        } else {
+            g_activeLaserHasEmitter = false;
         }
+    } else {
+        g_activeLaserHasEmitter = false;
     }
 
     static unsigned long long s_toldMs = 0;
@@ -14654,6 +14852,78 @@ void* ArmIk_GetLocalPlayerWeaponOrChar()
         return activeWeapon;
     }
     return g_body.character;
+}
+
+bool ArmIk_IsOffHandTouchingWeaponLaser(float maxDistCm, float* outDistCm)
+{
+    if (outDistCm)
+        *outDistCm = 999.0f;
+    if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed))
+        return false;
+    if (!(maxDistCm > 0.5f))
+        maxDistCm = 11.0f;
+
+    const XrInputSettings st = XrInput_GetSettings();
+    const int armIdx = st.characterLeftHanded ? 1 : 0;
+    const ULONGLONG now = GetTickCount64();
+
+    if (!g_activeLaserHasEmitter || g_activeLaserMs == 0 || (now - g_activeLaserMs) >= 250ull)
+        return false;
+    const float emitter[3] = { g_activeLaserOrig[0], g_activeLaserOrig[1], g_activeLaserOrig[2] };
+    if (!std::isfinite(emitter[0]) || !std::isfinite(emitter[1]) || !std::isfinite(emitter[2]))
+        return false;
+
+    float palmPos[3] = {};
+    float wristPos[3] = {};
+    float wristRot[9] = {};
+    bool wristRotValid = false;
+    float upm = 85.8f;
+    bool valid = false;
+
+    AcquireSRWLockShared(&g_handWorldLock);
+    valid = (g_handWorldMs != 0 && (now - g_handWorldMs) < 250ull && g_handWorldValid[armIdx]);
+    if (valid) {
+        std::memcpy(palmPos, g_handPalmPos[armIdx], sizeof(palmPos));
+        std::memcpy(wristPos, g_handWorldPos[armIdx], sizeof(wristPos));
+        std::memcpy(wristRot, g_handWristRot[armIdx], sizeof(wristRot));
+        wristRotValid = g_handWristRotValid[armIdx];
+        upm = g_handWorldUpm > 1.0f ? g_handWorldUpm : 85.8f;
+    }
+    ReleaseSRWLockShared(&g_handWorldLock);
+    if (!valid || !std::isfinite(palmPos[0]))
+        return false;
+
+    const float toCm = 100.0f / upm;
+    const float dp[3] = { palmPos[0] - emitter[0], palmPos[1] - emitter[1], palmPos[2] - emitter[2] };
+    float minDistCm = Length3(dp) * toCm;
+
+    // Also measure from the off-hand index fingertip region (matching ArmIk_GetOffHandShellPose basis).
+    if (wristRotValid) {
+        for (int r = 0; r < 2; ++r)
+            for (int k = 0; k < 3; ++k)
+                wristRot[r * 3 + k] = -wristRot[r * 3 + k];
+        const float fwdSign = st.characterLeftHanded ? 1.0f : -1.0f;
+        float axis[3] = { fwdSign * wristRot[0], fwdSign * wristRot[1], fwdSign * wristRot[2] };
+        float up[3] = { wristRot[6], wristRot[7], wristRot[8] };
+        if (Normalise3(axis) && Normalise3(up)) {
+            const float cmToU = upm / 100.0f;
+            const float offFwd = 10.5f * cmToU;
+            const float offUp = 2.0f * cmToU;
+            const float tip[3] = {
+                wristPos[0] + axis[0] * offFwd + up[0] * offUp,
+                wristPos[1] + axis[1] * offFwd + up[1] * offUp,
+                wristPos[2] + axis[2] * offFwd + up[2] * offUp
+            };
+            const float dt[3] = { tip[0] - emitter[0], tip[1] - emitter[1], tip[2] - emitter[2] };
+            const float tipCm = Length3(dt) * toCm;
+            if (tipCm < minDistCm)
+                minDistCm = tipCm;
+        }
+    }
+
+    if (outDistCm)
+        *outDistCm = minDistCm;
+    return minDistCm <= maxDistCm;
 }
 
 bool ArmIk_GetLocalPlayerAndWeapon(void** outPlayer, void** outWeapon, int* outWeaponId)

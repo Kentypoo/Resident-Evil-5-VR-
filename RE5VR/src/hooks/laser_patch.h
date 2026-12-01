@@ -19,3 +19,9 @@ void LaserPatch_Install();
 bool LaserPatch_IsAvailable();
 bool LaserPatch_IsForcedOn();
 void LaserPatch_SetForcedOn(bool on);
+
+// Tactile VR weapon-mounted laser toggle (controlled by off-hand trigger near the laser emitter).
+// Aiming collision traces still run normally when toggled off so shooting remains accurate.
+bool LaserPatch_IsUserLaserOn();
+void LaserPatch_SetUserLaserOn(bool on);
+bool LaserPatch_ToggleUserLaser();

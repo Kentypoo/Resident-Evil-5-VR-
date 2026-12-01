@@ -7,6 +7,7 @@
 #include "../render/mat3.h"
 #include "openxr_bridge.h"
 #include "../hooks/arm_ik.h"
+#include "../hooks/laser_patch.h"
 #include "../render/stereo_test.h"
 #include "../hooks/camera_rig_hook.h"
 
@@ -1320,6 +1321,32 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     float askRight = 0.0f, askFwd = 0.0f;
     StereoTest_SetRoomAsk(askRight, askFwd);
 
+    // Tactical weapon-mounted laser toggle: pulling the off-hand trigger while the off-hand
+    // palm/fingertip touches the active weapon's laser emitter (bone 0x64) toggles the beam
+    // and plays a crisp flashlight-switch click. Checked before D-pad emulation so left-trigger
+    // D-pad shifting does not collide when touching the laser switch.
+    float laserTouchDistCm = 999.0f;
+    const bool touchingLaserForSwitch = !g_reloadCarrying && !g_magInHand && !g_shellInHand && !g_knifeLatched
+        && ArmIk_IsOffHandTouchingWeaponLaser(11.0f, &laserTouchDistCm);
+    {
+        static bool s_wasLaserTrig = false;
+        static ULONGLONG s_lastLaserToggleMs = 0;
+        const bool offTrig = off.trigger > 0.60f;
+        const ULONGLONG nowLaser = GetTickCount64();
+        if (offTrig && !s_wasLaserTrig && touchingLaserForSwitch && (nowLaser - s_lastLaserToggleMs >= 220ull)) {
+            s_lastLaserToggleMs = nowLaser;
+            const bool nowOn = LaserPatch_ToggleUserLaser();
+            Sound_Play("laserclick");
+            const int oi = gunIsLeft ? kRight : kLeft;
+            const int gi = gunIsLeft ? kLeft : kRight;
+            XrInput_Pulse(oi, 0.55f, 0.020f);
+            XrInput_Pulse(gi, 0.25f, 0.015f);
+            Log_Printf("LaserToggle: tactical laser %s (off-hand %.1f cm from emitter)",
+                nowOn ? "ON" : "OFF", laserTouchDistCm);
+        }
+        s_wasLaserTrig = offTrig;
+    }
+
     // The d-pad. Whichever stick is standing in for it stops being a stick
     // while it does, so the game never gets a direction and a push at once.
     // Steam Frame controllers have a native physical d-pad and skip stick emulation.
@@ -1328,7 +1355,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         switch (static_cast<XrDpadMethod>(settings.dpadMethod)) {
         // Named for the controller they are on, so they follow the controller.
         case XrDpadMethod::LeftTrigger:
-            dpadFromLook = padLeft.trigger > 0.5f;
+            dpadFromLook = (padLeft.trigger > 0.5f) && !(touchingLaserForSwitch && !gunIsLeft);
             break;
         case XrDpadMethod::RightThumbrest:
             dpadFromMove = padRight.thumbrest;

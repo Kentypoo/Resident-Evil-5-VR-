@@ -337,6 +337,10 @@ void* ArmIk_GetLocalPlayerWeaponOrChar();
 // and weapon ID when the local player has an active weapon in hand and is not attacked/3rd-person.
 bool ArmIk_GetLocalPlayerAndWeapon(void** outPlayer, void** outWeapon, int* outWeaponId = nullptr);
 
+// True when the off-hand palm or fingertip is within maxDistCm of the active weapon's
+// laser emitter (bone 0x64). Used to toggle the tactical laser with the off-hand trigger.
+bool ArmIk_IsOffHandTouchingWeaponLaser(float maxDistCm = 11.0f, float* outDistCm = nullptr);
+
 // Checks whether RE5 currently has an active contextual melee prompt (X) on a stunned
 // enemy for the local player AND whether the player's gun hand or weapon barrel is
 // physically colliding with that stunned enemy in 3D world space. Read-only.
