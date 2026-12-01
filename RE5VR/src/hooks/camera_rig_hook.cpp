@@ -8525,7 +8525,7 @@ bool BuildHeadLockedView(void* self, float* out)
     float viewDir[3] = { dir[0], dir[1], dir[2] };
     if (g_vrActive.load(std::memory_order_relaxed) && StereoTest_IsEnabled()
         && !StereoTest_IsInTheatre() && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
-        && !CameraRigHook_InScriptedCamera()) {
+        && !FilterPatch_IsCinemaScopeActive() && !FilterPatch_IsMoviePlaying()) {
         float playYawDeg = 0.0f;
         if (CameraRigHook_GetPlayspaceYawDeg(&playYawDeg)) {
             const float wantYaw = (playYawDeg - 90.0f) * (kPi / 180.0f);
@@ -8938,7 +8938,8 @@ bool BuildThirdPersonActionView(void* self, float* out)
 
 bool BuildShadowCascadeView(void* self, float* out)
 {
-    if (!g_vrActive.load(std::memory_order_relaxed) || !self || !out || CameraRigHook_InScriptedCamera())
+    if (!g_vrActive.load(std::memory_order_relaxed) || !self || !out
+        || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying() || StereoTest_IsInTheatre())
         return false;
 
     static void* s_cachedSelf = nullptr;
@@ -10135,7 +10136,7 @@ void __cdecl LookAtSeen(void* self, const float* firstArg, const float* secondAr
     float kept[3] = {};
     if (ours && firstArg && secondArg && g_enabled && g_holdViewInMelee.load(std::memory_order_relaxed)
         && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
-        && !CameraRigHook_InScriptedCamera() && !FilterPatch_IsCinemaScopeActive() && !StereoTest_IsInTheatre()) {
+        && !FilterPatch_IsCinemaScopeActive() && !FilterPatch_IsMoviePlaying() && !StereoTest_IsInTheatre()) {
         unsigned char* block = static_cast<unsigned char*>(self);
         float was[3] = {}, wasAt[3] = {};
         if (TryRead(was, block + 0x30, sizeof(was)) && TryRead(wasAt, block + 0x50, sizeof(wasAt))) {

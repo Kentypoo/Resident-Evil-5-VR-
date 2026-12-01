@@ -831,7 +831,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     static bool s_frameTpNow = false;
     if (g_presentCount != s_statePresentCount) {
         s_statePresentCount = g_presentCount;
-        s_frameInCutscene = CameraRigHook_InScriptedCamera() || FilterPatch_IsCinemaScopeActive();
+        s_frameInCutscene = FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
         s_frameTpAction = CameraRigHook_IsCurrentPlayerInThirdPersonAction();
         s_frameTpNow = (s_frameTpAction && !s_frameInCutscene) || !CameraRigHook_IsEnabled();
     }
