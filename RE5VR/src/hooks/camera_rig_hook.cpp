@@ -2062,24 +2062,25 @@ bool IsAttackedActionName(const char* actName)
         || ContainsCaseInsensitive(actName, "die_")
         || ContainsCaseInsensitive(actName, "dying")
         || ContainsCaseInsensitive(actName, "plaga_")
-        || ContainsCaseInsensitive(actName, "plevent")
-        || ContainsCaseInsensitive(actName, "catch")
-        || ContainsCaseInsensitive(actName, "hold")
-        || ContainsCaseInsensitive(actName, "grab")
-        || ContainsCaseInsensitive(actName, "seteventact")
-        || ContainsCaseInsensitive(actName, "cactranover")
-        || ContainsCaseInsensitive(actName, "stagger")
-        || ContainsCaseInsensitive(actName, "clutched")
-        || ContainsCaseInsensitive(actName, "clutch")
-        || ContainsCaseInsensitive(actName, "dead")
-        || ContainsCaseInsensitive(actName, "dmg")
-        || ContainsCaseInsensitive(actName, "down")
-        || ContainsCaseInsensitive(actName, "fallen")
-        || ContainsCaseInsensitive(actName, "kicked")
-        || ContainsCaseInsensitive(actName, "stamped")
-        || ContainsCaseInsensitive(actName, "burnt")
-        || ContainsCaseInsensitive(actName, "burning")
-        || ContainsCaseInsensitive(actName, "plhit")
+        || std::strstr(actName, "PlEvent") != nullptr
+        || std::strstr(actName, "Catch") != nullptr
+        || std::strstr(actName, "Hold") != nullptr
+        || std::strstr(actName, "Grab") != nullptr
+        || std::strstr(actName, "setEventAct") != nullptr
+        || std::strstr(actName, "cActRanOver") != nullptr
+        || std::strstr(actName, "Stagger") != nullptr
+        || std::strstr(actName, "Clutched") != nullptr
+        || std::strstr(actName, "Clutch") != nullptr
+        || std::strstr(actName, "Dead") != nullptr
+        || std::strstr(actName, "Die") != nullptr
+        || std::strstr(actName, "Dmg") != nullptr
+        || std::strstr(actName, "Down") != nullptr
+        || std::strstr(actName, "Fallen") != nullptr
+        || std::strstr(actName, "Kicked") != nullptr
+        || std::strstr(actName, "Stamped") != nullptr
+        || std::strstr(actName, "Burnt") != nullptr
+        || std::strstr(actName, "Burning") != nullptr
+        || std::strstr(actName, "PlHit") != nullptr
         || ContainsCaseInsensitive(actName, "coop_treat")
         || ContainsCaseInsensitive(actName, "heal_")
         || ContainsCaseInsensitive(actName, "revive_")
@@ -4735,18 +4736,14 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         const float target = WrapDeg180(s_heading + s_overlay);
         const float delta = WrapDeg180(target - theta);
 
-        // When OVRAS SpaceTurn is rotating STAGE, follow 1:1 with zero deadzone or lag.
         // When upper-body pose is active, ub.torsoYawDeg already includes the 20-deg neck deadzone,
         // so avoid stacking a second 10-deg deadzone on top of it.
-        const bool spaceTurnNow = VRBridge_IsSpaceTurnActive();
-        const float deadzone = spaceTurnNow ? 0.0f : (haveUbPose ? 0.5f : 10.0f);
+        const float deadzone = haveUbPose ? 0.5f : 10.0f;
         if (std::fabs(delta) > deadzone) {
             const float excess = (delta > 0.0f) ? (delta - deadzone) : (delta + deadzone);
-            float turnAlpha = spaceTurnNow ? 1.0f : (1.0f - std::exp(-50.0f * dt));
-            if (!spaceTurnNow) {
-                if (turnAlpha < 0.05f) turnAlpha = 0.05f;
-                if (turnAlpha > 0.85f) turnAlpha = 0.85f;
-            }
+            float turnAlpha = 1.0f - std::exp(-50.0f * dt);
+            if (turnAlpha < 0.05f) turnAlpha = 0.05f;
+            if (turnAlpha > 0.85f) turnAlpha = 0.85f;
             TurnBodyBy(character, excess * turnAlpha);
             s_lastTarget = WrapDeg180(theta + excess * turnAlpha);
         } else {
@@ -5010,9 +5007,9 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         const float dWalkZ = roomDz - s_prevRoomDz;
         s_prevRoomDx = roomDx;
         s_prevRoomDz = roomDz;
-        if (!VRBridge_IsSpaceTurnActive() && (dWalkX * dWalkX + dWalkZ * dWalkZ <= 45.0f * 45.0f)) {
+        if (dWalkX * dWalkX + dWalkZ * dWalkZ <= 45.0f * 45.0f) {
             // Project genuine physical step into world space using current heading;
-            // larger jumps (> 45cm/frame) or OVRAS SpaceTurn orbital arcs are ignored.
+            // larger jumps (> 45cm/frame) are OVRAS space turns / redirected-walking snaps and are ignored.
             const float walkWorldX = bRight[0] * dWalkX + bFwd[0] * dWalkZ;
             const float walkWorldZ = bRight[2] * dWalkX + bFwd[2] * dWalkZ;
             g_rsWorldX += walkWorldX;

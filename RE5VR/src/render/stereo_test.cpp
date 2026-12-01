@@ -283,31 +283,6 @@ XRBridgePoseId g_frameViewsPoseId = 0;
 // instead of the latch (see OnRigsReady). 0 when not in that mode.
 XRBridgePoseId g_frameCameraPoseId = 0;
 unsigned long long g_lastPresentMs = 0;
-
-void SyncSpaceTurnLeanReference(const float headMeters[3], XRBridgePoseId poseId)
-{
-    static bool s_havePrev = false;
-    static XRBridgePoseId s_lastPoseId = 0;
-    static float s_lastHeadMeters[3] = {};
-    if (poseId != 0 && poseId == s_lastPoseId)
-        return;
-    if (!s_havePrev || !g_leanReferenceSet) {
-        std::memcpy(s_lastHeadMeters, headMeters, sizeof(s_lastHeadMeters));
-        s_lastPoseId = poseId;
-        s_havePrev = true;
-        return;
-    }
-    float deltaYawDeg = 0.0f;
-    if (VRBridge_IsSpaceTurnActive(&deltaYawDeg)) {
-        // OVRAS SpaceTurn pivots STAGE around a room point, shifting headMeters in
-        // STAGE space without physical walking. Absorb horizontal stage drift into
-        // g_leanReference so roomscale lean doesn't yank or jitter during rotation.
-        g_leanReference[0] += headMeters[0] - s_lastHeadMeters[0];
-        g_leanReference[2] += headMeters[2] - s_lastHeadMeters[2];
-    }
-    std::memcpy(s_lastHeadMeters, headMeters, sizeof(s_lastHeadMeters));
-    s_lastPoseId = poseId;
-}
 unsigned g_presentCount = 0;
 UINT g_backBufferWidth = 0;
 UINT g_backBufferHeight = 0;
@@ -1503,8 +1478,6 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             }
             if (!g_leanReferenceSet)
                 return basis;
-            if (leftEye)
-                SyncSpaceTurnLeanReference(headMeters, g_frameViewsPoseId);
             float ref[3];
             std::memcpy(ref, g_leanReference, sizeof(ref));
             // RE5 world scale: 1 game unit = 1 cm, so 1 physical metre = 100.0 units.
@@ -3319,7 +3292,6 @@ void StereoTest_OnPresent()
             (g_frameViews[0].positionMeters[1] + g_frameViews[1].positionMeters[1]) * 0.5f,
             (g_frameViews[0].positionMeters[2] + g_frameViews[1].positionMeters[2]) * 0.5f
         };
-        SyncSpaceTurnLeanReference(headMeters, viewsPoseId);
         const float scale = 100.0f * g_leanScale;
         float trackFrame[9] = {};
         float relX = headMeters[0] - g_leanReference[0];
