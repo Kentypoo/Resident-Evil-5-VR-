@@ -8519,23 +8519,58 @@ bool BuildHeadLockedView(void* self, float* out)
         pivot[1] + eyeAbove,
         g_havePlayerWorld ? g_playerWorldZ : (pivot[2] + aheadZ * kEyeAheadOfPivot),
     };
-    // Keep sRender's view matrix anchored horizontally to the playspace yaw so
-    // billboarded smoke/steam/dust in the air does not rotate with head turns
-    // or aiming regardless of picture-turn mode.
+    // Aim sRender's view matrix along the player's live 1:1 VR head orientation
+    // (playspace heading + averaged binocular headset yaw/pitch) so CPU-built
+    // billboarded smoke, dust, and steam face the headset smoothly at exact 1:1
+    // speed instead of lagging behind body-follow or staying flat to room yaw.
+    // StereoTest replaces baseBasis with playspaceYaw before applying per-eye
+    // rotationDelta, so stereo eye tracking stays strictly 1:1 with zero double-turn.
     float viewDir[3] = { dir[0], dir[1], dir[2] };
+    bool vrHeadViewApplied = false;
     if (g_vrActive.load(std::memory_order_relaxed) && StereoTest_IsEnabled()
         && !StereoTest_IsInTheatre() && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
         && !FilterPatch_IsCinemaScopeActive() && !FilterPatch_IsMoviePlaying()) {
         float playYawDeg = 0.0f;
         if (CameraRigHook_GetPlayspaceYawDeg(&playYawDeg)) {
             const float wantYaw = (playYawDeg - 90.0f) * (kPi / 180.0f);
-            viewDir[0] = std::sin(wantYaw);
-            viewDir[1] = 0.0f;
-            viewDir[2] = std::cos(wantYaw);
-            const float vl = Length3(viewDir);
-            if (vl > 1e-4f) {
-                viewDir[0] /= vl;
-                viewDir[2] /= vl;
+            const float playFwdX = std::sin(wantYaw);
+            const float playFwdZ = std::cos(wantYaw);
+            const float playRightX = -playFwdZ;
+            const float playRightZ = playFwdX;
+
+            XRBridgeEyeView hl = {}, hr = {};
+            if (VRBridge_GetEyeViews(hl, hr)) {
+                const float fx = (hl.rotationDelta[6] + hr.rotationDelta[6]) * 0.5f;
+                const float fy = (hl.rotationDelta[7] + hr.rotationDelta[7]) * 0.5f;
+                const float fz = (hl.rotationDelta[8] + hr.rotationDelta[8]) * 0.5f;
+                const float rx = (hl.rotationDelta[0] + hr.rotationDelta[0]) * 0.5f;
+                const float rz = (hl.rotationDelta[2] + hr.rotationDelta[2]) * 0.5f;
+                const float uy = (hl.rotationDelta[4] + hr.rotationDelta[4]) * 0.5f;
+
+                const float flatF = std::sqrt(fx * fx + fz * fz);
+                const float flatR = std::sqrt(rx * rx + rz * rz);
+                float hx = 0.0f, hz = 1.0f;
+                if (flatF >= 0.15f && uy > 0.0f) {
+                    hx = fx / flatF;
+                    hz = fz / flatF;
+                } else if (flatR > 1e-4f) {
+                    // Near straight up/down pitch: derive yaw from pitch axis (right).
+                    hx = -rz / flatR;
+                    hz = rx / flatR;
+                }
+                // Clamp pitch to ~+-72 deg so flatLen >= 0.312 (LookAt and StereoTest
+                // horizon leveling stay well away from the vertical singularity).
+                const float fyClamped = (fy > 0.95f) ? 0.95f : (fy < -0.95f ? -0.95f : fy);
+                const float hScale = std::sqrt(1.0f - fyClamped * fyClamped);
+                viewDir[0] = (hx * playRightX + hz * playFwdX) * hScale;
+                viewDir[1] = fyClamped;
+                viewDir[2] = (hx * playRightZ + hz * playFwdZ) * hScale;
+                vrHeadViewApplied = true;
+            } else {
+                viewDir[0] = playFwdX;
+                viewDir[1] = 0.0f;
+                viewDir[2] = playFwdZ;
+                vrHeadViewApplied = true;
             }
         }
     }
@@ -8580,7 +8615,7 @@ bool BuildHeadLockedView(void* self, float* out)
     // camera in this game that wants roll, and a tilted horizon is the one
     // thing in a headset that is worse than the whip we are already refusing.
     // Only while holding, so a cutscene that genuinely rolls still can.
-    if (facedByBody) {
+    if (facedByBody || vrHeadViewApplied) {
         const float straightUp[3] = { 0.0f, 1.0f, 0.0f };
         float wasUp[3];
         std::memcpy(wasUp, fake + 0x40, sizeof(wasUp));
