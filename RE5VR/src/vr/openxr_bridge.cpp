@@ -3725,6 +3725,12 @@ void VRBridge_OnEndScene(IDirect3DDevice9* pGameDevice)
             backbuffer->GetDesc(&desc);
             backbuffer->Release();
             const UINT eyeW = desc.Width / 2, eyeH = desc.Height;
+            if (RenderSize_IsHoldingVrSize()) {
+                RenderSizeStatus rs;
+                RenderSize_GetStatus(rs);
+                if (rs.vrWidth && rs.vrHeight && (desc.Width != rs.vrWidth || desc.Height != rs.vrHeight))
+                    return;
+            }
             static ULONGLONG s_lastRebuildFailMs = 0;
             if ((eyeW != g_eyeWidth || eyeH != g_eyeHeight) && eyeW && eyeH &&
                 GetTickCount64() - s_lastRebuildFailMs > 5000) {

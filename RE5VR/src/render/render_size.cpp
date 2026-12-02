@@ -1,6 +1,8 @@
 #include "render_size.h"
+#include "../hooks/d3d9_hooks.h"
 #include "../util/log.h"
 
+#include <MinHook.h>
 #include <windows.h>
 #include <dxgi1_4.h>
 
@@ -51,6 +53,28 @@ constexpr DWORD kOffFrameSize = 0x17500;
 constexpr DWORD kOffFlags = 0x196CC;
 constexpr DWORD kFlagModeChanged = 4;
 
+constexpr DWORD kGetResIdxAddr = 0x00454A40;
+constexpr BYTE kGetResIdxBytes[] = {
+    0x53, 0x56, 0x8B, 0xB1, 0x34, 0xCF, 0x01, 0x00, 0x33,
+    0xC0, 0x85, 0xF6, 0x57, 0x76, 0x1F, 0x8B, 0x79, 0x50
+};
+constexpr DWORD kSetResIdxAddr = 0x00454980;
+constexpr BYTE kSetResIdxBytes[] = {
+    0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x08,
+    0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x34, 0x8B, 0x08
+};
+constexpr DWORD kUpdateWindowSizeAddr = 0x00423660;
+constexpr BYTE kUpdateWindowSizeBytes[] = {
+    0x83, 0xEC, 0x24, 0x53, 0x8B, 0x5C, 0x24, 0x30, 0x55, 0x8B, 0x6C, 0x24, 0x30
+};
+constexpr DWORD kMainGlobal = 0x012337DC;
+
+constexpr DWORD kOffModeList = 0x19A34;
+constexpr DWORD kModeEntryStride = 0x68;
+constexpr DWORD kOffModeWidth = 0x48;
+constexpr DWORD kOffModeHeight = 0x4C;
+constexpr DWORD kOffModeCount = 0x1CF34;
+
 constexpr unsigned long long kSwitchTimeoutMs = 5000;
 
 struct Sizes {
@@ -65,6 +89,9 @@ RenderSizeSettings g_settings;
 State g_state = State::Idle;
 bool g_checked = false, g_available = false;
 bool g_failed = false;     // RE5 refused the size, or a write failed: not again this session
+bool g_everSucceeded = false;
+unsigned long long g_retryAfterMs = 0;
+bool g_windowResizeAvailable = false;
 UINT g_targetW = 0, g_targetH = 0;           // whole frame while in VR
 bool g_capped = false;
 Sizes g_game = {};                           // the player's own values
@@ -105,6 +132,14 @@ bool ReadSizes(DWORD obj, Sizes& s)
         SafeRead(obj + kOffFrameSize, s.frame, sizeof(s.frame));
 }
 
+// Writes the sizes without setting kFlagModeChanged (safe inside OnBeforeReset).
+bool WriteSizesNoFlag(DWORD obj, const Sizes& s)
+{
+    return SafeWrite(obj + kOffFrameSize, s.frame, sizeof(s.frame)) &&
+        SafeWrite(obj + kOffRenderSize, s.render, sizeof(s.render)) &&
+        SafeWrite(obj + kOffImageRect, s.imageRect, sizeof(s.imageRect));
+}
+
 // Writes the sizes and raises the "mode changed" flag, the way RE5's setter does.
 bool WriteSizes(DWORD obj, const Sizes& s)
 {
@@ -112,9 +147,80 @@ bool WriteSizes(DWORD obj, const Sizes& s)
     if (!SafeRead(obj + kOffFlags, &flags, 4))
         return false;
     flags |= kFlagModeChanged;
-    return SafeWrite(obj + kOffFrameSize, s.frame, sizeof(s.frame)) &&
-        SafeWrite(obj + kOffRenderSize, s.render, sizeof(s.render)) &&
-        SafeWrite(obj + kOffImageRect, s.imageRect, sizeof(s.imageRect)) && SafeWrite(obj + kOffFlags, &flags, 4);
+    return WriteSizesNoFlag(obj, s) && SafeWrite(obj + kOffFlags, &flags, 4);
+}
+
+bool ReadEnumeratedMode(DWORD obj, int idx, int* outW, int* outH)
+{
+    int count = 0;
+    if (idx < 0 || !SafeRead(obj + kOffModeCount, &count, sizeof(count)) || count <= 0 || count > 1024 || idx >= count)
+        return false;
+    const DWORD entry = obj + kOffModeList + static_cast<DWORD>(idx) * kModeEntryStride;
+    int w = 0, h = 0;
+    if (!SafeRead(entry + kOffModeWidth, &w, sizeof(w)) || !SafeRead(entry + kOffModeHeight, &h, sizeof(h)))
+        return false;
+    *outW = w;
+    *outH = h;
+    return true;
+}
+
+int FindEnumeratedModeIndex(DWORD obj, int w, int h)
+{
+    int count = 0;
+    if (!SafeRead(obj + kOffModeCount, &count, sizeof(count)) || count <= 0 || count > 1024)
+        return -1;
+    for (int i = 0; i < count; ++i) {
+        int mw = 0, mh = 0;
+        if (ReadEnumeratedMode(obj, i, &mw, &mh) && mw == w && mh == h)
+            return i;
+    }
+    return -1;
+}
+
+typedef int(__thiscall* GetResIdx_t)(void* This);
+typedef void(__thiscall* SetResIdx_t)(void* This, int idx);
+GetResIdx_t oGetResolutionIndex = nullptr;
+SetResIdx_t oSetResolutionIndex = nullptr;
+
+bool CallUpdateWindowSize(DWORD sMain, int w, int h)
+{
+    int reqSize[2] = { w, h };
+    __try {
+        reinterpret_cast<void(__stdcall*)(void*, int*)>(kUpdateWindowSizeAddr)(
+            reinterpret_cast<void*>(static_cast<ULONG_PTR>(sMain)), reqSize);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+int __fastcall hkGetResolutionIndex(void* ecx, void* /*edx*/)
+{
+    if (ecx && g_state != State::Idle && g_haveGame) {
+        const int idx = FindEnumeratedModeIndex(reinterpret_cast<DWORD>(ecx), g_game.render[0], g_game.render[1]);
+        if (idx >= 0)
+            return idx;
+    }
+    return oGetResolutionIndex(ecx);
+}
+
+void __fastcall hkSetResolutionIndex(void* ecx, void* /*edx*/, int idx)
+{
+    if (ecx && g_state != State::Idle && g_haveGame && g_targetW && g_targetH) {
+        int reqW = 0, reqH = 0;
+        if (ReadEnumeratedMode(reinterpret_cast<DWORD>(ecx), idx, &reqW, &reqH) && reqW >= 320 && reqH >= 240) {
+            g_game = Sizes{ { 0, 0, reqW, reqH }, { reqW, reqH }, { reqW, reqH } };
+            Log_Printf("RenderSize: in-game resolution set to %dx%d (kept separate from VR %ux%u)",
+                reqW, reqH, g_targetW, g_targetH);
+            if (g_windowResizeAvailable) {
+                DWORD sMain = 0;
+                if (SafeRead(kMainGlobal, &sMain, sizeof(sMain)) && sMain)
+                    CallUpdateWindowSize(sMain, reqW, reqH);
+            }
+            return;
+        }
+    }
+    oSetResolutionIndex(ecx, idx);
 }
 
 Sizes VrSizes()
@@ -436,6 +542,9 @@ bool RenderSize_EnterVR(IDirect3DDevice9* device, UINT recW, UINT recH)
     }
 
     if (g_state == State::Idle) {
+        if (g_retryAfterMs && now < g_retryAfterMs)
+            return true;
+        g_retryAfterMs = 0;
         ReadFreeTextureMemory(device); // still at the game's own size here
         UINT eyeW = 0, eyeH = 0;
         g_capped = RenderSize_EyeSizeFor(recW, recH, &eyeW, &eyeH);
@@ -450,6 +559,8 @@ bool RenderSize_EnterVR(IDirect3DDevice9* device, UINT recW, UINT recH)
         if (cur.render[0] == static_cast<int>(g_targetW) && cur.render[1] == static_cast<int>(g_targetH)) {
             Log_Printf("RenderSize: already at %ux%u - taking it as active", g_targetW, g_targetH);
             g_state = State::Active;
+            g_everSucceeded = true;
+            g_retryAfterMs = 0;
             ApplyCutsceneFix(true);
             return true;
         }
@@ -474,6 +585,8 @@ bool RenderSize_EnterVR(IDirect3DDevice9* device, UINT recW, UINT recH)
     UINT bbW = 0, bbH = 0;
     if (BackbufferSize(device, &bbW, &bbH) && bbW == g_targetW && bbH == g_targetH) {
         g_state = State::Active;
+        g_everSucceeded = true;
+        g_retryAfterMs = 0;
         ApplyCutsceneFix(true);
         Log_Printf("RenderSize: RE5 is rendering at %ux%u after %llu ms; address space in use %.2f GB, video "
                    "memory %.2f GB",
@@ -482,6 +595,13 @@ bool RenderSize_EnterVR(IDirect3DDevice9* device, UINT recW, UINT recH)
         return true;
     }
     if (now - g_requestMs > kSwitchTimeoutMs) {
+        if (g_everSucceeded) {
+            Log_Printf("RenderSize: RE5 didn't switch back to %ux%u within %llu ms (backbuffer %ux%u) - will retry in 2 s",
+                g_targetW, g_targetH, kSwitchTimeoutMs, bbW, bbH);
+            g_state = State::Idle;
+            g_retryAfterMs = now + 2000;
+            return true;
+        }
         Log_Printf("RenderSize: RE5 didn't switch to %ux%u within %llu ms (backbuffer %ux%u) - giving up for this "
                    "session",
             g_targetW, g_targetH, kSwitchTimeoutMs, bbW, bbH);
@@ -520,7 +640,7 @@ void RenderSize_OnPresent(IDirect3DDevice9* device)
     // loss). Its new choice becomes the one to restore later, and the VR size
     // goes back in. Checked twice a second - it's a few memory reads.
     const unsigned long long now = GetTickCount64();
-    if (now - g_lastGuardMs < 500)
+    if (now - g_lastGuardMs < 100)
         return;
     g_lastGuardMs = now;
     const DWORD obj = RenderObject();
@@ -540,8 +660,24 @@ void RenderSize_OnPresent(IDirect3DDevice9* device)
 
 void RenderSize_OnBeforeReset(D3DPRESENT_PARAMETERS* pp)
 {
-    if (!pp || g_state == State::Idle)
+    if (!pp || g_state == State::Idle || !g_targetW || !g_targetH)
         return;
+
+    if (pp->BackBufferWidth != g_targetW || pp->BackBufferHeight != g_targetH) {
+        Log_Printf("RenderSize: keeping VR frame %ux%u across game Reset (game requested %ux%u)",
+            g_targetW, g_targetH, pp->BackBufferWidth, pp->BackBufferHeight);
+        if (pp->BackBufferWidth >= 320 && pp->BackBufferHeight >= 240) {
+            const int rw = static_cast<int>(pp->BackBufferWidth);
+            const int rh = static_cast<int>(pp->BackBufferHeight);
+            g_game = Sizes{ { 0, 0, rw, rh }, { rw, rh }, { rw, rh } };
+            g_haveGame = true;
+        }
+        pp->BackBufferWidth = g_targetW;
+        pp->BackBufferHeight = g_targetH;
+        const DWORD obj = RenderObject();
+        if (obj)
+            WriteSizesNoFlag(obj, VrSizes());
+    }
 
     // Don't let the desktop pace the headset (2026-09-16). A windowed frame
     // is normally handed to the desktop compositor at the MONITOR's refresh,
@@ -578,11 +714,62 @@ void RenderSize_OnReset(HRESULT hr)
 {
     if (SUCCEEDED(hr) || g_state == State::Idle)
         return;
+    if (g_everSucceeded) {
+        Log_Printf("RenderSize: Reset failed (hr=0x%08lX) while at or switching to %ux%u - will retry in 2 s",
+            hr, g_targetW, g_targetH);
+        g_state = State::Idle;
+        g_retryAfterMs = GetTickCount64() + 2000;
+        return;
+    }
     Log_Printf("RenderSize: Reset failed (hr=0x%08lX) while at or switching to %ux%u - putting the game's own size "
                "back and not trying again this session",
         hr, g_targetW, g_targetH);
     g_failed = true;
     Restore("Reset failed");
+}
+
+void RenderSize_Install()
+{
+    static bool s_installed = false;
+    if (s_installed)
+        return;
+    s_installed = true;
+
+    BYTE winCode[sizeof(kUpdateWindowSizeBytes)] = {};
+    g_windowResizeAvailable = SafeRead(kUpdateWindowSizeAddr, winCode, sizeof(winCode)) &&
+        memcmp(winCode, kUpdateWindowSizeBytes, sizeof(winCode)) == 0;
+
+    BYTE getCode[sizeof(kGetResIdxBytes)] = {};
+    if (SafeRead(kGetResIdxAddr, getCode, sizeof(getCode)) &&
+        memcmp(getCode, kGetResIdxBytes, sizeof(getCode)) == 0) {
+        void* target = reinterpret_cast<void*>(static_cast<ULONG_PTR>(kGetResIdxAddr));
+        MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&hkGetResolutionIndex),
+            reinterpret_cast<void**>(&oGetResolutionIndex));
+        if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+            st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
+        Log_Printf("RenderSize: GetResolutionIndex hook at 0x%08lX -> %d", kGetResIdxAddr, static_cast<int>(st));
+    } else {
+        Log_Printf("RenderSize: GetResolutionIndex bytes mismatch at 0x%08lX - hook skipped", kGetResIdxAddr);
+    }
+
+    BYTE setCode[sizeof(kSetResIdxBytes)] = {};
+    if (SafeRead(kSetResIdxAddr, setCode, sizeof(setCode)) &&
+        memcmp(setCode, kSetResIdxBytes, sizeof(setCode)) == 0) {
+        void* target = reinterpret_cast<void*>(static_cast<ULONG_PTR>(kSetResIdxAddr));
+        MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&hkSetResolutionIndex),
+            reinterpret_cast<void**>(&oSetResolutionIndex));
+        if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+            st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
+        Log_Printf("RenderSize: SetResolutionIndex hook at 0x%08lX -> %d", kSetResIdxAddr, static_cast<int>(st));
+    } else {
+        Log_Printf("RenderSize: SetResolutionIndex bytes mismatch at 0x%08lX - hook skipped", kSetResIdxAddr);
+    }
+}
+
+bool RenderSize_IsHoldingVrSize()
+{
+    return g_settings.fullResPerEye && g_available && !g_failed && g_state != State::Idle &&
+        g_targetW != 0 && g_targetH != 0;
 }
 
 void RenderSize_GetStatus(RenderSizeStatus& out)

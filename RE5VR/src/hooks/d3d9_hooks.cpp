@@ -574,6 +574,7 @@ void Hooks_OnDeviceCreated(IDirect3DDevice9* pDevice)
     // Before the game loads its shaders, so every one of them is hashed at creation.
     HudShaders_Install(pDevice);
     StereoTest_Install(pDevice);
+    RenderSize_Install();
     VRBridge_Install();
     CameraRigHook_Install();
     EnsureTimingHookInstalled();
