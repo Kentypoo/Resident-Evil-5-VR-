@@ -229,6 +229,34 @@ HRESULT WINAPI hkReset(IDirect3DDevice9* This, D3DPRESENT_PARAMETERS* pPresentat
     RenderSize_OnReset(hr);
     return hr;
 }
+
+constexpr size_t kIDirect3DDevice9_SetGammaRamp = 21;
+
+typedef void(WINAPI* SetGammaRamp_t)(IDirect3DDevice9* This, UINT iSwapChain, DWORD Flags, const D3DGAMMARAMP* pRamp);
+SetGammaRamp_t oSetGammaRamp = nullptr;
+
+void WINAPI hkSetGammaRamp(IDirect3DDevice9* This, UINT iSwapChain, DWORD Flags, const D3DGAMMARAMP* pRamp)
+{
+    if (pRamp) {
+        const double y = static_cast<double>(pRamp->red[128]) / 65535.0;
+        constexpr double x = 128.0 / 255.0;
+        if (y > 0.005 && y < 0.995) {
+            float invGamma = static_cast<float>(std::log(y) / std::log(x));
+            if (invGamma < 0.25f)
+                invGamma = 0.25f;
+            if (invGamma > 4.0f)
+                invGamma = 4.0f;
+            static float s_lastInvGamma = -1.0f;
+            if (std::fabs(invGamma - s_lastInvGamma) > 0.01f) {
+                s_lastInvGamma = invGamma;
+                Log_Printf("hkSetGammaRamp: VR brightness invGamma=%.3f (mid=%u)", invGamma,
+                    static_cast<unsigned>(pRamp->red[128]));
+            }
+            D3D12AddonBridge_SetGammaExponent(invGamma);
+        }
+    }
+    oSetGammaRamp(This, iSwapChain, Flags, pRamp);
+}
 // ---- IDirect3DDevice9::Present: the one true frame boundary ------------
 // EndScene fires several times per rendered frame here (once per pass), so
 // it can't mark "a new frame starts now". Present can: stereo_test latches
@@ -565,6 +593,12 @@ void Hooks_OnDeviceCreated(IDirect3DDevice9* pDevice)
     if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
         st = MH_QueueEnableHook(pReset);
     Log_Printf("Hooks_OnDeviceCreated: Reset hook queued -> %d", static_cast<int>(st));
+
+    void* pSetGammaRamp = VTableEntry(pDevice, kIDirect3DDevice9_SetGammaRamp);
+    st = MH_CreateHook(pSetGammaRamp, reinterpret_cast<void*>(&hkSetGammaRamp), reinterpret_cast<void**>(&oSetGammaRamp));
+    if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+        st = MH_QueueEnableHook(pSetGammaRamp);
+    Log_Printf("Hooks_OnDeviceCreated: SetGammaRamp hook queued -> %d", static_cast<int>(st));
 
     ConstantProbe_Install(pDevice);
 #if RE5VR_DIAGNOSTICS

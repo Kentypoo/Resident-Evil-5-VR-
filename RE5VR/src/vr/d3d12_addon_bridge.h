@@ -87,6 +87,11 @@ void D3D12AddonBridge_SetDesktopView(bool enabled, int x, int y, int w, int h);
 // swapchain alone while it is rebuilt. Does nothing without the addon.
 void D3D12AddonBridge_NotifyReset(bool resetting);
 
+// Sets the inverse gamma exponent (1.0f / gamma, from RE5's SetGammaRamp)
+// applied during the D3D11 eye copy so the in-game brightness slider works
+// inside the VR headset.
+void D3D12AddonBridge_SetGammaExponent(float invGamma);
+
 // Call every frame before building the VR session; false means "come back next
 // frame". The addon only copies frames while something reads them, and it
 // copies at Present, which can't happen while TryInit waits on the render
