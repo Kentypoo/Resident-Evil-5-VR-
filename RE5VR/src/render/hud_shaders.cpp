@@ -256,6 +256,11 @@ bool HudShaders_IsLaserSpriteVs()
     return g_setShaderHooksOk && g_boundVsIsLaserSprite;
 }
 
+bool HudShaders_IsPure2dVs()
+{
+    return g_setShaderHooksOk && g_boundVsIsPure2d;
+}
+
 void HudShaders_GetCounts(int* hudVertexShaders, int* hudPixelShaders, unsigned* shadersSeen)
 {
     AcquireSRWLockShared(&g_lock);

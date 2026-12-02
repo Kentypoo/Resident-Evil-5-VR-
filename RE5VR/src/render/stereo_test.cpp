@@ -2065,9 +2065,67 @@ void UpdateAndGetHudAngularOffset(const XRBridgeEyeView views[2], bool haveViews
     }
 }
 
+// On > 16:9 side-by-side VR backbuffers (e.g. 4144x2072 = 2.0:1), RE5 computes XfPrim
+// InvViewportSize c1 for a 16:9 canvas using horizontal-fit width, which overflows Y beyond
+// [-1, +1] and crops top banners and bottom cutscene subtitles. Scaling c1 uniformly around
+// top-left (-1, +1) -> center (0, 0) fits the full 16:9 layout vertically inside [-1, +1].
+struct ScopedWideUiC1Fix {
+    IDirect3DDevice9* dev_ = nullptr;
+    float origC1_[4] = {};
+    bool applied_ = false;
+
+    ScopedWideUiC1Fix(IDirect3DDevice9* dev, UINT primCount) : dev_(dev)
+    {
+        if (!dev || !g_enabled || g_suppressed || !HudShaders_IsPure2dVs()
+            || !g_backBufferWidth || !g_backBufferHeight)
+            return;
+        const float bbAspect = static_cast<float>(g_backBufferWidth) / static_cast<float>(g_backBufferHeight);
+        if (bbAspect <= (16.0f / 9.0f) + 0.01f)
+            return;
+        if (FilterPatch_IsMoviePlaying()) {
+            DWORD alphaBlend = FALSE;
+            if (SUCCEEDED(dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &alphaBlend))
+                && !alphaBlend && primCount <= 2)
+                return;
+        }
+        if (!ConstantProbe_GetCachedVsC1(origC1_))
+            return;
+        for (float v : origC1_) {
+            if (!std::isfinite(v))
+                return;
+        }
+        if (!(origC1_[0] > 0.0f && origC1_[1] < 0.0f))
+            return;
+        const float s = (16.0f / 9.0f) / bbAspect;
+        const float fixedC1[4] = {
+            origC1_[0] * s,
+            origC1_[1] * s,
+            (origC1_[2] - 1.0f) * s + 1.0f,
+            (origC1_[3] + 1.0f) * s - 1.0f,
+        };
+        ConstantProbe_CallRealSetVertexShaderConstantF(dev, 1, fixedC1, 1);
+        applied_ = true;
+        static bool s_logged = false;
+        if (!s_logged) {
+            s_logged = true;
+            Log_Printf("StereoTest: fitted 2D UI c1 to 16:9 on %.3f:1 backbuffer (scale %.4f, "
+                       "orig [%.6f %.6f %.4f %.4f] -> [%.6f %.6f %.4f %.4f])",
+                bbAspect, s, origC1_[0], origC1_[1], origC1_[2], origC1_[3],
+                fixedC1[0], fixedC1[1], fixedC1[2], fixedC1[3]);
+        }
+    }
+
+    ~ScopedWideUiC1Fix()
+    {
+        if (applied_ && dev_)
+            ConstantProbe_CallRealSetVertexShaderConstantF(dev_, 1, origC1_, 1);
+    }
+};
+
 template <typename DrawFn>
-HRESULT DrawHudPerEye(IDirect3DDevice9* pDevice, DrawFn draw)
+HRESULT DrawHudPerEye(IDirect3DDevice9* pDevice, UINT primCount, DrawFn draw)
 {
+    ScopedWideUiC1Fix wideFix(pDevice, primCount);
     D3DVIEWPORT9 vp;
     if (FAILED(pDevice->GetViewport(&vp)) || vp.Width < 4 || vp.Height < 4)
         return draw();
@@ -2123,6 +2181,13 @@ HRESULT DrawHudPerEye(IDirect3DDevice9* pDevice, DrawFn draw)
     return hr;
 }
 
+template <typename DrawFn>
+HRESULT DrawTheatreHud(IDirect3DDevice9* pDevice, UINT primCount, DrawFn draw)
+{
+    ScopedWideUiC1Fix wideFix(pDevice, primCount);
+    return draw();
+}
+
 // Whether this draw should take the HUD path. Only while stereo is actually
 // running - flat, the HUD draws exactly as the game intends.
 // ---- The laser in the HUD (2026-09-13) ----------------------------------
@@ -2139,7 +2204,7 @@ HRESULT DrawHudPerEye(IDirect3DDevice9* pDevice, DrawFn draw)
 // texture. It is a flat glow sprite the game places on screen itself; the
 // beam in the world is drawn separately and is unaffected, so the sprite is
 // simply not drawn in stereo - on the panel it was only ever in the wrong place.
-enum HudDrawClass { kNotHud, kHudPanel, kHudDrop };
+enum HudDrawClass { kNotHud, kHudPanel, kHudDrop, kHudTheatre };
 
 bool IsLaserGlowSprite(IDirect3DDevice9* dev, UINT prims)
 {
@@ -2454,7 +2519,7 @@ HudDrawClass ClassifyHudDraw(IDirect3DDevice9* pDevice, UINT prims)
     if (isHud)
         ++g_hudDrawsThisFrame;
     if (g_inTheatre)
-        return kNotHud;
+        return (isHud && HudShaders_IsPure2dVs() && RenderTargetIsScreenShaped(pDevice)) ? kHudTheatre : kNotHud;
     if (isHud) {
         if (!RenderTargetIsScreenShaped(pDevice))
             return kNotHud;
@@ -2491,11 +2556,13 @@ HRESULT WINAPI hkDrawPrimitive(IDirect3DDevice9* This, D3DPRIMITIVETYPE Primitiv
     const HudDrawClass hudClass = ClassifyHudDraw(This, PrimitiveCount);
     if (hudClass == kHudDrop)
         return D3D_OK;
+    if (hudClass == kHudTheatre)
+        return DrawTheatreHud(This, PrimitiveCount, [&] { return oDrawPrimitive(This, PrimitiveType, StartVertex, PrimitiveCount); });
     if (hudClass == kHudPanel) {
 #if RE5VR_DIAGNOSTICS
         HudProbe_OnDraw(This, 0, PrimitiveType, PrimitiveCount, kStereoPathHudViewport);
 #endif
-        return DrawHudPerEye(This, [&] { return oDrawPrimitive(This, PrimitiveType, StartVertex, PrimitiveCount); });
+        return DrawHudPerEye(This, PrimitiveCount, [&] { return oDrawPrimitive(This, PrimitiveType, StartVertex, PrimitiveCount); });
     }
 
     StereoDrawContext ctx;
@@ -2532,11 +2599,16 @@ HRESULT WINAPI hkDrawIndexedPrimitive(IDirect3DDevice9* This, D3DPRIMITIVETYPE T
     const HudDrawClass hudClass = ClassifyHudDraw(This, primCount);
     if (hudClass == kHudDrop)
         return D3D_OK;
+    if (hudClass == kHudTheatre) {
+        return DrawTheatreHud(This, primCount, [&] {
+            return oDrawIndexedPrimitive(This, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
+        });
+    }
     if (hudClass == kHudPanel) {
 #if RE5VR_DIAGNOSTICS
         HudProbe_OnDraw(This, 1, Type, primCount, kStereoPathHudViewport);
 #endif
-        return DrawHudPerEye(This, [&] {
+        return DrawHudPerEye(This, primCount, [&] {
             return oDrawIndexedPrimitive(This, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
         });
     }
@@ -2575,11 +2647,16 @@ HRESULT WINAPI hkDrawPrimitiveUP(IDirect3DDevice9* This, D3DPRIMITIVETYPE Primit
     const HudDrawClass hudClass = ClassifyHudDraw(This, PrimitiveCount);
     if (hudClass == kHudDrop)
         return D3D_OK;
+    if (hudClass == kHudTheatre) {
+        return DrawTheatreHud(This, PrimitiveCount, [&] {
+            return oDrawPrimitiveUP(This, PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride);
+        });
+    }
     if (hudClass == kHudPanel) {
 #if RE5VR_DIAGNOSTICS
         HudProbe_OnDraw(This, 2, PrimitiveType, PrimitiveCount, kStereoPathHudViewport);
 #endif
-        return DrawHudPerEye(This, [&] {
+        return DrawHudPerEye(This, PrimitiveCount, [&] {
             return oDrawPrimitiveUP(This, PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride);
         });
     }
@@ -2618,11 +2695,17 @@ HRESULT WINAPI hkDrawIndexedPrimitiveUP(IDirect3DDevice9* This, D3DPRIMITIVETYPE
     const HudDrawClass hudClass = ClassifyHudDraw(This, PrimitiveCount);
     if (hudClass == kHudDrop)
         return D3D_OK;
+    if (hudClass == kHudTheatre) {
+        return DrawTheatreHud(This, PrimitiveCount, [&] {
+            return oDrawIndexedPrimitiveUP(This, PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount, pIndexData,
+                IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride);
+        });
+    }
     if (hudClass == kHudPanel) {
 #if RE5VR_DIAGNOSTICS
         HudProbe_OnDraw(This, 3, PrimitiveType, PrimitiveCount, kStereoPathHudViewport);
 #endif
-        return DrawHudPerEye(This, [&] {
+        return DrawHudPerEye(This, PrimitiveCount, [&] {
             return oDrawIndexedPrimitiveUP(This, PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount, pIndexData,
                 IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride);
         });

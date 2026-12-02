@@ -56,6 +56,8 @@ constexpr float kOffsetTestAmount = 800.0f;
 // instead of drifting off of its own previous override.
 float g_cachedCameraMatrix[16] = {};
 bool g_haveCachedCameraMatrix = false;
+float g_cachedVsC1[4] = {};
+bool g_haveCachedVsC1 = false;
 
 // Where the camera matrix (c0-c3) is uploaded FROM (2026-09-11, culling
 // hunt). Forcing the model sphere test and every occlusion query visible
@@ -275,6 +277,10 @@ HRESULT WINAPI hkSetVertexShaderConstantF(IDirect3DDevice9* This, UINT StartRegi
         std::memcpy(g_cachedCameraMatrix, pConstantData, sizeof(g_cachedCameraMatrix));
         g_haveCachedCameraMatrix = true;
         RecordCameraMatrixSource(pConstantData);
+    }
+    if (pConstantData && StartRegister <= 1 && StartRegister + Vector4fCount > 1) {
+        std::memcpy(g_cachedVsC1, pConstantData + (1 - StartRegister) * 4, sizeof(g_cachedVsC1));
+        g_haveCachedVsC1 = true;
     }
 
     if (g_framesRemainingInCapture > 0 && Vector4fCount == 4 && StartRegister < g_tallyF.size() && pConstantData) {
@@ -498,6 +504,14 @@ bool ConstantProbe_GetCachedCameraMatrix(float out[16])
     if (!g_haveCachedCameraMatrix)
         return false;
     std::memcpy(out, g_cachedCameraMatrix, sizeof(g_cachedCameraMatrix));
+    return true;
+}
+
+bool ConstantProbe_GetCachedVsC1(float out[4])
+{
+    if (!g_haveCachedVsC1 || !out)
+        return false;
+    std::memcpy(out, g_cachedVsC1, sizeof(g_cachedVsC1));
     return true;
 }
 

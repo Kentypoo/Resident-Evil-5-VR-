@@ -288,16 +288,14 @@ HRESULT FilterDeviceState(IDirectInputDevice8A* dev, DWORD cb, LPVOID data, HRES
             m->lZ = 0;
             std::memset(m->rgbButtons, 0, buttons);
             long aimDx = 0, aimDy = 0;
-            if (CameraRigHook_TakeAimMouse(&aimDx, &aimDy)) {
+            if (MouseAimMode() && CameraRigHook_TakeAimMouse(&aimDx, &aimDy)) {
                 m->lX += aimDx;
                 m->lY += aimDy;
             }
-            float dummyPos[3];
-            const bool inPlay = CameraRigHook_GetPlayerWorldPos(dummyPos);
-            if (MouseAimMode() || !inPlay) {
+            if (MouseAimMode()) {
                 if (MotionKeyDown(VK_LBUTTON) || MotionKeyDown(VK_SPACE) || MotionKeyDown(VK_RETURN))
                     m->rgbButtons[0] = 0x80;
-                if (MouseAimMode() && MotionKeyDown(VK_RBUTTON))
+                if (MotionKeyDown(VK_RBUTTON))
                     m->rgbButtons[1] = 0x80;
             }
         } else {
@@ -316,12 +314,10 @@ HRESULT FilterDeviceState(IDirectInputDevice8A* dev, DWORD cb, LPVOID data, HRES
             }
             // The clicks that go with it: aim is the right button in this
             // mode, fire the left.
-            float dummyPos[3];
-            const bool inPlay = CameraRigHook_GetPlayerWorldPos(dummyPos);
-            if (MouseAimMode() || !inPlay) {
+            if (MouseAimMode()) {
                 if (MotionKeyDown(VK_LBUTTON) || MotionKeyDown(VK_SPACE) || MotionKeyDown(VK_RETURN))
                     m->rgbButtons[0] = 0x80;
-                if (MouseAimMode() && MotionKeyDown(VK_RBUTTON))
+                if (MotionKeyDown(VK_RBUTTON))
                     m->rgbButtons[1] = 0x80;
             }
         }
@@ -340,9 +336,7 @@ HRESULT FilterDeviceState(IDirectInputDevice8A* dev, DWORD cb, LPVOID data, HRES
                 int vk;
                 BYTE dik;
             };
-            float dummyPos[3];
-            const bool inPlay = CameraRigHook_GetPlayerWorldPos(dummyPos);
-            if (MouseAimMode() || !inPlay) {
+            if (MouseAimMode()) {
                 static const KeyMap kActionKeys[] = {
                     { VK_SPACE, 0x39 },
                     { VK_RETURN, 0x1C },
@@ -1258,15 +1252,13 @@ SHORT WINAPI hkGetKeyState(int vk)
         }
         if (g_disableGameMouse.load(std::memory_order_relaxed)
             && (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON || vk == VK_XBUTTON1 || vk == VK_XBUTTON2)) {
-            if (!MotionKeyDown(vk))
+            if (!MouseAimMode() || !MotionKeyDown(vk))
                 return 0;
         }
         CaptureWinKeyMaskIfPending();
         if (MaskedAfterClose(vk))
             return 0;
-        float dummyPos[3];
-        const bool inPlay = CameraRigHook_GetPlayerWorldPos(dummyPos);
-        if ((MouseAimMode() || (!inPlay && (vk == VK_SPACE || vk == VK_RETURN))) && MotionKeyDown(vk))
+        if (MouseAimMode() && MotionKeyDown(vk))
             return static_cast<SHORT>(0x8000);
     }
     return oGetKeyState(vk);
@@ -1281,15 +1273,13 @@ SHORT WINAPI hkGetAsyncKeyState(int vk)
         }
         if (g_disableGameMouse.load(std::memory_order_relaxed)
             && (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON || vk == VK_XBUTTON1 || vk == VK_XBUTTON2)) {
-            if (!MotionKeyDown(vk))
+            if (!MouseAimMode() || !MotionKeyDown(vk))
                 return 0;
         }
         CaptureWinKeyMaskIfPending();
         if (MaskedAfterClose(vk))
             return 0;
-        float dummyPos[3];
-        const bool inPlay = CameraRigHook_GetPlayerWorldPos(dummyPos);
-        if ((MouseAimMode() || (!inPlay && (vk == VK_SPACE || vk == VK_RETURN))) && MotionKeyDown(vk))
+        if (MouseAimMode() && MotionKeyDown(vk))
             return static_cast<SHORT>(0x8000);
     }
     return oGetAsyncKeyState(vk);
@@ -1306,8 +1296,8 @@ BOOL WINAPI hkGetKeyboardState(PBYTE keys)
         return r;
     }
     if (g_disableGameMouse.load(std::memory_order_relaxed) && keys) {
-        if (!MotionKeyDown(VK_LBUTTON)) keys[VK_LBUTTON] = 0;
-        if (!MotionKeyDown(VK_RBUTTON)) keys[VK_RBUTTON] = 0;
+        if (!MouseAimMode() || !MotionKeyDown(VK_LBUTTON)) keys[VK_LBUTTON] = 0;
+        if (!MouseAimMode() || !MotionKeyDown(VK_RBUTTON)) keys[VK_RBUTTON] = 0;
         keys[VK_MBUTTON] = 0;
         keys[VK_XBUTTON1] = 0;
         keys[VK_XBUTTON2] = 0;
@@ -1316,15 +1306,11 @@ BOOL WINAPI hkGetKeyboardState(PBYTE keys)
     for (int vk = 1; vk < 256; ++vk)
         if (g_winKeyMask[vk] && MaskedAfterClose(vk))
             keys[vk] = 0;
-    float dummyPos[3];
-    const bool inPlay = CameraRigHook_GetPlayerWorldPos(dummyPos);
-    if (MouseAimMode() || !inPlay) {
+    if (MouseAimMode()) {
         if (MotionKeyDown(VK_SPACE))
             keys[VK_SPACE] = 0x80;
         if (MotionKeyDown(VK_RETURN))
             keys[VK_RETURN] = 0x80;
-    }
-    if (MouseAimMode()) {
         static const int kMotionKeys[] = { VK_RBUTTON, VK_LBUTTON, 'W', 'A', 'S', 'D', 'R', VK_ESCAPE };
         for (const int vk : kMotionKeys) {
             if (MotionKeyDown(vk))
