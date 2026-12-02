@@ -1607,13 +1607,29 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                     s_tpAimBlend += (targetBlend - s_tpAimBlend) * step;
                 }
 
-                const float aimRight = 18.0f * s_tpAimBlend;
-                const float aimUp = 5.0f * s_tpAimBlend;
-                const float aimFwd = 38.0f * s_tpAimBlend;
+                float walkFwd = 85.0f;
+                float aimFwdExtra = 30.0f;
+                float playerPos[3] = {};
+                if (CameraRigHook_GetPlayerWorldPos(playerPos)) {
+                    const float behind = (playerPos[0] - baseBasis.camPos[0]) * baseBasis.forward[0]
+                        + (playerPos[2] - baseBasis.camPos[2]) * baseBasis.forward[2];
+                    if (behind > 0.0f && behind < 600.0f) {
+                        // Bring default 3rd-person distance ~5 ft (150 cm) closer to Chris,
+                        // clamped so we stay cleanly behind his back (~45 cm) when walking
+                        // and glide right up over his right shoulder (~22 cm) when aiming.
+                        const float maxWalk = (std::max)(0.0f, behind - 45.0f);
+                        const float maxAim = (std::max)(0.0f, behind - 22.0f);
+                        walkFwd = (std::min)(150.0f, maxWalk);
+                        aimFwdExtra = (std::max)(0.0f, (std::min)(150.0f, maxAim) - walkFwd);
+                    }
+                }
+                const float aimRight = 20.0f * s_tpAimBlend;
+                const float aimUp = 6.0f * s_tpAimBlend;
+                const float totalFwd = walkFwd + aimFwdExtra * s_tpAimBlend;
                 for (int i = 0; i < 3; ++i) {
                     eyeShiftWorld[i] = baseBasis.right[i] * (dx + aimRight)
                         + baseBasis.up[i] * (dy + aimUp)
-                        + baseBasis.forward[i] * (dz + aimFwd);
+                        + baseBasis.forward[i] * (dz + totalFwd);
                     basis.camPos[i] += eyeShiftWorld[i];
                 }
                 g_haveTpLean.store(false, std::memory_order_release);
