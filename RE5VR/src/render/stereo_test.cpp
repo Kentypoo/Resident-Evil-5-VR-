@@ -1590,13 +1590,30 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const bool roomscaleCapsuleActive = !tpActionShift && haveBodyEye && XrInput_GetSettings().roomStep;
             float eyeShiftWorld[3] = { 0.0f, 0.0f, 0.0f };
             if (tpMode) {
-                // VR Third-Person: shift the stereo camera ~3 ft (90 cm) to the right so
-                // Chris is cleanly out of the center of view, and add full 1:1 6DOF headset
-                // leaning (left/right/up/down/forward/back) without moving Chris.
-                constexpr float kThirdPersonRightOffsetCm = 90.0f;
-                const float totalRight = kThirdPersonRightOffsetCm + dx;
+                // VR Third-Person: natural over-the-shoulder camera when walking, and
+                // smoothly glide forward & slightly right over Chris's shoulder when aiming
+                // (compensating for VR's wide ~100 deg FOV vs Capcom's zoomed 33 deg aim FOV),
+                // plus full 1:1 6DOF headset leaning without moving Chris.
+                static float s_tpAimBlend = 0.0f;
+                static unsigned s_tpAimFrame = ~0u;
+                static ULONGLONG s_tpAimLastMs = 0;
+                if (g_presentCount != s_tpAimFrame) {
+                    s_tpAimFrame = g_presentCount;
+                    const ULONGLONG nowTp = GetTickCount64();
+                    const float dtTp = s_tpAimLastMs ? std::clamp(static_cast<float>(nowTp - s_tpAimLastMs) * 0.001f, 0.0f, 0.05f) : 0.016f;
+                    s_tpAimLastMs = nowTp;
+                    const float targetBlend = CameraRigHook_IsThirdPersonHeadAiming() ? 1.0f : 0.0f;
+                    const float step = std::clamp(dtTp * 12.0f, 0.0f, 1.0f);
+                    s_tpAimBlend += (targetBlend - s_tpAimBlend) * step;
+                }
+
+                const float aimRight = 18.0f * s_tpAimBlend;
+                const float aimUp = 5.0f * s_tpAimBlend;
+                const float aimFwd = 38.0f * s_tpAimBlend;
                 for (int i = 0; i < 3; ++i) {
-                    eyeShiftWorld[i] = baseBasis.right[i] * totalRight + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
+                    eyeShiftWorld[i] = baseBasis.right[i] * (dx + aimRight)
+                        + baseBasis.up[i] * (dy + aimUp)
+                        + baseBasis.forward[i] * (dz + aimFwd);
                     basis.camPos[i] += eyeShiftWorld[i];
                 }
                 g_haveTpLean.store(false, std::memory_order_release);
@@ -3994,7 +4011,6 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
 {
     if (!dev || !g_enabled || g_inTheatre || g_suppressed || !g_stereoCacheValid)
         return;
-    DrawThirdPersonAimReticle(dev);
     if (!XrInput_ShellInHand())
         return;
 
