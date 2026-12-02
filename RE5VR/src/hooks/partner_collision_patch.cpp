@@ -300,11 +300,25 @@ static bool IsUnbrokenUOmBreak(void* unit, UOmBreakHit_t* outBreakFn, const char
     return true;
 }
 
+static bool IsDoorOrGateUnit(void* unit)
+{
+    if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
+        return false;
+    if (UnitInheritsFromDtiNamePtr(unit, kOffUOmDoorDtiNamePtr))
+        return true;
+    const char* name = GetUnitDtiName(unit);
+    if (!name)
+        return false;
+    return std::strstr(name, "Door") != nullptr
+        || std::strstr(name, "Gate") != nullptr
+        || std::strstr(name, "Shutter") != nullptr;
+}
+
 static bool IsNonMovableArchitecturalUnit(void* unit)
 {
     if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
         return false;
-    return UnitInheritsFromDtiNamePtr(unit, kOffUOmDoorDtiNamePtr)
+    return IsDoorOrGateUnit(unit)
         || UnitInheritsFromDtiNamePtr(unit, kOffUOmWindowDtiNamePtr)
         || UnitInheritsFromDtiNamePtr(unit, kOffUOmLockDtiNamePtr)
         || UnitInheritsFromDtiNamePtr(unit, kOffUOmChainDtiNamePtr)
@@ -695,6 +709,9 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
                     }
 
                     if (hitCount >= maxHits)
+                        continue;
+
+                    if (userData && IsNonMovableArchitecturalUnit(userData))
                         continue;
 
                     const bool isDyn = !fixedOnly && ((mtype >= 1 && mtype <= 5) || (mtype == 8));
@@ -2186,7 +2203,7 @@ static int TryGunBashBreakablesLocked(void* player, void* weapon, const ArmIkPus
                     }
                 }
 
-                if (!IsUObjModelUnit(unit) || UnitInheritsFromDtiNamePtr(unit, kOffUOmDoorDtiNamePtr)) {
+                if (!IsUObjModelUnit(unit) || IsDoorOrGateUnit(unit)) {
                     unit = nextUnit;
                     continue;
                 }
