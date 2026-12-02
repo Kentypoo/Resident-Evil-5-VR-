@@ -244,7 +244,9 @@ bool GameIsDrivingTheCamera();
 
 void KeepTheRigCollapsed()
 {
-    if (!g_enabled || CameraRigHook_IsCurrentPlayerInThirdPersonAction())
+    if (!g_enabled || !CameraRigHook_GetPlayerController()
+        || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        || StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying())
         return;
     void* bases[8] = {};
     bool aim[8] = {};
@@ -695,6 +697,7 @@ std::atomic<float> g_leadZ{ 0.0f };
 // disassembly that explains them; declared here because the view hook stores
 // the pointer and EndScene calls the routine, and both come first in the file.
 std::atomic<void*> g_theCamera{ nullptr };
+std::atomic<unsigned long long> g_theCameraMs{ 0 };
 
 // The camera position as the GAME left it, captured just before the pin
 // overwrites it. See the note in BuildHeadLockedView: the view direction is
@@ -4765,9 +4768,11 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
     const bool inTraversalAnim = IsTraversalOrScriptedActionName(actName)
         || CameraRigHook_IsThirdPersonAction(character);
 
-    // Downed, dying, dead, grabbed, or in ladder/traversal: keep playspace heading steady for VR camera view
+    const bool inCutsceneOrTheatre = StereoTest_IsInTheatre()
+        || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
+    // Downed, dying, dead, grabbed, or in ladder/traversal/cutscene: keep playspace heading steady for VR camera view
     // without turning Chris's body when the player turns their head.
-    if (IsPlayerAttackedImpl(character) || inTraversalAnim) {
+    if (IsPlayerAttackedImpl(character) || inTraversalAnim || inCutsceneOrTheatre) {
         s_lastTarget = theta;
         g_playspaceThetaDeg.store(s_heading, std::memory_order_relaxed);
         g_playspaceMs.store(nowMs, std::memory_order_relaxed);
@@ -5033,7 +5038,8 @@ void UpdateRoomscaleCapsule(unsigned char* character)
 
     const bool inCutscene = (nowHook - g_lastPlayerHeadMs >= kHookQuietMs)
         || !g_keepCameraOnHead.load(std::memory_order_relaxed)
-        || isTraversal || isTp || isAttacked || (nowHook < s_postTraversalUntil);
+        || isTraversal || isTp || isAttacked || (nowHook < s_postTraversalUntil)
+        || StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
     if (inCutscene) {
         g_rsWorldX = pos[0] + neckOffsetX;
         g_rsWorldZ = pos[2] + neckOffsetZ;
@@ -9370,8 +9376,9 @@ float* __fastcall GetViewMatrixHook(void* self, void* /*edx*/, float* out)
             g_haveGameEye = false;
             g_gameEyeFrom = nullptr;
         }
-        g_theCamera.store(self, std::memory_order_relaxed);
+        g_theCamera.store(self, std::memory_order_release);
         g_theCameraRaw = self;
+        g_theCameraMs.store(GetTickCount64(), std::memory_order_release);
     }
 #if RE5VR_DIAGNOSTICS
     // Is the view we are fixing even the one being drawn? (2026-09-17: the
@@ -10200,6 +10207,10 @@ void CheckPlayerActiveInUnitPlayer()
     }
     if (now - s_noPlayerSinceMs >= 250ull) {
         g_playerController = nullptr;
+        g_theCamera.store(nullptr, std::memory_order_release);
+        g_theCameraRaw = nullptr;
+        g_theCameraMs.store(0, std::memory_order_release);
+        g_liveCount.store(0, std::memory_order_release);
         g_playerFarSinceMs = 0;
         g_playerWorldActive.store(false, std::memory_order_release);
         g_havePlayerWorld = false;
@@ -13005,15 +13016,30 @@ void PinCameraToBody()
     // once every five seconds, which costs one build total.
     const char* no = nullptr;
     const bool wanted = XrInput_GetSettings().cameraFollowsEye;
-    unsigned char* camera = static_cast<unsigned char*>(g_theCamera.load(std::memory_order_relaxed));
+    unsigned char* camera = static_cast<unsigned char*>(g_theCamera.load(std::memory_order_acquire));
+    const unsigned char* playerCtrl = g_playerController;
+    const unsigned long long camMs = g_theCameraMs.load(std::memory_order_acquire);
+    const unsigned long long nowCamCheck = GetTickCount64();
+    const bool inCutsceneOrTheatre = StereoTest_IsInTheatre()
+        || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
+    unsigned char* activeCtrl = nullptr;
+    const bool cameraAlive = camera && playerCtrl
+        && camera == playerCtrl - kOffMainCameraPlayerController
+        && camMs != 0 && (nowCamCheck - camMs) <= 60ull
+        && TryRead(&activeCtrl, camera + kOffMainCameraActiveController, sizeof(activeCtrl))
+        && activeCtrl == playerCtrl;
     if (!wanted)
         no = "the setting is off";
     else if (!g_enabled)
         no = "first person is off";
     else if (!g_vrActive.load(std::memory_order_relaxed))
         no = "VR is not active as far as the rig knows";
+    else if (inCutsceneOrTheatre)
+        no = "cutscene or theatre active";
     else if (!camera)
         no = "the main camera has not been seen by the view hook";
+    else if (!cameraAlive)
+        no = "main camera is stale or not active";
     else if (!g_lastPlayerHead)
         no = "there is no head joint";
     // AND THE DRIFT, WHICH IS WHAT WAS FIGHTING IT (2026-09-28, user: "I can
@@ -13037,7 +13063,8 @@ void PinCameraToBody()
     // the accumulator anywhere else suppresses camera movement the game is
     // entitled to make.
     const bool refusingMelee = meleecam::RefusedRecently();
-    g_killDelta = ((refusingMelee || GameIsDrivingTheCamera()) && wanted && g_enabled && g_camDeltaHooked) ? 1u : 0u;
+    g_killDelta = ((refusingMelee || GameIsDrivingTheCamera()) && wanted && g_enabled && g_camDeltaHooked
+        && !inCutsceneOrTheatre && cameraAlive) ? 1u : 0u;
 
     {
         static unsigned long long s_saidDrift = 0;
@@ -13063,7 +13090,7 @@ void PinCameraToBody()
             s_frames = 0;
         }
     }
-    if (camera)
+    if (cameraAlive)
         FindTheRotation(camera);
     if (no) {
         static unsigned long long s_whyAt = 0;

@@ -2,6 +2,8 @@
 #include "d3d9_hooks.h"
 #include "arm_ik.h"
 #include "camera_rig_hook.h"
+#include "filter_patch.h"
+#include "../render/stereo_test.h"
 #include "../util/log.h"
 #include "../vr/xr_input.h"
 
@@ -2492,7 +2494,10 @@ static void TryGunWorldImpact(const ArmIkPushGeometry& geom, bool swapHands)
 void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
 {
     const XrInputSettings settings = XrInput_GetSettings();
-    if (sHavok && CameraRigHook_IsVrActive() && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
+    const bool inCutsceneOrTheatre = StereoTest_IsInTheatre()
+        || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
+    if (sHavok && CameraRigHook_IsVrActive() && !inCutsceneOrTheatre
+        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
         ArmIkPushGeometry geom = {};
         if (ArmIk_GetPushGeometry(geom)) {
             if (settings.handPushObjects || settings.gunBashEnemies) {
