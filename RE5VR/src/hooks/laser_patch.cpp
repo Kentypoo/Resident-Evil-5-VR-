@@ -1,10 +1,12 @@
 #include "laser_patch.h"
 #include "d3d9_hooks.h"
 #include "arm_ik.h"
+#include "camera_rig_hook.h"
 #include "../util/log.h"
 
 #include <windows.h>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <MinHook.h>
 
@@ -30,6 +32,10 @@ constexpr DWORD kLaserTraceRva = 0x768E10;
 typedef int (__thiscall *LaserTraceFn)(void* thisPtr);
 LaserTraceFn g_origLaserTrace = nullptr;
 std::atomic<bool> g_userLaserOn { true };
+std::atomic<float> g_tpAimX { 0.0f };
+std::atomic<float> g_tpAimY { 0.0f };
+std::atomic<float> g_tpAimZ { 0.0f };
+std::atomic<ULONGLONG> g_tpAimMs { 0 };
 
 void ClearLaserSightVisible(unsigned char* character)
 {
@@ -81,6 +87,18 @@ int __fastcall LaserTrace_Hook(void* thisPtr, void* dummyEdx)
         }
     }
     int res = g_origLaserTrace ? g_origLaserTrace(thisPtr) : 0;
+    if (thisPtr && !overridden && !CameraRigHook_IsEnabled() && CameraRigHook_IsThirdPersonHeadAiming()) {
+        unsigned char* c = static_cast<unsigned char*>(thisPtr);
+        float hit[3] = {};
+        std::memcpy(hit, c + 0x2720, sizeof(hit));
+        if (std::isfinite(hit[0]) && std::isfinite(hit[1]) && std::isfinite(hit[2])
+            && (hit[0] != 0.0f || hit[1] != 0.0f || hit[2] != 0.0f)) {
+            g_tpAimX.store(hit[0], std::memory_order_relaxed);
+            g_tpAimY.store(hit[1], std::memory_order_relaxed);
+            g_tpAimZ.store(hit[2], std::memory_order_relaxed);
+            g_tpAimMs.store(GetTickCount64(), std::memory_order_release);
+        }
+    }
     if (overridden && thisPtr) {
         unsigned char* c = static_cast<unsigned char*>(thisPtr);
         // Ensure visual hit point reflects the collision trace result without lag:
@@ -213,4 +231,17 @@ bool LaserPatch_ToggleUserLaser()
     g_userLaserOn.store(next, std::memory_order_relaxed);
     Log_Printf("LaserPatch: tactical laser switch toggled -> %s", next ? "ON" : "OFF");
     return next;
+}
+
+bool LaserPatch_GetThirdPersonAimPoint(float outWorld[3])
+{
+    if (!outWorld)
+        return false;
+    const ULONGLONG ms = g_tpAimMs.load(std::memory_order_acquire);
+    if (!ms || GetTickCount64() - ms > 150ull)
+        return false;
+    outWorld[0] = g_tpAimX.load(std::memory_order_relaxed);
+    outWorld[1] = g_tpAimY.load(std::memory_order_relaxed);
+    outWorld[2] = g_tpAimZ.load(std::memory_order_relaxed);
+    return true;
 }

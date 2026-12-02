@@ -25,3 +25,8 @@ void LaserPatch_SetForcedOn(bool on);
 bool LaserPatch_IsUserLaserOn();
 void LaserPatch_SetUserLaserOn(bool on);
 bool LaserPatch_ToggleUserLaser();
+
+// Exact 3D world impact point from Capcom's own laser raycast (c + 0x2720),
+// published while aiming in VR Third-Person so stereo_test can draw a true
+// 3D-depth stereo aiming reticle right on the target.
+bool LaserPatch_GetThirdPersonAimPoint(float outWorld[3]);

@@ -2,6 +2,7 @@
 #include "../hooks/d3d9_hooks.h"
 #include "../hooks/camera_rig_hook.h"
 #include "../hooks/filter_patch.h"
+#include "../hooks/laser_patch.h"
 #include "../hooks/arm_ik.h"
 #include "../hooks/constant_probe.h"
 #include "../hooks/fade_probe.h"
@@ -3829,10 +3830,162 @@ bool StereoTest_IsOverlayDrawing()
     return g_overlayDrawing.load(std::memory_order_acquire);
 }
 
+void DrawThirdPersonAimReticle(IDirect3DDevice9* dev)
+{
+    if (CameraRigHook_IsEnabled() || !CameraRigHook_IsThirdPersonHeadAiming())
+        return;
+    float hit[3] = {};
+    if (!LaserPatch_GetThirdPersonAimPoint(hit))
+        return;
+
+    IDirect3DSurface9* bb = nullptr;
+    if (FAILED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb)
+        return;
+    D3DSURFACE_DESC desc = {};
+    if (FAILED(bb->GetDesc(&desc)) || !desc.Width || !desc.Height) {
+        bb->Release();
+        return;
+    }
+
+    IDirect3DStateBlock9* saved = nullptr;
+    dev->CreateStateBlock(D3DSBT_ALL, &saved);
+    IDirect3DSurface9* oldRt = nullptr;
+    IDirect3DSurface9* oldDs = nullptr;
+    dev->GetRenderTarget(0, &oldRt);
+    dev->GetDepthStencilSurface(&oldDs);
+    dev->SetRenderTarget(0, bb);
+    dev->SetDepthStencilSurface(nullptr);
+
+    g_overlayDrawing.store(true, std::memory_order_release);
+    StereoTest_SetSuppressed(true);
+    const bool began = SUCCEEDED(dev->BeginScene());
+
+    dev->SetVertexShader(nullptr);
+    dev->SetPixelShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    dev->SetTexture(0, nullptr);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_COLORWRITEENABLE,
+        D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+
+    D3DVIEWPORT9 whole = {};
+    whole.Width = desc.Width;
+    whole.Height = desc.Height;
+    whole.MaxZ = 1.0f;
+    dev->SetViewport(&whole);
+
+    const float fullW = static_cast<float>(desc.Width);
+    const float fullH = static_cast<float>(desc.Height);
+    const float halfW = fullW * 0.5f;
+    // Scale crosshair size cleanly with backbuffer height (~2072p -> ~1.9x of 1080p)
+    const float s = fullH / 1080.0f;
+
+    struct RetVertex {
+        float x, y, z, rhw;
+        D3DCOLOR color;
+    };
+
+    auto pushQuad = [](RetVertex* buf, int& n, float x0, float y0, float x1, float y1, D3DCOLOR col) {
+        buf[n++] = { x0, y0, 0.0f, 1.0f, col };
+        buf[n++] = { x1, y0, 0.0f, 1.0f, col };
+        buf[n++] = { x1, y1, 0.0f, 1.0f, col };
+        buf[n++] = { x0, y0, 0.0f, 1.0f, col };
+        buf[n++] = { x1, y1, 0.0f, 1.0f, col };
+        buf[n++] = { x0, y1, 0.0f, 1.0f, col };
+    };
+
+    for (int eye = 0; eye < 2; ++eye) {
+        const float* m = (eye == 0) ? g_stereoCacheLeftMatrix : g_stereoCacheRightMatrix;
+        const float cx = m[0] * hit[0] + m[1] * hit[1] + m[2] * hit[2] + m[3];
+        const float cy = m[4] * hit[0] + m[5] * hit[1] + m[6] * hit[2] + m[7];
+        const float cw = m[12] * hit[0] + m[13] * hit[1] + m[14] * hit[2] + m[15];
+        if (cw <= 1.0f)
+            continue;
+        const float ndcX = cx / cw;
+        const float ndcY = cy / cw;
+        const float px = (ndcX * 0.5f + 0.5f) * fullW;
+        const float py = (-ndcY * 0.5f + 0.5f) * fullH;
+
+        const float halfX0 = eye ? halfW : 0.0f;
+        if (px < halfX0 - 30.0f || px > halfX0 + halfW + 30.0f || py < -30.0f || py > fullH + 30.0f)
+            continue;
+
+        RetVertex verts[12 * 6];
+        int vn = 0;
+        const D3DCOLOR black = D3DCOLOR_ARGB(255, 0, 0, 0);
+        const D3DCOLOR brightRed = D3DCOLOR_ARGB(255, 255, 45, 45);
+        const D3DCOLOR white = D3DCOLOR_ARGB(255, 255, 255, 255);
+
+        const float gap = 5.0f * s;
+        const float len = 11.0f * s;
+        const float thick = 1.6f * s;
+        const float pad = 1.2f * s;
+        const float dot = 2.4f * s;
+
+        // Dark outlines for readability against bright ocean sky
+        pushQuad(verts, vn, px - dot - pad, py - dot - pad, px + dot + pad, py + dot + pad, black);
+        pushQuad(verts, vn, px - gap - len - pad, py - thick - pad, px - gap + pad, py + thick + pad, black);
+        pushQuad(verts, vn, px + gap - pad, py - thick - pad, px + gap + len + pad, py + thick + pad, black);
+        pushQuad(verts, vn, px - thick - pad, py - gap - len - pad, px + thick + pad, py - gap + pad, black);
+        pushQuad(verts, vn, px - thick - pad, py + gap - pad, px + thick + pad, py + gap + len + pad, black);
+
+        // Bright red center dot + crisp white crosshair ticks
+        pushQuad(verts, vn, px - dot, py - dot, px + dot, py + dot, brightRed);
+        pushQuad(verts, vn, px - gap - len, py - thick, px - gap, py + thick, white);
+        pushQuad(verts, vn, px + gap, py - thick, px + gap + len, py + thick, white);
+        pushQuad(verts, vn, px - thick, py - gap - len, px + thick, py - gap, white);
+        pushQuad(verts, vn, px - thick, py + gap, px + thick, py + gap + len, white);
+
+        RECT halfRect = {
+            static_cast<LONG>(halfX0),
+            0,
+            static_cast<LONG>(halfX0 + halfW),
+            static_cast<LONG>(fullH)
+        };
+        dev->SetScissorRect(&halfRect);
+        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(vn / 3), verts, sizeof(RetVertex));
+    }
+
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    if (began)
+        dev->EndScene();
+    StereoTest_SetSuppressed(false);
+    g_overlayDrawing.store(false, std::memory_order_release);
+
+    if (oldRt) {
+        dev->SetRenderTarget(0, oldRt);
+        oldRt->Release();
+    }
+    if (oldDs) {
+        dev->SetDepthStencilSurface(oldDs);
+        oldDs->Release();
+    }
+    if (saved) {
+        saved->Apply();
+        saved->Release();
+    }
+    bb->Release();
+}
+
 void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
 {
     if (!dev || !g_enabled || g_inTheatre || g_suppressed || !g_stereoCacheValid)
         return;
+    DrawThirdPersonAimReticle(dev);
     if (!XrInput_ShellInHand())
         return;
 
