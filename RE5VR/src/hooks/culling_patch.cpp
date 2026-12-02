@@ -51,13 +51,14 @@ constexpr uintptr_t kOffBioModelCullFrustum = 0x430DA0;
 constexpr uintptr_t kOffPlayerVtable0 = 0x0077FDF0;
 constexpr uintptr_t kOffShadowDraw = 0x22D230;
 constexpr uintptr_t kOffShadowRecvPrepared = 0x237E51;
+constexpr uintptr_t kOffShadowSetSize = 0x23C8A0;
 constexpr uintptr_t kOffCameraGetProjectionMatrix = 0x435C50;
 constexpr uintptr_t kRetOffShadowBuildCascadeProj = 0x2398C6;
 
 constexpr float kVrMainEffectiveProj22 = 3.2f;
-constexpr float kShadowCascadeEffectiveProj22 = 1.150f; // cot(82 deg / 2), matches shadow FOV
-constexpr float kShadowCascadeMaxFovDeg = 82.0f;        // covers downward pitch off ledges & across feet
-constexpr float kShadowCascadeMaxAspect = 1.60f;        // replaces bogus 2.000 SBS double-wide backbuffer aspect
+constexpr float kShadowCascadeEffectiveProj22 = 1.483f; // cot(68 deg / 2), matches shadow FOV
+constexpr float kShadowCascadeMaxFovDeg = 68.0f;        // tighter crisp cascades while covering feet/ledges
+constexpr float kShadowCascadeMaxAspect = 1.45f;        // replaces bogus 2.000 SBS double-wide backbuffer aspect
 
 typedef bool(__fastcall* SphereVisible_t)(void* camera, void* edxUnused, const float* sphere);
 SphereVisible_t g_origSphereVisible = nullptr;
@@ -74,6 +75,9 @@ uintptr_t g_playerVtable0 = 0;
 
 typedef void(__fastcall* ShadowDraw_t)(void* shadow, void* edxUnused, void* renderCtx);
 ShadowDraw_t g_origShadowDraw = nullptr;
+
+typedef void(__fastcall* ShadowSetSize_t)(void* shadow, void* edxUnused, unsigned int size);
+ShadowSetSize_t g_origShadowSetSize = nullptr;
 
 typedef void*(__fastcall* CameraGetProj_t)(void* camera, void* edxUnused, float* outMatrix);
 CameraGetProj_t g_origCameraGetProj = nullptr;
@@ -215,6 +219,13 @@ bool ReadShadowLightDirSafe(void* shadow, float outDir[3])
     }
 }
 
+void __fastcall hkShadowSetSize(void* shadow, void* edxUnused, unsigned int size)
+{
+    if (size == 0x400u)
+        size = 0x800u; // upgrade HIGH 1024x1024 shadow map to 2048x2048
+    g_origShadowSetSize(shadow, edxUnused, size);
+}
+
 void __fastcall hkShadowDraw(void* shadow, void* edxUnused, void* renderCtx)
 {
     if (!CameraRigHook_IsVrActive() || StereoTest_IsInTheatre() || !renderCtx) {
@@ -223,11 +234,21 @@ void __fastcall hkShadowDraw(void* shadow, void* edxUnused, void* renderCtx)
     }
 
     float lightDir[3] = {};
-    if (ReadShadowLightDirSafe(shadow, lightDir))
-        CameraRigHook_SetActiveShadowLight(shadow, lightDir);
+    const bool haveLightDir = ReadShadowLightDirSafe(shadow, lightDir);
+    CameraRigHook_BeginShadowDraw(shadow, haveLightDir ? lightDir : nullptr);
 
     unsigned char viewType = 0;
     unsigned char* renderView = ReadRenderViewSafe(renderCtx, &viewType);
+    if (shadow && viewType == 1 && g_origShadowSetSize != nullptr) {
+        __try {
+            const unsigned int curSize = *reinterpret_cast<const unsigned int*>(
+                static_cast<const unsigned char*>(shadow) + 0x2D4);
+            if (curSize == 0x400u)
+                g_origShadowSetSize(shadow, nullptr, 0x800u);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
     float savedLodScale = 0.0f;
     bool restored = false;
 
@@ -1007,6 +1028,22 @@ void CullingPatch_Install()
             static_cast<int>(gpt));
     } else {
         Log_Printf("CullingPatch_Install: cCamera::GetProjectionMatrix prologue at exe+435C50 doesn't match");
+    }
+
+    // uShadow::setSize (exe+0x23C8A0): upgrade HIGH 1024x1024 shadow maps to 2048x2048
+    void* setSizeTarget = reinterpret_cast<void*>(base + kOffShadowSetSize);
+    static const unsigned char kSetSizePrologue[] = {
+        0x51, 0x8B, 0x44, 0x24, 0x08, 0x83, 0xC0, 0x0F, 0x56, 0x8B, 0xF1, 0x83, 0xE0, 0xF0, 0x39, 0x86
+    };
+    if (std::memcmp(setSizeTarget, kSetSizePrologue, sizeof(kSetSizePrologue)) == 0) {
+        MH_STATUS ssz = MH_CreateHook(setSizeTarget, reinterpret_cast<void*>(&hkShadowSetSize),
+            reinterpret_cast<void**>(&g_origShadowSetSize));
+        if (ssz == MH_OK || ssz == MH_ERROR_ALREADY_CREATED)
+            ssz = enableHook(setSizeTarget);
+        Log_Printf("CullingPatch_Install: uShadow::setSize 2K upgrade hook at exe+23C8A0 -> %d",
+            static_cast<int>(ssz));
+    } else {
+        Log_Printf("CullingPatch_Install: uShadow::setSize prologue at exe+23C8A0 doesn't match");
     }
 }
 

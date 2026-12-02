@@ -69,6 +69,8 @@ namespace {
 constexpr uintptr_t kOffSetVisibility = 0x7576C0;
 constexpr uintptr_t kOffApplyVisibility = 0x755410;
 constexpr uintptr_t kOffUpdateCameraProximityFade = 0x757710;
+constexpr uintptr_t kOffUOmHavokIsVisible = 0x6D7FF0;
+constexpr uintptr_t kOffUObjModelIsVisible = 0x682600;
 
 // Return addresses (module-relative) of the camera's own fade writes:
 //   +43D2C3  1 - ([cam+30DCh]/k) * (1 - x)      proximity fade, character
@@ -92,9 +94,12 @@ constexpr uintptr_t kFadeStateCallers[] = { 0x757A89, 0x757AC4, 0x757B1B };
 
 typedef void(__fastcall* SetVisibility_t)(void* model, void* edxUnused, int view, float value);
 typedef void(__fastcall* UpdateProxFade_t)(void* model, void* edxUnused);
+typedef bool(__fastcall* ObjIsVisible_t)(void* self, void* edxUnused, void* renderCtx, void* arg2);
 SetVisibility_t g_origSetVisibility = nullptr;
 SetVisibility_t g_origApplyVisibility = nullptr;
 UpdateProxFade_t g_origUpdateCameraProximityFade = nullptr;
+ObjIsVisible_t g_origUOmHavokIsVisible = nullptr;
+ObjIsVisible_t g_uObjModelIsVisible = nullptr;
 
 uintptr_t g_moduleBase = 0;
 volatile bool g_enabled = false;
@@ -306,6 +311,13 @@ void __fastcall hkUpdateCameraProximityFade(void* model, void* edxUnused)
     }
 }
 
+bool __fastcall hkUOmHavokIsVisible(void* self, void* edxUnused, void* renderCtx, void* arg2)
+{
+    if (g_enabled && g_uObjModelIsVisible)
+        return g_uObjModelIsVisible(self, edxUnused, renderCtx, arg2);
+    return g_origUOmHavokIsVisible(self, edxUnused, renderCtx, arg2);
+}
+
 } // namespace
 
 void FadePatch_Install()
@@ -373,6 +385,22 @@ void FadePatch_Install()
     st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(proxTarget) : MH_EnableHook(proxTarget);
     Log_Printf("FadePatch_Install: UpdateCameraProximityFade hook enabled -> %d (target=%p)", static_cast<int>(st),
         proxTarget);
+
+    void* havokVisTarget = reinterpret_cast<void*>(g_moduleBase + kOffUOmHavokIsVisible);
+    static const unsigned char kHavokVisPrologue[] = {
+        0x8B, 0x54, 0x24, 0x04, 0x56, 0x8B, 0xC1, 0x8B, 0x4A, 0x34, 0xBE, 0x01, 0x00, 0x00, 0x00, 0xD3
+    };
+    if (std::memcmp(havokVisTarget, kHavokVisPrologue, sizeof(kHavokVisPrologue)) == 0) {
+        g_uObjModelIsVisible = reinterpret_cast<ObjIsVisible_t>(g_moduleBase + kOffUObjModelIsVisible);
+        st = MH_CreateHook(havokVisTarget, reinterpret_cast<void*>(&hkUOmHavokIsVisible),
+            reinterpret_cast<void**>(&g_origUOmHavokIsVisible));
+        if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+            st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(havokVisTarget) : MH_EnableHook(havokVisTarget);
+        Log_Printf("FadePatch_Install: uOmHavok::IsVisibleInView camera-dist hook at exe+6D7FF0 -> %d",
+            static_cast<int>(st));
+    } else {
+        Log_Printf("FadePatch_Install: uOmHavok::IsVisibleInView prologue mismatch - skipping");
+    }
 }
 
 void FadePatch_SetEnabled(bool enabled)

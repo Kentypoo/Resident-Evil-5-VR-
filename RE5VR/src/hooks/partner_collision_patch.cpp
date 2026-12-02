@@ -52,6 +52,15 @@ constexpr uintptr_t kOffHavokWorldUnlock       = 0x00937130; // hkpWorld::unlock
 constexpr uintptr_t kOffHavokEntityActivate    = 0x0093ef10; // hkpEntity::activate (0x00d3ef10)
 constexpr uintptr_t kOffUOmBreakDtiNamePtr     = 0x00df7ff4; // uOmBreak MtDTI name pointer (0x011f7ff4)
 constexpr uintptr_t kOffUOmHavokDtiNamePtr     = 0x00dfca10; // uOmHavok MtDTI name pointer (0x011fca10)
+constexpr uintptr_t kOffUOmDoorDtiNamePtr      = 0x00dfb300; // uOmDoor MtDTI name pointer (0x011fb300)
+constexpr uintptr_t kOffUOmWindowDtiNamePtr    = 0x00e02f98; // uOmWindow MtDTI name pointer (0x01202f98)
+constexpr uintptr_t kOffUOmLockDtiNamePtr      = 0x00dfdac4; // uOmLock MtDTI name pointer (0x011fdac4)
+constexpr uintptr_t kOffUOmChainDtiNamePtr     = 0x00df8258; // uOmChain MtDTI name pointer (0x011f8258)
+constexpr uintptr_t kOffUOmExplosiveDtiNamePtr = 0x00dfc038; // uOmExplosive MtDTI name pointer (0x011fc038)
+constexpr uintptr_t kOffUOmFenceDtiNamePtr     = 0x00dff0a0; // uOm08ac_Fence MtDTI name pointer (0x011ff0a0)
+constexpr uintptr_t kOffUOm0941DtiNamePtr      = 0x00e0118c; // uOm0941 MtDTI name pointer (0x0120118c)
+constexpr uintptr_t kOffUOmPileDtiNamePtr      = 0x00dfe088; // uOmPile MtDTI name pointer (0x011fe088)
+constexpr uintptr_t kOffUOmRollDtiNamePtr      = 0x00dfe358; // uOmRoll MtDTI name pointer (0x011fe358)
 constexpr uintptr_t kOffUObjModelDtiNamePtr    = 0x00df74d0; // uObjModel MtDTI name pointer (0x011f74d0)
 constexpr uintptr_t kOffSUnitPtr               = 0x00e340b0; // sUnit* singleton (0x012340b0)
 constexpr uintptr_t kOffUOmBreakHit            = 0x006943b0; // uOmBreak::BreakOnHit (0x00a943b0)
@@ -291,13 +300,27 @@ static bool IsUnbrokenUOmBreak(void* unit, UOmBreakHit_t* outBreakFn, const char
     return true;
 }
 
+static bool IsNonMovableArchitecturalUnit(void* unit)
+{
+    if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
+        return false;
+    return UnitInheritsFromDtiNamePtr(unit, kOffUOmDoorDtiNamePtr)
+        || UnitInheritsFromDtiNamePtr(unit, kOffUOmWindowDtiNamePtr)
+        || UnitInheritsFromDtiNamePtr(unit, kOffUOmLockDtiNamePtr)
+        || UnitInheritsFromDtiNamePtr(unit, kOffUOmChainDtiNamePtr)
+        || UnitInheritsFromDtiNamePtr(unit, kOffUOmExplosiveDtiNamePtr)
+        || UnitInheritsFromDtiNamePtr(unit, kOffUOmFenceDtiNamePtr)
+        || UnitInheritsFromDtiNamePtr(unit, kOffUOm0941DtiNamePtr);
+}
+
 static bool IsPushableUOmHavok(void* unit)
 {
     if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
         return false;
-    if (IsUnbrokenUOmBreak(unit, nullptr, nullptr))
+    if (IsUnbrokenUOmBreak(unit, nullptr, nullptr) || IsNonMovableArchitecturalUnit(unit))
         return false;
-    if (UnitInheritsFromDtiNamePtr(unit, kOffUOmHavokDtiNamePtr))
+    if (UnitInheritsFromDtiNamePtr(unit, kOffUOmPileDtiNamePtr)
+        || UnitInheritsFromDtiNamePtr(unit, kOffUOmRollDtiNamePtr))
         return true;
     const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
     if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000)
@@ -984,6 +1007,9 @@ static float DistSqPointToAabb(const float p[3], const HkAabbPod& box)
 static bool ReadRbPoseAndProps(const unsigned char* rb, uint8_t mtype, void* userData, void* attacker,
     bool* outDyn, bool* outWakeable, float* outInvMass, const float** outCom)
 {
+    if (userData && IsNonMovableArchitecturalUnit(userData))
+        return false;
+
     const bool isDyn = (mtype >= 1 && mtype <= 5) || (mtype == 8);
     const bool isWakeable = !isDyn && (mtype == 6 || mtype == 7)
         && attacker && g_havokBaseHit && IsPushableUOmHavok(userData);
@@ -2160,7 +2186,7 @@ static int TryGunBashBreakablesLocked(void* player, void* weapon, const ArmIkPus
                     }
                 }
 
-                if (!IsUObjModelUnit(unit)) {
+                if (!IsUObjModelUnit(unit) || UnitInheritsFromDtiNamePtr(unit, kOffUOmDoorDtiNamePtr)) {
                     unit = nextUnit;
                     continue;
                 }

@@ -10045,6 +10045,41 @@ bool ExtractBasisAndLen(const float mat[16], float outRot[9], float outLen[3])
     return true;
 }
 
+void ComputeTargetBone0World(unsigned char* wJoints, const float targetWorld[16], float outTargetRoot[16])
+{
+    std::memcpy(outTargetRoot, targetWorld, sizeof(float) * 16);
+    if (!wJoints || reinterpret_cast<uintptr_t>(wJoints) < 0x10000)
+        return;
+
+    float q[4] = {}, sc[3] = { 1.0f, 1.0f, 1.0f }, p[3] = {};
+    if (!TryRead(q, wJoints + kOffJointLocalRot, sizeof(q))
+        || !TryRead(p, wJoints + kOffJointLocalPos, sizeof(p)))
+        return;
+
+    const float qLen = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (!std::isfinite(qLen) || qLen < 0.95f || qLen > 1.05f
+        || !std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])
+        || !(Length3(p) < 500.0f))
+        return;
+
+    if (TryRead(sc, wJoints + kOffJointScale, sizeof(sc))) {
+        for (int r = 0; r < 3; ++r) {
+            if (!std::isfinite(sc[r]) || sc[r] < 0.05f || sc[r] > 20.0f)
+                sc[r] = 1.0f;
+        }
+    }
+
+    float locR[9] = {};
+    QuatToMat3(q, g_quatConvention == 1, locR);
+    const float locM[16] = {
+        locR[0] * sc[0], locR[1] * sc[0], locR[2] * sc[0], 0.0f,
+        locR[3] * sc[1], locR[4] * sc[1], locR[5] * sc[1], 0.0f,
+        locR[6] * sc[2], locR[7] * sc[2], locR[8] * sc[2], 0.0f,
+        p[0],            p[1],            p[2],            1.0f
+    };
+    Mul4x4RowMajor(locM, targetWorld, outTargetRoot);
+}
+
 float* __fastcall GetJointMatrixByRemap_Hook(void* thisPtr, void* edxUnused, int remapId)
 {
     (void)edxUnused;
@@ -10107,9 +10142,16 @@ float* __fastcall GetJointMatrixByRemap_Hook(void* thisPtr, void* edxUnused, int
             return origMat;
     }
 
+    float targetRoot[16];
+    if (haveSkRoot) {
+        ComputeTargetBone0World(wJoints, targetWorld, targetRoot);
+    } else {
+        std::memcpy(targetRoot, targetWorld, sizeof(targetRoot));
+    }
+
     float skR[9], skLen[3], tgtR[9], tgtLen[3], origR[9], origLen[3];
     if (!ExtractBasisAndLen(skRoot, skR, skLen)
-        || !ExtractBasisAndLen(targetWorld, tgtR, tgtLen)
+        || !ExtractBasisAndLen(targetRoot, tgtR, tgtLen)
         || !ExtractBasisAndLen(orig, origR, origLen))
         return origMat;
 
@@ -10131,7 +10173,7 @@ float* __fastcall GetJointMatrixByRemap_Hook(void* thisPtr, void* edxUnused, int
         out[r * 4 + 3] = 0.0f;
     }
     for (int k = 0; k < 3; ++k)
-        out[12 + k] = targetWorld[12 + k] + (d[0] * move[k] + d[1] * move[3 + k] + d[2] * move[6 + k]) * scaleRatio;
+        out[12 + k] = targetRoot[12 + k] + (d[0] * move[k] + d[1] * move[3 + k] + d[2] * move[6 + k]) * scaleRatio;
     out[15] = 1.0f;
 
     if (remapId == 0x65 || thisPtr == g_activeLaserWeapon) {
@@ -12086,23 +12128,32 @@ void SteadyGunNow()
                 // Compute skeleton transform relative to bone 0 (the matrix RE5's last updateJoints()
                 // actually used to build bones 0..N-1), rather than [object+0xA0] which GunWriteAfter
                 // may have already updated mid-frame without rebuilding the child bones yet.
+                // Also preserve bone 0's own local transform (e.g. herb/first-aid spray offset +19.97/+17.44 cm).
                 float skMove[9];
                 float skPivot[3] = { pivotFrom[0], pivotFrom[1], pivotFrom[2] };
+                float skTargetP[3] = { wantP[0], wantP[1], wantP[2] };
                 float skScaleRatio = scaleRatio;
                 std::memcpy(skMove, move, sizeof(skMove));
                 {
                     float skRoot[16] = {}, skR[9], skLen[3];
+                    float targetRoot[16] = {}, trR[9], trLen[3];
                     if (TryRead(skRoot, wJoints + kOffJointWorldMatrix, sizeof(skRoot))
                         && ExtractBasisAndLen(skRoot, skR, skLen)) {
-                        float srRatio = wantLen[0] / skLen[0];
-                        if (std::isfinite(srRatio) && srRatio >= 0.25f && srRatio <= 4.0f) {
-                            float skRT[9];
-                            Transpose3(skR, skRT);
-                            Mul3(skRT, wantR, skMove);
-                            skPivot[0] = skRoot[12];
-                            skPivot[1] = skRoot[13];
-                            skPivot[2] = skRoot[14];
-                            skScaleRatio = srRatio;
+                        ComputeTargetBone0World(wJoints, targetWorld, targetRoot);
+                        if (ExtractBasisAndLen(targetRoot, trR, trLen)) {
+                            float srRatio = trLen[0] / skLen[0];
+                            if (std::isfinite(srRatio) && srRatio >= 0.25f && srRatio <= 4.0f) {
+                                float skRT[9];
+                                Transpose3(skR, skRT);
+                                Mul3(skRT, trR, skMove);
+                                skPivot[0] = skRoot[12];
+                                skPivot[1] = skRoot[13];
+                                skPivot[2] = skRoot[14];
+                                skTargetP[0] = targetRoot[12];
+                                skTargetP[1] = targetRoot[13];
+                                skTargetP[2] = targetRoot[14];
+                                skScaleRatio = srRatio;
+                            }
                         }
                     }
                 }
@@ -12127,7 +12178,7 @@ void SteadyGunNow()
                     const float d[3] = { w[12] - skPivot[0], w[13] - skPivot[1], w[14] - skPivot[2] };
                     float pos[3];
                     for (int k = 0; k < 3; ++k) {
-                        pos[k] = wantP[k] + (d[0] * skMove[k] + d[1] * skMove[3 + k] + d[2] * skMove[6 + k]) * skScaleRatio;
+                        pos[k] = skTargetP[k] + (d[0] * skMove[k] + d[1] * skMove[3 + k] + d[2] * skMove[6 + k]) * skScaleRatio;
                     }
                     for (int r = 0; r < 3; ++r) {
                         const float sl = rlen[r] * skScaleRatio;

@@ -8837,6 +8837,8 @@ SRWLOCK g_activeShadowLock = SRWLOCK_INIT;
 void* g_activeShadowObj = nullptr;
 float g_activeShadowLightDir[3] = { 0.0f, -1.0f, 0.0f };
 bool g_haveActiveShadowLight = false;
+std::atomic<uint32_t> g_shadowDrawEpoch{ 0 };
+SRWLOCK g_shadowCacheLock = SRWLOCK_INIT;
 
 void CacheMainShadowViewFromMatrix(const float out[16])
 {
@@ -8976,6 +8978,80 @@ bool BuildThirdPersonActionView(void* self, float* out)
     return true;
 }
 
+void ApplyShadowPoleGuards(float shadowDir[3], bool haveLight, const float lightDir[3], float hx, float hz)
+{
+    if (haveLight) {
+        constexpr float kMaxCosGamma = 0.78f; // guarantees sin(gamma) >= 0.625 for LiSPSM
+        const float dotL = shadowDir[0] * lightDir[0] + shadowDir[1] * lightDir[1] + shadowDir[2] * lightDir[2];
+        if (std::fabs(dotL) > kMaxCosGamma) {
+            const float signL = (dotL >= 0.0f) ? 1.0f : -1.0f;
+            const float perp[3] = {
+                shadowDir[0] - dotL * lightDir[0],
+                shadowDir[1] - dotL * lightDir[1],
+                shadowDir[2] - dotL * lightDir[2]
+            };
+            const float perpLen = Length3(perp);
+
+            float refUp[3] = { 0.0f, 1.0f, 0.0f };
+            if (std::fabs(lightDir[1]) >= 0.92f) {
+                refUp[0] = 1.0f;
+                refUp[1] = 0.0f;
+            }
+            const float refDot = refUp[0] * lightDir[0] + refUp[1] * lightDir[1] + refUp[2] * lightDir[2];
+            float upPerp[3] = {
+                refUp[0] - refDot * lightDir[0],
+                refUp[1] - refDot * lightDir[1],
+                refUp[2] - refDot * lightDir[2]
+            };
+            const float upPerpLen = Length3(upPerp);
+            if (upPerpLen > 1e-4f) {
+                upPerp[0] /= upPerpLen;
+                upPerp[1] /= upPerpLen;
+                upPerp[2] /= upPerpLen;
+            }
+
+            float dirPerp[3] = { upPerp[0], upPerp[1], upPerp[2] };
+            if (perpLen > 1e-4f) {
+                const float pUnit[3] = { perp[0] / perpLen, perp[1] / perpLen, perp[2] / perpLen };
+                const float w = std::clamp(perpLen / 0.25f, 0.0f, 1.0f);
+                dirPerp[0] = pUnit[0] * w + upPerp[0] * (1.0f - w);
+                dirPerp[1] = pUnit[1] * w + upPerp[1] * (1.0f - w);
+                dirPerp[2] = pUnit[2] * w + upPerp[2] * (1.0f - w);
+                const float dLen = Length3(dirPerp);
+                if (dLen > 1e-4f) {
+                    dirPerp[0] /= dLen;
+                    dirPerp[1] /= dLen;
+                    dirPerp[2] /= dLen;
+                } else {
+                    std::memcpy(dirPerp, upPerp, sizeof(dirPerp));
+                }
+            }
+
+            const float sinSafe = std::sqrt(1.0f - kMaxCosGamma * kMaxCosGamma);
+            for (int i = 0; i < 3; ++i)
+                shadowDir[i] = lightDir[i] * (signL * kMaxCosGamma) + dirPerp[i] * sinSafe;
+        }
+    }
+    if (std::fabs(shadowDir[1]) > 0.92f) {
+        shadowDir[1] = (shadowDir[1] >= 0.0f) ? 0.92f : -0.92f;
+        const float horizLen = std::sqrt(shadowDir[0] * shadowDir[0] + shadowDir[2] * shadowDir[2]);
+        const float targetHoriz = std::sqrt(1.0f - 0.92f * 0.92f);
+        if (horizLen > 1e-4f) {
+            shadowDir[0] = (shadowDir[0] / horizLen) * targetHoriz;
+            shadowDir[2] = (shadowDir[2] / horizLen) * targetHoriz;
+        } else {
+            shadowDir[0] = hx * targetHoriz;
+            shadowDir[2] = hz * targetHoriz;
+        }
+    }
+    const float sLen = Length3(shadowDir);
+    if (sLen > 1e-4f) {
+        shadowDir[0] /= sLen;
+        shadowDir[1] /= sLen;
+        shadowDir[2] /= sLen;
+    }
+}
+
 bool BuildShadowCascadeView(void* self, float* out)
 {
     if (!g_vrActive.load(std::memory_order_relaxed) || !self || !out
@@ -8991,16 +9067,21 @@ bool BuildShadowCascadeView(void* self, float* out)
     std::memcpy(lightDir, g_activeShadowLightDir, sizeof(lightDir));
     ReleaseSRWLockShared(&g_activeShadowLock);
 
+    const uint32_t epochNow = g_shadowDrawEpoch.load(std::memory_order_acquire);
+
     static void* s_cachedSelf = nullptr;
     static void* s_cachedShadowObj = nullptr;
-    static unsigned s_cachedFrame = ~0u;
+    static uint32_t s_cachedEpoch = 0;
     static bool s_haveCachedMat = false;
     static float s_cachedShadowMat[16] = {};
-    const unsigned frameNow = StereoTest_GetPresentCount();
-    if (s_haveCachedMat && s_cachedSelf == self && s_cachedFrame == frameNow && s_cachedShadowObj == activeShadow) {
+
+    AcquireSRWLockShared(&g_shadowCacheLock);
+    if (s_haveCachedMat && s_cachedSelf == self && s_cachedShadowObj == activeShadow && s_cachedEpoch == epochNow) {
         std::memcpy(out, s_cachedShadowMat, sizeof(s_cachedShadowMat));
+        ReleaseSRWLockShared(&g_shadowCacheLock);
         return true;
     }
+    ReleaseSRWLockShared(&g_shadowCacheLock);
 
     float eye[3] = {};
     float fwd[3] = { 0.0f, 0.0f, 1.0f };
@@ -9062,75 +9143,103 @@ bool BuildShadowCascadeView(void* self, float* out)
     const float py = (std::max)(-0.707f, (std::min)(0.259f, fwd[1]));
     const float cosP = std::sqrt((std::max)(0.0f, 1.0f - py * py));
     float shadowDir[3] = { hx * cosP, py, hz * cosP };
-    if (haveLight) {
-        constexpr float kMaxCosGamma = 0.78f; // guarantees sin(gamma) >= 0.625 for LiSPSM
-        const float dotL = shadowDir[0] * lightDir[0] + shadowDir[1] * lightDir[1] + shadowDir[2] * lightDir[2];
-        if (std::fabs(dotL) > kMaxCosGamma) {
-            const float signL = (dotL >= 0.0f) ? 1.0f : -1.0f;
-            float perp[3] = {
-                shadowDir[0] - dotL * lightDir[0],
-                shadowDir[1] - dotL * lightDir[1],
-                shadowDir[2] - dotL * lightDir[2]
-            };
-            const float perpLen = Length3(perp);
+    ApplyShadowPoleGuards(shadowDir, haveLight, lightDir, hx, hz);
 
-            float refUp[3] = { 0.0f, 1.0f, 0.0f };
-            if (std::fabs(lightDir[1]) >= 0.92f) {
-                refUp[0] = 1.0f;
-                refUp[1] = 0.0f;
-            }
-            const float refDot = refUp[0] * lightDir[0] + refUp[1] * lightDir[1] + refUp[2] * lightDir[2];
-            float upPerp[3] = {
-                refUp[0] - refDot * lightDir[0],
-                refUp[1] - refDot * lightDir[1],
-                refUp[2] - refDot * lightDir[2]
-            };
-            const float upPerpLen = Length3(upPerp);
-            if (upPerpLen > 1e-4f) {
-                upPerp[0] /= upPerpLen;
-                upPerp[1] /= upPerpLen;
-                upPerp[2] /= upPerpLen;
-            }
+    // Lazy-follow deadzone tether per uShadow instance: filters 72 Hz HMD breathing/micro-sway
+    // out of RE5's un-snapped LiSPSM shadow frustum so live shadow edges stay rock-steady.
+    struct ShadowAnchorSlot {
+        void* shadowObj;
+        float eye[3];
+        float dir[3];
+        unsigned long long ms;
+        bool valid;
+    };
+    static ShadowAnchorSlot s_anchors[4] = {};
 
-            float dirPerp[3] = { upPerp[0], upPerp[1], upPerp[2] };
-            if (perpLen > 1e-4f) {
-                const float pUnit[3] = { perp[0] / perpLen, perp[1] / perpLen, perp[2] / perpLen };
-                const float w = std::clamp(perpLen / 0.25f, 0.0f, 1.0f);
-                dirPerp[0] = pUnit[0] * w + upPerp[0] * (1.0f - w);
-                dirPerp[1] = pUnit[1] * w + upPerp[1] * (1.0f - w);
-                dirPerp[2] = pUnit[2] * w + upPerp[2] * (1.0f - w);
-                const float dLen = Length3(dirPerp);
-                if (dLen > 1e-4f) {
-                    dirPerp[0] /= dLen;
-                    dirPerp[1] /= dLen;
-                    dirPerp[2] /= dLen;
-                } else {
-                    std::memcpy(dirPerp, upPerp, sizeof(dirPerp));
-                }
-            }
+    float anchoredEye[3] = { eye[0], eye[1], eye[2] };
+    float anchoredDir[3] = { shadowDir[0], shadowDir[1], shadowDir[2] };
 
-            const float sinSafe = std::sqrt(1.0f - kMaxCosGamma * kMaxCosGamma);
+    AcquireSRWLockExclusive(&g_shadowCacheLock);
+    int slotIdx = -1;
+    int oldestIdx = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (s_anchors[i].valid && s_anchors[i].shadowObj == activeShadow) {
+            slotIdx = i;
+            break;
+        }
+        if (!s_anchors[i].valid) {
+            slotIdx = i;
+        } else if (s_anchors[i].ms < s_anchors[oldestIdx].ms) {
+            oldestIdx = i;
+        }
+    }
+    if (slotIdx < 0)
+        slotIdx = oldestIdx;
+
+    ShadowAnchorSlot& slot = s_anchors[slotIdx];
+    const float dEye[3] = {
+        eye[0] - slot.eye[0],
+        eye[1] - slot.eye[1],
+        eye[2] - slot.eye[2]
+    };
+    const float posDist = slot.valid ? Length3(dEye) : 0.0f;
+    const float dirDot = slot.valid
+        ? (shadowDir[0] * slot.dir[0] + shadowDir[1] * slot.dir[1] + shadowDir[2] * slot.dir[2])
+        : -1.0f;
+
+    if (!slot.valid || slot.shadowObj != activeShadow || (now - slot.ms) > 500ull || posDist > 300.0f || dirDot < 0.5f) {
+        slot.shadowObj = activeShadow;
+        std::memcpy(slot.eye, eye, sizeof(slot.eye));
+        std::memcpy(slot.dir, shadowDir, sizeof(slot.dir));
+        slot.valid = true;
+    } else {
+        constexpr float kPosDeadband = 15.0f; // 15 cm
+        if (posDist > kPosDeadband) {
+            const float inv = 1.0f / posDist;
             for (int i = 0; i < 3; ++i)
-                shadowDir[i] = lightDir[i] * (signL * kMaxCosGamma) + dirPerp[i] * sinSafe;
+                slot.eye[i] = eye[i] - dEye[i] * inv * kPosDeadband;
+        }
+
+        constexpr float kAngDeadbandRad = 4.5f * 3.14159265f / 180.0f;
+        const float clampedDot = std::clamp(dirDot, -1.0f, 1.0f);
+        const float cosDeadband = std::cos(kAngDeadbandRad);
+        if (clampedDot < cosDeadband) {
+            const float ang = std::acos(clampedDot);
+            const float step = (std::max)(0.0f, ang - kAngDeadbandRad);
+            float tang[3] = {
+                shadowDir[0] - clampedDot * slot.dir[0],
+                shadowDir[1] - clampedDot * slot.dir[1],
+                shadowDir[2] - clampedDot * slot.dir[2]
+            };
+            const float tangLen = Length3(tang);
+            if (tangLen > 1e-5f) {
+                const float c = std::cos(step);
+                const float s = std::sin(step);
+                const float invT = 1.0f / tangLen;
+                for (int i = 0; i < 3; ++i)
+                    slot.dir[i] = slot.dir[i] * c + (tang[i] * invT) * s;
+                ApplyShadowPoleGuards(slot.dir, haveLight, lightDir, hx, hz);
+            }
         }
     }
-    if (std::fabs(shadowDir[1]) > 0.92f) {
-        shadowDir[1] = (shadowDir[1] >= 0.0f) ? 0.92f : -0.92f;
-        const float horizLen = std::sqrt(shadowDir[0] * shadowDir[0] + shadowDir[2] * shadowDir[2]);
-        const float targetHoriz = std::sqrt(1.0f - 0.92f * 0.92f);
-        if (horizLen > 1e-4f) {
-            shadowDir[0] = (shadowDir[0] / horizLen) * targetHoriz;
-            shadowDir[2] = (shadowDir[2] / horizLen) * targetHoriz;
-        } else {
-            shadowDir[0] = hx * targetHoriz;
-            shadowDir[2] = hz * targetHoriz;
-        }
+    slot.ms = now;
+    std::memcpy(anchoredEye, slot.eye, sizeof(anchoredEye));
+    std::memcpy(anchoredDir, slot.dir, sizeof(anchoredDir));
+    ReleaseSRWLockExclusive(&g_shadowCacheLock);
+
+    float ahx = hx;
+    float ahz = hz;
+    const float aHorizLen = std::sqrt(anchoredDir[0] * anchoredDir[0] + anchoredDir[2] * anchoredDir[2]);
+    if (aHorizLen > 1e-4f) {
+        ahx = anchoredDir[0] / aHorizLen;
+        ahz = anchoredDir[2] / aHorizLen;
     }
-    const float shadowEye[3] = { eye[0] - hx * pullBack, eye[1] + 25.0f, eye[2] - hz * pullBack };
+
+    const float shadowEye[3] = { anchoredEye[0] - ahx * pullBack, anchoredEye[1] + 25.0f, anchoredEye[2] - ahz * pullBack };
     const float shadowTarget[3] = {
-        shadowEye[0] + shadowDir[0] * 1000.0f,
-        shadowEye[1] + shadowDir[1] * 1000.0f,
-        shadowEye[2] + shadowDir[2] * 1000.0f
+        shadowEye[0] + anchoredDir[0] * 1000.0f,
+        shadowEye[1] + anchoredDir[1] * 1000.0f,
+        shadowEye[2] + anchoredDir[2] * 1000.0f
     };
     const float worldUp[3] = { 0.0f, 1.0f, 0.0f };
 
@@ -9138,11 +9247,14 @@ bool BuildShadowCascadeView(void* self, float* out)
     std::memcpy(fake + 0x40, worldUp, sizeof(worldUp));
     std::memcpy(fake + 0x50, shadowTarget, sizeof(shadowTarget));
     g_origGetViewMatrix(fake, out);
+
+    AcquireSRWLockExclusive(&g_shadowCacheLock);
     std::memcpy(s_cachedShadowMat, out, sizeof(s_cachedShadowMat));
     s_cachedSelf = self;
     s_cachedShadowObj = activeShadow;
-    s_cachedFrame = frameNow;
+    s_cachedEpoch = epochNow;
     s_haveCachedMat = true;
+    ReleaseSRWLockExclusive(&g_shadowCacheLock);
     return true;
 }
 
@@ -10936,6 +11048,28 @@ void CameraRigHook_SetActiveShadowLight(void* shadowObj, const float lightDir[3]
     g_activeShadowLightDir[1] = lightDir[1] / len;
     g_activeShadowLightDir[2] = lightDir[2] / len;
     g_haveActiveShadowLight = true;
+    ReleaseSRWLockExclusive(&g_activeShadowLock);
+}
+
+void CameraRigHook_BeginShadowDraw(void* shadowObj, const float lightDir[3])
+{
+    g_shadowDrawEpoch.fetch_add(1, std::memory_order_acq_rel);
+    AcquireSRWLockExclusive(&g_activeShadowLock);
+    void* const prevObj = g_activeShadowObj;
+    g_activeShadowObj = shadowObj;
+    if (lightDir && std::isfinite(lightDir[0]) && std::isfinite(lightDir[1]) && std::isfinite(lightDir[2])) {
+        const float len = Length3(lightDir);
+        if (len > 0.05f) {
+            g_activeShadowLightDir[0] = lightDir[0] / len;
+            g_activeShadowLightDir[1] = lightDir[1] / len;
+            g_activeShadowLightDir[2] = lightDir[2] / len;
+            g_haveActiveShadowLight = true;
+        } else if (shadowObj != prevObj) {
+            g_haveActiveShadowLight = false;
+        }
+    } else if (shadowObj != prevObj) {
+        g_haveActiveShadowLight = false;
+    }
     ReleaseSRWLockExclusive(&g_activeShadowLock);
 }
 
