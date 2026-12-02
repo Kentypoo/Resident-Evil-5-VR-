@@ -1625,10 +1625,15 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     && along > -0.08f && along < 0.11f;
                 nextCupped = true;
             } else if (gripInfo.kind == ArmIkWeaponGrip::Forward) {
+                const bool isShotgun = IsShotgunWeaponId(gripInfo.weaponId);
+                const float minAlong = isShotgun ? 0.18f : 0.08f;
+                const float sleeveRadius = isShotgun ? 0.12f : kSleeveRadius;
                 const float maxFar = gripInfo.barrelLenCm > 15.0f
-                    ? std::clamp(gripInfo.barrelLenCm * 0.01f + 0.14f, 0.42f, 0.80f)
-                    : kSleeveFar;
-                accept = along > 0.08f && along < maxFar && lateral < kSleeveRadius;
+                    ? (isShotgun
+                        ? std::clamp(gripInfo.barrelLenCm * 0.01f + 0.08f, 0.35f, 0.65f)
+                        : std::clamp(gripInfo.barrelLenCm * 0.01f + 0.14f, 0.42f, 0.80f))
+                    : (isShotgun ? 0.60f : kSleeveFar);
+                accept = along > minAlong && along < maxFar && lateral < sleeveRadius;
                 nextCupped = false;
             } else if (gripInfo.kind == ArmIkWeaponGrip::TopHandle) {
                 accept = along > 0.05f && along < 0.70f && lateral < 0.35f;
