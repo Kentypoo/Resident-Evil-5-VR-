@@ -326,6 +326,7 @@ void ApplySettings(const AllSettings& in)
     X("VR", "TheatreScale", stereo.theatreScale)                     \
     X("VR", "LeanAndPeek", stereo.headPositionTracking)              \
     X("VR", "LeanScale", stereo.leanScale)                           \
+    X("VR", "VerticalStepSmooth", stereo.verticalStepSmooth)         \
     X("VR", "NearClip", stereo.nearPlaneUnits)                       \
     X("VR", "DisableGameMouse", xrInput.disableGameMouse)            \
     X("VR", "MotionControllers", xrInput.enabled)                    \
@@ -2207,6 +2208,9 @@ void DrawVrTab(AllSettings& s, bool& changed)
     changed |= ImGui::SliderFloat("Lean distance", &s.stereo.leanScale, 0.0f, 3.0f, "%.2fx");
     HelpMarker("1.00x moves the game as far as you really move. Higher reaches further out from cover for the same "
                "lean, at the cost of feeling less like your own body.");
+    changed |= ImGui::Checkbox("Vertical step smoothing", &s.stereo.verticalStepSmooth);
+    HelpMarker("Softens vertical camera bounce when walking in roomscale. Leave off for 1:1 vertical tracking "
+               "without reprojection lag when slowly ducking or rising.");
     if (ImGui::Button("Recentre lean"))
         StereoTest_RecentreLean();
     ImGui::EndDisabled();

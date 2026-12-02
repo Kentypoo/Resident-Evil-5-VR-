@@ -120,6 +120,7 @@ struct StereoSettings {
     float theatreScale = 0.95f;
     bool headPositionTracking = false; // lean and peek: your head's real movement moves the view
     float leanScale = 1.0f;            // how far the game moves for how far you do
+    bool verticalStepSmooth = false;   // One-Euro vertical smoothing on relY (off = 1:1)
     float nearPlaneUnits = 0.0f;       // 0 = the game's own; larger clips your own body away
 };
 

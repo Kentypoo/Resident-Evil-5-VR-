@@ -114,6 +114,7 @@ void CameraRigHook_SetActiveShadowLight(void* shadowObj, const float lightDir[3]
 // Starts a new uShadow::draw epoch and updates active shadow state atomically so
 // BuildShadowCascadeView never tears its cache mid-pass under RenderingThread=ON.
 void CameraRigHook_BeginShadowDraw(void* shadowObj, const float lightDir[3]);
+void CameraRigHook_EndShadowDraw();
 
 // The heading the VR view, the hands and the walking direction are measured
 // from while the body follows the head, in the body's own degrees (the ones

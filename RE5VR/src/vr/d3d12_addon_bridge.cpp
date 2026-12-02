@@ -299,26 +299,6 @@ bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
         return false;
     }
 
-    uint64_t slotPose = 0;
-    int frontSlot = -1;
-    if (g_pGetFrontSlotAndPose) {
-        frontSlot = g_pGetFrontSlotAndPose(&slotPose);
-    } else {
-        frontSlot = g_pGetFrontSlot();
-        if (frontSlot >= 0 && g_pGetSlotPoseId)
-            slotPose = g_pGetSlotPoseId(frontSlot);
-    }
-    if (frontSlot < 0 || frontSlot > 1)
-        return false; // addon hasn't published a frame yet
-    if (outSlot)
-        *outSlot = frontSlot;
-    if (outPoseId)
-        *outPoseId = slotPose;
-
-    ID3D11Texture2D* src = g_fullFrameTex[frontSlot];
-    if (!src)
-        return false;
-
     static UINT s_copyCount = 0;
     ++s_copyCount;
     const bool verboseLog = (s_copyCount <= 10 || (s_copyCount % 300) == 0);
@@ -336,30 +316,12 @@ bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
         }
     }
 
-    // --- Step 1: retire the PREVIOUS frame's read, without ever waiting.
-    //
-    // We told the addon "I'm reading slot N" last frame and must only
-    // take that back once our own GPU-side copy out of it has genuinely
-    // finished - a D3D11 immediate-context CopySubresourceRegion only
-    // QUEUES work and returns long before the GPU is done. The previous
-    // version of this code spin-waited right here on the game's main
-    // thread until the query said done, which is precisely the kind of
-    // unbounded blocking wait that the freeze investigation pointed at.
-    // So: poll once, and if the GPU isn't finished yet, just leave the
-    // slot marked and try again next frame. Nothing blocks, ever.
+    // --- Step 1: retire the PREVIOUS frame's read BEFORE locking a new slot.
     if (g_readPending) {
         BOOL done = FALSE;
-        // Deliberately NOT D3D11_ASYNC_GETDATA_DONOTFLUSH: that flag says
-        // "answer without flushing", but our copies are sitting in an
-        // unsubmitted command batch, so nothing would ever cause them to
-        // execute and the query would essentially never report done. The
-        // first version of this used DONOTFLUSH and the logs showed the
-        // consequence plainly - ~300 of the first 333 frames skipped with
-        // "previous read not finished", which in turn made the producer
-        // skip almost every copy because the slot stayed locked.
-        // Passing 0 lets GetData flush and then answer; it still returns
-        // immediately either way, so this is a single poll, not a wait.
-        HRESULT hr = S_OK; // no query available - treat as done, see step 3
+        // Deliberately NOT D3D11_ASYNC_GETDATA_DONOTFLUSH: passing 0 lets GetData
+        // flush queued copies so the GPU event can complete promptly.
+        HRESULT hr = S_OK;
         if (g_syncQuery) {
             SpinUntil(
                 [&]() {
@@ -375,51 +337,73 @@ bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
             g_pendingSlot = -1;
             g_readPending = false;
         } else {
-            // Still reading last frame's slot. Skip this update entirely;
-            // the eye textures keep their previous (valid) contents.
             static UINT s_notDoneCount = 0;
             ++s_notDoneCount;
             if (s_notDoneCount <= 10 || (s_notDoneCount % 300) == 0)
                 Log_Printf("D3D12AddonBridge_CopyToEyeSlots #%u: previous read of slot=%d not finished on GPU yet, reusing last frame (skip #%u)",
                     s_copyCount, g_pendingSlot, s_notDoneCount);
-            // Returns TRUE deliberately, even though nothing was copied. The
-            // staged caller treats this as "the frame you already have is
-            // still good", which is true - its eye textures keep valid
-            // contents - and it goes on publishing and pose-tagging them.
-            // Returning false here (tried 2026-09-12 for direct submit)
-            // silently killed the tagging on the staged path: tags stopped
-            // being written, the 16-entry pose ring wrapped past the last
-            // one, and every submit fell back to a freshly located pose.
-            // Visible in the cloud-PC log as hits frozen at 4845 while
-            // fallbacks climbed 555 -> 1155 -> 1755, with image age 0.0.
-            // This fires on roughly every other call, so it matters.
             return true;
         }
     }
 
-    // --- Step 2: has the addon's own copy INTO this slot finished?
-    //
-    // The addon publishes a slot as soon as it SUBMITS the copy, not once
-    // it completes, so this is the matching half of that contract: a
-    // cheap fence GetCompletedValue() comparison on the addon's side. If
-    // it isn't ready we reuse the previous frame rather than wait.
-    // If the newest slot's GPU copy still hasn't landed, the OTHER slot holds
-    // the previous frame and is complete by definition - one frame old beats
-    // no frame at all. This matters enormously for the direct-submit caller:
-    // there, "skip" means submitting a swapchain image nothing was written
-    // into, and swapchain images cycle, so the headset shows a frame from two
-    // or three displays ago. That backwards jump is exactly the hitching the
-    // user felt. The staged caller never noticed, because its eye textures
-    // always still held the previous frame.
+    // Acquire the reader lock BEFORE polling IsSlotReady so the producer cannot
+    // overwrite this slot mid-poll or before our copy begins.
+    uint64_t slotPose = 0;
+    int frontSlot = -1;
+    bool lockedFront = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (g_pGetFrontSlotAndPose) {
+            frontSlot = g_pGetFrontSlotAndPose(&slotPose);
+        } else {
+            frontSlot = g_pGetFrontSlot();
+            if (frontSlot >= 0 && g_pGetSlotPoseId)
+                slotPose = g_pGetSlotPoseId(frontSlot);
+        }
+        if (frontSlot < 0 || frontSlot > 1)
+            return false; // addon hasn't published a frame yet
+
+        if (g_pBeginReadSlot)
+            g_pBeginReadSlot(frontSlot);
+
+        const int nowFront = g_pGetFrontSlot ? g_pGetFrontSlot() : frontSlot;
+        if (nowFront == frontSlot) {
+            lockedFront = true;
+            break;
+        }
+        if (g_pEndReadSlot)
+            g_pEndReadSlot(frontSlot);
+    }
+    if (!lockedFront)
+        return true; // front slot swapped twice in flight; keep previous frame safely
+
+    ID3D11Texture2D* src = g_fullFrameTex[frontSlot];
+    if (!src) {
+        if (g_pEndReadSlot)
+            g_pEndReadSlot(frontSlot);
+        return false;
+    }
+    if (outSlot)
+        *outSlot = frontSlot;
+    if (outPoseId)
+        *outPoseId = slotPose;
+
+    // --- Step 2: has the addon's own copy INTO this locked slot finished?
     if (g_pIsSlotReady && !SpinUntil([&]() { return g_pIsSlotReady(frontSlot) != 0; }, maxWaitMs)) {
         const int otherSlot = 1 - frontSlot;
-        if (g_fullFrameTex[otherSlot] && g_pIsSlotReady(otherSlot)) {
+        if (g_pBeginReadSlot)
+            g_pBeginReadSlot(otherSlot);
+        const bool otherStillValid = g_fullFrameTex[otherSlot]
+            && (!g_pGetFrontSlot || g_pGetFrontSlot() == frontSlot)
+            && g_pIsSlotReady(otherSlot);
+        if (otherStillValid) {
             static UINT s_otherSlotCount = 0;
             ++s_otherSlotCount;
             if (s_otherSlotCount <= 5 || (s_otherSlotCount % 300) == 0)
                 Log_Printf("D3D12AddonBridge_CopyToEyeSlots #%u: slot=%d not ready, using slot=%d (previous frame) "
                            "instead of skipping (#%u)",
                     s_copyCount, frontSlot, otherSlot, s_otherSlotCount);
+            if (g_pEndReadSlot)
+                g_pEndReadSlot(frontSlot);
             frontSlot = otherSlot;
             src = g_fullFrameTex[otherSlot];
             if (outSlot)
@@ -427,10 +411,10 @@ bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
             if (outPoseId && g_pGetSlotPoseId)
                 *outPoseId = g_pGetSlotPoseId(otherSlot);
         } else {
-            // Same reasoning as the skip above: true means "keep using what
-            // you have", which is correct for the staged caller and keeps its
-            // pose tagging alive. Only the direct-submit path needs to know
-            // the difference, and that path is off.
+            if (g_pEndReadSlot) {
+                g_pEndReadSlot(otherSlot);
+                g_pEndReadSlot(frontSlot);
+            }
             static UINT s_notReadyCount = 0;
             ++s_notReadyCount;
             if (s_notReadyCount <= 10 || (s_notReadyCount % 300) == 0)
@@ -440,9 +424,7 @@ bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
         }
     }
 
-    // --- Step 3: the slot is genuinely ours to read. Mark and copy.
-    if (g_pBeginReadSlot)
-        g_pBeginReadSlot(frontSlot);
+    // --- Step 3: the slot is locked and GPU-ready. Copy both eyes.
 
     D3D11_BOX leftBox{ 0, 0, 0, eyeWidth, eyeHeight, 1 };
     D3D11_BOX rightBox{ eyeWidth, 0, 0, eyeWidth * 2, eyeHeight, 1 };

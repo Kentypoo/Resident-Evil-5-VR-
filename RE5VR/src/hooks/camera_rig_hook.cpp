@@ -60,7 +60,7 @@ void CameraRigHook_SetPoseFastRanges(const void* joints0, size_t bytes0, const v
     g_poseFastHi1 = hi1;
 }
 
-extern "C" volatile unsigned char g_headShadowInDraw = 0;
+extern "C" volatile LONG g_headShadowInDraw = 0;
 extern "C" void* g_headShadowOrigBindPalette = nullptr;
 extern "C" void __stdcall HeadShadow_OnBindBonePalettePost(void* renderCtx, uint32_t handle, void* paletteMgr);
 
@@ -72,7 +72,7 @@ __declspec(naked) void HeadShadow_BindBonePaletteStub()
         push eax
         call g_headShadowOrigBindPalette
         pushfd
-        cmp byte ptr [g_headShadowInDraw], 0
+        cmp dword ptr [g_headShadowInDraw], 0
         je skip_post
         push eax
         push ecx
@@ -2840,11 +2840,10 @@ void __fastcall DrawModelHook(void* self, void* edxUnused, void* renderCtx)
     ReleaseSRWLockShared(&g_maskLock);
 
     const bool prevActive = t_ctx.active;
-    const unsigned char prevInDraw = g_headShadowInDraw;
     t_ctx.active = true;
-    g_headShadowInDraw = 1;
+    InterlockedIncrement(&g_headShadowInDraw);
     g_origModelDraw(self, edxUnused, renderCtx);
-    g_headShadowInDraw = prevInDraw;
+    InterlockedDecrement(&g_headShadowInDraw);
     t_ctx.active = prevActive;
 }
 
@@ -2864,11 +2863,10 @@ bool __fastcall DrawBioModelHook(void* self, void* edxUnused, void* renderCtx, v
     ReleaseSRWLockShared(&g_maskLock);
 
     const bool prevActive = t_ctx.active;
-    const unsigned char prevInDraw = g_headShadowInDraw;
     t_ctx.active = true;
-    g_headShadowInDraw = 1;
+    InterlockedIncrement(&g_headShadowInDraw);
     const bool res = g_origBioModelDraw(self, edxUnused, renderCtx, drawParams);
-    g_headShadowInDraw = prevInDraw;
+    InterlockedDecrement(&g_headShadowInDraw);
     t_ctx.active = prevActive;
     return res;
 }
@@ -2901,11 +2899,10 @@ void __stdcall DeferredAlphaDrawHook(void* drawCmd, void* renderCtx)
     ReleaseSRWLockShared(&g_maskLock);
 
     const bool prevActive = t_ctx.active;
-    const unsigned char prevInDraw = g_headShadowInDraw;
     t_ctx.active = true;
-    g_headShadowInDraw = 1;
+    InterlockedIncrement(&g_headShadowInDraw);
     g_origDeferredAlphaDraw(drawCmd, renderCtx);
-    g_headShadowInDraw = prevInDraw;
+    InterlockedDecrement(&g_headShadowInDraw);
     t_ctx.active = prevActive;
 }
 
@@ -8840,6 +8837,25 @@ bool g_haveActiveShadowLight = false;
 std::atomic<uint32_t> g_shadowDrawEpoch{ 0 };
 SRWLOCK g_shadowCacheLock = SRWLOCK_INIT;
 
+struct ShadowDrawTls {
+    static constexpr int kMaxDepth = 4;
+    struct Entry {
+        void* shadowObj = nullptr;
+        float lightDir[3] = { 0.0f, -1.0f, 0.0f };
+        bool haveLight = false;
+        uint32_t epoch = 0;
+    };
+    Entry stack[kMaxDepth];
+    int depth = 0;
+
+    void* cachedSelf = nullptr;
+    void* cachedShadowObj = nullptr;
+    uint32_t cachedEpoch = 0;
+    bool haveCachedMat = false;
+    float cachedMat[16] = {};
+};
+thread_local ShadowDrawTls t_shadowTls{};
+
 void CacheMainShadowViewFromMatrix(const float out[16])
 {
     if (!out)
@@ -9061,27 +9077,28 @@ bool BuildShadowCascadeView(void* self, float* out)
     void* activeShadow = nullptr;
     bool haveLight = false;
     float lightDir[3] = { 0.0f, -1.0f, 0.0f };
-    AcquireSRWLockShared(&g_activeShadowLock);
-    activeShadow = g_activeShadowObj;
-    haveLight = g_haveActiveShadowLight;
-    std::memcpy(lightDir, g_activeShadowLightDir, sizeof(lightDir));
-    ReleaseSRWLockShared(&g_activeShadowLock);
+    uint32_t epochNow = 0;
+    if (t_shadowTls.depth > 0) {
+        const int idx = (std::min)(t_shadowTls.depth, ShadowDrawTls::kMaxDepth) - 1;
+        const ShadowDrawTls::Entry& top = t_shadowTls.stack[idx];
+        activeShadow = top.shadowObj;
+        haveLight = top.haveLight;
+        std::memcpy(lightDir, top.lightDir, sizeof(lightDir));
+        epochNow = top.epoch;
+    } else {
+        AcquireSRWLockShared(&g_activeShadowLock);
+        activeShadow = g_activeShadowObj;
+        haveLight = g_haveActiveShadowLight;
+        std::memcpy(lightDir, g_activeShadowLightDir, sizeof(lightDir));
+        ReleaseSRWLockShared(&g_activeShadowLock);
+        epochNow = g_shadowDrawEpoch.load(std::memory_order_acquire);
+    }
 
-    const uint32_t epochNow = g_shadowDrawEpoch.load(std::memory_order_acquire);
-
-    static void* s_cachedSelf = nullptr;
-    static void* s_cachedShadowObj = nullptr;
-    static uint32_t s_cachedEpoch = 0;
-    static bool s_haveCachedMat = false;
-    static float s_cachedShadowMat[16] = {};
-
-    AcquireSRWLockShared(&g_shadowCacheLock);
-    if (s_haveCachedMat && s_cachedSelf == self && s_cachedShadowObj == activeShadow && s_cachedEpoch == epochNow) {
-        std::memcpy(out, s_cachedShadowMat, sizeof(s_cachedShadowMat));
-        ReleaseSRWLockShared(&g_shadowCacheLock);
+    if (t_shadowTls.haveCachedMat && t_shadowTls.cachedSelf == self
+        && t_shadowTls.cachedShadowObj == activeShadow && t_shadowTls.cachedEpoch == epochNow) {
+        std::memcpy(out, t_shadowTls.cachedMat, sizeof(t_shadowTls.cachedMat));
         return true;
     }
-    ReleaseSRWLockShared(&g_shadowCacheLock);
 
     float eye[3] = {};
     float fwd[3] = { 0.0f, 0.0f, 1.0f };
@@ -9129,15 +9146,20 @@ bool BuildShadowCascadeView(void* self, float* out)
 
     static float s_lastShadowHx = 0.0f;
     static float s_lastShadowHz = 1.0f;
-    float hx = s_lastShadowHx;
-    float hz = s_lastShadowHz;
+    float hx = 0.0f;
+    float hz = 1.0f;
     const float flatLen = std::sqrt(fwd[0] * fwd[0] + fwd[2] * fwd[2]);
+    AcquireSRWLockExclusive(&g_shadowCacheLock);
     if (flatLen > 0.30f) {
         hx = fwd[0] / flatLen;
         hz = fwd[2] / flatLen;
         s_lastShadowHx = hx;
         s_lastShadowHz = hz;
+    } else {
+        hx = s_lastShadowHx;
+        hz = s_lastShadowHz;
     }
+    ReleaseSRWLockExclusive(&g_shadowCacheLock);
 
     const float pullBack = (CameraRigHook_IsCurrentPlayerInThirdPersonAction() || !g_enabled) ? 65.0f : 160.0f;
     const float py = (std::max)(-0.707f, (std::min)(0.259f, fwd[1]));
@@ -9154,7 +9176,8 @@ bool BuildShadowCascadeView(void* self, float* out)
         unsigned long long ms;
         bool valid;
     };
-    static ShadowAnchorSlot s_anchors[4] = {};
+    static constexpr int kAnchorCount = 8;
+    static ShadowAnchorSlot s_anchors[kAnchorCount] = {};
 
     float anchoredEye[3] = { eye[0], eye[1], eye[2] };
     float anchoredDir[3] = { shadowDir[0], shadowDir[1], shadowDir[2] };
@@ -9162,7 +9185,7 @@ bool BuildShadowCascadeView(void* self, float* out)
     AcquireSRWLockExclusive(&g_shadowCacheLock);
     int slotIdx = -1;
     int oldestIdx = 0;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < kAnchorCount; ++i) {
         if (s_anchors[i].valid && s_anchors[i].shadowObj == activeShadow) {
             slotIdx = i;
             break;
@@ -9248,13 +9271,11 @@ bool BuildShadowCascadeView(void* self, float* out)
     std::memcpy(fake + 0x50, shadowTarget, sizeof(shadowTarget));
     g_origGetViewMatrix(fake, out);
 
-    AcquireSRWLockExclusive(&g_shadowCacheLock);
-    std::memcpy(s_cachedShadowMat, out, sizeof(s_cachedShadowMat));
-    s_cachedSelf = self;
-    s_cachedShadowObj = activeShadow;
-    s_cachedEpoch = epochNow;
-    s_haveCachedMat = true;
-    ReleaseSRWLockExclusive(&g_shadowCacheLock);
+    std::memcpy(t_shadowTls.cachedMat, out, sizeof(t_shadowTls.cachedMat));
+    t_shadowTls.cachedSelf = self;
+    t_shadowTls.cachedShadowObj = activeShadow;
+    t_shadowTls.cachedEpoch = epochNow;
+    t_shadowTls.haveCachedMat = true;
     return true;
 }
 
@@ -11053,24 +11074,52 @@ void CameraRigHook_SetActiveShadowLight(void* shadowObj, const float lightDir[3]
 
 void CameraRigHook_BeginShadowDraw(void* shadowObj, const float lightDir[3])
 {
-    g_shadowDrawEpoch.fetch_add(1, std::memory_order_acq_rel);
-    AcquireSRWLockExclusive(&g_activeShadowLock);
-    void* const prevObj = g_activeShadowObj;
-    g_activeShadowObj = shadowObj;
+    const uint32_t epoch = g_shadowDrawEpoch.fetch_add(1, std::memory_order_acq_rel) + 1u;
+
+    float normDir[3] = { 0.0f, -1.0f, 0.0f };
+    bool haveNormDir = false;
     if (lightDir && std::isfinite(lightDir[0]) && std::isfinite(lightDir[1]) && std::isfinite(lightDir[2])) {
         const float len = Length3(lightDir);
         if (len > 0.05f) {
-            g_activeShadowLightDir[0] = lightDir[0] / len;
-            g_activeShadowLightDir[1] = lightDir[1] / len;
-            g_activeShadowLightDir[2] = lightDir[2] / len;
-            g_haveActiveShadowLight = true;
-        } else if (shadowObj != prevObj) {
-            g_haveActiveShadowLight = false;
+            normDir[0] = lightDir[0] / len;
+            normDir[1] = lightDir[1] / len;
+            normDir[2] = lightDir[2] / len;
+            haveNormDir = true;
         }
+    }
+
+    if (t_shadowTls.depth < ShadowDrawTls::kMaxDepth) {
+        ShadowDrawTls::Entry& entry = t_shadowTls.stack[t_shadowTls.depth];
+        entry.shadowObj = shadowObj;
+        entry.epoch = epoch;
+        if (haveNormDir) {
+            std::memcpy(entry.lightDir, normDir, sizeof(normDir));
+            entry.haveLight = true;
+        } else {
+            entry.lightDir[0] = 0.0f;
+            entry.lightDir[1] = -1.0f;
+            entry.lightDir[2] = 0.0f;
+            entry.haveLight = false;
+        }
+    }
+    ++t_shadowTls.depth;
+
+    AcquireSRWLockExclusive(&g_activeShadowLock);
+    void* const prevObj = g_activeShadowObj;
+    g_activeShadowObj = shadowObj;
+    if (haveNormDir) {
+        std::memcpy(g_activeShadowLightDir, normDir, sizeof(normDir));
+        g_haveActiveShadowLight = true;
     } else if (shadowObj != prevObj) {
         g_haveActiveShadowLight = false;
     }
     ReleaseSRWLockExclusive(&g_activeShadowLock);
+}
+
+void CameraRigHook_EndShadowDraw()
+{
+    if (t_shadowTls.depth > 0)
+        --t_shadowTls.depth;
 }
 
 // Defined further down, beside the disassembly that explains it. EndScene

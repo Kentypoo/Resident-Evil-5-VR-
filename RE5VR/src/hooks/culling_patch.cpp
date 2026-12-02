@@ -40,6 +40,43 @@
 // Open question at the time of writing: level geometry may be culled by a
 // different routine (a box test?) - being checked separately.
 
+extern "C" volatile unsigned char g_shadowLodOverrideActive = 0;
+extern "C" float g_shadowCascadeLodScale = 1.0f / (0.5f * 1.483f);
+extern "C" void* g_shadowMode1LodTrampoline = nullptr;
+extern "C" void* g_shadowMode1LodResume = nullptr;
+extern "C" void* g_shadowMode0LodTrampoline = nullptr;
+extern "C" void* g_shadowMode0LodResume = nullptr;
+
+__declspec(naked) void ShadowMode1LodDiv_Stub()
+{
+    __asm {
+        pushfd
+        cmp byte ptr [g_shadowLodOverrideActive], 0
+        je use_orig_m1
+        popfd
+        divss xmm1, dword ptr [g_shadowCascadeLodScale]
+        jmp dword ptr [g_shadowMode1LodResume]
+    use_orig_m1:
+        popfd
+        jmp dword ptr [g_shadowMode1LodTrampoline]
+    }
+}
+
+__declspec(naked) void ShadowMode0LodDiv_Stub()
+{
+    __asm {
+        pushfd
+        cmp byte ptr [g_shadowLodOverrideActive], 0
+        je use_orig_m0
+        popfd
+        divss xmm0, dword ptr [g_shadowCascadeLodScale]
+        jmp dword ptr [g_shadowMode0LodResume]
+    use_orig_m0:
+        popfd
+        jmp dword ptr [g_shadowMode0LodTrampoline]
+    }
+}
+
 namespace {
 
 constexpr uintptr_t kOffSphereVisible = 0x435A90;
@@ -50,6 +87,8 @@ constexpr uintptr_t kOffSRenderSetCameraMatricesTail = 0x1F2C72;
 constexpr uintptr_t kOffBioModelCullFrustum = 0x430DA0;
 constexpr uintptr_t kOffPlayerVtable0 = 0x0077FDF0;
 constexpr uintptr_t kOffShadowDraw = 0x22D230;
+constexpr uintptr_t kOffShadowMode1LodDiv = 0x22D3A8;
+constexpr uintptr_t kOffShadowMode0LodDiv = 0x22EA11;
 constexpr uintptr_t kOffShadowRecvPrepared = 0x237E51;
 constexpr uintptr_t kOffShadowSetSize = 0x23C8A0;
 constexpr uintptr_t kOffCameraGetProjectionMatrix = 0x435C50;
@@ -59,6 +98,8 @@ constexpr float kVrMainEffectiveProj22 = 3.2f;
 constexpr float kShadowCascadeEffectiveProj22 = 1.483f; // cot(68 deg / 2), matches shadow FOV
 constexpr float kShadowCascadeMaxFovDeg = 68.0f;        // tighter crisp cascades while covering feet/ledges
 constexpr float kShadowCascadeMaxAspect = 1.45f;        // replaces bogus 2.000 SBS double-wide backbuffer aspect
+
+bool g_shadowLodDivHooksOk = false;
 
 typedef bool(__fastcall* SphereVisible_t)(void* camera, void* edxUnused, const float* sphere);
 SphereVisible_t g_origSphereVisible = nullptr;
@@ -132,42 +173,6 @@ bool WriteLodScaleSafe(unsigned char* renderView, float val, float* outPrev)
     }
 }
 
-bool SwapCameraFovSafe(void* camera, float newFov, bool clampIfGreater, float* outSavedFov)
-{
-    if (!camera)
-        return false;
-    __try {
-        float* pFov = reinterpret_cast<float*>(static_cast<unsigned char*>(camera) + 0x24);
-        const float curFov = *pFov;
-        if (clampIfGreater && !(curFov > newFov && curFov < 179.9f))
-            return false;
-        if (outSavedFov)
-            *outSavedFov = curFov;
-        *pFov = newFov;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool SwapCameraAspectSafe(void* camera, float newAspect, bool clampIfGreater, float* outSavedAspect)
-{
-    if (!camera)
-        return false;
-    __try {
-        float* pAspect = reinterpret_cast<float*>(static_cast<unsigned char*>(camera) + 0x20);
-        const float curAspect = *pAspect;
-        if (clampIfGreater && !(curAspect > newAspect && curAspect < 10.0f))
-            return false;
-        if (outSavedAspect)
-            *outSavedAspect = curAspect;
-        *pAspect = newAspect;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 int __fastcall hkBioModelCullFrustum(void* model, void* edxUnused, void* renderCtx)
 {
     if (!CameraRigHook_IsVrActive() || !model || !renderCtx)
@@ -228,17 +233,24 @@ void __fastcall hkShadowSetSize(void* shadow, void* edxUnused, unsigned int size
 
 void __fastcall hkShadowDraw(void* shadow, void* edxUnused, void* renderCtx)
 {
-    if (!CameraRigHook_IsVrActive() || StereoTest_IsInTheatre() || !renderCtx) {
+    const bool vrActive = CameraRigHook_IsVrActive() && !StereoTest_IsInTheatre();
+    if (!vrActive || !renderCtx) {
+        if (!vrActive)
+            g_shadowLodOverrideActive = 0;
         g_origShadowDraw(shadow, edxUnused, renderCtx);
         return;
     }
 
-    float lightDir[3] = {};
-    const bool haveLightDir = ReadShadowLightDirSafe(shadow, lightDir);
-    CameraRigHook_BeginShadowDraw(shadow, haveLightDir ? lightDir : nullptr);
-
     unsigned char viewType = 0;
     unsigned char* renderView = ReadRenderViewSafe(renderCtx, &viewType);
+
+    const uintptr_t base = g_exeBase ? g_exeBase : reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    float shadowLodScale = 0.0f;
+    if (!ComputeLodScaleFromSRender(base, kShadowCascadeEffectiveProj22, &shadowLodScale))
+        shadowLodScale = 1.0f / (0.5f * kShadowCascadeEffectiveProj22);
+    g_shadowCascadeLodScale = shadowLodScale;
+    g_shadowLodOverrideActive = 1;
+
     if (shadow && viewType == 1 && g_origShadowSetSize != nullptr) {
         __try {
             const unsigned int curSize = *reinterpret_cast<const unsigned int*>(
@@ -249,21 +261,25 @@ void __fastcall hkShadowDraw(void* shadow, void* edxUnused, void* renderCtx)
         }
     }
 
+    bool beganShadowDraw = false;
+    if (viewType == 1) {
+        float lightDir[3] = {};
+        const bool haveLightDir = ReadShadowLightDirSafe(shadow, lightDir);
+        CameraRigHook_BeginShadowDraw(shadow, haveLightDir ? lightDir : nullptr);
+        beganShadowDraw = true;
+    }
+
     float savedLodScale = 0.0f;
     bool restored = false;
-
-    if (renderView && viewType == 1) {
-        const uintptr_t base = g_exeBase ? g_exeBase : reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
-        float shadowLodScale = 0.0f;
-        if (!ComputeLodScaleFromSRender(base, kShadowCascadeEffectiveProj22, &shadowLodScale))
-            shadowLodScale = 1.0f / (0.5f * kShadowCascadeEffectiveProj22);
+    if (!g_shadowLodDivHooksOk && renderView && viewType == 1)
         restored = WriteLodScaleSafe(renderView, shadowLodScale, &savedLodScale);
-    }
 
     g_origShadowDraw(shadow, edxUnused, renderCtx);
 
     if (restored && renderView)
         WriteLodScaleSafe(renderView, savedLodScale, nullptr);
+    if (beganShadowDraw)
+        CameraRigHook_EndShadowDraw();
 }
 
 void* __fastcall hkCameraGetProjectionMatrix(void* camera, void* edxUnused, float* outMatrix)
@@ -271,16 +287,23 @@ void* __fastcall hkCameraGetProjectionMatrix(void* camera, void* edxUnused, floa
     if (CameraRigHook_IsVrActive() && !StereoTest_IsInTheatre() && camera && g_exeBase != 0) {
         const uintptr_t retOff = reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_exeBase;
         if (retOff == kRetOffShadowBuildCascadeProj) {
-            float savedFov = 0.0f;
-            float savedAspect = 0.0f;
-            const bool swappedFov = SwapCameraFovSafe(camera, kShadowCascadeMaxFovDeg, true, &savedFov);
-            const bool swappedAspect = SwapCameraAspectSafe(camera, kShadowCascadeMaxAspect, true, &savedAspect);
-            void* result = g_origCameraGetProj(camera, edxUnused, outMatrix);
-            if (swappedAspect)
-                SwapCameraAspectSafe(camera, savedAspect, false, nullptr);
-            if (swappedFov)
-                SwapCameraFovSafe(camera, savedFov, false, nullptr);
-            return result;
+            unsigned char fakeCam[0x28];
+            bool copied = false;
+            __try {
+                std::memcpy(fakeCam, camera, sizeof(fakeCam));
+                copied = true;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                copied = false;
+            }
+            if (copied) {
+                float* pAspect = reinterpret_cast<float*>(fakeCam + 0x20);
+                if (*pAspect > kShadowCascadeMaxAspect && *pAspect < 10.0f)
+                    *pAspect = kShadowCascadeMaxAspect;
+                float* pFov = reinterpret_cast<float*>(fakeCam + 0x24);
+                if (*pFov > kShadowCascadeMaxFovDeg && *pFov < 179.9f)
+                    *pFov = kShadowCascadeMaxFovDeg;
+                return g_origCameraGetProj(fakeCam, edxUnused, outMatrix);
+            }
         }
     }
     return g_origCameraGetProj(camera, edxUnused, outMatrix);
@@ -1045,6 +1068,41 @@ void CullingPatch_Install()
     } else {
         Log_Printf("CullingPatch_Install: uShadow::setSize prologue at exe+23C8A0 doesn't match");
     }
+
+    // Targeted shadow-cascade mLodScale divss hooks: avoids mutating shared renderView + 0x1F0 in place
+    void* m1LodTarget = reinterpret_cast<void*>(base + kOffShadowMode1LodDiv);
+    static const unsigned char kShadowMode1LodBytes[] = { 0xF3, 0x0F, 0x5E, 0x88, 0xF0, 0x01, 0x00, 0x00 };
+    bool m1LodOk = false;
+    if (std::memcmp(m1LodTarget, kShadowMode1LodBytes, sizeof(kShadowMode1LodBytes)) == 0) {
+        g_shadowMode1LodResume = reinterpret_cast<void*>(base + 0x22D3B0);
+        MH_STATUS m1t = MH_CreateHook(m1LodTarget, reinterpret_cast<void*>(&ShadowMode1LodDiv_Stub),
+            &g_shadowMode1LodTrampoline);
+        if (m1t == MH_OK || m1t == MH_ERROR_ALREADY_CREATED)
+            m1t = enableHook(m1LodTarget);
+        m1LodOk = (m1t == MH_OK);
+        Log_Printf("CullingPatch_Install: shadow mode 1 mLodScale divss hook at exe+22D3A8 -> %s (%d)",
+            m1LodOk ? "OK" : "FAILED", static_cast<int>(m1t));
+    } else {
+        Log_Printf("CullingPatch_Install: shadow mode 1 mLodScale bytes at exe+22D3A8 don't match");
+    }
+
+    void* m0LodTarget = reinterpret_cast<void*>(base + kOffShadowMode0LodDiv);
+    static const unsigned char kShadowMode0LodBytes[] = { 0xF3, 0x0F, 0x5E, 0x80, 0xF0, 0x01, 0x00, 0x00 };
+    bool m0LodOk = false;
+    if (std::memcmp(m0LodTarget, kShadowMode0LodBytes, sizeof(kShadowMode0LodBytes)) == 0) {
+        g_shadowMode0LodResume = reinterpret_cast<void*>(base + 0x22EA19);
+        MH_STATUS m0t = MH_CreateHook(m0LodTarget, reinterpret_cast<void*>(&ShadowMode0LodDiv_Stub),
+            &g_shadowMode0LodTrampoline);
+        if (m0t == MH_OK || m0t == MH_ERROR_ALREADY_CREATED)
+            m0t = enableHook(m0LodTarget);
+        m0LodOk = (m0t == MH_OK);
+        Log_Printf("CullingPatch_Install: shadow mode 0 mLodScale divss hook at exe+22EA11 -> %s (%d)",
+            m0LodOk ? "OK" : "FAILED", static_cast<int>(m0t));
+    } else {
+        Log_Printf("CullingPatch_Install: shadow mode 0 mLodScale bytes at exe+22EA11 don't match");
+    }
+
+    g_shadowLodDivHooksOk = m1LodOk && m0LodOk;
 }
 
 void CullingPatch_FindPlaneWriter()
@@ -1160,6 +1218,8 @@ void WatchThePipeline()
 
 void CullingPatch_OnEndScene()
 {
+    if (!CameraRigHook_IsVrActive() || StereoTest_IsInTheatre())
+        g_shadowLodOverrideActive = 0;
     WatchThePipeline();
     {
         static bool s_wasDown = false;

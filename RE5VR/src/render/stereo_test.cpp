@@ -181,6 +181,7 @@ const char* PictureTurnModeName(int mode)
 float g_nearPlaneUnits = 0.0f;
 bool g_headPositionTracking = true;
 float g_leanScale = 1.0f;
+bool g_verticalStepSmooth = false;
 float g_leanReference[3] = {};
 bool g_leanReferenceSet = false;
 float g_leanRefHeadFwd[2] = { 0.0f, 1.0f };
@@ -1515,28 +1516,33 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 static bool s_vertFilterInit = false;
                 static float s_vertFilteredY = 0.0f;
                 static float s_vertDerivY = 0.0f;
-                if (g_presentCount != s_vertFilterFrame) {
-                    const ULONGLONG nowV = GetTickCount64();
-                    if (!s_vertFilterInit || (nowV - s_vertFilterMs) > 250ull || std::fabs(relY - s_vertFilteredY) > 0.25f) {
-                        s_vertFilteredY = relY;
-                        s_vertDerivY = 0.0f;
-                        s_vertFilterInit = true;
-                    } else {
-                        const float dt = std::clamp(static_cast<float>(nowV - s_vertFilterMs) * 0.001f, 0.002f, 0.05f);
-                        constexpr float kTwoPi = 6.2831853f;
-                        const auto oeAlpha = [dt, kTwoPi](float cutoffHz) {
-                            const float r = kTwoPi * cutoffHz * dt;
-                            return r / (r + 1.0f);
-                        };
-                        const float rawDeriv = (relY - s_vertFilteredY) / dt;
-                        s_vertDerivY += (rawDeriv - s_vertDerivY) * oeAlpha(1.0f);
-                        const float cutoff = 5.5f + 22.0f * std::fabs(s_vertDerivY);
-                        s_vertFilteredY += (relY - s_vertFilteredY) * oeAlpha(cutoff);
+                if (g_verticalStepSmooth) {
+                    if (g_presentCount != s_vertFilterFrame) {
+                        const ULONGLONG nowV = GetTickCount64();
+                        if (!s_vertFilterInit || (nowV - s_vertFilterMs) > 250ull || std::fabs(relY - s_vertFilteredY) > 0.25f) {
+                            s_vertFilteredY = relY;
+                            s_vertDerivY = 0.0f;
+                            s_vertFilterInit = true;
+                        } else {
+                            const float dt = std::clamp(static_cast<float>(nowV - s_vertFilterMs) * 0.001f, 0.002f, 0.05f);
+                            constexpr float kTwoPi = 6.2831853f;
+                            const auto oeAlpha = [dt, kTwoPi](float cutoffHz) {
+                                const float r = kTwoPi * cutoffHz * dt;
+                                return r / (r + 1.0f);
+                            };
+                            const float rawDeriv = (relY - s_vertFilteredY) / dt;
+                            s_vertDerivY += (rawDeriv - s_vertDerivY) * oeAlpha(1.0f);
+                            const float cutoff = 5.5f + 22.0f * std::fabs(s_vertDerivY);
+                            s_vertFilteredY += (relY - s_vertFilteredY) * oeAlpha(cutoff);
+                        }
+                        s_vertFilterFrame = g_presentCount;
+                        s_vertFilterMs = nowV;
                     }
-                    s_vertFilterFrame = g_presentCount;
-                    s_vertFilterMs = nowV;
+                    relY = s_vertFilteredY;
+                } else {
+                    s_vertFilterInit = false;
+                    s_vertFilterFrame = ~0u;
                 }
-                relY = s_vertFilteredY;
             }
 
             const float dx = relX * scale;
@@ -3495,6 +3501,7 @@ StereoSettings StereoTest_GetSettings()
     s.compensateHeadFollow = g_compensateHeadFollow.load(std::memory_order_relaxed);
     s.headPositionTracking = g_headPositionTracking;
     s.leanScale = g_leanScale;
+    s.verticalStepSmooth = g_verticalStepSmooth;
     s.nearPlaneUnits = g_nearPlaneUnits;
     s.pictureTurnMode = g_pictureTurnMode.load(std::memory_order_relaxed);
     s.hudDistanceMeters = g_hudDistanceMeters;
@@ -3535,6 +3542,9 @@ void StereoTest_ApplySettings(const StereoSettings& in)
     }
     g_headPositionTracking = s.headPositionTracking;
     g_leanScale = s.leanScale;
+    if (s.verticalStepSmooth != old.verticalStepSmooth)
+        Log_Printf("StereoTest: vertical step smoothing now %s", s.verticalStepSmooth ? "ON" : "off");
+    g_verticalStepSmooth = s.verticalStepSmooth;
     s.nearPlaneUnits = clamp(s.nearPlaneUnits, 0.0f, 40.0f);
     g_nearPlaneUnits = s.nearPlaneUnits;
     // Pinned (2026-09-18, user: "double, culling fixed should be the only
