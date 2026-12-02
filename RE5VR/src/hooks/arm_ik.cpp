@@ -774,6 +774,7 @@ float g_currentHipDrop = 0.0f;
 float g_currentHipBack = 0.0f;
 float g_currentTorsoPitchRad = 0.0f;
 bool g_lowerBodyDriven = false;
+bool g_roomscaleDetached = false;
 bool g_lowerBodyLocomoting = false;
 float g_lowerBodyMoveDist = 0.0f;
 
@@ -3859,7 +3860,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             }
             g_lowerBodyDriven = false;
         }
-        if (!wasDriven && !g_lowerBodyLocomoting && duckDrop < 0.1f && !inPickupAct && !body.aiming)
+        if (!wasDriven && !g_lowerBodyLocomoting && !g_roomscaleDetached && duckDrop < 0.1f && !inPickupAct && !body.aiming)
             UpdateStandingFeetCapture(body, right, up, forward);
         return;
     }
@@ -3877,6 +3878,23 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     float charPos[4] = {};
     if (!TryRead(charPos, body.character + kOffBodyTransform + 0x30, sizeof(charPos)))
         return;
+
+    {
+        float rsX = 0.0f, rsZ = 0.0f;
+        if (CameraRigHook_GetRoomscaleWorldXZ(&rsX, &rsZ)) {
+            float dx = rsX - charPos[0];
+            float dz = rsZ - charPos[2];
+            const float dLen = std::sqrt(dx * dx + dz * dz);
+            constexpr float kMaxDetachCm = 250.0f;
+            if (dLen > kMaxDetachCm) {
+                const float sc = kMaxDetachCm / dLen;
+                dx *= sc;
+                dz *= sc;
+            }
+            charPos[0] += dx;
+            charPos[2] += dz;
+        }
+    }
 
     g_lowerBodyDriven = true;
     const float across[3] = { -right[0], -right[1], -right[2] };
@@ -8247,6 +8265,7 @@ void ArmIk_SetBody(const ArmIkBody& body)
         g_currentHipBack = 0.0f;
         g_currentTorsoPitchRad = 0.0f;
         g_lowerBodyDriven = false;
+        g_roomscaleDetached = false;
     } else if (wasAttacked || wasTpAction) {
         g_untwistedThisFrame = false;
     }
@@ -13832,6 +13851,7 @@ void ArmIk_UntwistTorso()
         ReleaseJointPos(g_body.joints, 0);
         ReleaseJointPos(g_body.joints, 1);
         ReleaseJointPose(g_body.joints, 1);
+        g_roomscaleDetached = false;
         return;
     }
     // Once per frame only: the second call (the camera hook's, after the solve)
@@ -14063,11 +14083,49 @@ void ArmIk_UntwistTorso()
                 g_lowerBody.haveStandingRoot = true;
             }
         }
-        if ((duckDrop > 0.5f || inPickupAct) && g_lowerBody.valid && g_lowerBody.haveStandingRoot) {
+        float curJ0Pos[3] = {};
+        float curRootL[3] = {};
+        const bool haveCurJ0 = JointWorldPos(g_body.joints, 0, curJ0Pos);
+        const bool haveCurRootL = TryRead(curRootL, g_body.joints + 0 * kJointStride + kOffJointLocalPos, sizeof(curRootL));
+
+        float rsX = 0.0f, rsZ = 0.0f;
+        const bool haveRs = CameraRigHook_GetRoomscaleWorldXZ(&rsX, &rsZ);
+        float detachWorldX = 0.0f, detachWorldZ = 0.0f;
+        if (haveRs && haveCurJ0 && haveCurRootL && g_lowerBody.haveStandingRoot) {
+            // Recover exact cModel root XZ that built Joint 0 this frame (the Havok-resolved
+            // capsule) so adding detachLocal can never double-shift or feedback-oscillate.
+            const float modelX = curJ0Pos[0] - (charRight[0] * curRootL[0] + charForward[0] * curRootL[2]);
+            const float modelZ = curJ0Pos[2] - (charRight[2] * curRootL[0] + charForward[2] * curRootL[2]);
+            detachWorldX = rsX - modelX;
+            detachWorldZ = rsZ - modelZ;
+            const float dLen = std::sqrt(detachWorldX * detachWorldX + detachWorldZ * detachWorldZ);
+            constexpr float kMaxDetachCm = 250.0f;
+            if (dLen > kMaxDetachCm) {
+                const float sc = kMaxDetachCm / dLen;
+                detachWorldX *= sc;
+                detachWorldZ *= sc;
+            }
+            // Keep charPos synced to the exact clamped 6DOF target so Joint 1 (waist) and
+            // chestPivot align directly above Joint 0 with zero horizontal belt stretch.
+            charPos[0] = modelX + detachWorldX;
+            charPos[2] = modelZ + detachWorldZ;
+        }
+        const float detachLen = std::sqrt(detachWorldX * detachWorldX + detachWorldZ * detachWorldZ);
+        const bool roomscaleDetached = detachLen > 0.5f;
+        g_roomscaleDetached = roomscaleDetached;
+        const float detachLocalX = detachWorldX * charRight[0] + detachWorldZ * charRight[2];
+        const float detachLocalZ = detachWorldX * charForward[0] + detachWorldZ * charForward[2];
+
+        const bool wantDuckRoot = (duckDrop > 0.5f || inPickupAct) && g_lowerBody.valid && g_lowerBody.haveStandingRoot;
+        const bool wantDetachRoot = roomscaleDetached && g_lowerBody.haveStandingRoot;
+        if (wantDuckRoot || wantDetachRoot) {
+            const float hipBackUse = wantDuckRoot ? effHipBack : 0.0f;
+            const float rootY = wantDuckRoot ? (g_lowerBody.standingRootY - effHipDrop)
+                : (haveCurRootL ? curRootL[1] : g_lowerBody.standingRootY);
             const float rootLpos[3] = {
-                g_lowerBody.standingRootX,
-                g_lowerBody.standingRootY - effHipDrop,
-                g_lowerBody.standingRootZ - effHipBack
+                g_lowerBody.standingRootX + detachLocalX,
+                rootY,
+                g_lowerBody.standingRootZ - hipBackUse + detachLocalZ
             };
             const int prevSolvingBody = g_solvingBody;
             unsigned char* const prevSolvingJoints = g_solvingJoints;
@@ -14077,14 +14135,34 @@ void ArmIk_UntwistTorso()
             g_solvingBody = prevSolvingBody;
             g_solvingJoints = prevSolvingJoints;
 
-            float rootWorldPos[3];
-            for (int k = 0; k < 3; ++k) {
-                rootWorldPos[k] = charPos[k]
-                    + charRight[k] * rootLpos[0]
-                    + charUp[k] * rootLpos[1]
-                    + charForward[k] * rootLpos[2];
+            // Shift this frame's already-built joint world positions (pelvis, legs, waist,
+            // spine, chest, arms) horizontally together so even the first blocked frame
+            // has zero lag and zero belt stretch.
+            const float targetJ0X = charPos[0]
+                + charRight[0] * g_lowerBody.standingRootX
+                + charForward[0] * (g_lowerBody.standingRootZ - hipBackUse);
+            const float targetJ0Z = charPos[2]
+                + charRight[2] * g_lowerBody.standingRootX
+                + charForward[2] * (g_lowerBody.standingRootZ - hipBackUse);
+            if (haveCurJ0) {
+                const float shiftX = targetJ0X - curJ0Pos[0];
+                const float shiftZ = targetJ0Z - curJ0Pos[2];
+                if (std::fabs(shiftX) > 0.05f || std::fabs(shiftZ) > 0.05f) {
+                    const float delta[3] = { shiftX, 0.0f, shiftZ };
+                    for (int i = 0; i < count; ++i)
+                        TranslateJointWorld(g_body.joints, i, delta);
+                    pivotPos[0] += shiftX;
+                    pivotPos[2] += shiftZ;
+                }
             }
-            WriteJointWorldBasisPos(g_body.joints, 0, charBasis, rootWorldPos);
+            if (wantDuckRoot) {
+                const float rootWorldPos[3] = {
+                    targetJ0X,
+                    charPos[1] + rootY,
+                    targetJ0Z
+                };
+                WriteJointWorldBasisPos(g_body.joints, 0, charBasis, rootWorldPos);
+            }
         } else {
             ReleaseJointPos(g_body.joints, 0);
         }
@@ -14675,6 +14753,7 @@ void ArmIk_ForgetSkeleton()
     g_currentHipBack = 0.0f;
     g_currentTorsoPitchRad = 0.0f;
     g_lowerBodyDriven = false;
+    g_roomscaleDetached = false;
     std::memset(g_posePosValid, 0, sizeof(g_posePosValid));
     // NOT THE ARM LENGTH (2026-09-25, user: "level transition definitely still
     // break the aim ik"). The fourth place doing this, and the one the canary

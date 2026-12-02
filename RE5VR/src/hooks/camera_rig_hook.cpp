@@ -12950,6 +12950,18 @@ bool CameraRigHook_IsVrActive()
     return g_vrActive.load(std::memory_order_relaxed);
 }
 
+bool CameraRigHook_GetRoomscaleWorldXZ(float* outX, float* outZ)
+{
+    if (!outX || !outZ)
+        return false;
+    float x = 0.0f, z = 0.0f;
+    if (!HasLiveRoomscaleWorldXZ(x, z))
+        return false;
+    *outX = x;
+    *outZ = z;
+    return true;
+}
+
 bool CameraRigHook_GetPlayspaceYawDeg(float* outDeg)
 {
     if (!outDeg || !g_playspaceValid.load(std::memory_order_relaxed) || !g_playerController)

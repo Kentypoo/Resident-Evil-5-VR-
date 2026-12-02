@@ -107,6 +107,11 @@ bool CameraRigHook_IsVrActive();
 // Signal roomscale capsule tracking to re-anchor cleanly on next tick
 void CameraRigHook_RecenterRoomscale();
 
+// True while 6DOF roomscale world XZ tracking is live (false in cutscenes,
+// ladders, vaults, attacks, or 3rd-person actions). Returns the player's
+// physical roomscale XZ even when Havok holds the collision capsule back.
+bool CameraRigHook_GetRoomscaleWorldXZ(float* outX, float* outZ);
+
 // Publishes the active uShadow instance and its normalized world light direction
 // (read from uShadow + 0x100) for the current shadow pass so BuildShadowCascadeView
 // keeps |dot(shadowDir, lightDir)| bounded away from 1.0 (avoiding LiSPSM poles).
