@@ -1174,10 +1174,19 @@ void FeedMouseAndKeys(ImGuiIO& io, const Layout& L)
         g_cursorX += m.dx * speed;
         g_cursorY += m.dy * speed;
     }
-    if (m.fromDirectInput) {
-        for (int b = 0; b < 3; ++b)
-            io.AddMouseButtonEvent(b, m.buttons[b]);
-        if (m.wheel)
+    {
+        const bool fgMouse = GameIsForeground();
+        static bool s_prevMouseBtn[3] = {};
+        const int vks[3] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON };
+        for (int b = 0; b < 3; ++b) {
+            const bool winDown = fgMouse && ((GetAsyncKeyState(vks[b]) & 0x8000) != 0);
+            const bool down = (m.fromDirectInput && m.buttons[b]) || winDown;
+            if (down != s_prevMouseBtn[b]) {
+                s_prevMouseBtn[b] = down;
+                io.AddMouseButtonEvent(b, down);
+            }
+        }
+        if (m.fromDirectInput && m.wheel)
             io.AddMouseWheelEvent(0.0f, m.wheel / 120.0f);
     }
     // The laser (2026-09-23). Where your gun hand points, turned into a place

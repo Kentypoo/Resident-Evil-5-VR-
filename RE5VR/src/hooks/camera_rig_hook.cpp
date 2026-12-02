@@ -3354,6 +3354,35 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
         track->headNearSinceMs = 0;
         track->havePrevDistance = false;
         track->histMs = 0;
+
+        // Still identify the local player controller in VR Third-Person mode so
+        // Theatre drops out of 2D flat-screen mode and 3P head-aiming can run.
+        track->direct = IsActiveMainCameraController(controller);
+        track->distance = 1e9f;
+        float cam[3];
+        if (LastCameraPosition(cam)) {
+            const float d[3] = { headWorld[0] - cam[0], headWorld[1] - cam[1], headWorld[2] - cam[2] };
+            track->distance = Length3(d);
+        }
+        bool anyDirect = false;
+        for (const HeadTrack& t : g_heads) {
+            if (t.controller && t.head && now - t.ms <= kHeadTrackExpiryMs && t.direct)
+                anyDirect = true;
+        }
+        const HeadTrack* best = nullptr;
+        for (const HeadTrack& t : g_heads) {
+            if (!t.controller || !t.head || now - t.ms > kHeadTrackExpiryMs || (anyDirect && !t.direct))
+                continue;
+            if (!best || t.distance < best->distance)
+                best = &t;
+        }
+        if (best && (best->distance < 400.0f || best->direct) && best->controller != g_playerController) {
+            Log_Printf("CameraRigHook: player controller now %p (3rd-person %s, head %.1f from camera)",
+                best->controller, best->direct ? "main-camera candidate" : "fallback", best->distance);
+            g_playerController = best->controller;
+            g_playerFarSinceMs = 0;
+        }
+        track->isPlayer = (controller == g_playerController);
         return;
     }
 
@@ -7123,7 +7152,8 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                     UpdateBodyFollowsHead(controller, aimingEarly);
             }
             if (haveBody && s_arms.valid && s_arms.head >= 0 && s_reported == character
-                && s_reportedJoints == joints) {
+                && s_reportedJoints == joints
+                && (g_enabled || !g_vrThirdPersonHeadAim.load(std::memory_order_relaxed))) {
                 ArmIkBody ikBody;
                 ikBody.joints = joints;
                 ikBody.character = character;
