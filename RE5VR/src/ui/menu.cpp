@@ -269,6 +269,12 @@ void ApplySettings(const AllSettings& in)
     if (g_wasFlatVanilla) {
         PartnerCollision_SetDisabled(g_savedPartnerNoBump);
         g_wasFlatVanilla = false;
+        if (VRBridge_IsAvailable()) {
+            VRBridgeStatus vr;
+            VRBridge_GetStatus(vr);
+            if (!vr.modeEnabled)
+                VRBridge_RequestXrMode(true);
+        }
     }
 
     CameraRigSettings cam = norm.cam;
@@ -1632,7 +1638,8 @@ void DrawPlayModeSelector(AllSettings& s, bool& changed)
         switched = true;
     }
     HelpMarker("Plays on a normal flat monitor with vanilla 3rd-person camera and mouse/gamepad input, "
-               "while preserving your saved VR settings for when you switch back.");
+               "while preserving your saved VR settings for when you switch back. "
+               "Press Insert or Ctrl+M on keyboard (or both sticks on a gamepad) to reopen the mod menu.");
 
     if (switched && mode != s.menu.playMode) {
         s.menu.playMode = mode;
@@ -1641,6 +1648,7 @@ void DrawPlayModeSelector(AllSettings& s, bool& changed)
         changed = true;
         if (mode == 2) {
             VRBridge_RequestXrMode(false);
+            g_open = false;
         } else if (VRBridge_IsAvailable()) {
             VRBridgeStatus vr;
             VRBridge_GetStatus(vr);
@@ -3596,7 +3604,10 @@ void Menu_OnPresent(IDirect3DDevice9* device)
     // ---- Open / close ----
     const bool wasOpen = g_open;
     static bool s_prevInsert = false;
-    const bool insert = GameIsForeground() && (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
+    const bool fg = GameIsForeground();
+    const bool ctrlM = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0)
+        && ((GetAsyncKeyState('M') & 0x8000) != 0);
+    const bool insert = fg && (((GetAsyncKeyState(VK_INSERT) & 0x8000) != 0) || ctrlM);
     if (insert && !s_prevInsert)
         OpenMenu(!g_open);
     s_prevInsert = insert;

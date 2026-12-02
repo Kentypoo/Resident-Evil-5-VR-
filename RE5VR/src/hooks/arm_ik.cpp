@@ -3845,7 +3845,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     const bool haveFbtFeet = haveUb && ub.hardwareTracked && (ub.haveFoot[0] || ub.haveFoot[1]);
     const float duckDrop = g_currentDuckDrop.load(std::memory_order_relaxed);
     const bool inPickupAct = body.character && CameraRigHook_IsPlayerInPickupAction(body.character);
-    const bool wantLowerBody = duckDrop > 0.5f || haveFbtFeet || haveFbtWaist || inPickupAct;
+    const bool wantLowerBody = duckDrop > 0.5f || haveFbtFeet || haveFbtWaist || inPickupAct || g_roomscaleDetached;
 
     if (!wantLowerBody) {
         const bool wasDriven = g_lowerBodyDriven;
