@@ -1487,6 +1487,16 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 Log_Printf("Lean: taking your standing height from here - the headset has moved, so somebody "
                            "is wearing it (ref head forward: %.2f, %.2f)", hx, hz);
             }
+            const bool tpMode = !CameraRigHook_IsEnabled();
+            static bool s_wasTpMode = false;
+            if (tpMode && !s_wasTpMode && poseMeansSomething) {
+                std::memcpy(g_leanReference, headMeters, sizeof(g_leanReference));
+                g_leanRefHeadFwd[0] = hx;
+                g_leanRefHeadFwd[1] = hz;
+                g_leanReferenceSet = true;
+            }
+            s_wasTpMode = tpMode;
+
             if (!g_leanReferenceSet)
                 return basis;
             float ref[3];
@@ -1573,11 +1583,18 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const float neckDx = dx - neckOffX;
             const float neckDz = dz - neckOffZ;
 
-            const bool tpActionShift = CameraRigHook_IsCurrentPlayerInThirdPersonAction() || !CameraRigHook_IsEnabled();
+            const bool tpActionShift = CameraRigHook_IsCurrentPlayerInThirdPersonAction() || tpMode;
             const bool roomscaleCapsuleActive = !tpActionShift && haveBodyEye && XrInput_GetSettings().roomStep;
             float eyeShiftWorld[3] = { 0.0f, 0.0f, 0.0f };
-            if (tpActionShift) {
-                // During 3rd-person actions, leave baseBasis.camPos at Capcom's 3rd-person camera.
+            if (tpMode) {
+                // VR Third-Person 6DOF leaning: translate the stereo camera with the headset
+                // so the player can lean and peek around freely without moving Chris.
+                for (int i = 0; i < 3; ++i) {
+                    eyeShiftWorld[i] = baseBasis.right[i] * dx + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
+                    basis.camPos[i] += eyeShiftWorld[i];
+                }
+            } else if (tpActionShift) {
+                // During 1st-person 3rd-person actions, leave baseBasis.camPos at Capcom's 3rd-person camera.
             } else if (roomscaleCapsuleActive) {
                 // Capsule position incorporates the neck roomscale offset (neckDx, neckDz).
                 // Add the eye-to-neck delta (dx - neckDx, dz - neckDz) directly to basis.camPos
