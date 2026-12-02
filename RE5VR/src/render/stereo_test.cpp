@@ -919,7 +919,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         if (g_presentCount != s_headingFrameCount) {
             s_headingFrameCount = g_presentCount;
             s_haveFrameHeading = CameraRigHook_GetPlayspaceYawDeg(&s_frameHeadingDeg);
-            if (inThirdPerson && !s_wasInThirdPerson) {
+            if (inThirdPerson && (!s_wasInThirdPerson || CameraRigHook_IsThirdPersonHeadAiming())) {
                 const float hxRaw = leftView.rotationDelta[6] + rightView.rotationDelta[6];
                 const float hzRaw = leftView.rotationDelta[8] + rightView.rotationDelta[8];
                 const float hLen = std::sqrt(hxRaw * hxRaw + hzRaw * hzRaw);

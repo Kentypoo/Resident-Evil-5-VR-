@@ -373,8 +373,14 @@ bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
         if (g_pEndReadSlot)
             g_pEndReadSlot(frontSlot);
     }
-    if (!lockedFront)
+    if (!lockedFront) {
+        static UINT s_unlockCount = 0;
+        ++s_unlockCount;
+        if (s_unlockCount <= 10 || (s_unlockCount % 300) == 0)
+            Log_Printf("D3D12AddonBridge_CopyToEyeSlots #%u: front slot swapped twice in flight, skipping copy (#%u)",
+                s_copyCount, s_unlockCount);
         return true; // front slot swapped twice in flight; keep previous frame safely
+    }
 
     ID3D11Texture2D* src = g_fullFrameTex[frontSlot];
     if (!src) {

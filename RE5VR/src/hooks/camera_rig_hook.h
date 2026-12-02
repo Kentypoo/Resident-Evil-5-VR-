@@ -329,6 +329,7 @@ struct CameraRigSettings {
     // judge your own legs from inside your own head: to see whether the walk
     // animation plays or the character slides, you have to watch from outside.
     bool aimWalkThirdPerson = false;
+    bool vrThirdPersonHeadAim = true;
     float flatFovDeg = 90.0f;
     float flatEyeUp = 0.9f, flatEyeAhead = -0.4f;
     float vrEyeUp = 1.0f, vrEyeAhead = 0.2f;
@@ -336,6 +337,7 @@ struct CameraRigSettings {
 CameraRigSettings CameraRigHook_GetSettings();
 void CameraRigHook_ApplySettings(const CameraRigSettings& s);
 void CameraRigHook_SetFirstPerson(bool on);
+bool CameraRigHook_IsThirdPersonHeadAiming();
 
 struct CameraRigStatus {
     int player = 0;             // 0 not identified yet, 1 Chris, 2 Sheva, 3 someone else

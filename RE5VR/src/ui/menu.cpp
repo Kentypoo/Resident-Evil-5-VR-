@@ -160,6 +160,7 @@ struct MenuPrefs {
     bool padChord = true;        // a quick click of both sticks opens the menu
     bool startupHint = true;
     bool autoStartVr = true;
+    int playMode = 0;            // 0 = VR First-Person, 1 = VR Third-Person, 2 = Flat Vanilla
     bool desktopRightEye = true; // VR: which eye the game window shows (never both side by side)
     bool checkForUpdates = true; // ask Nexus for the latest version at startup
 };
@@ -183,9 +184,18 @@ struct AllSettings {
 
 AllSettings g_defaults;
 MenuPrefs g_prefs;
+AllSettings g_savedVrProfile;
+bool g_haveSavedVrProfile = false;
+bool g_savedPartnerNoBump = true;
+bool g_wasFlatVanilla = false;
 
 AllSettings CaptureSettings()
 {
+    if (g_prefs.playMode == 2 && g_haveSavedVrProfile) {
+        AllSettings s = g_savedVrProfile;
+        s.menu = g_prefs;
+        return s;
+    }
     AllSettings s;
     s.cam = CameraRigHook_GetSettings();
     s.stereo = StereoTest_GetSettings();
@@ -199,33 +209,97 @@ AllSettings CaptureSettings()
     s.laserSight = LaserPatch_IsForcedOn();
     s.steadyHands = TremorPatch_IsOn();
     s.menu = g_prefs;
+    g_savedVrProfile = s;
+    g_haveSavedVrProfile = true;
     return s;
 }
 
 void ApplySettings(const AllSettings& in)
 {
-    CameraRigHook_ApplySettings(in.cam);
-    StereoSettings st = in.stereo;
+    AllSettings norm = in;
+    if (norm.menu.playMode < 0 || norm.menu.playMode > 2)
+        norm.menu.playMode = 0;
+
+    if (norm.menu.playMode == 2) {
+        if (!g_wasFlatVanilla)
+            g_savedPartnerNoBump = PartnerCollision_GetDisabled();
+        g_wasFlatVanilla = true;
+        g_savedVrProfile = norm;
+        g_haveSavedVrProfile = true;
+
+        CameraRigSettings cam = norm.cam;
+        cam.firstPerson = false;
+        cam.holdViewInMelee = false;
+        cam.partnerNoCamera = false;
+        cam.scopeThirdPerson = false;
+        cam.headLock = false;
+        cam.thirdPersonActions = false;
+        cam.vrThirdPersonHeadAim = false;
+        CameraRigHook_ApplySettings(cam);
+
+        StereoSettings st = norm.stereo;
+        st.stereoEnabled = StereoTest_IsEnabled();
+        StereoTest_ApplySettings(st);
+        VRBridge_ApplySettings(norm.vr);
+        RenderSize_ApplySettings(norm.res);
+        XrInput_SetSettings(norm.xrInput);
+        InputBlock_SetDisableGameMouse(false);
+        ArmIk_SetReachAllowance(norm.xrInput.armIkReachAllowanceM);
+        IkSync_SetSettings(norm.ikSync);
+        IkSync_Update();
+        if (FilterPatch_IsAvailable())
+            FilterPatch_SetFilterRemoved(norm.filterRemoved);
+        if (FilterPatch_IsHazeAvailable())
+            FilterPatch_SetHazeRemoved(norm.hazeRemoved);
+        Sound_SetVolume(0.0f);
+        LaserPatch_SetForcedOn(false);
+        if (TremorPatch_IsAvailable())
+            TremorPatch_SetOn(false);
+        PartnerCollision_SetDisabled(false);
+
+        VRBridgeStatus vr;
+        VRBridge_GetStatus(vr);
+        if (vr.modeEnabled)
+            VRBridge_RequestXrMode(false);
+
+        g_prefs = norm.menu;
+        return;
+    }
+
+    if (g_wasFlatVanilla) {
+        PartnerCollision_SetDisabled(g_savedPartnerNoBump);
+        g_wasFlatVanilla = false;
+    }
+
+    CameraRigSettings cam = norm.cam;
+    cam.firstPerson = (norm.menu.playMode == 0);
+    cam.vrThirdPersonHeadAim = (norm.menu.playMode == 1);
+    CameraRigHook_ApplySettings(cam);
+
+    StereoSettings st = norm.stereo;
     // Stereo on/off belongs to VR mode, which flips it from its own thread.
     // Never let a menu copy taken a moment earlier switch it back.
     st.stereoEnabled = StereoTest_IsEnabled();
     StereoTest_ApplySettings(st);
-    VRBridge_ApplySettings(in.vr);
-    RenderSize_ApplySettings(in.res);
-    XrInput_SetSettings(in.xrInput);
-    InputBlock_SetDisableGameMouse(in.xrInput.disableGameMouse);
-    ArmIk_SetReachAllowance(in.xrInput.armIkReachAllowanceM);
-    IkSync_SetSettings(in.ikSync);
+    VRBridge_ApplySettings(norm.vr);
+    RenderSize_ApplySettings(norm.res);
+    XrInput_SetSettings(norm.xrInput);
+    InputBlock_SetDisableGameMouse(norm.xrInput.disableGameMouse);
+    ArmIk_SetReachAllowance(norm.xrInput.armIkReachAllowanceM);
+    IkSync_SetSettings(norm.ikSync);
     IkSync_Update();
     if (FilterPatch_IsAvailable())
-        FilterPatch_SetFilterRemoved(in.filterRemoved);
+        FilterPatch_SetFilterRemoved(norm.filterRemoved);
     if (FilterPatch_IsHazeAvailable())
-        FilterPatch_SetHazeRemoved(in.hazeRemoved);
-        Sound_SetVolume(in.xrInput.reloadSounds ? in.xrInput.reloadSoundVolume : 0.0f);
-        LaserPatch_SetForcedOn(in.laserSight);
+        FilterPatch_SetHazeRemoved(norm.hazeRemoved);
+    Sound_SetVolume(norm.xrInput.reloadSounds ? norm.xrInput.reloadSoundVolume : 0.0f);
+    LaserPatch_SetForcedOn(norm.laserSight);
     if (TremorPatch_IsAvailable())
-        TremorPatch_SetOn(in.steadyHands);
-    g_prefs = in.menu;
+        TremorPatch_SetOn(norm.steadyHands);
+    g_prefs = norm.menu;
+    g_savedVrProfile = norm;
+    g_savedVrProfile.cam = cam;
+    g_haveSavedVrProfile = true;
 }
 
 // Pointing the gun with the controller is one checkbox on the VR tab now, and
@@ -307,6 +381,7 @@ void ApplySettings(const AllSettings& in)
     X("Graphics", "ForceLaserSight", laserSight)                     \
     X("Graphics", "SteadyHands", steadyHands)                        \
     X("VR", "StartInVR", menu.autoStartVr)                           \
+    X("VR", "PlayMode", menu.playMode)                               \
     X("VR", "DesktopRightEye", menu.desktopRightEye)                 \
     X("VR", "MenuFollowsHead", menu.vrMenuFollowsHead)               \
     X("VR", "FullResolutionPerEye", res.fullResPerEye)               \
@@ -1534,10 +1609,56 @@ int TabFlags(int index)
 const ImVec4 kGood(0.5f, 0.85f, 0.5f, 1);
 const ImVec4 kNotice(0.95f, 0.75f, 0.3f, 1);
 
+void DrawPlayModeSelector(AllSettings& s, bool& changed)
+{
+    ImGui::SeparatorText("Play mode");
+    int mode = (s.menu.playMode < 0 || s.menu.playMode > 2) ? 0 : s.menu.playMode;
+    bool switched = false;
+    if (ImGui::RadioButton("VR First-Person (6DOF)", mode == 0)) {
+        mode = 0;
+        switched = true;
+    }
+    HelpMarker("Full 1st-person VR camera with 6DOF arms and head-locked aiming.");
+    ImGui::SameLine();
+    if (ImGui::RadioButton("VR Third-Person", mode == 1)) {
+        mode = 1;
+        switched = true;
+    }
+    HelpMarker("Over-the-shoulder VR with horizon locked to your head, right-stick pitch disabled, "
+               "vertical aim via head pitch, and horizontal aim via both right stick and head yaw.");
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Flat Vanilla", mode == 2)) {
+        mode = 2;
+        switched = true;
+    }
+    HelpMarker("Plays on a normal flat monitor with vanilla 3rd-person camera and mouse/gamepad input, "
+               "while preserving your saved VR settings for when you switch back.");
+
+    if (switched && mode != s.menu.playMode) {
+        s.menu.playMode = mode;
+        s.cam.firstPerson = (mode == 0);
+        s.cam.vrThirdPersonHeadAim = (mode == 1);
+        changed = true;
+        if (mode == 2) {
+            VRBridge_RequestXrMode(false);
+        } else if (VRBridge_IsAvailable()) {
+            VRBridgeStatus vr;
+            VRBridge_GetStatus(vr);
+            if (!vr.modeEnabled)
+                VRBridge_RequestXrMode(true);
+        }
+    }
+}
+
 void DrawCameraTab(AllSettings& s, bool& changed)
 {
+    DrawPlayModeSelector(s, changed);
     ImGui::SeparatorText("First person");
-    changed |= ImGui::Checkbox("First person camera", &s.cam.firstPerson);
+    if (ImGui::Checkbox("First person camera", &s.cam.firstPerson)) {
+        if (s.menu.playMode != 2)
+            s.menu.playMode = s.cam.firstPerson ? 0 : 1;
+        changed = true;
+    }
     changed |= ImGui::Checkbox("Show head during action cameras", &s.cam.showHeadDuringActions);
     HelpMarker("When the game swings its camera out for a kick, a vault or a grab, Chris's head pops back in so "
                "you don't see a headless body. Off keeps the head hidden no matter where the camera goes.");
@@ -1635,6 +1756,7 @@ void DrawCameraTab(AllSettings& s, bool& changed)
 
 void DrawVrTab(AllSettings& s, bool& changed)
 {
+    DrawPlayModeSelector(s, changed);
     VRBridgeStatus vr;
     VRBridge_GetStatus(vr);
 
@@ -3446,7 +3568,7 @@ void Menu_OnPresent(IDirect3DDevice9* device)
         g_autoVrDone = true;
         if (g_prefs.checkForUpdates)
             UpdateCheck_Start();
-        if (g_prefs.autoStartVr && VRBridge_IsAvailable()) {
+        if (g_prefs.playMode != 2 && g_prefs.autoStartVr && VRBridge_IsAvailable()) {
             Log_Printf("Menu: starting VR automatically (StartInVR=1)");
             VRBridge_RequestXrMode(true);
         }

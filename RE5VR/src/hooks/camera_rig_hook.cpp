@@ -916,6 +916,13 @@ std::atomic<bool> g_headFollow{ true };
 // CameraRigHook_HeadFollowDrivingCamera.
 std::atomic<bool> g_headFollowDriving{ false };
 
+// VR 3rd-person head-aiming state: vertical aim via head pitch, horizontal aim
+// via head yaw + right stick X, horizon locked.
+std::atomic<bool> g_vrThirdPersonHeadAim{ true };
+std::atomic<bool> g_tpHeadAimingNow{ false };
+std::atomic<float> g_tpHeadAimPitchVal{ 0.0f };
+std::atomic<unsigned long long> g_tpHeadAimPitchMs{ 0 };
+
 // The head's forward direction in the game camera's own frame (right, up,
 // forward), published by the render thread. Double-buffered: a torn read
 // here would be a jump in the camera - the same bug that punched holes in
@@ -7146,6 +7153,70 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
     // makes happens here rather than on a worker, so two threads are never in
     // that interface at once.
     IkSync_Pump();
+    // VR 3rd-person head-aiming: when first-person is off in VR, aiming uses
+    // head pitch for vertical aim and head yaw (additive with right stick X)
+    // for horizontal aim while stereo_test keeps the horizon locked.
+    if (controller == g_playerController) {
+        static bool s_tpWasAiming = false;
+        static float s_tpPrevHeadRightDeg = 0.0f;
+        const bool inSceneOrTheatre = StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
+        const bool tpWanted = !g_enabled && vrActive && StereoTest_IsEnabled()
+            && g_vrThirdPersonHeadAim.load(std::memory_order_relaxed) && !inSceneOrTheatre;
+        if (tpWanted) {
+            unsigned char aimFlag = 0;
+            const bool aiming = TryRead(&aimFlag, controller + kOffControllerAimFlag, sizeof(aimFlag)) && aimFlag == 1;
+            unsigned char* tpChar = nullptr;
+            XRBridgeEyeView hl, hr;
+            const bool haveHead = aiming && VRBridge_GetEyeViews(hl, hr);
+            if (aiming && haveHead && TryRead(&tpChar, controller + kOffControllerCharacter, sizeof(tpChar)) && tpChar) {
+                float fwdY = (hl.rotationDelta[7] + hr.rotationDelta[7]) * 0.5f;
+                if (fwdY > 1.0f) fwdY = 1.0f;
+                if (fwdY < -1.0f) fwdY = -1.0f;
+                const float headPitchDeg = std::asin(fwdY) * (180.0f / kPi);
+                float pitchVal = -headPitchDeg / kAimPitchDegPerUnit;
+                if (pitchVal > 1.0f) pitchVal = 1.0f;
+                if (pitchVal < -1.0f) pitchVal = -1.0f;
+                g_tpHeadAimPitchVal.store(pitchVal, std::memory_order_relaxed);
+                g_tpHeadAimPitchMs.store(GetTickCount64(), std::memory_order_relaxed);
+
+                const float fx = hl.rotationDelta[6] + hr.rotationDelta[6];
+                const float fz = hl.rotationDelta[8] + hr.rotationDelta[8];
+                const float rx = hl.rotationDelta[0] + hr.rotationDelta[0];
+                const float rz = hl.rotationDelta[2] + hr.rotationDelta[2];
+                const float uy = hl.rotationDelta[4] + hr.rotationDelta[4];
+                const float flatF = std::sqrt(fx * fx + fz * fz);
+                float headRightDeg = 0.0f;
+                bool validYaw = false;
+                if (flatF >= 1.20f && uy > 1.0f) {
+                    headRightDeg = std::atan2(fx, fz) * 180.0f / kPi;
+                    validYaw = true;
+                } else if (rx * rx + rz * rz > 1e-4f) {
+                    headRightDeg = std::atan2(-rz, rx) * 180.0f / kPi;
+                    validYaw = true;
+                }
+                if (validYaw) {
+                    if (!s_tpWasAiming) {
+                        s_tpPrevHeadRightDeg = headRightDeg;
+                        s_tpWasAiming = true;
+                    } else {
+                        const float deltaRightDeg = WrapDeg180(headRightDeg - s_tpPrevHeadRightDeg);
+                        s_tpPrevHeadRightDeg = headRightDeg;
+                        if (std::fabs(deltaRightDeg) > 1e-4f && std::fabs(deltaRightDeg) < 45.0f)
+                            TurnBodyBy(tpChar, -deltaRightDeg);
+                    }
+                }
+                g_tpHeadAimingNow.store(true, std::memory_order_release);
+            } else {
+                s_tpWasAiming = false;
+                g_tpHeadAimingNow.store(false, std::memory_order_release);
+                g_tpHeadAimPitchMs.store(0, std::memory_order_relaxed);
+            }
+        } else {
+            s_tpWasAiming = false;
+            g_tpHeadAimingNow.store(false, std::memory_order_release);
+            g_tpHeadAimPitchMs.store(0, std::memory_order_relaxed);
+        }
+    }
     if (!g_enabled) {
         if (controller == g_playerController)
             g_playerInThirdPersonAction.store(false, std::memory_order_release);
@@ -9651,15 +9722,25 @@ void AimAnglesWritten(unsigned char* aimStruct)
     g_aimStruct.store(aimStruct, std::memory_order_relaxed);
     g_aimStructMs.store(GetTickCount64(), std::memory_order_relaxed);
 
-    // Absolute pitch (2026-09-17). The run paired the stored value against the
-    // angle it produces: it is linear and inverted, saturating at exactly
-    // 1.0000 when the rig sits at -50.1 degrees, so a degree is a fiftieth of a
-    // unit and the whole range is one number. That is everything absolute
-    // pointing needs on this axis - no servo, no debt, no learned gain. Write
-    // where the controller points and the gun is there this frame.
-    // Disable Capcom's canned aim pitch animation: keep value 0.0f so Capcom never pitches or bends the upper body!
-    const float value = 0.0f;
-    TryWrite(aimStruct + 0x4B8, &value, sizeof(value));
+    const unsigned long long tpMs = g_tpHeadAimPitchMs.load(std::memory_order_relaxed);
+    if (tpMs && GetTickCount64() - tpMs <= 200 && !g_enabled
+        && g_vrActive.load(std::memory_order_relaxed) && StereoTest_IsEnabled()) {
+        const float v = g_tpHeadAimPitchVal.load(std::memory_order_relaxed);
+        TryWrite(aimStruct + 0x4B8, &v, sizeof(v));
+    }
+#if RE5VR_DIAGNOSTICS
+    if (g_enabled) {
+        // Absolute pitch (2026-09-17). The run paired the stored value against the
+        // angle it produces: it is linear and inverted, saturating at exactly
+        // 1.0000 when the rig sits at -50.1 degrees, so a degree is a fiftieth of a
+        // unit and the whole range is one number. That is everything absolute
+        // pointing needs on this axis - no servo, no debt, no learned gain. Write
+        // where the controller points and the gun is there this frame.
+        // Disable Capcom's canned aim pitch animation: keep value 0.0f so Capcom never pitches or bends the upper body!
+        const float value = 0.0f;
+        TryWrite(aimStruct + 0x4B8, &value, sizeof(value));
+    }
+#endif
 
     // Yaw's number is not an angle at all - see the log run - so it is only
     // watched here, paired with how far the gun's bearing moved in the same
@@ -9782,9 +9863,19 @@ __declspec(naked) void AimAnglesHook_Stub()
     __asm {
         pushad
         pushfd
+        sub esp, 0x40
+        movdqu [esp + 0x00], xmm0
+        movdqu [esp + 0x10], xmm1
+        movdqu [esp + 0x20], xmm2
+        movdqu [esp + 0x30], xmm3
         push esi
         call g_callAimAnglesWritten
         add esp, 4
+        movdqu xmm3, [esp + 0x30]
+        movdqu xmm2, [esp + 0x20]
+        movdqu xmm1, [esp + 0x10]
+        movdqu xmm0, [esp + 0x00]
+        add esp, 0x40
         popfd
         popad
         jmp g_aimAnglesTrampoline
@@ -11402,23 +11493,28 @@ void CameraRigHook_Install()
                     hrSt == MH_OK ? "OK" : "FAILED", static_cast<int>(hrSt), sig[0], sig[1], sig[2], sig[3],
                     sig[4], sig[5], sig[6], sig[7]);
         }
+#endif
 
-        // The aim angles at their source. One instruction after the integrator
-        // stores the pitch, where esi still holds the struct both angles live
-        // in. Read-only, and developer builds only until it is doing something
-        // worth a player's risk.
+        // The aim angles at their source (also used in Release builds for VR 3rd-person
+        // head-pitch aiming). Verify the expected prologue bytes before hooking.
         if (!g_aimAnglesHooked) {
             void* aimAngles = reinterpret_cast<void*>(moduleBase + 0x7879B2);
-            MH_STATUS aaSt
-                = MH_CreateHook(aimAngles, reinterpret_cast<void*>(&AimAnglesHook_Stub), &g_aimAnglesTrampoline);
-            if (aaSt == MH_OK || aaSt == MH_ERROR_ALREADY_CREATED)
-                aaSt = enableHook(aimAngles);
-            g_aimAnglesHooked = aaSt == MH_OK;
-            if (g_aimAnglesHooked || sayIt)
-                Log_Printf("CameraRigHook_Install: aim angle capture at exe+7879B2 -> %s (%d)",
-                    g_aimAnglesHooked ? "OK" : "FAILED", static_cast<int>(aaSt));
+            const unsigned char kExpectedAimAngles[6] = { 0x8B, 0x0D, 0xB4, 0x27, 0x1B, 0x01 };
+            unsigned char actualAimAngles[6] = {};
+            if (TryRead(actualAimAngles, aimAngles, sizeof(actualAimAngles))
+                && std::memcmp(actualAimAngles, kExpectedAimAngles, sizeof(kExpectedAimAngles)) == 0) {
+                MH_STATUS aaSt
+                    = MH_CreateHook(aimAngles, reinterpret_cast<void*>(&AimAnglesHook_Stub), &g_aimAnglesTrampoline);
+                if (aaSt == MH_OK || aaSt == MH_ERROR_ALREADY_CREATED)
+                    aaSt = enableHook(aimAngles);
+                g_aimAnglesHooked = aaSt == MH_OK;
+                if (g_aimAnglesHooked || sayIt)
+                    Log_Printf("CameraRigHook_Install: aim angle hook at exe+7879B2 -> %s (%d)",
+                        g_aimAnglesHooked ? "OK" : "FAILED", static_cast<int>(aaSt));
+            } else if (sayIt) {
+                Log_Printf("CameraRigHook_Install: aim angle bytes mismatch at exe+7879B2 - skipped");
+            }
         }
-#endif
     }
 
     {
@@ -13715,6 +13811,7 @@ CameraRigSettings CameraRigHook_GetSettings()
     s.aimWalkCommit = g_aimWalkCommit.load(std::memory_order_relaxed);
     s.aimWalkCommitHz = g_aimWalkCommitHz.load(std::memory_order_relaxed);
     s.aimWalkThirdPerson = g_aimWalkThirdPerson.load(std::memory_order_relaxed);
+    s.vrThirdPersonHeadAim = g_vrThirdPersonHeadAim.load(std::memory_order_relaxed);
     s.flatFovDeg = g_flatFovDeg;
     s.flatEyeUp = g_flatEye.up;
     s.flatEyeAhead = g_flatEye.ahead;
@@ -13756,6 +13853,7 @@ void CameraRigHook_ApplySettings(const CameraRigSettings& in)
     flag(g_tpJumping, s.tpJumping, old.tpJumping, "3rd-person jumping / climbing");
     flag(g_tpDoorsAndChests, s.tpDoorsAndChests, old.tpDoorsAndChests, "3rd-person doors & chests");
     flag(g_tpKnockdown, s.tpKnockdown, old.tpKnockdown, "3rd-person knocked down");
+    flag(g_vrThirdPersonHeadAim, s.vrThirdPersonHeadAim, old.vrThirdPersonHeadAim, "VR 3rd-person head aiming");
     const bool refuseMelee = s.holdViewInMelee && !(s.thirdPersonActions && s.tpActionSequences);
     meleecam::SetOn(refuseMelee);
     actioncam::Set(0, refuseMelee || CameraRigHook_IsGunMeleeFirstPersonActive());
@@ -13839,4 +13937,9 @@ void CameraRigHook_GetStatus(CameraRigStatus& out)
     out.headCutaways = g_headShownEvents.load(std::memory_order_relaxed);
     out.watchdogRestores = g_watchdogRestores.load(std::memory_order_relaxed);
     out.flickerLockouts = g_headLockouts.load(std::memory_order_relaxed);
+}
+
+bool CameraRigHook_IsThirdPersonHeadAiming()
+{
+    return g_tpHeadAimingNow.load(std::memory_order_acquire);
 }
