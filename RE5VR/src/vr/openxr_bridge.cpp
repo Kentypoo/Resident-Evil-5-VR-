@@ -190,7 +190,7 @@ std::atomic<XRBridgePoseId> g_slotPoseId[2] = {};
 std::atomic<bool> g_directAddonSubmit{ true };
 // How long the submit thread may wait for the addon's GPU work rather than
 // skip a frame. Bounded on purpose - see the header note on maxWaitMs.
-constexpr double kDirectSubmitWaitMs = 3.0;
+constexpr double kDirectSubmitWaitMs = 5.0;
 // Pose tagged per ADDON slot (the direct path's equivalent of g_slotPoseId).
 std::atomic<XRBridgePoseId> g_addonSlotPoseId[2] = {};
 // Which pose each SWAPCHAIN image currently holds. Runtimes hand out images
@@ -2976,6 +2976,14 @@ void XrSubmitOneFrame()
                 }
 
                 if (acquired[0] && acquired[1]) {
+                    static uint32_t s_lastCopiedIdx[2] = { 0, 0 };
+                    static bool s_haveLastCopied = false;
+                    static XrSwapchain s_lastSwapchainHandle = XR_NULL_HANDLE;
+                    if (g_xrSwapchain[0] != s_lastSwapchainHandle) {
+                        s_lastSwapchainHandle = g_xrSwapchain[0];
+                        s_haveLastCopied = false;
+                    }
+
                     int addonSlot = -1;
                     uint64_t addonPose = 0;
                     bool copied = false;
@@ -2984,13 +2992,16 @@ void XrSubmitOneFrame()
                     // A bounded wait, not a skip: on this thread a skip costs
                     // a whole displayed frame (that is what made the first
                     // direct-submit attempt slower than the staged path), so
-                    // spending up to 3 ms waiting for the GPU is the cheaper
+                    // spending up to 5 ms waiting for the GPU is the cheaper
                     // trade by a wide margin.
                     if (D3D12AddonBridge_CopyToEyeSlots(g_d3d11Context,
                             g_xrSwapchainImages[kEyeLeft][imageIndex[kEyeLeft]].texture,
                             g_xrSwapchainImages[kEyeRight][imageIndex[kEyeRight]].texture,
                             g_eyeWidth, g_eyeHeight, &addonSlot, kDirectSubmitWaitMs, &copied, &addonPose)
                         && addonSlot >= 0 && copied) {
+                        s_lastCopiedIdx[0] = imageIndex[0];
+                        s_lastCopiedIdx[1] = imageIndex[1];
+                        s_haveLastCopied = true;
                         // Pose the game rendered THIS addon frame with.
                         const XRBridgePoseId tagged = (addonPose != 0) ? addonPose :
                             g_addonSlotPoseId[addonSlot].load(std::memory_order_acquire);
@@ -3033,13 +3044,24 @@ void XrSubmitOneFrame()
                             }
                         }
                     } else {
-                        // Nothing was written into the images we acquired, so
-                        // they still hold whatever frame was last put there -
-                        // and swapchain images cycle, so that is not the most
-                        // recent one. Submitting a fresh pose for old pixels
-                        // is what made this path hitch while turning. Use the
-                        // pose those pixels really were rendered with, and the
-                        // compositor reprojects them correctly instead.
+                        // Nothing was written by the addon bridge this tick. Copy
+                        // the most recent complete swapchain image into the newly
+                        // acquired slot so the compositor never shows an unwritten
+                        // or cleared swapchain texture, and keep the matching pose.
+                        if (s_haveLastCopied && g_d3d11Context) {
+                            for (int eye = 0; eye < 2; ++eye) {
+                                if (imageIndex[eye] != s_lastCopiedIdx[eye]
+                                    && s_lastCopiedIdx[eye] < g_xrSwapchainImages[eye].size()
+                                    && imageIndex[eye] < g_xrSwapchainImages[eye].size()) {
+                                    g_d3d11Context->CopyResource(
+                                        g_xrSwapchainImages[eye][imageIndex[eye]].texture,
+                                        g_xrSwapchainImages[eye][s_lastCopiedIdx[eye]].texture);
+                                    g_imagePoseId[eye][imageIndex[eye] % kMaxSwapchainImages] =
+                                        g_imagePoseId[eye][s_lastCopiedIdx[eye] % kMaxSwapchainImages];
+                                }
+                            }
+                            g_d3d11Context->Flush();
+                        }
                         bool heldValid = false;
                         for (int eye = 0; eye < 2; ++eye) {
                             const XRBridgePoseId held = g_imagePoseId[eye][imageIndex[eye] % kMaxSwapchainImages];
