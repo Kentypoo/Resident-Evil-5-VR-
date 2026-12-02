@@ -266,12 +266,20 @@ void ApplySettings(const AllSettings& in)
         cam.vrThirdPersonHeadAim = false;
         CameraRigHook_ApplySettings(cam);
 
+        VRBridgeStatus vr;
+        VRBridge_GetStatus(vr);
+        const bool keepVrSessionForFrame = vr.modeEnabled;
+
         StereoSettings st = norm.stereo;
         st.stereoEnabled = StereoTest_IsEnabled();
         StereoTest_ApplySettings(st);
+        StereoTest_SetForceTheatre(keepVrSessionForFrame);
         VRBridge_ApplySettings(norm.vr);
         RenderSize_ApplySettings(norm.res);
-        XrInput_SetSettings(MakeNoMotionXrSettings(norm.xrInput, /*gamepadMode=*/false, /*xrEnabled=*/false));
+        // Keep Steam Frame controllers working as a pure Xbox 360 gamepad (and L3+R3
+        // menu chord) whenever an OpenXR session is active in Flat Vanilla.
+        XrInput_SetSettings(MakeNoMotionXrSettings(norm.xrInput, /*gamepadMode=*/keepVrSessionForFrame,
+            /*xrEnabled=*/keepVrSessionForFrame && norm.xrInput.enabled));
         InputBlock_SetDisableGameMouse(false);
         ArmIk_SetReachAllowance(norm.xrInput.armIkReachAllowanceM);
         IkSync_SetSettings(norm.ikSync);
@@ -286,11 +294,6 @@ void ApplySettings(const AllSettings& in)
             TremorPatch_SetOn(false);
         PartnerCollision_SetDisabled(false);
 
-        VRBridgeStatus vr;
-        VRBridge_GetStatus(vr);
-        if (vr.modeEnabled)
-            VRBridge_RequestXrMode(false);
-
         g_prefs = norm.menu;
         return;
     }
@@ -298,6 +301,7 @@ void ApplySettings(const AllSettings& in)
     if (g_wasFlatVanilla) {
         PartnerCollision_SetDisabled(g_savedPartnerNoBump);
         g_wasFlatVanilla = false;
+        StereoTest_SetForceTheatre(false);
         if (VRBridge_IsAvailable()) {
             VRBridgeStatus vr;
             VRBridge_GetStatus(vr);

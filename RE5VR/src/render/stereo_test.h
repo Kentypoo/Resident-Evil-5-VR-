@@ -70,6 +70,10 @@ void StereoTest_SetEnabled(bool enabled);
 // Reset the anchored orientation of the theatre screen so it hangs directly in front of the new heading.
 void StereoTest_RecenterTheatre();
 
+// Hold 2D Theatre mode on (used by Flat Vanilla while an OpenXR session is active
+// so Steam Frame controllers keep working as an Xbox gamepad and L3+R3 opens the menu).
+void StereoTest_SetForceTheatre(bool on);
+
 // The real backbuffer aspect (width / height), or 16:9 before the first
 // frame has been seen. Authoritative, unlike inferring it from whatever
 // camera matrix a pass happened to leave cached - see FirstPersonVerticalFov.

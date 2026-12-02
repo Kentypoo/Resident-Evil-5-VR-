@@ -3193,6 +3193,15 @@ void StereoTest_ToggleTheatre()
     Log_Printf("Theatre: %s by hand", g_theatreForced ? "held ON" : "let go, back to deciding for itself");
 }
 
+void StereoTest_SetForceTheatre(bool on)
+{
+    if (g_theatreForced == on)
+        return;
+    g_theatreForced = on;
+    g_haveScreenAnchor = false;
+    Log_Printf("Theatre: %s (play mode)", on ? "forced ON (Flat Vanilla)" : "released, back to auto");
+}
+
 bool StereoTest_TheatreHeld()
 {
     return g_theatreForced;
