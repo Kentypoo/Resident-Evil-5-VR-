@@ -2286,9 +2286,9 @@ bool TheatreNow()
         } else {
             s_backSince = 0;
         }
-        // A second of both, so a single frame of HUD inside a scene does not
+        // Briefly confirm both, so a single frame of HUD inside a scene does not
         // drop the screen in the middle of it.
-        if (s_backSince && now - s_backSince > 1000) {
+        if (s_backSince && now - s_backSince > 250) {
             s_backSince = 0;
             g_theatreForced = false;
             g_haveScreenAnchor = false;
@@ -2478,7 +2478,7 @@ bool TheatreNow()
     } else if (s_on) {
         if (!s_leaveAt)
             s_leaveAt = now;
-        if (now - s_leaveAt > 400) {
+        if (now - s_leaveAt > 35) {
             s_on = false;
             s_leaveAt = 0;
             // Taken again next time, so the screen is always in front of you

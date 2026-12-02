@@ -3517,7 +3517,7 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     // nearest candidate is not enough, because "nearest" is whoever is left
     // when the real player is not measurable, and a wrong latch here would
     // stick.
-    if (!g_playerSkeleton.valid && track->skel.valid && track->distance < kPlayerLatchDistance) {
+    if (g_enabled && !g_playerSkeleton.valid && track->skel.valid && track->distance < kPlayerLatchDistance) {
         g_playerSkeleton = track->skel;
         g_playerSkeletonSeenMs = now;
         Log_Printf("CameraRigHook: the player is the skeleton with %d joints, head at index %d, face %.1f "
@@ -3528,7 +3528,7 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     // runs on a real measurement: an unmeasured frame (an odd pose failing
     // the plausibility check) is no evidence either way.
     if (controller == g_playerController && track->distance < 1e8f) {
-        if (track->distance <= kPlayerKeepDistance || CameraRigHook_IsCurrentPlayerInThirdPersonAction())
+        if (track->distance <= kPlayerKeepDistance || !g_enabled || CameraRigHook_IsCurrentPlayerInThirdPersonAction())
             g_playerFarSinceMs = 0;
         else if (!g_playerFarSinceMs)
             g_playerFarSinceMs = now;
@@ -3539,7 +3539,8 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
             current = &t;
     }
     const bool currentHolds = current && !(g_playerFarSinceMs && now - g_playerFarSinceMs >= kPlayerSwitchDelayMs);
-    if (best && best->distance < kPlayerEyeMaxDistance && best->controller != g_playerController) {
+    const float maxPickDist = g_enabled ? kPlayerEyeMaxDistance : 350.0f;
+    if (best && best->distance < maxPickDist && best->controller != g_playerController) {
         if (currentHolds) {
             if (now - g_lastHoldLogMs >= 5000) {
                 g_lastHoldLogMs = now;

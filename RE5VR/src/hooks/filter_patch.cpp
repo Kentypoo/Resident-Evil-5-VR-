@@ -273,11 +273,11 @@ void FilterPatch_SetHazeRemoved(bool removed)
 bool FilterPatch_IsMoviePlaying()
 {
     const unsigned long long ms = g_lastMovieDrawMs.load(std::memory_order_relaxed);
-    return ms != 0 && (GetTickCount64() - ms) < 350ull;
+    return ms != 0 && (GetTickCount64() - ms) < 80ull;
 }
 
 bool FilterPatch_IsCinemaScopeActive()
 {
     const unsigned long long ms = g_lastCinemaScopeMs.load(std::memory_order_relaxed);
-    return ms != 0 && (GetTickCount64() - ms) < 400ull;
+    return ms != 0 && (GetTickCount64() - ms) < 80ull;
 }

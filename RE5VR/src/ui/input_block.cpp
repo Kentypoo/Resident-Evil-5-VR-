@@ -1656,6 +1656,97 @@ bool ReadDiPad(XINPUT_STATE* out)
     return true;
 }
 
+typedef unsigned char(__fastcall* TitleCheckStart_t)(void* self, void* edxUnused);
+TitleCheckStart_t oTitleCheckStart = nullptr;
+
+unsigned char TryTitleAnyButton(void* self, bool vrTriggerEdge, unsigned int* outSlot)
+{
+    if (!self)
+        return 0;
+    __try {
+        auto* base = static_cast<unsigned char*>(self);
+        if (base[0x5DC] != 0)
+            return 0;
+        for (unsigned int i = 0; i < 2; ++i) {
+            unsigned int newlyPressed = 0;
+            std::memcpy(&newlyPressed, base + 0x198 + i * 0x2C0, sizeof(newlyPressed));
+            if ((newlyPressed & 0xF008u) != 0) {
+                std::memcpy(base + 0x5D8, &i, sizeof(i));
+                if (outSlot)
+                    *outSlot = i;
+                return 1;
+            }
+        }
+        if (vrTriggerEdge) {
+            const unsigned int slot0 = 0;
+            std::memcpy(base + 0x5D8, &slot0, sizeof(slot0));
+            if (outSlot)
+                *outSlot = 0;
+            return 1;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return 0;
+}
+
+unsigned char __fastcall hkTitleCheckStart(void* self, void* edxUnused)
+{
+    if (g_blocking.load(std::memory_order_relaxed))
+        return 0;
+    const unsigned char orig = oTitleCheckStart ? oTitleCheckStart(self, edxUnused) : 0;
+    if (orig)
+        return orig;
+
+    static bool s_prevTrig = false;
+    static ULONGLONG s_lastCallMs = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (s_lastCallMs == 0 || now - s_lastCallMs > 500ull)
+        s_prevTrig = false;
+    s_lastCallMs = now;
+
+    bool vrTriggerEdge = false;
+    XINPUT_GAMEPAD vr = {};
+    if (XrInput_GetPad(&vr)) {
+        const bool trigDown = vr.bRightTrigger > 128;
+        vrTriggerEdge = trigDown && !s_prevTrig;
+        s_prevTrig = trigDown;
+    } else {
+        s_prevTrig = false;
+    }
+
+    unsigned int slot = 0;
+    if (TryTitleAnyButton(self, vrTriggerEdge, &slot)) {
+        static bool s_logged = false;
+        if (!s_logged) {
+            s_logged = true;
+            Log_Printf("InputBlock: title screen advanced via any-button XInput hook (slot %u)", slot);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+void InstallTitleAnyButtonHook()
+{
+    constexpr DWORD kRvaTitleCheckStart = 0x399A60;
+    constexpr BYTE kExpectedPrologue[16] = {
+        0x80, 0xB9, 0xDC, 0x05, 0x00, 0x00, 0x00, 0x75,
+        0x21, 0x8B, 0x15, 0x40, 0x9C, 0x24, 0x01, 0x33
+    };
+    const uintptr_t moduleBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    void* target = reinterpret_cast<void*>(moduleBase + kRvaTitleCheckStart);
+    if (!moduleBase || std::memcmp(target, kExpectedPrologue, sizeof(kExpectedPrologue)) != 0) {
+        Log_Printf("InputBlock: title any-button hook prologue mismatch at exe+%lX", kRvaTitleCheckStart);
+        return;
+    }
+    MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&hkTitleCheckStart),
+        reinterpret_cast<void**>(&oTitleCheckStart));
+    if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+        st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
+    Log_Printf("InputBlock: title any-button hook at exe+399A60 -> %d", static_cast<int>(st));
+}
+
 } // namespace
 
 void InputBlock_SetDisableGameMouse(bool disable)
@@ -1686,6 +1777,7 @@ void InputBlock_Install()
     InstallDirectInput();
     InstallXInput();
     InstallWin32();
+    InstallTitleAnyButtonHook();
 }
 
 void InputBlock_SetBlocking(bool blocking)
