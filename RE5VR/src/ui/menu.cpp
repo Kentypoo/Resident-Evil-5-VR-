@@ -3619,7 +3619,13 @@ void Menu_OnPresent(IDirect3DDevice9* device)
         g_autoVrDone = true;
         if (g_prefs.checkForUpdates)
             UpdateCheck_Start();
-        if (g_prefs.playMode != 2 && g_prefs.autoStartVr && VRBridge_IsAvailable()) {
+        if (g_prefs.autoStartVr && VRBridge_IsAvailable()) {
+            if (g_prefs.playMode == 2) {
+                AllSettings s = CaptureSettings();
+                s.menu.playMode = 0;
+                ApplySettings(s);
+                SaveSettings(s);
+            }
             Log_Printf("Menu: starting VR automatically (StartInVR=1)");
             VRBridge_RequestXrMode(true);
         }

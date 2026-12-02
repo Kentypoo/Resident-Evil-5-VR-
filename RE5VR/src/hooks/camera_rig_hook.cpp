@@ -245,9 +245,7 @@ bool GameIsDrivingTheCamera();
 
 void KeepTheRigCollapsed()
 {
-    const bool fp = g_enabled;
-    const bool tp = IsVrThirdPersonCameraOffsetActive();
-    if ((!fp && !tp) || !CameraRigHook_GetPlayerController()
+    if (!g_enabled || !CameraRigHook_GetPlayerController()
         || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
         || StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying())
         return;
@@ -433,46 +431,16 @@ bool IsVrThirdPersonCameraOffsetActive();
 
 void ApplyOverride(void* structBase)
 {
-    if (!structBase)
+    if (!g_enabled || !structBase)
         return;
     unsigned char* base = static_cast<unsigned char*>(structBase);
-    if (g_enabled) {
-        *reinterpret_cast<float*>(base + kOffHorizontalDistance) = g_targetHorizontalDistance;
-        *reinterpret_cast<float*>(base + kOffVerticalDistance) = g_targetVerticalDistance;
-        *reinterpret_cast<float*>(base + kOffDistance) = g_targetDistance;
-        *reinterpret_cast<float*>(base + kOffHorizontalAdjust) = g_targetHorizontalAdjust;
-        *reinterpret_cast<float*>(base + kOffVerticalAdjust) = g_targetVerticalAdjust;
-        *reinterpret_cast<float*>(base + kOffAngle) = g_targetAngle;
-        *reinterpret_cast<float*>(base + kOffFOV) = g_targetFOV;
-        return;
-    }
-    // VR Third-Person: shift Capcom's native camera rig ~3 ft (90 cm) to the right
-    // so Chris is cleanly out of the center of view, and add 6DOF headset lean
-    // natively to the game camera using stored original values (idempotent across
-    // both stub hits and KeepTheRigCollapsed so the camera never oscillates).
-    if (IsVrThirdPersonCameraOffsetActive()) {
-        const int n = g_liveCount.load(std::memory_order_relaxed);
-        const LiveBase* entry = nullptr;
-        for (int i = 0; i < n; ++i) {
-            if (g_liveBases[i].base == structBase && g_liveBases[i].haveOrig) {
-                entry = &g_liveBases[i];
-                break;
-            }
-        }
-        if (!entry)
-            return;
-        float lean[3] = { 0.0f, 0.0f, 0.0f };
-        StereoTest_GetThirdPersonLean(lean);
-        constexpr float kThirdPersonRightOffsetCm = 90.0f; // ~3 feet to the right
-        const float rightShift = kThirdPersonRightOffsetCm + lean[0];
-        // In RE5's camera struct, negative HDist/HAdj is to Chris's RIGHT.
-        *reinterpret_cast<float*>(base + kOffHorizontalDistance) = entry->origHDist - rightShift;
-        *reinterpret_cast<float*>(base + kOffHorizontalAdjust) = entry->origHAdj - rightShift;
-        *reinterpret_cast<float*>(base + kOffVerticalDistance) = entry->origVDist + lean[1];
-        *reinterpret_cast<float*>(base + kOffVerticalAdjust) = entry->origVAdj + lean[1];
-        const float nextDist = entry->origDist + lean[2];
-        *reinterpret_cast<float*>(base + kOffDistance) = nextDist < -25.0f ? nextDist : -25.0f;
-    }
+    *reinterpret_cast<float*>(base + kOffHorizontalDistance) = g_targetHorizontalDistance;
+    *reinterpret_cast<float*>(base + kOffVerticalDistance) = g_targetVerticalDistance;
+    *reinterpret_cast<float*>(base + kOffDistance) = g_targetDistance;
+    *reinterpret_cast<float*>(base + kOffHorizontalAdjust) = g_targetHorizontalAdjust;
+    *reinterpret_cast<float*>(base + kOffVerticalAdjust) = g_targetVerticalAdjust;
+    *reinterpret_cast<float*>(base + kOffAngle) = g_targetAngle;
+    *reinterpret_cast<float*>(base + kOffFOV) = g_targetFOV;
 }
 
 // Called from the naked stub below with EDX (the struct base) pushed as

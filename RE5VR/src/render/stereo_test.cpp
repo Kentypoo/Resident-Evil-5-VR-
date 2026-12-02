@@ -1589,14 +1589,16 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const bool roomscaleCapsuleActive = !tpActionShift && haveBodyEye && XrInput_GetSettings().roomStep;
             float eyeShiftWorld[3] = { 0.0f, 0.0f, 0.0f };
             if (tpMode) {
-                // Keep basis.camPos 100% locked to baseBasis.camPos so RE5's Z-prepass,
-                // shadows, and main color pass never diverge (zero flickering/double-image).
-                // Publish (dx, dy, dz) so camera_rig_hook applies the 6DOF lean natively to
-                // RE5's 3rd-person camera rig.
-                g_tpLeanX.store(std::clamp(dx, -120.0f, 120.0f), std::memory_order_relaxed);
-                g_tpLeanY.store(std::clamp(dy, -100.0f, 100.0f), std::memory_order_relaxed);
-                g_tpLeanZ.store(std::clamp(dz, -120.0f, 120.0f), std::memory_order_relaxed);
-                g_haveTpLean.store(true, std::memory_order_release);
+                // VR Third-Person: shift the stereo camera ~3 ft (90 cm) to the right so
+                // Chris is cleanly out of the center of view, and add full 1:1 6DOF headset
+                // leaning (left/right/up/down/forward/back) without moving Chris.
+                constexpr float kThirdPersonRightOffsetCm = 90.0f;
+                const float totalRight = kThirdPersonRightOffsetCm + dx;
+                for (int i = 0; i < 3; ++i) {
+                    eyeShiftWorld[i] = baseBasis.right[i] * totalRight + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
+                    basis.camPos[i] += eyeShiftWorld[i];
+                }
+                g_haveTpLean.store(false, std::memory_order_release);
             } else if (tpActionShift) {
                 g_haveTpLean.store(false, std::memory_order_release);
                 // During 1st-person 3rd-person actions, leave baseBasis.camPos at Capcom's 3rd-person camera.
