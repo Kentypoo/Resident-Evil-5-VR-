@@ -35,7 +35,12 @@ constexpr size_t kIDirect3DDevice9_CreateQuery = 118;
 constexpr size_t kIDirect3DQuery9_Issue = 6;
 constexpr size_t kIDirect3DQuery9_GetData = 7;
 constexpr int kMaxQueryType = 16;
-constexpr DWORD kForcedVisiblePixels = 0x00100000; // far above any "is it visible" threshold
+// Returning 1 pixel (instead of 0x00100000 = 1,048,576) still passes RE5's
+// geometry occlusion visibility test (pixels > 0) while preventing RE5's
+// sun-glare / corona / red atmospheric bloom shaders (which scale intensity
+// by visible sun-disk pixels) from blowing out the entire sky and erasing
+// the clouds!
+constexpr DWORD kForcedVisiblePixels = 1;
 
 typedef HRESULT(WINAPI* CreateQuery_t)(IDirect3DDevice9* This, D3DQUERYTYPE Type, IDirect3DQuery9** ppQuery);
 CreateQuery_t g_origCreateQuery = nullptr;

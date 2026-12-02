@@ -240,11 +240,14 @@ std::atomic<int> g_diagSamplesRemaining{0};
 //                                       in the frame; we need a hook after
 //                                       that copy, not after this one.
 void ApplyOverride(void* structBase); // defined below
+bool IsVrThirdPersonCameraOffsetActive(); // defined below
 bool GameIsDrivingTheCamera();
 
 void KeepTheRigCollapsed()
 {
-    if (!g_enabled || !CameraRigHook_GetPlayerController()
+    const bool fp = g_enabled;
+    const bool tp = IsVrThirdPersonCameraOffsetActive();
+    if ((!fp && !tp) || !CameraRigHook_GetPlayerController()
         || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
         || StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying())
         return;
@@ -310,6 +313,12 @@ struct LiveBase {
     void* base;
     bool aim;
     unsigned long long lastHitMs;
+    bool haveOrig;
+    float origHDist;
+    float origVDist;
+    float origDist;
+    float origHAdj;
+    float origVAdj;
 };
 LiveBase g_liveBases[kMaxLiveBases] = {};
 std::atomic<int> g_liveCount{0};
@@ -333,10 +342,30 @@ constexpr unsigned long long kLiveBaseExpiryMs = 250;
 void RememberLiveBase(void* structBase, bool aim)
 {
     const unsigned long long now = GetTickCount64();
+    const unsigned char* b = static_cast<const unsigned char*>(structBase);
+    float oHDist = 0.0f, oVDist = 0.0f, oDist = 0.0f, oHAdj = 0.0f, oVAdj = 0.0f;
+    bool gotOrig = false;
+    __try {
+        oHDist = *reinterpret_cast<const float*>(b + kOffHorizontalDistance);
+        oVDist = *reinterpret_cast<const float*>(b + kOffVerticalDistance);
+        oDist = *reinterpret_cast<const float*>(b + kOffDistance);
+        oHAdj = *reinterpret_cast<const float*>(b + kOffHorizontalAdjust);
+        oVAdj = *reinterpret_cast<const float*>(b + kOffVerticalAdjust);
+        gotOrig = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
     const int n = g_liveCount.load(std::memory_order_relaxed);
     for (int i = 0; i < n; ++i) {
         if (g_liveBases[i].base == structBase) {
             g_liveBases[i].lastHitMs = now;
+            if (gotOrig) {
+                g_liveBases[i].origHDist = oHDist;
+                g_liveBases[i].origVDist = oVDist;
+                g_liveBases[i].origDist = oDist;
+                g_liveBases[i].origHAdj = oHAdj;
+                g_liveBases[i].origVAdj = oVAdj;
+                g_liveBases[i].haveOrig = true;
+            }
             return;
         }
     }
@@ -344,6 +373,12 @@ void RememberLiveBase(void* structBase, bool aim)
         g_liveBases[n].base = structBase;
         g_liveBases[n].aim = aim;
         g_liveBases[n].lastHitMs = now;
+        g_liveBases[n].origHDist = oHDist;
+        g_liveBases[n].origVDist = oVDist;
+        g_liveBases[n].origDist = oDist;
+        g_liveBases[n].origHAdj = oHAdj;
+        g_liveBases[n].origVAdj = oVAdj;
+        g_liveBases[n].haveOrig = gotOrig;
         g_liveCount.store(n + 1, std::memory_order_relaxed);
     }
 }
@@ -413,20 +448,30 @@ void ApplyOverride(void* structBase)
     }
     // VR Third-Person: shift Capcom's native camera rig ~3 ft (90 cm) to the right
     // so Chris is cleanly out of the center of view, and add 6DOF headset lean
-    // natively to the game camera so Z-prepass, shadows, and color stay 100% locked.
+    // natively to the game camera using stored original values (idempotent across
+    // both stub hits and KeepTheRigCollapsed so the camera never oscillates).
     if (IsVrThirdPersonCameraOffsetActive()) {
+        const int n = g_liveCount.load(std::memory_order_relaxed);
+        const LiveBase* entry = nullptr;
+        for (int i = 0; i < n; ++i) {
+            if (g_liveBases[i].base == structBase && g_liveBases[i].haveOrig) {
+                entry = &g_liveBases[i];
+                break;
+            }
+        }
+        if (!entry)
+            return;
         float lean[3] = { 0.0f, 0.0f, 0.0f };
         StereoTest_GetThirdPersonLean(lean);
         constexpr float kThirdPersonRightOffsetCm = 90.0f; // ~3 feet to the right
         const float rightShift = kThirdPersonRightOffsetCm + lean[0];
         // In RE5's camera struct, negative HDist/HAdj is to Chris's RIGHT.
-        *reinterpret_cast<float*>(base + kOffHorizontalDistance) -= rightShift;
-        *reinterpret_cast<float*>(base + kOffHorizontalAdjust) -= rightShift;
-        *reinterpret_cast<float*>(base + kOffVerticalDistance) += lean[1];
-        *reinterpret_cast<float*>(base + kOffVerticalAdjust) += lean[1];
-        float& dist = *reinterpret_cast<float*>(base + kOffDistance);
-        const float nextDist = dist + lean[2];
-        dist = nextDist < -25.0f ? nextDist : -25.0f;
+        *reinterpret_cast<float*>(base + kOffHorizontalDistance) = entry->origHDist - rightShift;
+        *reinterpret_cast<float*>(base + kOffHorizontalAdjust) = entry->origHAdj - rightShift;
+        *reinterpret_cast<float*>(base + kOffVerticalDistance) = entry->origVDist + lean[1];
+        *reinterpret_cast<float*>(base + kOffVerticalAdjust) = entry->origVAdj + lean[1];
+        const float nextDist = entry->origDist + lean[2];
+        *reinterpret_cast<float*>(base + kOffDistance) = nextDist < -25.0f ? nextDist : -25.0f;
     }
 }
 
@@ -3392,23 +3437,36 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
             const float d[3] = { headWorld[0] - cam[0], headWorld[1] - cam[1], headWorld[2] - cam[2] };
             track->distance = Length3(d);
         }
-        bool anyDirect = false;
-        for (const HeadTrack& t : g_heads) {
-            if (t.controller && t.head && now - t.ms <= kHeadTrackExpiryMs && t.direct)
-                anyDirect = true;
+        // Keep the existing live player controller locked in 3rd-person so Sheva
+        // walking closer to the offset camera never ping-pongs g_playerController.
+        bool currentAlive = false;
+        if (g_playerController) {
+            for (const HeadTrack& t : g_heads) {
+                if (t.controller == g_playerController && t.head && now - t.ms <= kHeadTrackExpiryMs) {
+                    currentAlive = true;
+                    break;
+                }
+            }
         }
-        const HeadTrack* best = nullptr;
-        for (const HeadTrack& t : g_heads) {
-            if (!t.controller || !t.head || now - t.ms > kHeadTrackExpiryMs || (anyDirect && !t.direct))
-                continue;
-            if (!best || t.distance < best->distance)
-                best = &t;
-        }
-        if (best && (best->distance < 400.0f || best->direct) && best->controller != g_playerController) {
-            Log_Printf("CameraRigHook: player controller now %p (3rd-person %s, head %.1f from camera)",
-                best->controller, best->direct ? "main-camera candidate" : "fallback", best->distance);
-            g_playerController = best->controller;
-            g_playerFarSinceMs = 0;
+        if (!currentAlive) {
+            bool anyDirect = false;
+            for (const HeadTrack& t : g_heads) {
+                if (t.controller && t.head && now - t.ms <= kHeadTrackExpiryMs && t.direct)
+                    anyDirect = true;
+            }
+            const HeadTrack* best = nullptr;
+            for (const HeadTrack& t : g_heads) {
+                if (!t.controller || !t.head || now - t.ms > kHeadTrackExpiryMs || (anyDirect && !t.direct))
+                    continue;
+                if (!best || t.distance < best->distance)
+                    best = &t;
+            }
+            if (best && (best->distance < 400.0f || best->direct) && best->controller != g_playerController) {
+                Log_Printf("CameraRigHook: player controller now %p (3rd-person %s, head %.1f from camera)",
+                    best->controller, best->direct ? "main-camera candidate" : "fallback", best->distance);
+                g_playerController = best->controller;
+                g_playerFarSinceMs = 0;
+            }
         }
         track->isPlayer = (controller == g_playerController);
         return;
