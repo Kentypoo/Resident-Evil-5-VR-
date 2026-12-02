@@ -3342,6 +3342,13 @@ DWORD WINAPI XrSubmitThreadProc(LPVOID)
             Sleep(5);
             continue;
         }
+        // Never touch g_xrInstance / xrPollEvent while no session exists (prevents
+        // a fatal race inside SteamVR's vrclient.dll when recreating a session
+        // after switching back from Flat Vanilla).
+        if (!g_xrSessionReady.load(std::memory_order_acquire)) {
+            Sleep(5);
+            continue;
+        }
         XrSubmitOneFrame();
         if (!g_xrSessionRunning)
             Sleep(5);
@@ -3728,7 +3735,18 @@ void VRBridge_OnEndScene(IDirect3DDevice9* pGameDevice)
             w = desc.Width;
             h = desc.Height;
         }
+        // Park the submit thread before creating a new OpenXR session so it cannot
+        // call xrPollEvent concurrently with xrCreateSession (which crashes
+        // SteamVR's 32-bit vrclient.dll when returning from Flat Vanilla).
+        if (g_xrThread) {
+            g_submitPauseRequest.store(true, std::memory_order_release);
+            const ULONGLONG parkStart = GetTickCount64();
+            while (!g_submitPaused.load(std::memory_order_acquire) && (GetTickCount64() - parkStart < 1000))
+                Sleep(1);
+        }
         if (!CreateXrSessionAndSwapchains(w / 2, h, D3DFMT_A8R8G8B8)) {
+            if (g_xrThread)
+                g_submitPauseRequest.store(false, std::memory_order_release);
             Log_Printf("XRBridge: session/swapchain setup failed, turning XR mode back off");
             g_xrModeEnabled = false;
             g_xrOutputOn.store(false, std::memory_order_release);
@@ -3737,6 +3755,8 @@ void VRBridge_OnEndScene(IDirect3DDevice9* pGameDevice)
             return;
         }
         g_xrSessionReady = true;
+        if (g_xrThread)
+            g_submitPauseRequest.store(false, std::memory_order_release);
         EnsureXrThreadStarted();
     } else if (g_usingD3D12AddonPath) {
         // The eyes are always half of the frame RE5 is rendering now; if that

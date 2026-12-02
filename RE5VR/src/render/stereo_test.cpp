@@ -202,6 +202,8 @@ float g_eyeOffThisFrame = 0.0f;
 std::atomic<float> g_eyeOffX{ 0.0f }, g_eyeOffY{ 0.0f }, g_eyeOffZ{ 0.0f };
 std::atomic<bool> g_haveLiveEyeFwd{ false };
 std::atomic<float> g_liveEyeFwdX{ 0.0f }, g_liveEyeFwdY{ 0.0f }, g_liveEyeFwdZ{ 1.0f };
+std::atomic<bool> g_haveTpLean{ false };
+std::atomic<float> g_tpLeanX{ 0.0f }, g_tpLeanY{ 0.0f }, g_tpLeanZ{ 0.0f };
 float g_eyeOffSum[3] = {};
 bool g_haveRoomStep = false;
 
@@ -1587,15 +1589,19 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const bool roomscaleCapsuleActive = !tpActionShift && haveBodyEye && XrInput_GetSettings().roomStep;
             float eyeShiftWorld[3] = { 0.0f, 0.0f, 0.0f };
             if (tpMode) {
-                // VR Third-Person 6DOF leaning: translate the stereo camera with the headset
-                // so the player can lean and peek around freely without moving Chris.
-                for (int i = 0; i < 3; ++i) {
-                    eyeShiftWorld[i] = baseBasis.right[i] * dx + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
-                    basis.camPos[i] += eyeShiftWorld[i];
-                }
+                // Keep basis.camPos 100% locked to baseBasis.camPos so RE5's Z-prepass,
+                // shadows, and main color pass never diverge (zero flickering/double-image).
+                // Publish (dx, dy, dz) so camera_rig_hook applies the 6DOF lean natively to
+                // RE5's 3rd-person camera rig.
+                g_tpLeanX.store(std::clamp(dx, -120.0f, 120.0f), std::memory_order_relaxed);
+                g_tpLeanY.store(std::clamp(dy, -100.0f, 100.0f), std::memory_order_relaxed);
+                g_tpLeanZ.store(std::clamp(dz, -120.0f, 120.0f), std::memory_order_relaxed);
+                g_haveTpLean.store(true, std::memory_order_release);
             } else if (tpActionShift) {
+                g_haveTpLean.store(false, std::memory_order_release);
                 // During 1st-person 3rd-person actions, leave baseBasis.camPos at Capcom's 3rd-person camera.
             } else if (roomscaleCapsuleActive) {
+                g_haveTpLean.store(false, std::memory_order_release);
                 // Capsule position incorporates the neck roomscale offset (neckDx, neckDz).
                 // Add the eye-to-neck delta (dx - neckDx, dz - neckDz) directly to basis.camPos
                 // so the headset visual camera and pivot point remain 100% rock-solid with zero world sliding.
@@ -3377,6 +3383,20 @@ unsigned long long StereoTest_GetLatchedPoseId()
     if (!g_frameFixes || !g_haveFrameViews || GetTickCount64() - g_lastPresentMs >= kPresentStaleMs)
         return 0;
     return g_frameViewsPoseId;
+}
+
+bool StereoTest_GetThirdPersonLean(float out[3])
+{
+    if (!out)
+        return false;
+    if (!g_haveTpLean.load(std::memory_order_acquire)) {
+        out[0] = out[1] = out[2] = 0.0f;
+        return false;
+    }
+    out[0] = g_tpLeanX.load(std::memory_order_relaxed);
+    out[1] = g_tpLeanY.load(std::memory_order_relaxed);
+    out[2] = g_tpLeanZ.load(std::memory_order_relaxed);
+    return true;
 }
 
 int StereoTest_GetPictureTurnMode()

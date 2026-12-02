@@ -90,6 +90,11 @@ bool StereoTest_GetLiveHmdWorldForward(float out[3]);
 // The pose id of that latch (0 if none).
 unsigned long long StereoTest_GetLatchedPoseId();
 
+// 6DOF head-lean delta in camera axes (right, up, forward in game units) for
+// VR Third-Person mode, applied natively to RE5's game camera rig so Z-prepass,
+// shadows, and color pass stay 100% locked with zero flickering.
+bool StereoTest_GetThirdPersonLean(float out[3]);
+
 // How the picture turns with the head. See g_pictureTurnMode for what each one
 // does and why it exists; camera_rig_hook reads these to decide whether to
 // steer the game camera at all.

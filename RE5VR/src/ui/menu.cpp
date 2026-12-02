@@ -216,6 +216,33 @@ AllSettings CaptureSettings()
     return s;
 }
 
+XrInputSettings MakeNoMotionXrSettings(const XrInputSettings& src, bool gamepadMode, bool xrEnabled)
+{
+    XrInputSettings xr = src;
+    xr.enabled = xrEnabled;
+    xr.gamepadMode = gamepadMode;
+    xr.armIk = false;
+    xr.pointToAim = false;
+    xr.absoluteYaw = false;
+    xr.bodyFollowsHead = false;
+    xr.headTurn = false;
+    xr.spineLean = false;
+    xr.untwistTorso = false;
+    xr.roomStep = false;
+    xr.holsters = false;
+    xr.twoHanded = false;
+    xr.gunLock = false;
+    xr.gunScale = 1.0f;
+    xr.meleeSwing = false;
+    xr.gunMelee = false;
+    xr.handPushObjects = false;
+    xr.gunBashEnemies = false;
+    xr.wristInventory = false;
+    xr.manualReload = false;
+    xr.stickPitch = true;
+    return xr;
+}
+
 void ApplySettings(const AllSettings& in)
 {
     AllSettings norm = in;
@@ -244,7 +271,7 @@ void ApplySettings(const AllSettings& in)
         StereoTest_ApplySettings(st);
         VRBridge_ApplySettings(norm.vr);
         RenderSize_ApplySettings(norm.res);
-        XrInput_SetSettings(norm.xrInput);
+        XrInput_SetSettings(MakeNoMotionXrSettings(norm.xrInput, /*gamepadMode=*/false, /*xrEnabled=*/false));
         InputBlock_SetDisableGameMouse(false);
         ArmIk_SetReachAllowance(norm.xrInput.armIkReachAllowanceM);
         IkSync_SetSettings(norm.ikSync);
@@ -291,35 +318,11 @@ void ApplySettings(const AllSettings& in)
     StereoTest_ApplySettings(st);
     VRBridge_ApplySettings(norm.vr);
     RenderSize_ApplySettings(norm.res);
-    XrInputSettings xrToApply = norm.xrInput;
-    if (norm.menu.playMode == 1) {
-        // VR Third-Person switches to pure Gamepad Mode: Steam Frame / OpenXR
-        // controllers keep driving RE5 as a standard Xbox 360 gamepad (xr.enabled
-        // stays on), while all 6DOF arm IK, holsters, manual reload, and motion
-        // gestures are turned off. norm.xrInput is kept intact in g_savedVrProfile
-        // so switching back to VR First-Person restores all 6DOF settings.
-        xrToApply.gamepadMode = true;
-        xrToApply.armIk = false;
-        xrToApply.pointToAim = false;
-        xrToApply.absoluteYaw = false;
-        xrToApply.bodyFollowsHead = false;
-        xrToApply.headTurn = false;
-        xrToApply.spineLean = false;
-        xrToApply.untwistTorso = false;
-        xrToApply.roomStep = false;
-        xrToApply.holsters = false;
-        xrToApply.twoHanded = false;
-        xrToApply.gunLock = false;
-        xrToApply.meleeSwing = false;
-        xrToApply.gunMelee = false;
-        xrToApply.handPushObjects = false;
-        xrToApply.gunBashEnemies = false;
-        xrToApply.wristInventory = false;
-        xrToApply.manualReload = false;
-        xrToApply.stickPitch = true;
-    } else {
+    XrInputSettings xrToApply = (norm.menu.playMode == 1)
+        ? MakeNoMotionXrSettings(norm.xrInput, /*gamepadMode=*/true, /*xrEnabled=*/norm.xrInput.enabled)
+        : norm.xrInput;
+    if (norm.menu.playMode != 1)
         xrToApply.gamepadMode = false;
-    }
     XrInput_SetSettings(xrToApply);
     InputBlock_SetDisableGameMouse(norm.xrInput.disableGameMouse);
     ArmIk_SetReachAllowance(norm.xrInput.armIkReachAllowanceM);

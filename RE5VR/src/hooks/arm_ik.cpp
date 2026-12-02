@@ -8251,7 +8251,7 @@ void ArmIk_SetBody(const ArmIkBody& body)
     const bool scripted = CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera();
     const bool wasAttacked = g_playerAttacked.exchange(attacked, std::memory_order_relaxed);
     const bool wasTpAction = g_playerTpAction.exchange(tpAction || scripted, std::memory_order_relaxed);
-    const bool yieldAnim = attacked || tpAction || scripted;
+    const bool yieldAnim = attacked || tpAction || scripted || !CameraRigHook_IsEnabled() || !settings.armIk;
     if (yieldAnim) {
         ClearVrHandAttachState();
         ResetGunRecoil();

@@ -394,18 +394,40 @@ void RecordHit(void* structBase, bool aim)
         readF(kOffVerticalAdjust), readF(kOffAngle), readF(kOffFOV));
 }
 
+bool IsVrThirdPersonCameraOffsetActive();
+
 void ApplyOverride(void* structBase)
 {
-    if (!g_enabled || !structBase)
+    if (!structBase)
         return;
     unsigned char* base = static_cast<unsigned char*>(structBase);
-    *reinterpret_cast<float*>(base + kOffHorizontalDistance) = g_targetHorizontalDistance;
-    *reinterpret_cast<float*>(base + kOffVerticalDistance) = g_targetVerticalDistance;
-    *reinterpret_cast<float*>(base + kOffDistance) = g_targetDistance;
-    *reinterpret_cast<float*>(base + kOffHorizontalAdjust) = g_targetHorizontalAdjust;
-    *reinterpret_cast<float*>(base + kOffVerticalAdjust) = g_targetVerticalAdjust;
-    *reinterpret_cast<float*>(base + kOffAngle) = g_targetAngle;
-    *reinterpret_cast<float*>(base + kOffFOV) = g_targetFOV;
+    if (g_enabled) {
+        *reinterpret_cast<float*>(base + kOffHorizontalDistance) = g_targetHorizontalDistance;
+        *reinterpret_cast<float*>(base + kOffVerticalDistance) = g_targetVerticalDistance;
+        *reinterpret_cast<float*>(base + kOffDistance) = g_targetDistance;
+        *reinterpret_cast<float*>(base + kOffHorizontalAdjust) = g_targetHorizontalAdjust;
+        *reinterpret_cast<float*>(base + kOffVerticalAdjust) = g_targetVerticalAdjust;
+        *reinterpret_cast<float*>(base + kOffAngle) = g_targetAngle;
+        *reinterpret_cast<float*>(base + kOffFOV) = g_targetFOV;
+        return;
+    }
+    // VR Third-Person: shift Capcom's native camera rig ~3 ft (90 cm) to the right
+    // so Chris is cleanly out of the center of view, and add 6DOF headset lean
+    // natively to the game camera so Z-prepass, shadows, and color stay 100% locked.
+    if (IsVrThirdPersonCameraOffsetActive()) {
+        float lean[3] = { 0.0f, 0.0f, 0.0f };
+        StereoTest_GetThirdPersonLean(lean);
+        constexpr float kThirdPersonRightOffsetCm = 90.0f; // ~3 feet to the right
+        const float rightShift = kThirdPersonRightOffsetCm + lean[0];
+        // In RE5's camera struct, negative HDist/HAdj is to Chris's RIGHT.
+        *reinterpret_cast<float*>(base + kOffHorizontalDistance) -= rightShift;
+        *reinterpret_cast<float*>(base + kOffHorizontalAdjust) -= rightShift;
+        *reinterpret_cast<float*>(base + kOffVerticalDistance) += lean[1];
+        *reinterpret_cast<float*>(base + kOffVerticalAdjust) += lean[1];
+        float& dist = *reinterpret_cast<float*>(base + kOffDistance);
+        const float nextDist = dist + lean[2];
+        dist = nextDist < -25.0f ? nextDist : -25.0f;
+    }
 }
 
 // Called from the naked stub below with EDX (the struct base) pushed as
@@ -919,6 +941,12 @@ std::atomic<bool> g_headFollowDriving{ false };
 // VR 3rd-person head-aiming state: vertical aim via head pitch, horizontal aim
 // via head yaw + right stick X, horizon locked.
 std::atomic<bool> g_vrThirdPersonHeadAim{ true };
+
+bool IsVrThirdPersonCameraOffsetActive()
+{
+    return !g_enabled && g_vrThirdPersonHeadAim.load(std::memory_order_relaxed)
+        && g_vrActive.load(std::memory_order_relaxed) && StereoTest_IsEnabled();
+}
 std::atomic<bool> g_tpHeadAimingNow{ false };
 std::atomic<float> g_tpHeadAimPitchVal{ 0.0f };
 std::atomic<unsigned long long> g_tpHeadAimPitchMs{ 0 };
@@ -7152,8 +7180,7 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                     UpdateBodyFollowsHead(controller, aimingEarly);
             }
             if (haveBody && s_arms.valid && s_arms.head >= 0 && s_reported == character
-                && s_reportedJoints == joints
-                && (g_enabled || !g_vrThirdPersonHeadAim.load(std::memory_order_relaxed))) {
+                && s_reportedJoints == joints) {
                 ArmIkBody ikBody;
                 ikBody.joints = joints;
                 ikBody.character = character;
@@ -7171,8 +7198,10 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                 ikBody.aiming = TryRead(&aimNow, controller + kOffControllerAimFlag, sizeof(aimNow))
                     && aimNow == 1;
                 ArmIk_SetBody(ikBody);
-                ArmIk_LeanSpine(); // does nothing unless the body is set to lean with you
-                ArmIk_SteadyGun(); // does nothing unless 'Steady the gun when firing' is ticked
+                if (g_enabled) {
+                    ArmIk_LeanSpine(); // does nothing unless the body is set to lean with you
+                    ArmIk_SteadyGun(); // does nothing unless 'Steady the gun when firing' is ticked
+                }
             }
         }
     }
