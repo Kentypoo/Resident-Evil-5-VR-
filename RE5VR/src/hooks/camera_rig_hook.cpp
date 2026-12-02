@@ -1990,7 +1990,7 @@ bool IsKnockdownOrHealActionName(const char* actName)
 }
 
 std::atomic<bool> g_tpDoorsAndChests{ false };
-std::atomic<bool> g_tpKnockdown{ true };
+std::atomic<bool> g_tpKnockdown{ false };
 
 bool IsActionSequenceName(const char* actName)
 {
@@ -2484,7 +2484,7 @@ std::atomic<bool> g_showHeadDuringActions{ true };
 std::atomic<bool> g_holdViewInMelee{ true };
 std::atomic<bool> g_partnerNoCamera{ true };
 std::atomic<bool> g_scopeThirdPerson{ false };
-std::atomic<bool> g_thirdPersonActions{ true };
+std::atomic<bool> g_thirdPersonActions{ false };
 std::atomic<bool> g_tpActionSequences{ true };
 std::atomic<bool> g_tpLadders{ true };
 std::atomic<bool> g_tpPickups{ true };
@@ -3283,6 +3283,20 @@ void NoteCameraStray(const HeadTrack& player, unsigned long long now)
     g_strayWindowStartMs = now;
 }
 
+extern std::atomic<bool> g_keepCameraOnHead;
+
+bool IsVrFirstPersonLocked()
+{
+    return g_vrActive.load(std::memory_order_relaxed)
+        && StereoTest_IsEnabled()
+        && g_enabled
+        && g_keepCameraOnHead.load(std::memory_order_relaxed)
+        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        && !StereoTest_IsInTheatre()
+        && !FilterPatch_IsCinemaScopeActive()
+        && !FilterPatch_IsMoviePlaying();
+}
+
 // Collapses/restores this controller's character's head, and when first
 // person is on, moves both eyes onto it. Leaves the eyes untouched (the
 // fixed fallback) if the skeleton isn't there.
@@ -3669,6 +3683,9 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
             track->headShown = true;
             track->histDistance = track->distance;
             track->histMs = now;
+            track->headNearSinceMs = 0;
+        } else if (IsVrFirstPersonLocked()) {
+            track->headShown = false;
             track->headNearSinceMs = 0;
         }
         // The watchdog needs to know who to fall back to, and that this frame
@@ -4847,7 +4864,28 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
 static float g_playerWorldX = 0.0f;
 static float g_playerWorldZ = 0.0f;
 static bool g_havePlayerWorld = false;
+static std::atomic<unsigned long long> g_playerWorldMs{ 0 };
+static std::atomic<bool> g_playerWorldActive{ false };
 extern std::atomic<bool> g_keepCameraOnHead;
+
+bool HasLiveRoomscaleWorldXZ(float& outX, float& outZ)
+{
+    if (!g_havePlayerWorld || !g_playerWorldActive.load(std::memory_order_acquire))
+        return false;
+    const unsigned long long now = GetTickCount64();
+    const unsigned long long lastMs = g_playerWorldMs.load(std::memory_order_acquire);
+    if (!lastMs || now - lastMs > 80ull)
+        return false;
+    const unsigned char* controller = g_playerController;
+    unsigned char* character = nullptr;
+    if (controller && TryRead(&character, controller + kOffControllerCharacter, sizeof(character)) && character) {
+        if (IsPlayerAttackedImpl(character))
+            return false;
+    }
+    outX = g_playerWorldX;
+    outZ = g_playerWorldZ;
+    return true;
+}
 
 static float g_rsWorldX = 0.0f;
 static float g_rsWorldZ = 0.0f;
@@ -4867,6 +4905,7 @@ void RoomscaleCapsule_AddIntentionalStep(unsigned char* character, float stepX, 
     if (g_havePlayerWorld) {
         g_playerWorldX += stepX;
         g_playerWorldZ += stepZ;
+        g_playerWorldMs.store(GetTickCount64(), std::memory_order_release);
     }
     for (int t = 0; t < 2; ++t) {
         float* row3 = reinterpret_cast<float*>(character + kOffBodyTransform[t] + 0x30);
@@ -5010,6 +5049,7 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         g_playerWorldX = g_rsWorldX;
         g_playerWorldZ = g_rsWorldZ;
         g_havePlayerWorld = true;
+        g_playerWorldActive.store(false, std::memory_order_release);
         return;
     }
 
@@ -5094,6 +5134,8 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     g_playerWorldX = playerX;
     g_playerWorldZ = playerZ;
     g_havePlayerWorld = true;
+    g_playerWorldMs.store(nowHook, std::memory_order_release);
+    g_playerWorldActive.store(true, std::memory_order_release);
 
     // Position Chris's root so his neck joint stays exactly at playerX, playerZ:
     pos[0] = playerX - neckOffsetX;
@@ -7779,9 +7821,10 @@ bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[
 
     ApplyStandingRigNeckLock(g_playerController, pivot, GetTickCount64());
 
-    if (g_havePlayerWorld) {
-        outEye[0] = g_playerWorldX;
-        outEye[2] = g_playerWorldZ;
+    float rsX = 0.0f, rsZ = 0.0f;
+    if (HasLiveRoomscaleWorldXZ(rsX, rsZ)) {
+        outEye[0] = rsX;
+        outEye[2] = rsZ;
     } else {
         outEye[0] = pivot[0];
         outEye[2] = pivot[2];
@@ -8511,10 +8554,13 @@ bool BuildHeadLockedView(void* self, float* out)
     const float flat = std::sqrt(dir[0] * dir[0] + dir[2] * dir[2]);
     const float aheadX = flat > 1e-4f ? dir[0] / flat : 0.0f;
     const float aheadZ = flat > 1e-4f ? dir[2] / flat : 1.0f;
+    float rsX = 0.0f, rsZ = 0.0f;
+    const bool useRoomscaleXZ = HasLiveRoomscaleWorldXZ(rsX, rsZ);
+    const float aheadOff = g_vrActive.load(std::memory_order_relaxed) ? 0.0f : kEyeAheadOfPivot;
     float newEye[3] = {
-        g_havePlayerWorld ? g_playerWorldX : (pivot[0] + aheadX * kEyeAheadOfPivot),
+        useRoomscaleXZ ? rsX : (pivot[0] + aheadX * aheadOff),
         pivot[1] + eyeAbove,
-        g_havePlayerWorld ? g_playerWorldZ : (pivot[2] + aheadZ * kEyeAheadOfPivot),
+        useRoomscaleXZ ? rsZ : (pivot[2] + aheadZ * aheadOff),
     };
     // Aim sRender's view matrix along the player's live 1:1 VR head orientation
     // (playspace heading + averaged binocular headset yaw/pitch) so CPU-built
@@ -9807,7 +9853,10 @@ void HeadWatchdog_Tick()
         return;
     static unsigned long long s_awaySinceMs = 0;
     const unsigned long long now = GetTickCount64();
-    if (now - g_lastPlayerHeadMs < kHookQuietMs) {
+    const bool forceTpVisible = CameraRigHook_IsCurrentPlayerInThirdPersonAction();
+    const bool vr1pLocked = !forceTpVisible && IsVrFirstPersonLocked();
+    const bool hookQuiet = (now - g_lastPlayerHeadMs >= kHookQuietMs);
+    if (!hookQuiet && !forceTpVisible && !(vr1pLocked && g_watchdogRestored)) {
         s_awaySinceMs = 0;
         return; // the camera hook is alive; UpdateHead owns the head
     }
@@ -9838,73 +9887,79 @@ void HeadWatchdog_Tick()
     // above it), so 35 is inside-the-head with margin to spare.
     // Measure against the UNCOLLAPSED neck or chest joint so setting head scale to 0
     // does NOT collapse our measurement point and cause infinite strobing!
-    float pivot[3], cam[3];
-    bool havePivot = false;
-    if (g_lastPlayerJoints && g_lastPlayerHead) {
-        unsigned char links[4] = {};
-        if (TryRead(links, g_lastPlayerHead + kOffJointLinks, sizeof(links))) {
-            const int neckIndex = links[1];
-            if (neckIndex < 200 && TryRead(pivot, g_lastPlayerJoints + neckIndex * kJointStride + kOffJointWorldPos, sizeof(pivot))) {
-                havePivot = true;
+    bool wantVisible = g_watchdogRestored;
+    if (forceTpVisible) {
+        wantVisible = true;
+    } else if (vr1pLocked) {
+        wantVisible = false;
+        s_awaySinceMs = 0;
+    } else {
+        float pivot[3], cam[3];
+        bool havePivot = false;
+        if (g_lastPlayerJoints && g_lastPlayerHead) {
+            unsigned char links[4] = {};
+            if (TryRead(links, g_lastPlayerHead + kOffJointLinks, sizeof(links))) {
+                const int neckIndex = links[1];
+                if (neckIndex < 200 && TryRead(pivot, g_lastPlayerJoints + neckIndex * kJointStride + kOffJointWorldPos, sizeof(pivot))) {
+                    havePivot = true;
+                }
             }
         }
-    }
-    if (!havePivot) {
-        havePivot = TryRead(pivot, g_lastPlayerHead + kOffJointWorldPos, sizeof(pivot));
-    }
+        if (!havePivot) {
+            havePivot = TryRead(pivot, g_lastPlayerHead + kOffJointWorldPos, sizeof(pivot));
+        }
 
-    bool wantVisible = g_watchdogRestored;
-    if (havePivot && LastCameraPosition(cam)) {
-        const float d[3] = { pivot[0] - cam[0], pivot[1] - cam[1], pivot[2] - cam[2] };
-        const float dist = Length3(d);
-        if (dist > 65.0f) {
-            if (s_awaySinceMs == 0)
-                s_awaySinceMs = now;
+        if (havePivot && LastCameraPosition(cam)) {
+            const float d[3] = { pivot[0] - cam[0], pivot[1] - cam[1], pivot[2] - cam[2] };
+            const float dist = Length3(d);
+            if (dist > 65.0f) {
+                if (s_awaySinceMs == 0)
+                    s_awaySinceMs = now;
+            } else {
+                s_awaySinceMs = 0;
+            }
+            // Hysteresis: if currently restored, camera must come inside 35 units to hide;
+            // if currently hidden, camera must remain beyond 65 units for 350ms to restore.
+            if (g_watchdogRestored) {
+                wantVisible = dist > 35.0f;
+            } else {
+                wantVisible = (s_awaySinceMs != 0 && (now - s_awaySinceMs) >= 350ull);
+            }
         } else {
             s_awaySinceMs = 0;
         }
-        // Hysteresis: if currently restored, camera must come inside 35 units to hide;
-        // if currently hidden, camera must remain beyond 65 units for 350ms to restore.
-        if (g_watchdogRestored) {
-            wantVisible = dist > 35.0f;
-        } else {
-            wantVisible = (s_awaySinceMs != 0 && (now - s_awaySinceMs) >= 350ull);
-        }
-    } else {
-        s_awaySinceMs = 0;
+        // The flicker guard outranks this: if two cameras are being read as one,
+        // the watchdog would happily join in the strobing.
+        if (HeadLockedHidden(now) || !g_showHeadDuringActions.load(std::memory_order_relaxed))
+            wantVisible = false;
     }
-    const bool forceTpVisible = CameraRigHook_IsCurrentPlayerInThirdPersonAction();
-    // The flicker guard outranks this: if two cameras are being read as one,
-    // the watchdog would happily join in the strobing.
-    if (HeadLockedHidden(now) || !g_showHeadDuringActions.load(std::memory_order_relaxed))
-        wantVisible = false;
-    if (forceTpVisible)
-        wantVisible = true;
 
     if (wantVisible == g_watchdogRestored)
         return; // already in the state we want
 
     // Minimum dwell time: do not toggle head visibility faster than once per 250ms
     static unsigned long long s_lastToggleMs = 0;
-    if (now - s_lastToggleMs < 250)
+    if (!forceTpVisible && !vr1pLocked && now - s_lastToggleMs < 250)
         return;
     s_lastToggleMs = now;
-    if (!forceTpVisible)
+    if (!forceTpVisible && !vr1pLocked)
         NoteHeadTransition(now);
     if (!wantVisible)
         s_awaySinceMs = 0;
     ApplyPlayerHeadVisibility(g_lastPlayerChar, g_lastPlayerHead, g_lastPlayerJoints, g_lastPlayerJointCount,
         g_lastPlayerHeadIdx, wantVisible);
     g_watchdogRestored = wantVisible;
-    if (wantVisible) {
-        g_watchdogRestores.fetch_add(1, std::memory_order_relaxed);
-        Log_Printf("CameraRigHook: camera hook quiet for %llu ms and the camera is away from the head "
-                   "- scripted action, head restored by the watchdog",
-            now - g_lastPlayerHeadMs);
-    } else {
-        HideTrace_Open(now);
-        Log_Printf("CameraRigHook: camera back inside the head while the hook is still quiet - head hidden again "
-                   "by the watchdog");
+    if (hookQuiet) {
+        if (wantVisible) {
+            g_watchdogRestores.fetch_add(1, std::memory_order_relaxed);
+            Log_Printf("CameraRigHook: camera hook quiet for %llu ms and the camera is away from the head "
+                       "- scripted action, head restored by the watchdog",
+                now - g_lastPlayerHeadMs);
+        } else {
+            HideTrace_Open(now);
+            Log_Printf("CameraRigHook: camera back inside the head while the hook is still quiet - head hidden again "
+                       "by the watchdog");
+        }
     }
 }
 // ---- Where the action camera actually moves you (2026-09-27) --------------
@@ -10146,6 +10201,8 @@ void CheckPlayerActiveInUnitPlayer()
     if (now - s_noPlayerSinceMs >= 250ull) {
         g_playerController = nullptr;
         g_playerFarSinceMs = 0;
+        g_playerWorldActive.store(false, std::memory_order_release);
+        g_havePlayerWorld = false;
         s_noPlayerSinceMs = 0;
         Log_Printf("CameraRigHook: no active player in sUnitPlayer - clearing player controller for menu/theatre");
     }
@@ -13075,9 +13132,11 @@ void PinCameraToBody()
 
     ApplyStandingRigNeckLock(CameraRigHook_GetPlayerController(), head, GetTickCount64());
 
-    if (g_havePlayerWorld) {
-        head[0] = g_playerWorldX;
-        head[2] = g_playerWorldZ;
+    float rsX = 0.0f, rsZ = 0.0f;
+    const bool usedRoomscaleXZ = HasLiveRoomscaleWorldXZ(rsX, rsZ);
+    if (usedRoomscaleXZ) {
+        head[0] = rsX;
+        head[2] = rsZ;
     } else {
         head[0] += g_leadX.load(std::memory_order_relaxed);
         head[2] += g_leadZ.load(std::memory_order_relaxed);
@@ -13102,7 +13161,7 @@ void PinCameraToBody()
     // same way. Four hundred units is about four and a half metres: far wider
     // than any head, far narrower than space. Out of range and nothing is
     // written at all, which leaves the game's camera exactly as it was.
-    if (!g_havePlayerWorld) {
+    if (!usedRoomscaleXZ) {
         float man[3];
         if (CameraRigHook_GetPlayerWorldPos(man)) {
             const float dx = head[0] - man[0], dy = head[1] - man[1], dz = head[2] - man[2];
@@ -13388,10 +13447,9 @@ bool CameraRigHook_IsThirdPersonAction(const unsigned char* character)
         return true;
     if (af.doorOrChest)
         return g_tpDoorsAndChests.load(std::memory_order_relaxed);
-    if (af.knockdownOrHeal)
+    if (af.knockdownOrHeal || af.attacked)
         return g_tpKnockdown.load(std::memory_order_relaxed);
-    if (g_tpActionSequences.load(std::memory_order_relaxed)
-        && (af.actionSequence || af.attacked))
+    if (g_tpActionSequences.load(std::memory_order_relaxed) && af.actionSequence)
         return true;
     return false;
 }

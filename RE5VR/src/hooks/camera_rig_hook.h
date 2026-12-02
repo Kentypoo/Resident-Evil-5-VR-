@@ -294,13 +294,13 @@ struct CameraRigSettings {
     // handle on a flat screen too.
     bool scopeThirdPerson = false;
     // Automatically yield to 3rd-person camera & native animations during enabled actions.
-    bool thirdPersonActions = true;
+    bool thirdPersonActions = false;
     bool tpActionSequences = true;
     bool tpLadders = true;
     bool tpPickups = true;
     bool tpJumping = true;
     bool tpDoorsAndChests = false;
-    bool tpKnockdown = true;
+    bool tpKnockdown = false;
     // Developer: how an aim-walk step is committed so a co-op partner sees it.
     // An AimWalkCommit, kept as an int. See the enum in camera_rig_hook.cpp -
     // this was a bool, and being a bool is why the co-op fault has gone
