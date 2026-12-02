@@ -41,6 +41,7 @@ enum class XrDpadMethod {
 
 struct XrInputSettings {
     bool enabled = true;
+    bool gamepadMode = false; // VR Third-Person: controllers act as a pure Xbox gamepad (no 6DOF hands/gestures)
     int dpadMethod = 0; // an XrDpadMethod, kept as an int so it stores in re5vr.ini
     float deadzone = 0.15f; // stick centre to ignore, as a fraction of full tilt
     bool swapHands = false; // left-handed: the hands trade roles

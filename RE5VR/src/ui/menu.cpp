@@ -201,7 +201,9 @@ AllSettings CaptureSettings()
     s.stereo = StereoTest_GetSettings();
     s.vr = VRBridge_GetSettings();
     s.res = RenderSize_GetSettings();
-    s.xrInput = XrInput_GetSettings();
+    s.xrInput = (g_prefs.playMode == 1 && g_haveSavedVrProfile)
+        ? g_savedVrProfile.xrInput
+        : XrInput_GetSettings();
     s.xrInput.disableGameMouse = InputBlock_GetDisableGameMouse();
     s.ikSync = IkSync_GetSettings();
     s.filterRemoved = FilterPatch_IsFilterRemoved();
@@ -289,7 +291,36 @@ void ApplySettings(const AllSettings& in)
     StereoTest_ApplySettings(st);
     VRBridge_ApplySettings(norm.vr);
     RenderSize_ApplySettings(norm.res);
-    XrInput_SetSettings(norm.xrInput);
+    XrInputSettings xrToApply = norm.xrInput;
+    if (norm.menu.playMode == 1) {
+        // VR Third-Person switches to pure Gamepad Mode: Steam Frame / OpenXR
+        // controllers keep driving RE5 as a standard Xbox 360 gamepad (xr.enabled
+        // stays on), while all 6DOF arm IK, holsters, manual reload, and motion
+        // gestures are turned off. norm.xrInput is kept intact in g_savedVrProfile
+        // so switching back to VR First-Person restores all 6DOF settings.
+        xrToApply.gamepadMode = true;
+        xrToApply.armIk = false;
+        xrToApply.pointToAim = false;
+        xrToApply.absoluteYaw = false;
+        xrToApply.bodyFollowsHead = false;
+        xrToApply.headTurn = false;
+        xrToApply.spineLean = false;
+        xrToApply.untwistTorso = false;
+        xrToApply.roomStep = false;
+        xrToApply.holsters = false;
+        xrToApply.twoHanded = false;
+        xrToApply.gunLock = false;
+        xrToApply.meleeSwing = false;
+        xrToApply.gunMelee = false;
+        xrToApply.handPushObjects = false;
+        xrToApply.gunBashEnemies = false;
+        xrToApply.wristInventory = false;
+        xrToApply.manualReload = false;
+        xrToApply.stickPitch = true;
+    } else {
+        xrToApply.gamepadMode = false;
+    }
+    XrInput_SetSettings(xrToApply);
     InputBlock_SetDisableGameMouse(norm.xrInput.disableGameMouse);
     ArmIk_SetReachAllowance(norm.xrInput.armIkReachAllowanceM);
     IkSync_SetSettings(norm.ikSync);

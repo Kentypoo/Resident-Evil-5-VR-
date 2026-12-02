@@ -1208,18 +1208,26 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
 
     XINPUT_GAMEPAD pad = {};
 
-    // Aim and fire. RE5 readies the weapon on the left trigger and fires on
-    // the right, so the gun hand's grip is aim and its trigger is fire.
-    pad.bLeftTrigger = gun.squeeze > 0.5f ? 255 : 0;
-    pad.bRightTrigger = static_cast<BYTE>((gun.trigger > 1.0f ? 1.0f : gun.trigger) * 255.0f);
+    // Aim and fire. In Gamepad Mode (VR Third-Person), map Left Trigger -> LT (aim)
+    // and Right Trigger -> RT (fire) like a standard Xbox 360 controller.
+    // In 6DOF VR mode, the gun hand's grip is aim and its trigger is fire.
+    if (settings.gamepadMode) {
+        const float lt = isFrameController ? hand[kLeft].trigger : padLeft.trigger;
+        const float rt = isFrameController ? hand[kRight].trigger : padRight.trigger;
+        pad.bLeftTrigger = static_cast<BYTE>((lt > 1.0f ? 1.0f : (lt < 0.0f ? 0.0f : lt)) * 255.0f);
+        pad.bRightTrigger = static_cast<BYTE>((rt > 1.0f ? 1.0f : (rt < 0.0f ? 0.0f : rt)) * 255.0f);
+    } else {
+        pad.bLeftTrigger = gun.squeeze > 0.5f ? 255 : 0;
+        pad.bRightTrigger = static_cast<BYTE>((gun.trigger > 1.0f ? 1.0f : gun.trigger) * 255.0f);
+    }
 
     // Recoil (2026-09-19). Fired on the trigger CROSSING, not on it being held,
     // so it is one kick per pull rather than a rattle - and only with the
     // weapon up, since a trigger pull with the gun down does not fire.
     {
         static bool s_wasFiring = false;
-        const bool aiming = gun.squeeze > 0.5f;
-        const bool firing = aiming && gun.trigger > 0.6f;
+        const bool aiming = settings.gamepadMode ? (pad.bLeftTrigger > 128) : (gun.squeeze > 0.5f);
+        const bool firing = aiming && (settings.gamepadMode ? (pad.bRightTrigger > 153) : (gun.trigger > 0.6f));
         if (firing && !s_wasFiring)
             XrInput_Pulse(gunIsLeft ? kLeft : kRight, 1.0f, 0.06f);
         s_wasFiring = firing;
@@ -1249,12 +1257,20 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         if (hand[kLeft].dpadRight)
             pad.wButtons |= XINPUT_GAMEPAD_DPAD_RIGHT;
 
-        // R1 (right bumper) = machete/knife (LB in RE5), L1 (left bumper) = map (RB in RE5).
-        // Off-hand grip is reserved for two-handed weapon gripping (not knife) on Steam Frame controllers.
-        if (hand[kRight].bumper)
-            pad.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
-        if (hand[kLeft].bumper)
-            pad.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
+        if (settings.gamepadMode) {
+            // Pure Xbox 360 layout: L1 = LB (knife), R1 = RB (map/partner).
+            if (hand[kLeft].bumper)
+                pad.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+            if (hand[kRight].bumper)
+                pad.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
+        } else {
+            // 6DOF VR layout: R1 (right bumper) = machete/knife (LB in RE5), L1 (left bumper) = map (RB in RE5).
+            // Off-hand grip is reserved for two-handed weapon gripping (not knife) on Steam Frame controllers.
+            if (hand[kRight].bumper)
+                pad.wButtons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+            if (hand[kLeft].bumper)
+                pad.wButtons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
+        }
 
         if (hand[kLeft].view)
             pad.wButtons |= XINPUT_GAMEPAD_BACK;
@@ -1329,7 +1345,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // and plays a crisp flashlight-switch click. Checked before D-pad emulation so left-trigger
     // D-pad shifting does not collide when touching the laser switch.
     float laserTouchDistCm = 999.0f;
-    const bool touchingLaserForSwitch = !g_reloadCarrying && !g_magInHand && !g_shellInHand && !g_knifeLatched
+    const bool touchingLaserForSwitch = settings.armIk && !settings.gamepadMode
+        && !g_reloadCarrying && !g_magInHand && !g_shellInHand && !g_knifeLatched
         && ArmIk_IsOffHandTouchingWeaponLaser(11.0f, &laserTouchDistCm);
     {
         static bool s_wasLaserTrig = false;
@@ -1428,8 +1445,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // none of it. Aiming gives it straight back.
     CameraRigHook_SetLookTurn(bodyFollows ? lookX : 0.0f);
     pad.sThumbRX = bodyFollows ? 0 : ToAxis(lookX);
-    // The head owns up and down exclusively in VR. Never pitch the camera via stick.
-    pad.sThumbRY = 0;
+    // In Gamepad Mode (VR Third-Person), allow standard right-stick vertical look/aim alongside head aiming.
+    pad.sThumbRY = settings.gamepadMode ? ToAxis(lookY) : 0;
 
     // Where the gun hand points, for 3DOF aiming. Rotation only: the hand's
     // position in the room is deliberately ignored.
