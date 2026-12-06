@@ -10134,7 +10134,7 @@ float* __fastcall GetJointMatrixByRemap_Hook(void* thisPtr, void* edxUnused, int
         return origMat;
     }
 
-    static thread_local float s_ring[8][16];
+    alignas(16) static thread_local float s_ring[8][16];
     static thread_local unsigned s_ringIdx = 0;
     const unsigned slot = (s_ringIdx++) & 7u;
     float* const out = s_ring[slot];
