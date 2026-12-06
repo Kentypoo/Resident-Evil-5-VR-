@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <cstddef>
 #include <cstdio>
@@ -10815,6 +10816,9 @@ bool IsSlideHandgunId(int wid)
     }
 }
 
+bool CallWeaponSetMotion(unsigned char* weapon, unsigned int motionId, float blend,
+    float startFrame, float speed, unsigned int flags);
+
 void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
     const float rootPos[3], const float rootRot[9], const float rootT[9], float upm)
 {
@@ -10936,6 +10940,8 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
 
     if (!lockedBack) {
         s_slideLoggedHold = false;
+        unsigned short curMotId = 0;
+        TryRead(&curMotId, sk.object + 0x384, sizeof(curMotId));
         if (inSlideSnap && s_haveSlideLockPose && s_slideBone > 0 && s_slideBone < limit
             && s_haveSlideRest[s_slideBone]) {
             const float t = static_cast<float>(nowMs - s_slideSnapStartMs) / 75.0f;
@@ -10955,7 +10961,35 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
             WriteBoneWorld(sk.joints, s_slideBone, rows, pos, s_slideLockLen);
             return;
         }
-        if ((!lastShot || nowMs - lastShot > 400ull) && magState == 0) {
+        if (s_slideBone > 0 && s_slideBone < limit && s_haveSlideRest[s_slideBone]
+            && (!lastShot || nowMs - lastShot > 250ull)) {
+            float curPos[3];
+            if (JointWorldPos(sk.joints, s_slideBone, curPos)) {
+                const float d[3] = { curPos[0] - rootPos[0], curPos[1] - rootPos[1], curPos[2] - rootPos[2] };
+                float curRel[3];
+                for (int r = 0; r < 3; ++r)
+                    curRel[r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
+                const float diff[3] = {
+                    curRel[0] - s_slideRestPos[s_slideBone][0],
+                    curRel[1] - s_slideRestPos[s_slideBone][1],
+                    curRel[2] - s_slideRestPos[s_slideBone][2]
+                };
+                const float curAlongRailCm = Dot3(diff, railRear) * 100.0f / upm;
+                if (curAlongRailCm > 0.5f) {
+                    if (curMotId == 1)
+                        CallWeaponSetMotion(sk.object, 0u, 0.0f, 0.0f, 1.0f, 4u);
+                    float rows[9], pos[3];
+                    Mul3(s_slideRestRot[s_slideBone], rootRot, rows);
+                    for (int k = 0; k < 3; ++k)
+                        pos[k] = rootPos[k] + s_slideRestPos[s_slideBone][0] * rootRot[k]
+                            + s_slideRestPos[s_slideBone][1] * rootRot[3 + k]
+                            + s_slideRestPos[s_slideBone][2] * rootRot[6 + k];
+                    WriteBoneWorld(sk.joints, s_slideBone, rows, pos, s_slideLockLen);
+                    return;
+                }
+            }
+        }
+        if ((!lastShot || nowMs - lastShot > 400ull) && magState == 0 && curMotId != 1) {
             for (int j = 1; j < limit; ++j) {
                 if (isSkipBone(j, nullptr))
                     continue;
@@ -11224,12 +11258,28 @@ void UpdateHandgunSlideSnap(unsigned char* weapon, int magWid, bool manualReload
     }
 
     const bool locked = XrInput_IsSlideLockedBack();
+    unsigned short motId = 0;
+    TryRead(&motId, weapon + 0x384, sizeof(motId));
     if (s_wasLocked && !locked) {
         if (magWid == 0x02) {
             CallWeaponSetMotion(weapon, 5u, 0.0f, 56.0f, 1.0f, 4u);
             Log_Printf("BerettaReload: slide snapping forward on reload press (56.0 -> 102.0)");
         } else {
-            Log_Printf("HandgunReload: wid=0x%02X slide snapping forward on reload press", magWid);
+            if (motId == 1)
+                CallWeaponSetMotion(weapon, 0u, 0.0f, 0.0f, 1.0f, 4u);
+            Log_Printf("HandgunReload: wid=0x%02X slide snapping forward on reload press (mot %u -> 0)",
+                magWid, static_cast<unsigned>(motId));
+        }
+    } else if (!locked && motId == 1) {
+        AmmoSlot a;
+        if (Ammo_Held(a) && a.loaded > 0) {
+            CallWeaponSetMotion(weapon, 0u, 0.0f, 0.0f, 1.0f, 4u);
+            static unsigned char* s_loggedClearObj = nullptr;
+            if (s_loggedClearObj != weapon) {
+                s_loggedClearObj = weapon;
+                Log_Printf("HandgunReload: wid=0x%02X cleared stuck empty idle (mot 1 -> 0, %d loaded)",
+                    magWid, a.loaded);
+            }
         }
     }
     s_slideSnapObj = weapon;
@@ -11662,61 +11712,79 @@ void MoveTheMagazine(const XrInputSettings& settings)
     // Out of the gun and falling. Caught where it was on the frame it left,
     // and from then on it is only arithmetic - the game is not animating it,
     // because as far as the game is concerned the weapon never reloaded.
-    if (!g_magFalling || g_magWasState != 1) {
-        const bool fromTheHand = g_magWasState == 2 && g_magWasInHand;
-        for (int k = 0; k < 3; ++k) {
-            g_magFallPos[k] = fromTheHand ? g_magHeldPos[k] : cur[12 + k];
-            g_magFallVel[k] = 0.0f;
-        }
-        if (fromTheHand) {
-            std::memcpy(g_magFallRot, g_magHeldRows, sizeof(g_magFallRot));
-            // A push down and away, so it clears the grip instead of sinking
-            // through it.
-            g_magFallVel[1] = -0.35f * upm;
-        } else {
+    static uint32_t s_lastAnimatedDropSerial = 0;
+    const uint32_t dropSerial = XrInput_MagDropSerial();
+    const bool fromTheHand = g_magWasState == 2 && g_magWasInHand;
+    const bool freshEject = dropSerial != s_lastAnimatedDropSerial;
+    if (!g_magFalling || g_magWasState != 1 || freshEject) {
+        if (!fromTheHand && !freshEject) {
+            // Returning to an already-magless weapon after switching guns:
+            // hide the magazine below the floor immediately instead of re-dropping it.
             for (int r = 0; r < 3; ++r)
                 for (int k = 0; k < 3; ++k)
                     g_magFallRot[r * 3 + k] = cur[r * 4 + k] / scale[r];
-
-            // Eject along the weapon's own magwell axis (down out of the grip)
-            // with spring velocity so tilted/sideways handguns kick the mag cleanly clear.
-            float ejectDir[3] = { 0.0f, -1.0f, 0.0f };
-            bool haveEjectDir = false;
-            float muzPos[3] = {}, boreDir[3] = {}, dummyBack[3] = {};
-            if (haveRoot && ReadWeaponLaserRay(sk->object, muzPos, boreDir, dummyBack)) {
-                const float v[3] = {
-                    rootPos[0] - muzPos[0],
-                    rootPos[1] - muzPos[1],
-                    rootPos[2] - muzPos[2]
-                };
-                const float proj = Dot3(v, boreDir);
-                float perp[3] = {
-                    v[0] - boreDir[0] * proj,
-                    v[1] - boreDir[1] * proj,
-                    v[2] - boreDir[2] * proj
-                };
-                if (Length3(perp) > 1.5f && Normalise3(perp)) {
-                    for (int k = 0; k < 3; ++k)
-                        ejectDir[k] = perp[k] * 0.98f - boreDir[k] * 0.18f;
-                    if (Normalise3(ejectDir))
-                        haveEjectDir = true;
-                }
+            g_magFallPos[0] = hp[0];
+            g_magFallPos[1] = hp[1] - 2.0f * upm;
+            g_magFallPos[2] = hp[2];
+            g_magFallVel[0] = 0.0f;
+            g_magFallVel[1] = 0.0f;
+            g_magFallVel[2] = 0.0f;
+        } else {
+            s_lastAnimatedDropSerial = dropSerial;
+            for (int k = 0; k < 3; ++k) {
+                g_magFallPos[k] = fromTheHand ? g_magHeldPos[k] : cur[12 + k];
+                g_magFallVel[k] = 0.0f;
             }
-            if (!haveEjectDir) {
-                float gunWr[9] = {};
-                if (WorldRot(g_body.joints, gunArm.wrist, gunWr)) {
-                    float cand[3] = { -gunWr[6], -gunWr[7], -gunWr[8] };
-                    if (Normalise3(cand)) {
-                        std::memcpy(ejectDir, cand, sizeof(ejectDir));
-                        haveEjectDir = true;
+            if (fromTheHand) {
+                std::memcpy(g_magFallRot, g_magHeldRows, sizeof(g_magFallRot));
+                // A push down and away, so it clears the grip instead of sinking
+                // through it.
+                g_magFallVel[1] = -0.35f * upm;
+            } else {
+                for (int r = 0; r < 3; ++r)
+                    for (int k = 0; k < 3; ++k)
+                        g_magFallRot[r * 3 + k] = cur[r * 4 + k] / scale[r];
+
+                // Eject along the weapon's own magwell axis (down out of the grip)
+                // with spring velocity so tilted/sideways handguns kick the mag cleanly clear.
+                float ejectDir[3] = { 0.0f, -1.0f, 0.0f };
+                bool haveEjectDir = false;
+                float muzPos[3] = {}, boreDir[3] = {}, dummyBack[3] = {};
+                if (haveRoot && ReadWeaponLaserRay(sk->object, muzPos, boreDir, dummyBack)) {
+                    const float v[3] = {
+                        rootPos[0] - muzPos[0],
+                        rootPos[1] - muzPos[1],
+                        rootPos[2] - muzPos[2]
+                    };
+                    const float proj = Dot3(v, boreDir);
+                    float perp[3] = {
+                        v[0] - boreDir[0] * proj,
+                        v[1] - boreDir[1] * proj,
+                        v[2] - boreDir[2] * proj
+                    };
+                    if (Length3(perp) > 1.5f && Normalise3(perp)) {
+                        for (int k = 0; k < 3; ++k)
+                            ejectDir[k] = perp[k] * 0.98f - boreDir[k] * 0.18f;
+                        if (Normalise3(ejectDir))
+                            haveEjectDir = true;
                     }
                 }
-            }
-            const float ejectSpeed = (IsSlideHandgunId(magWid) ? 1.65f : 1.25f) * upm;
-            const float ejectClear = 0.02f * upm;
-            for (int k = 0; k < 3; ++k) {
-                g_magFallPos[k] += ejectDir[k] * ejectClear;
-                g_magFallVel[k] = ejectDir[k] * ejectSpeed;
+                if (!haveEjectDir) {
+                    float gunWr[9] = {};
+                    if (WorldRot(g_body.joints, gunArm.wrist, gunWr)) {
+                        float cand[3] = { -gunWr[6], -gunWr[7], -gunWr[8] };
+                        if (Normalise3(cand)) {
+                            std::memcpy(ejectDir, cand, sizeof(ejectDir));
+                            haveEjectDir = true;
+                        }
+                    }
+                }
+                const float ejectSpeed = (IsSlideHandgunId(magWid) ? 1.65f : 1.25f) * upm;
+                const float ejectClear = 0.02f * upm;
+                for (int k = 0; k < 3; ++k) {
+                    g_magFallPos[k] += ejectDir[k] * ejectClear;
+                    g_magFallVel[k] = ejectDir[k] * ejectSpeed;
+                }
             }
         }
         g_magFalling = true;

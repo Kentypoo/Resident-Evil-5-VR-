@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <Xinput.h>
+#include <cstdint>
 
 // Motion controllers as a gamepad (v0.4.3).
 //
@@ -604,6 +605,9 @@ unsigned long long XrInput_LastShotMs();
 // slide is locked back awaiting a manual slide release press after reload.
 bool XrInput_IsSlideLockedBack();
 bool XrInput_Mp5BoltLocked();
+// Monotonic counter incremented only when a magazine is freshly ejected/dropped,
+// so switching back to an already-magless weapon hides the mag without re-dropping it.
+uint32_t XrInput_MagDropSerial();
 
 // The pad built from the last sync. False when motion controllers are off, a
 // controller hasn't answered recently, or VR isn't running.
