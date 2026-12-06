@@ -1,10 +1,13 @@
 #include "query_probe.h"
 #include "d3d9_hooks.h"
 #include "camera_rig_hook.h"
+#include "../render/stereo_test.h"
 #include "../util/log.h"
 
 #include <MinHook.h>
 #include <windows.h>
+
+#include <cstdint>
 
 // ---- Why (2026-09-11) --------------------------------------------------
 // VR shows holes where geometry is missing - level geometry and even Sheva
@@ -32,21 +35,27 @@ namespace {
 constexpr size_t kIDirect3DDevice9_CreateQuery = 118;
 // IDirect3DQuery9: QueryInterface, AddRef, Release, GetDevice, GetType,
 // GetDataSize, Issue, GetData.
-constexpr size_t kIDirect3DQuery9_Issue = 6;
 constexpr size_t kIDirect3DQuery9_GetData = 7;
 constexpr int kMaxQueryType = 16;
-// Returning 1 pixel (instead of 0x00100000 = 1,048,576) still passes RE5's
-// geometry occlusion visibility test (pixels > 0) while preventing RE5's
-// sun-glare / corona / red atmospheric bloom shaders (which scale intensity
-// by visible sun-disk pixels) from blowing out the entire sky and erasing
-// the clouds!
-constexpr DWORD kForcedVisiblePixels = 1;
+// Floor every occlusion query at 1 visible pixel in VR so geometry occlusion
+// culling never punches holes on head turns, while letting the GPU still
+// compute real pixel counts for light coronas/sun-glare (preventing ocean-sky
+// bleach-out when occluded and restoring mine torch/daylight glow when visible).
+constexpr DWORD kMinVisiblePixels = 1;
+constexpr size_t kQueryCacheSize = 256;
+
+struct QueryCacheEntry {
+    IDirect3DQuery9* query = nullptr;
+    DWORD lastPixels = kMinVisiblePixels;
+    uint32_t stamp = 0;
+};
+
+SRWLOCK g_queryCacheLock = SRWLOCK_INIT;
+QueryCacheEntry g_queryCache[kQueryCacheSize];
+uint32_t g_queryCacheStamp = 0;
 
 typedef HRESULT(WINAPI* CreateQuery_t)(IDirect3DDevice9* This, D3DQUERYTYPE Type, IDirect3DQuery9** ppQuery);
 CreateQuery_t g_origCreateQuery = nullptr;
-
-typedef HRESULT(WINAPI* Issue_t)(IDirect3DQuery9* This, DWORD dwIssueFlags);
-Issue_t g_origIssue = nullptr;
 
 typedef HRESULT(WINAPI* GetData_t)(IDirect3DQuery9* This, void* pData, DWORD dwSize, DWORD dwGetDataFlags);
 GetData_t g_origGetData = nullptr;
@@ -83,36 +92,104 @@ void* VTableEntry(void* pInterface, size_t index)
     return vtable[index];
 }
 
-HRESULT WINAPI hkIssue(IDirect3DQuery9* This, DWORD dwIssueFlags)
+void ResetQueryCacheEntry(IDirect3DQuery9* q)
 {
-    if (CameraRigHook_IsVrActive() && This->GetType() == D3DQUERYTYPE_OCCLUSION)
-        return D3D_OK;
-    return g_origIssue(This, dwIssueFlags);
+    AcquireSRWLockExclusive(&g_queryCacheLock);
+    for (size_t i = 0; i < kQueryCacheSize; ++i) {
+        if (g_queryCache[i].query == q) {
+            g_queryCache[i].lastPixels = kMinVisiblePixels;
+            g_queryCache[i].stamp = ++g_queryCacheStamp;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_queryCacheLock);
+}
+
+void UpdateQueryCache(IDirect3DQuery9* q, DWORD pixels)
+{
+    AcquireSRWLockExclusive(&g_queryCacheLock);
+    size_t targetIdx = 0;
+    uint32_t oldestStamp = UINT32_MAX;
+    bool found = false;
+    for (size_t i = 0; i < kQueryCacheSize; ++i) {
+        if (g_queryCache[i].query == q) {
+            targetIdx = i;
+            found = true;
+            break;
+        }
+        if (g_queryCache[i].query == nullptr) {
+            targetIdx = i;
+            found = true;
+            oldestStamp = 0;
+        } else if (oldestStamp != 0 && g_queryCache[i].stamp < oldestStamp) {
+            oldestStamp = g_queryCache[i].stamp;
+            targetIdx = i;
+        }
+    }
+    g_queryCache[targetIdx].query = q;
+    g_queryCache[targetIdx].lastPixels = pixels;
+    g_queryCache[targetIdx].stamp = ++g_queryCacheStamp;
+    (void)found;
+    ReleaseSRWLockExclusive(&g_queryCacheLock);
+}
+
+DWORD LookupQueryCache(IDirect3DQuery9* q)
+{
+    DWORD result = kMinVisiblePixels;
+    AcquireSRWLockShared(&g_queryCacheLock);
+    for (size_t i = 0; i < kQueryCacheSize; ++i) {
+        if (g_queryCache[i].query == q) {
+            result = g_queryCache[i].lastPixels;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_queryCacheLock);
+    return result;
 }
 
 HRESULT WINAPI hkGetData(IDirect3DQuery9* This, void* pData, DWORD dwSize, DWORD dwGetDataFlags)
 {
-    if (CameraRigHook_IsVrActive() && This->GetType() == D3DQUERYTYPE_OCCLUSION && pData && dwSize >= sizeof(DWORD)) {
-        InterlockedIncrement(&g_occlusionReads);
+    if (!CameraRigHook_IsVrActive() || This->GetType() != D3DQUERYTYPE_OCCLUSION || !pData || dwSize < sizeof(DWORD))
+        return g_origGetData(This, pData, dwSize, dwGetDataFlags);
+
+    DWORD realPixels = 0;
+    const HRESULT hr = g_origGetData(This, &realPixels, sizeof(DWORD), dwGetDataFlags);
+    InterlockedIncrement(&g_occlusionReads);
+
+    DWORD outPixels = kMinVisiblePixels;
+    if (hr == S_OK) {
+        // Stereo VR draws 3D proxies into both left and right eye viewports inside one
+        // Begin/End occlusion bracket, doubling pixel count vs single-eye flat RE5.
+        if (StereoTest_IsEnabled() && realPixels > 1)
+            realPixels = (realPixels + 1) / 2;
+        if (realPixels == 0)
+            InterlockedIncrement(&g_occlusionForced);
+        outPixels = (realPixels < kMinVisiblePixels) ? kMinVisiblePixels : realPixels;
+        UpdateQueryCache(This, outPixels);
+
+        static LONG s_loggedNonZero = 0;
+        if (outPixels > kMinVisiblePixels && InterlockedIncrement(&s_loggedNonZero) <= 5) {
+            Log_Printf("QueryProbe: real VR occlusion result #%ld = %lu px (stereo=%d)",
+                s_loggedNonZero, static_cast<unsigned long>(outPixels), StereoTest_IsEnabled() ? 1 : 0);
+        }
+    } else {
+        // GPU hasn't finished resolving this query yet (S_FALSE) or transient error:
+        // return last known real pixel count (min 1) with S_OK so RE5 never spin-waits
+        // or culls geometry.
         InterlockedIncrement(&g_occlusionForced);
-        *static_cast<DWORD*>(pData) = kForcedVisiblePixels;
-        return S_OK;
+        outPixels = LookupQueryCache(This);
     }
-    return g_origGetData(This, pData, dwSize, dwGetDataFlags);
+
+    *static_cast<DWORD*>(pData) = outPixels;
+    return S_OK;
 }
 
-// Hooks Issue & GetData of the query implementation class, once, from the first
+// Hooks GetData of the query implementation class, once, from the first
 // occlusion query the game creates.
 void HookGetDataFrom(IDirect3DQuery9* query)
 {
     if (InterlockedCompareExchange(&g_getDataHooked, 1, 0) != 0)
         return;
-    void* issueTarget = VTableEntry(query, kIDirect3DQuery9_Issue);
-    MH_STATUS ist = MH_CreateHook(issueTarget, reinterpret_cast<void*>(&hkIssue), reinterpret_cast<void**>(&g_origIssue));
-    if (ist == MH_OK || ist == MH_ERROR_ALREADY_CREATED)
-        ist = MH_EnableHook(issueTarget);
-    Log_Printf("QueryProbe: occlusion Issue hook enabled -> %d (target=%p)",
-        static_cast<int>(ist), issueTarget);
 
     void* target = VTableEntry(query, kIDirect3DQuery9_GetData);
     MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&hkGetData), reinterpret_cast<void**>(&g_origGetData));
@@ -121,7 +198,7 @@ void HookGetDataFrom(IDirect3DQuery9* query)
         return;
     }
     st = MH_EnableHook(target);
-    Log_Printf("QueryProbe: occlusion GetData hook enabled -> %d (target=%p) - occlusion culling off while VR is on",
+    Log_Printf("QueryProbe: occlusion GetData hook enabled -> %d (target=%p) - live GPU occlusion with min-1 floor in VR",
         static_cast<int>(st), target);
 }
 
@@ -133,8 +210,10 @@ HRESULT WINAPI hkCreateQuery(IDirect3DDevice9* This, D3DQUERYTYPE Type, IDirect3
         InterlockedIncrement(&g_supportChecks);
     else if (type >= 0 && type < kMaxQueryType)
         InterlockedIncrement(&g_created[type]);
-    if (SUCCEEDED(hr) && ppQuery && *ppQuery && Type == D3DQUERYTYPE_OCCLUSION)
+    if (SUCCEEDED(hr) && ppQuery && *ppQuery && Type == D3DQUERYTYPE_OCCLUSION) {
+        ResetQueryCacheEntry(*ppQuery);
         HookGetDataFrom(*ppQuery);
+    }
     return hr;
 }
 

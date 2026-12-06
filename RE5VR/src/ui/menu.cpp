@@ -174,6 +174,8 @@ struct AllSettings {
     XrInputSettings xrInput;
     bool filterRemoved = true;
     bool hazeRemoved = true;
+    float vrExposureEv = 0.0f;
+    float vrContrast = 1.0f;
     bool laserSight = true; // force RE5's laser sight on, even without a pad
     // On by default: the shake exists to make a gamepad crosshair drift, and
     // in a headset it only fights your hand and the arm IK. See
@@ -208,6 +210,7 @@ AllSettings CaptureSettings()
     s.ikSync = IkSync_GetSettings();
     s.filterRemoved = FilterPatch_IsFilterRemoved();
     s.hazeRemoved = FilterPatch_IsHazeRemoved();
+    D3D12AddonBridge_GetColorAdjust(&s.vrExposureEv, &s.vrContrast);
     s.laserSight = LaserPatch_IsForcedOn();
     s.steadyHands = TremorPatch_IsOn();
     s.menu = g_prefs;
@@ -288,6 +291,7 @@ void ApplySettings(const AllSettings& in)
             FilterPatch_SetFilterRemoved(norm.filterRemoved);
         if (FilterPatch_IsHazeAvailable())
             FilterPatch_SetHazeRemoved(norm.hazeRemoved);
+        D3D12AddonBridge_SetColorAdjust(0.0f, 1.0f);
         Sound_SetVolume(0.0f);
         LaserPatch_SetForcedOn(false);
         if (TremorPatch_IsAvailable())
@@ -336,6 +340,7 @@ void ApplySettings(const AllSettings& in)
         FilterPatch_SetFilterRemoved(norm.filterRemoved);
     if (FilterPatch_IsHazeAvailable())
         FilterPatch_SetHazeRemoved(norm.hazeRemoved);
+    D3D12AddonBridge_SetColorAdjust(norm.vrExposureEv, norm.vrContrast);
     Sound_SetVolume(norm.xrInput.reloadSounds ? norm.xrInput.reloadSoundVolume : 0.0f);
     LaserPatch_SetForcedOn(norm.laserSight);
     if (TremorPatch_IsAvailable())
@@ -422,6 +427,8 @@ void ApplySettings(const AllSettings& in)
     X("Camera", "ViewTurnLimit", cam.viewTurnLimitDeg)               \
     X("Graphics", "RemoveColourFilter", filterRemoved)               \
     X("Graphics", "RemoveHeatHaze", hazeRemoved)                     \
+    X("Graphics", "VrExposureEv", vrExposureEv)                      \
+    X("Graphics", "VrContrast", vrContrast)                          \
     X("Graphics", "ForceLaserSight", laserSight)                     \
     X("Graphics", "SteadyHands", steadyHands)                        \
     X("VR", "StartInVR", menu.autoStartVr)                           \
@@ -1807,6 +1814,16 @@ void DrawCameraTab(AllSettings& s, bool& changed)
     HelpMarker(FilterPatch_IsHazeAvailable()
             ? "Removes the screen-space heat distortion mirage shimmer that causes double-vision ghosting in VR."
             : "This game executable doesn't match the one the haze patch was made for.");
+    changed |= ImGui::SliderFloat("VR exposure (EV)", &s.vrExposureEv, -1.0f, 1.5f, "%+.2f EV");
+    HelpMarker("Linear exposure boost applied in VR before tone display. Raises dark scene illumination "
+               "(such as the mines) without lifting true black into washed-out grey.");
+    changed |= ImGui::SliderFloat("VR contrast", &s.vrContrast, 0.75f, 1.40f, "%.2f");
+    HelpMarker("Adjusts midtone contrast in VR around 0.50 (higher deepens shadows/punch, lower softens).");
+    if (ResetButton("vrpicture")) {
+        s.vrExposureEv = 0.0f;
+        s.vrContrast = 1.0f;
+        changed = true;
+    }
 }
 
 void DrawVrTab(AllSettings& s, bool& changed)

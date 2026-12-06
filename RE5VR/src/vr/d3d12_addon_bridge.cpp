@@ -39,6 +39,8 @@ ID3D11Texture2D* g_fullFrameTex[2] = { nullptr, nullptr };
 ID3D11ShaderResourceView* g_fullFrameSrv[2] = { nullptr, nullptr };
 DXGI_FORMAT g_fullFrameSrcFmt[2] = { DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN };
 std::atomic<float> g_gammaExponent{ 1.0f };
+std::atomic<float> g_exposureEv{ 0.0f };
+std::atomic<float> g_contrast{ 1.0f };
 
 ID3D11VertexShader* g_gammaVS = nullptr;
 ID3D11PixelShader* g_gammaPS = nullptr;
@@ -149,12 +151,22 @@ VOut main(uint id : SV_VertexID) {
     static constexpr char kPsSrc[] = R"(
 Texture2D<float4> srcTex : register(t0);
 SamplerState samp : register(s0);
-cbuffer GammaCB : register(b0) { float4 params; };
+cbuffer GammaCB : register(b0) { float4 params; float4 colorAdj; };
 struct VOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
 float4 main(VOut i) : SV_TARGET0 {
     float2 uv = float2(params.x + i.uv.x * params.y, i.uv.y);
-    float3 c = srcTex.SampleLevel(samp, uv, 0).rgb;
-    float3 g = pow(max(saturate(c), 1e-6), params.z);
+    float3 c = saturate(srcTex.SampleLevel(samp, uv, 0).rgb);
+    float3 g = pow(max(c, 1e-6), params.z) * step(1e-6, c);
+    if (abs(colorAdj.x - 1.0) > 1e-4) {
+        float3 lin = pow(max(g, 0.0), 2.2) * colorAdj.x;
+        if (colorAdj.x > 1.0) {
+            lin = lin / (1.0 + lin * (1.0 - 1.0 / colorAdj.x) * 0.35);
+        }
+        g = pow(saturate(lin), 1.0 / 2.2);
+    }
+    if (abs(colorAdj.y - 1.0) > 1e-4) {
+        g = saturate((g - 0.5) * colorAdj.y + 0.5);
+    }
     if (params.w > 0.5) {
         float3 lo = g / 12.92;
         float3 hi = pow((g + 0.055) / 1.055, 2.4);
@@ -202,7 +214,7 @@ float4 main(VOut i) : SV_TARGET0 {
     psBlob->Release();
 
     D3D11_BUFFER_DESC cbDesc = {};
-    cbDesc.ByteWidth = 16;
+    cbDesc.ByteWidth = 32;
     cbDesc.Usage = D3D11_USAGE_DEFAULT;
     cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     ok = ok && SUCCEEDED(dev->CreateBuffer(&cbDesc, nullptr, &g_gammaCB));
@@ -240,7 +252,8 @@ float4 main(VOut i) : SV_TARGET0 {
 }
 
 bool BlitEyeWithGamma(ID3D11DeviceContext* ctx, ID3D11Device* dev, ID3D11ShaderResourceView* srcSrv,
-    DXGI_FORMAT srcFmt, ID3D11Texture2D* dstTex, float uOffset, float uScale, UINT eyeW, UINT eyeH, float invGamma)
+    DXGI_FORMAT srcFmt, ID3D11Texture2D* dstTex, float uOffset, float uScale, UINT eyeW, UINT eyeH,
+    float invGamma, float exposureEv, float contrast)
 {
     if (!ctx || !dev || !srcSrv || !dstTex || !EnsureGammaPipeline(dev))
         return false;
@@ -266,7 +279,11 @@ bool BlitEyeWithGamma(ID3D11DeviceContext* ctx, ID3D11Device* dev, ID3D11ShaderR
         return false;
     }
 
-    const float cbData[4] = { uOffset, uScale, invGamma, dstIsSrgb ? 1.0f : 0.0f };
+    const float exposureGain = std::exp2(exposureEv);
+    const float cbData[8] = {
+        uOffset, uScale, invGamma, dstIsSrgb ? 1.0f : 0.0f,
+        exposureGain, contrast, 0.0f, 0.0f
+    };
     ctx->UpdateSubresource(g_gammaCB, 0, nullptr, cbData, 0, 0);
 
     D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast<FLOAT>(eyeW), static_cast<FLOAT>(eyeH), 0.0f, 1.0f };
@@ -293,8 +310,8 @@ bool BlitEyeWithGamma(ID3D11DeviceContext* ctx, ID3D11Device* dev, ID3D11ShaderR
     static bool s_loggedOk = false;
     if (!s_loggedOk) {
         s_loggedOk = true;
-        Log_Printf("D3D12AddonBridge: VR gamma blit active (invGamma=%.3f, srcFmt=%d, dstFmt=%d->%d)",
-            invGamma, static_cast<int>(srcFmt), static_cast<int>(dstDesc.Format), static_cast<int>(rtvFmt));
+        Log_Printf("D3D12AddonBridge: VR color/gamma blit active (invGamma=%.3f, expEv=%+.2f, contrast=%.2f, srcFmt=%d, dstFmt=%d->%d)",
+            invGamma, exposureEv, contrast, static_cast<int>(srcFmt), static_cast<int>(dstDesc.Format), static_cast<int>(rtvFmt));
     }
     return true;
 }
@@ -656,7 +673,12 @@ bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
 
     bool blittedGamma = false;
     const float invGamma = g_gammaExponent.load(std::memory_order_relaxed);
-    if (std::fabs(invGamma - 1.0f) >= 0.005f && g_frameWidth > 0) {
+    const float exposureEv = g_exposureEv.load(std::memory_order_relaxed);
+    const float contrast = g_contrast.load(std::memory_order_relaxed);
+    const bool needColorBlit = (std::fabs(invGamma - 1.0f) >= 0.005f)
+        || (std::fabs(exposureEv) >= 0.005f)
+        || (std::fabs(contrast - 1.0f) >= 0.005f);
+    if (needColorBlit && g_frameWidth > 0) {
         ID3D11Device* dev = nullptr;
         d3d11Context->GetDevice(&dev);
         if (dev) {
@@ -685,10 +707,10 @@ bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
                 const float uScale = static_cast<float>(eyeWidth) / static_cast<float>(g_frameWidth);
                 const bool okL = BlitEyeWithGamma(
                     d3d11Context, dev, g_fullFrameSrv[frontSlot], g_fullFrameSrcFmt[frontSlot],
-                    leftDst, 0.0f, uScale, eyeWidth, eyeHeight, invGamma);
+                    leftDst, 0.0f, uScale, eyeWidth, eyeHeight, invGamma, exposureEv, contrast);
                 const bool okR = okL && BlitEyeWithGamma(
                     d3d11Context, dev, g_fullFrameSrv[frontSlot], g_fullFrameSrcFmt[frontSlot],
-                    rightDst, uScale, uScale, eyeWidth, eyeHeight, invGamma);
+                    rightDst, uScale, uScale, eyeWidth, eyeHeight, invGamma, exposureEv, contrast);
                 blittedGamma = okR;
             }
             dev->Release();
@@ -863,6 +885,34 @@ void D3D12AddonBridge_SetGammaExponent(float invGamma)
     if (invGamma > 4.0f)
         invGamma = 4.0f;
     g_gammaExponent.store(invGamma, std::memory_order_relaxed);
+}
+
+void D3D12AddonBridge_SetColorAdjust(float exposureEv, float contrast)
+{
+    if (!std::isfinite(exposureEv))
+        exposureEv = 0.0f;
+    if (exposureEv < -1.0f)
+        exposureEv = -1.0f;
+    if (exposureEv > 1.5f)
+        exposureEv = 1.5f;
+
+    if (!std::isfinite(contrast))
+        contrast = 1.0f;
+    if (contrast < 0.75f)
+        contrast = 0.75f;
+    if (contrast > 1.40f)
+        contrast = 1.40f;
+
+    g_exposureEv.store(exposureEv, std::memory_order_relaxed);
+    g_contrast.store(contrast, std::memory_order_relaxed);
+}
+
+void D3D12AddonBridge_GetColorAdjust(float* outExposureEv, float* outContrast)
+{
+    if (outExposureEv)
+        *outExposureEv = g_exposureEv.load(std::memory_order_relaxed);
+    if (outContrast)
+        *outContrast = g_contrast.load(std::memory_order_relaxed);
 }
 
 void D3D12AddonBridge_SetNextFramePoseId(uint64_t poseId)
