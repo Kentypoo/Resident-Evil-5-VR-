@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 // ---- How RE5 is told to render at another size -------------------------------
@@ -74,6 +75,12 @@ constexpr DWORD kModeEntryStride = 0x68;
 constexpr DWORD kOffModeWidth = 0x48;
 constexpr DWORD kOffModeHeight = 0x4C;
 constexpr DWORD kOffModeCount = 0x1CF34;
+constexpr DWORD kOffActiveRefreshHz = 0x19A28;
+constexpr DWORD kOffRateEntries = 0x1CE34;   // 16 entries, stride 0x10: char label[8], int hz, int flags
+constexpr DWORD kRateEntryStride = 0x10;
+constexpr int kMaxRateEntries = 16;
+constexpr DWORD kOffRateCount = 0x1CF38;
+constexpr DWORD kOffRateTable = 0x1D344;     // null-terminated { const char* label; int hz; } pairs
 
 constexpr unsigned long long kSwitchTimeoutMs = 5000;
 
@@ -337,6 +344,133 @@ void ApplyCutsceneFix(bool vrSize)
         SetCutsceneInvAspect(1.0f / aspect);
     else if (g_cutsceneAspectSearched)
         SetCutsceneInvAspect(kNativeInvAspect);
+}
+
+int DesktopRefreshHz()
+{
+    DEVMODEA dm = {};
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &dm)
+        && dm.dmDisplayFrequency >= 50 && dm.dmDisplayFrequency <= 500) {
+        return static_cast<int>(dm.dmDisplayFrequency);
+    }
+    return 60;
+}
+
+void RepairRefreshRateTable()
+{
+    static int s_layoutOk = -1;
+    if (s_layoutOk == -1) {
+        BYTE code[sizeof(kSetterBytes)] = {};
+        s_layoutOk = (SafeRead(kSetterAddr, code, sizeof(code)) && memcmp(code, kSetterBytes, sizeof(code)) == 0) ? 1 : 0;
+    }
+    if (s_layoutOk != 1)
+        return;
+
+    const DWORD obj = RenderObject();
+    if (!obj)
+        return;
+
+    int rateCount = 0;
+    DWORD firstPtr = 0;
+    int activeHz = 0;
+    if (!SafeRead(obj + kOffRateCount, &rateCount, sizeof(rateCount))
+        || !SafeRead(obj + kOffRateTable, &firstPtr, sizeof(firstPtr))
+        || !SafeRead(obj + kOffActiveRefreshHz, &activeHz, sizeof(activeHz))) {
+        return;
+    }
+
+    bool firstLabelBlank = false;
+    if (firstPtr >= 0x10000u) {
+        char ch = 0;
+        if (SafeRead(firstPtr, &ch, 1) && ch == '\0')
+            firstLabelBlank = true;
+    }
+
+    const bool tableCorrupt = (rateCount <= 0 || firstPtr == 0 || firstLabelBlank);
+    const bool activeBad = (activeHz < 50 || activeHz > 500);
+    if (!tableCorrupt && !activeBad)
+        return;
+
+    const int desktopHz = DesktopRefreshHz();
+    if (activeBad) {
+        activeHz = desktopHz;
+        SafeWrite(obj + kOffActiveRefreshHz, &activeHz, sizeof(activeHz));
+    }
+    if (!tableCorrupt)
+        return;
+
+    struct RateItem {
+        int slot;
+        int hz;
+    };
+    RateItem items[kMaxRateEntries] = {};
+    int itemCount = 0;
+    bool haveActive = false;
+    int fallbackSlot = -1;
+
+    for (int i = 0; i < kMaxRateEntries; ++i) {
+        int hz = 0;
+        const DWORD entryAddr = obj + kOffRateEntries + static_cast<DWORD>(i) * kRateEntryStride;
+        if (!SafeRead(entryAddr + 8, &hz, sizeof(hz)))
+            continue;
+        if (hz < 50 || hz > 500) {
+            if (fallbackSlot < 0)
+                fallbackSlot = i;
+            continue;
+        }
+        bool dup = false;
+        for (int j = 0; j < itemCount; ++j) {
+            if (items[j].hz == hz) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup)
+            continue;
+        if (hz == activeHz)
+            haveActive = true;
+        items[itemCount++] = { i, hz };
+    }
+
+    if (!haveActive && itemCount < kMaxRateEntries) {
+        const int useSlot = (fallbackSlot >= 0) ? fallbackSlot : 0;
+        items[itemCount++] = { useSlot, activeHz };
+    }
+    if (itemCount <= 0)
+        return;
+
+    std::sort(items, items + itemCount, [](const RateItem& a, const RateItem& b) {
+        return a.hz < b.hz;
+    });
+
+    for (int i = 0; i < itemCount; ++i) {
+        const DWORD entryAddr = obj + kOffRateEntries + static_cast<DWORD>(items[i].slot) * kRateEntryStride;
+        char label[8] = {};
+        sprintf_s(label, sizeof(label), "%dHz", items[i].hz);
+        SafeWrite(entryAddr, label, sizeof(label));
+        SafeWrite(entryAddr + 8, &items[i].hz, sizeof(items[i].hz));
+        const struct {
+            DWORD ptr;
+            int hz;
+        } row = { entryAddr, items[i].hz };
+        SafeWrite(obj + kOffRateTable + static_cast<DWORD>(i) * sizeof(row), &row, sizeof(row));
+    }
+
+    const struct {
+        DWORD ptr;
+        int hz;
+    } term = { 0, 0 };
+    SafeWrite(obj + kOffRateTable + static_cast<DWORD>(itemCount) * sizeof(term), &term, sizeof(term));
+    SafeWrite(obj + kOffRateCount, &itemCount, sizeof(itemCount));
+
+    static unsigned long long s_lastRepairLogMs = 0;
+    const unsigned long long now = GetTickCount64();
+    if (now - s_lastRepairLogMs > 5000) {
+        s_lastRepairLogMs = now;
+        Log_Printf("RenderSize: repaired RE5 refresh-rate table (%d mode(s), active=%dHz) so config.ini won't save Unknown/23Hz",
+            itemCount, activeHz);
+    }
 }
 
 void Restore(const char* why)
@@ -616,10 +750,12 @@ void RenderSize_ExitVR()
 {
     if (g_state != State::Idle)
         Restore("VR off");
+    RepairRefreshRateTable();
 }
 
 void RenderSize_OnPresent(IDirect3DDevice9* device)
 {
+    RepairRefreshRateTable();
     if (g_state == State::Idle && GetTickCount64() - g_lastFreeMemReadMs > 5000)
         ReadFreeTextureMemory(device);
     if (g_state != State::Active)
@@ -712,6 +848,8 @@ void RenderSize_OnBeforeReset(D3DPRESENT_PARAMETERS* pp)
 
 void RenderSize_OnReset(HRESULT hr)
 {
+    if (SUCCEEDED(hr))
+        RepairRefreshRateTable();
     if (SUCCEEDED(hr) || g_state == State::Idle)
         return;
     if (g_everSucceeded) {

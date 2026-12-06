@@ -127,6 +127,20 @@ typedef HRESULT(WINAPI* CreateDevice_t)(
 
 CreateDevice_t oCreateDevice = nullptr;
 
+UINT SafeFullscreenRefreshHz(UINT requestedHz)
+{
+    if (requestedHz > 0 && requestedHz < 50) {
+        DEVMODEA dm = {};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &dm)
+            && dm.dmDisplayFrequency >= 50 && dm.dmDisplayFrequency <= 500) {
+            return static_cast<UINT>(dm.dmDisplayFrequency);
+        }
+        return 60u;
+    }
+    return requestedHz;
+}
+
 HRESULT WINAPI hkCreateDevice(
     IDirect3D9* This,
     UINT Adapter,
@@ -141,6 +155,15 @@ HRESULT WINAPI hkCreateDevice(
         pPresentationParameters ? pPresentationParameters->Windowed : -1,
         pPresentationParameters ? pPresentationParameters->BackBufferWidth : 0,
         pPresentationParameters ? pPresentationParameters->BackBufferHeight : 0);
+
+    if (pPresentationParameters && !pPresentationParameters->Windowed
+        && pPresentationParameters->FullScreen_RefreshRateInHz > 0
+        && pPresentationParameters->FullScreen_RefreshRateInHz < 50) {
+        const UINT safeHz = SafeFullscreenRefreshHz(pPresentationParameters->FullScreen_RefreshRateInHz);
+        Log_Printf("hkCreateDevice: upgrading low fullscreen RefreshRate %uHz -> %uHz",
+            pPresentationParameters->FullScreen_RefreshRateInHz, safeHz);
+        pPresentationParameters->FullScreen_RefreshRateInHz = safeHz;
+    }
 
     HRESULT hr = oCreateDevice(This, Adapter, DeviceType, hFocusWindow, BehaviorFlags,
         pPresentationParameters, ppReturnedDeviceInterface);
@@ -215,6 +238,14 @@ HRESULT WINAPI hkReset(IDirect3DDevice9* This, D3DPRESENT_PARAMETERS* pPresentat
         pPresentationParameters ? pPresentationParameters->BackBufferHeight : 0,
         pPresentationParameters ? pPresentationParameters->Windowed : -1);
     RenderSize_OnBeforeReset(pPresentationParameters);
+    if (pPresentationParameters && !pPresentationParameters->Windowed
+        && pPresentationParameters->FullScreen_RefreshRateInHz > 0
+        && pPresentationParameters->FullScreen_RefreshRateInHz < 50) {
+        const UINT safeHz = SafeFullscreenRefreshHz(pPresentationParameters->FullScreen_RefreshRateInHz);
+        Log_Printf("hkReset: upgrading low fullscreen RefreshRate %uHz -> %uHz",
+            pPresentationParameters->FullScreen_RefreshRateInHz, safeHz);
+        pPresentationParameters->FullScreen_RefreshRateInHz = safeHz;
+    }
     Menu_OnBeforeReset(); // the menu's D3DPOOL_DEFAULT textures and buffers must go first
     StereoTest_OnBeforeDeviceReset(); // and so must the theatre's copy of the frame
     D3D12AddonBridge_NotifyReset(true);
