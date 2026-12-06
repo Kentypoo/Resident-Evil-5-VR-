@@ -5546,24 +5546,6 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             if (held) {
                 if (s_haveRelRot) {
                     Mul3(s_relRot, gunWristRot, g_ctrlWorld[slot]);
-                    // And the twist the gun did not take (2026-09-23). Locked
-                    // to the gun, this hand keeps none of its own turn, while
-                    // the gun keeps a share of it - so the arm is asked for a
-                    // wrist that is the whole roll away from the one you are
-                    // actually holding, and it answers by twisting the forearm
-                    // until the twist solver flips. Handing the difference
-                    // back leaves the two agreeing, whatever the roll slider
-                    // is set to.
-                    float leftover[9];
-                    if (XrInput_GetSupportRoll(leftover)) {
-                        float turnedOff[9];
-                        for (int r = 0; r < 3; ++r)
-                            for (int k = 0; k < 3; ++k)
-                                turnedOff[r * 3 + k] = leftover[k * 3] * g_ctrlWorld[slot][r * 3]
-                                    + leftover[k * 3 + 1] * g_ctrlWorld[slot][r * 3 + 1]
-                                    + leftover[k * 3 + 2] * g_ctrlWorld[slot][r * 3 + 2];
-                        std::memcpy(g_ctrlWorld[slot], turnedOff, sizeof(turnedOff));
-                    }
                 }
                 for (int i = 0; i < 3; ++i)
                     target[i] = gunWristPos[i]
@@ -10099,6 +10081,82 @@ void ComputeTargetBone0World(unsigned char* wJoints, const float targetWorld[16]
     Mul4x4RowMajor(locM, targetWorld, outTargetRoot);
 }
 
+bool ComputeLiveVrWeaponMuzzleMat(unsigned char* weapon, float outMat[16])
+{
+    if (!weapon || !outMat || g_gunSourceState != 1)
+        return false;
+
+    float targetWorld[16] = {};
+    if (!ComputeVrTargetWorldForObject(weapon, true, targetWorld))
+        return false;
+
+    unsigned char* wJoints = nullptr;
+    unsigned char* wRemap = nullptr;
+    if (!TryRead(&wJoints, weapon + kOffModelJoints, sizeof(wJoints))
+        || reinterpret_cast<uintptr_t>(wJoints) < 0x10000)
+        return false;
+    TryRead(&wRemap, weapon + 0x31C, sizeof(wRemap));
+
+    int idx = -1;
+    if (wRemap && reinterpret_cast<uintptr_t>(wRemap) >= 0x10000) {
+        unsigned char id65 = 0xFF, id64 = 0xFF;
+        TryRead(&id65, wRemap + 0x65, 1);
+        TryRead(&id64, wRemap + 0x64, 1);
+        if (id65 != 0xFF && id65 < kMaxGunJoints)
+            idx = id65;
+        else if (id64 != 0xFF && id64 < kMaxGunJoints)
+            idx = id64;
+    }
+    if (idx < 0)
+        return false;
+
+    float orig[16] = {};
+    if (!TryRead(orig, wJoints + idx * kJointStride + kOffJointWorldMatrix, sizeof(orig)))
+        return false;
+
+    float skRoot[16] = {};
+    const bool haveSkRoot = TryRead(skRoot, wJoints + kOffJointWorldMatrix, sizeof(skRoot))
+        && std::fabs(skRoot[15] - 1.0f) <= 1e-2f;
+    if (!haveSkRoot) {
+        if (!TryRead(skRoot, weapon + kOffAttachCurrent, sizeof(skRoot)))
+            return false;
+    }
+
+    float targetRoot[16] = {};
+    if (haveSkRoot)
+        ComputeTargetBone0World(wJoints, targetWorld, targetRoot);
+    else
+        std::memcpy(targetRoot, targetWorld, sizeof(targetRoot));
+
+    float skR[9], skLen[3], tgtR[9], tgtLen[3], origR[9], origLen[3];
+    if (!ExtractBasisAndLen(skRoot, skR, skLen)
+        || !ExtractBasisAndLen(targetRoot, tgtR, tgtLen)
+        || !ExtractBasisAndLen(orig, origR, origLen))
+        return false;
+
+    float scaleRatio = tgtLen[0] / skLen[0];
+    if (!std::isfinite(scaleRatio) || scaleRatio < 0.25f || scaleRatio > 4.0f)
+        scaleRatio = 1.0f;
+
+    float skRT[9], move[9], newRows[9];
+    Transpose3(skR, skRT);
+    Mul3(skRT, tgtR, move);
+    Mul3(origR, move, newRows);
+
+    const float d[3] = { orig[12] - skRoot[12], orig[13] - skRoot[13], orig[14] - skRoot[14] };
+    for (int r = 0; r < 3; ++r) {
+        const float sl = origLen[r] * scaleRatio;
+        outMat[r * 4 + 0] = newRows[r * 3 + 0] * sl;
+        outMat[r * 4 + 1] = newRows[r * 3 + 1] * sl;
+        outMat[r * 4 + 2] = newRows[r * 3 + 2] * sl;
+        outMat[r * 4 + 3] = 0.0f;
+    }
+    for (int k = 0; k < 3; ++k)
+        outMat[12 + k] = targetRoot[12 + k] + (d[0] * move[k] + d[1] * move[3 + k] + d[2] * move[6 + k]) * scaleRatio;
+    outMat[15] = 1.0f;
+    return true;
+}
+
 float* __fastcall GetJointMatrixByRemap_Hook(void* thisPtr, void* edxUnused, int remapId)
 {
     (void)edxUnused;
@@ -10746,25 +10804,28 @@ bool ThisIsOurs(const void* character)
     return static_cast<const void*>(ours) == character;
 }
 
+bool IsSlideHandgunId(int wid)
+{
+    switch (wid) {
+    case 0x02: case 0x10: case 0x11: case 0x12: case 0x18:
+    case 0x1A: case 0x1E: case 0x1F: case 0x28: case 0x29:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
     const float rootPos[3], const float rootRot[9], const float rootT[9], float upm)
 {
-    {
-        const int slideWid = ReadEquippedWeaponId(g_body.character);
-        switch (slideWid) {
-        case 0x02: case 0x10: case 0x11: case 0x12: case 0x18:
-        case 0x1A: case 0x1E: case 0x1F: case 0x28: case 0x29:
-            break;
-        default:
-            return;
-        }
-    }
-
+    const int slideWid = ReadEquippedWeaponId(g_body.character);
     static unsigned char* s_slideObj = nullptr;
     static int s_slideBone = -1;
     static bool s_haveSlideLockPose = false;
     static float s_bestSlideDeltaCm = 0.0f;
     static bool s_slideLoggedHold = false;
+    static bool s_wasLockedBack = false;
+    static ULONGLONG s_slideSnapStartMs = 0;
     static float s_slideLockRootRot[9] = {};
     static float s_slideLockRootPos[3] = {};
     static float s_slideLockLen[3] = { 1.0f, 1.0f, 1.0f };
@@ -10772,18 +10833,32 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
     static float s_slideRestRot[kMaxGunJoints][9] = {};
     static bool s_haveSlideRest[kMaxGunJoints] = {};
 
+    if (!IsSlideHandgunId(slideWid)) {
+        s_wasLockedBack = false;
+        s_slideSnapStartMs = 0;
+        return;
+    }
+
     if (sk.object != s_slideObj) {
         s_slideObj = sk.object;
         s_slideBone = -1;
         s_haveSlideLockPose = false;
         s_bestSlideDeltaCm = 0.0f;
         s_slideLoggedHold = false;
+        s_wasLockedBack = false;
+        s_slideSnapStartMs = 0;
         std::memset(s_haveSlideRest, 0, sizeof(s_haveSlideRest));
     }
 
     const ULONGLONG nowMs = GetTickCount64();
     const ULONGLONG lastShot = XrInput_LastShotMs();
     const bool lockedBack = XrInput_IsSlideLockedBack();
+    if (s_wasLockedBack && !lockedBack)
+        s_slideSnapStartMs = nowMs;
+    s_wasLockedBack = lockedBack;
+    const bool inSlideSnap = !lockedBack && s_slideSnapStartMs != 0 && (nowMs - s_slideSnapStartMs) < 75ull;
+    if (!lockedBack && !inSlideSnap)
+        s_slideSnapStartMs = 0;
     const int magState = XrInput_MagazineHeld();
     const int limit = sk.count < kMaxGunJoints ? sk.count : kMaxGunJoints;
 
@@ -10861,6 +10936,25 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
 
     if (!lockedBack) {
         s_slideLoggedHold = false;
+        if (inSlideSnap && s_haveSlideLockPose && s_slideBone > 0 && s_slideBone < limit
+            && s_haveSlideRest[s_slideBone]) {
+            const float t = static_cast<float>(nowMs - s_slideSnapStartMs) / 75.0f;
+            float snapRelPos[3] = {};
+            for (int k = 0; k < 3; ++k) {
+                snapRelPos[k] = s_slideLockRootPos[k]
+                    + (s_slideRestPos[s_slideBone][k] - s_slideLockRootPos[k]) * t;
+            }
+            float snapRelRot[9] = {};
+            BlendRot(s_slideLockRootRot, s_slideRestRot[s_slideBone], t, snapRelRot);
+            float rows[9], pos[3];
+            Mul3(snapRelRot, rootRot, rows);
+            for (int k = 0; k < 3; ++k)
+                pos[k] = rootPos[k] + snapRelPos[0] * rootRot[k]
+                    + snapRelPos[1] * rootRot[3 + k]
+                    + snapRelPos[2] * rootRot[6 + k];
+            WriteBoneWorld(sk.joints, s_slideBone, rows, pos, s_slideLockLen);
+            return;
+        }
         if ((!lastShot || nowMs - lastShot > 400ull) && magState == 0) {
             for (int j = 1; j < limit; ++j) {
                 if (isSkipBone(j, nullptr))
@@ -10948,8 +11042,8 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
     }
 
     if (s_haveSlideLockPose && s_slideBone > 0 && s_slideBone < sk.count && s_slideBone < kMaxGunJoints) {
-        bool needHold = (magState == 3);
-        if (!needHold && s_haveSlideRest[s_slideBone]) {
+        bool needHold = true;
+        if (magState != 3 && s_haveSlideRest[s_slideBone]) {
             float curPos[3];
             if (JointWorldPos(sk.joints, s_slideBone, curPos)) {
                 const float d[3] = { curPos[0] - rootPos[0], curPos[1] - rootPos[1], curPos[2] - rootPos[2] };
@@ -10962,13 +11056,9 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
                     curRel[2] - s_slideRestPos[s_slideBone][2]
                 };
                 const float curAlongRailCm = Dot3(diff, railRear) * 100.0f / upm;
-                if (curAlongRailCm < s_bestSlideDeltaCm * 0.8f)
-                    needHold = true;
-            } else {
-                needHold = true;
+                if (curAlongRailCm >= s_bestSlideDeltaCm * 0.8f)
+                    needHold = false;
             }
-        } else if (!needHold) {
-            needHold = true;
         }
         if (needHold) {
             float rows[9], pos[3];
@@ -11118,28 +11208,32 @@ void UpdateMp5HalfReload(unsigned char* weapon, int magWid, int state, bool manu
     }
 }
 
-void UpdateBerettaSlideSnap(unsigned char* weapon, int magWid, bool manualReload)
+void UpdateHandgunSlideSnap(unsigned char* weapon, int magWid, bool manualReload)
 {
-    static unsigned char* s_m9Obj = nullptr;
-    static bool s_m9WasLocked = false;
+    static unsigned char* s_slideSnapObj = nullptr;
+    static bool s_wasLocked = false;
 
-    if (!manualReload || !weapon || magWid != 0x02) {
-        s_m9Obj = nullptr;
-        s_m9WasLocked = false;
+    if (!manualReload || !weapon || !IsSlideHandgunId(magWid)) {
+        s_slideSnapObj = nullptr;
+        s_wasLocked = false;
         return;
     }
-    if (s_m9Obj && s_m9Obj != weapon) {
-        s_m9Obj = nullptr;
-        s_m9WasLocked = false;
+    if (s_slideSnapObj && s_slideSnapObj != weapon) {
+        s_slideSnapObj = nullptr;
+        s_wasLocked = false;
     }
 
     const bool locked = XrInput_IsSlideLockedBack();
-    if (s_m9WasLocked && !locked) {
-        CallWeaponSetMotion(weapon, 5u, 0.0f, 56.0f, 1.0f, 4u);
-        Log_Printf("BerettaReload: slide snapping forward on reload press (56.0 -> 102.0)");
+    if (s_wasLocked && !locked) {
+        if (magWid == 0x02) {
+            CallWeaponSetMotion(weapon, 5u, 0.0f, 56.0f, 1.0f, 4u);
+            Log_Printf("BerettaReload: slide snapping forward on reload press (56.0 -> 102.0)");
+        } else {
+            Log_Printf("HandgunReload: wid=0x%02X slide snapping forward on reload press", magWid);
+        }
     }
-    s_m9Obj = weapon;
-    s_m9WasLocked = locked;
+    s_slideSnapObj = weapon;
+    s_wasLocked = locked;
 }
 
 void MoveTheMagazine(const XrInputSettings& settings)
@@ -11147,7 +11241,7 @@ void MoveTheMagazine(const XrInputSettings& settings)
     const int state = XrInput_MagazineHeld();
     if (!settings.manualReload) {
         UpdateMp5HalfReload(nullptr, -1, 0, false);
-        UpdateBerettaSlideSnap(nullptr, -1, false);
+        UpdateHandgunSlideSnap(nullptr, -1, false);
         g_magFalling = false;
         g_magWasInHand = false;
         g_magWasState = 0;
@@ -11327,7 +11421,7 @@ void MoveTheMagazine(const XrInputSettings& settings)
 
     const int magWid = ReadEquippedWeaponId(g_body.character);
     UpdateMp5HalfReload(sk->object, magWid, state, settings.manualReload);
-    UpdateBerettaSlideSnap(sk->object, magWid, settings.manualReload);
+    UpdateHandgunSlideSnap(sk->object, magWid, settings.manualReload);
 
     if (magWid == 0x04 || magWid == 0x16 || magWid == 0x17 || magWid == 0x19) {
         g_magFalling = false;
@@ -11395,7 +11489,8 @@ void MoveTheMagazine(const XrInputSettings& settings)
     const int parts[kMagParts] = { bone, withBone };
 
     const bool pinSeated = (state == 0)
-        && ((magWid == 0x13 && XrInput_Mp5BoltLocked()) || (magWid == 0x02 && XrInput_IsSlideLockedBack()));
+        && ((magWid == 0x13 && XrInput_Mp5BoltLocked())
+            || (IsSlideHandgunId(magWid) && XrInput_IsSlideLockedBack()));
     if (state == 3 || pinSeated) {
         // Pinned. The magazine was put here by your hand and the animation is
         // not allowed to argue with that.
@@ -14111,13 +14206,14 @@ void ArmIk_UntwistTorso()
             charPos[2] = modelZ + detachWorldZ;
         }
         const float detachLen = std::sqrt(detachWorldX * detachWorldX + detachWorldZ * detachWorldZ);
-        const bool roomscaleDetached = detachLen > 0.5f;
+        const bool prevDetached = g_roomscaleDetached;
+        const bool roomscaleDetached = prevDetached ? (detachLen > 5.0f) : (detachLen > 12.0f);
         g_roomscaleDetached = roomscaleDetached;
         const float detachLocalX = detachWorldX * charRight[0] + detachWorldZ * charRight[2];
         const float detachLocalZ = detachWorldX * charForward[0] + detachWorldZ * charForward[2];
 
         const bool wantDuckRoot = (duckDrop > 0.5f || inPickupAct) && g_lowerBody.valid && g_lowerBody.haveStandingRoot;
-        const bool wantDetachRoot = roomscaleDetached && g_lowerBody.haveStandingRoot;
+        const bool wantDetachRoot = (detachLen > 0.5f) && g_lowerBody.haveStandingRoot;
         if (wantDuckRoot || wantDetachRoot) {
             const float hipBackUse = wantDuckRoot ? effHipBack : 0.0f;
             const float rootY = wantDuckRoot ? (g_lowerBody.standingRootY - effHipDrop)
@@ -15008,6 +15104,123 @@ bool ArmIk_TransformWeaponEffectPos(const void* weapon, const float inPos[4], fl
             + d[2] * g_activeLaserMove[6 + k];
     }
     outPos[3] = origPos[3];
+    return true;
+}
+
+bool ArmIk_TransformWeaponEffectArg(const void* weapon, const void* inTransform,
+    float outBuf[16], bool* outIsMat4x4, float* outDeltaCm)
+{
+    if (outIsMat4x4)
+        *outIsMat4x4 = false;
+    if (outDeltaCm)
+        *outDeltaCm = 0.0f;
+    if (!weapon || !inTransform || !outBuf || g_gunSourceState != 1)
+        return false;
+
+    float muzMat[16] = {};
+    bool haveMuzMat = ComputeLiveVrWeaponMuzzleMat(
+        const_cast<unsigned char*>(static_cast<const unsigned char*>(weapon)), muzMat);
+    if (!haveMuzMat) {
+        if (!g_activeLaserHaveMuz || (GetTickCount64() - g_activeLaserMs) > 500ull)
+            return false;
+        float fwd[3] = { g_activeLaserDir[0], g_activeLaserDir[1], g_activeLaserDir[2] };
+        if (!Normalise3(fwd))
+            return false;
+        float up[3] = { 0.0f, 1.0f, 0.0f };
+        const float dUp = Dot3(up, fwd);
+        up[0] -= fwd[0] * dUp;
+        up[1] -= fwd[1] * dUp;
+        up[2] -= fwd[2] * dUp;
+        if (!Normalise3(up)) {
+            up[0] = 0.0f; up[1] = 0.0f; up[2] = 1.0f;
+            const float dUp2 = Dot3(up, fwd);
+            up[0] -= fwd[0] * dUp2;
+            up[1] -= fwd[1] * dUp2;
+            up[2] -= fwd[2] * dUp2;
+            if (!Normalise3(up))
+                return false;
+        }
+        float right[3] = {};
+        Cross3(up, fwd, right);
+        if (!Normalise3(right))
+            return false;
+        muzMat[0] = fwd[0];   muzMat[1] = fwd[1];   muzMat[2] = fwd[2];   muzMat[3] = 0.0f;
+        muzMat[4] = up[0];    muzMat[5] = up[1];    muzMat[6] = up[2];    muzMat[7] = 0.0f;
+        muzMat[8] = right[0]; muzMat[9] = right[1]; muzMat[10] = right[2]; muzMat[11] = 0.0f;
+        muzMat[12] = g_activeLaserMuzPos[0];
+        muzMat[13] = g_activeLaserMuzPos[1];
+        muzMat[14] = g_activeLaserMuzPos[2];
+        muzMat[15] = 1.0f;
+        haveMuzMat = true;
+    }
+
+    float inM[16] = {};
+    float inP[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    const bool haveFullMat = TryRead(inM, inTransform, sizeof(inM));
+    if (!haveFullMat) {
+        if (!TryRead(inP, inTransform, sizeof(float) * 3))
+            return false;
+        float w = 1.0f;
+        if (TryRead(&w, static_cast<const float*>(inTransform) + 3, sizeof(float)) && std::isfinite(w))
+            inP[3] = w;
+    }
+
+    float inLen[3] = { 1.0f, 1.0f, 1.0f };
+    bool isMat4x4 = false;
+    if (haveFullMat && std::fabs(inM[15] - 1.0f) < 0.05f
+        && inM[3] == 0.0f && inM[7] == 0.0f && inM[11] == 0.0f
+        && std::isfinite(inM[12]) && std::isfinite(inM[13]) && std::isfinite(inM[14])) {
+        bool basisOk = true;
+        for (int r = 0; r < 3; ++r) {
+            const float v[3] = { inM[r * 4], inM[r * 4 + 1], inM[r * 4 + 2] };
+            inLen[r] = Length3(v);
+            if (!std::isfinite(inLen[r]) || inLen[r] < 0.05f || inLen[r] > 20.0f) {
+                basisOk = false;
+                break;
+            }
+        }
+        isMat4x4 = basisOk;
+    }
+
+    const float* const inPos = isMat4x4 ? &inM[12] : (haveFullMat ? inM : inP);
+    if (!std::isfinite(inPos[0]) || !std::isfinite(inPos[1]) || !std::isfinite(inPos[2]))
+        return false;
+
+    const float diff[3] = {
+        muzMat[12] - inPos[0],
+        muzMat[13] - inPos[1],
+        muzMat[14] - inPos[2]
+    };
+    const float dist = Length3(diff);
+    if (!std::isfinite(dist) || dist > 150.0f)
+        return false;
+
+    const float upm = g_solvedUpm > 1.0f ? g_solvedUpm : 85.8f;
+    if (outDeltaCm)
+        *outDeltaCm = dist * 100.0f / upm;
+    if (outIsMat4x4)
+        *outIsMat4x4 = isMat4x4;
+
+    if (isMat4x4) {
+        float muzR[9] = {}, muzLen[3] = {};
+        if (!ExtractBasisAndLen(muzMat, muzR, muzLen))
+            return false;
+        for (int r = 0; r < 3; ++r) {
+            outBuf[r * 4 + 0] = muzR[r * 3 + 0] * inLen[r];
+            outBuf[r * 4 + 1] = muzR[r * 3 + 1] * inLen[r];
+            outBuf[r * 4 + 2] = muzR[r * 3 + 2] * inLen[r];
+            outBuf[r * 4 + 3] = 0.0f;
+        }
+        outBuf[12] = muzMat[12];
+        outBuf[13] = muzMat[13];
+        outBuf[14] = muzMat[14];
+        outBuf[15] = 1.0f;
+    } else {
+        outBuf[0] = muzMat[12];
+        outBuf[1] = muzMat[13];
+        outBuf[2] = muzMat[14];
+        outBuf[3] = (haveFullMat && std::isfinite(inM[3])) ? inM[3] : inP[3];
+    }
     return true;
 }
 

@@ -2490,7 +2490,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             g_ejectedMag = nullptr;
                             g_ejectedMagKey = nullptr;
                         }
-                        if (mag.reserve <= 0 && !hasCarry && mag.loaded <= 0) {
+                        if (mag.reserve <= 0 && !hasCarry) {
                             Log_Printf("Reload: no ammunition left for this weapon");
                             XrInput_Pulse(offIdx, 0.3f, 0.03f);
                         } else {
@@ -2519,7 +2519,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     float portPos[3];
                     for (int k = 0; k < 3; ++k) {
                         const float bDir = gr[0 + k] * barrelLocal[0] + gr[3 + k] * barrelLocal[1] + gr[6 + k] * barrelLocal[2];
-                        portPos[k] = handPose[gunIdx].posMeters[k] + bDir * 0.12f;
+                        portPos[k] = handPose[gunIdx].posMeters[k] + bDir * 0.171f;
                     }
                     float portSpan[3];
                     for (int k = 0; k < 3; ++k)
@@ -2608,23 +2608,31 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         : (s_mag ? s_mag : g_ejectedMag);
                     unsigned char* targetKey = (g_ejectedMagKey && g_ejectedMagKey == s_magKey) ? g_ejectedMagKey
                         : (s_magKey ? s_magKey : g_ejectedMagKey);
+                    AmmoSlot curBefore;
+                    const bool haveBefore = (targetMag && Ammo_ReadSlot(targetMag, curBefore)) || Ammo_Held(curBefore);
+                    const int baseLoaded = (haveBefore && curBefore.loaded > 0 && IsSlideHandgun(gripInfo.weaponId))
+                        ? curBefore.loaded
+                        : 0;
                     long carryRounds = 0;
                     if (settings.reloadKeepsRounds) {
                         carryRounds = GetSavedEjectedRounds(targetKey);
                         if (carryRounds <= 0 && g_ejectedMagKey == targetKey && g_ejectedRounds > 0)
                             carryRounds = g_ejectedRounds;
                     }
-                    if (carryRounds > 0) {
+                    int restoreLoaded = baseLoaded + static_cast<int>(carryRounds);
+                    if (haveBefore && curBefore.capacity > 0 && restoreLoaded > curBefore.capacity)
+                        restoreLoaded = curBefore.capacity;
+                    if (carryRounds > 0 && restoreLoaded > baseLoaded) {
                         const bool restored = targetMag
-                            ? Ammo_SetLoadedFor(targetMag, static_cast<int>(carryRounds))
-                            : Ammo_SetLoaded(static_cast<int>(carryRounds));
+                            ? Ammo_SetLoadedFor(targetMag, restoreLoaded)
+                            : Ammo_SetLoaded(restoreLoaded);
                         if (restored)
-                            Log_Printf("Reload: %ld round(s) carried over, so the game only pays for the rest",
-                                carryRounds);
+                            Log_Printf("Reload: %ld round(s) carried over (%d total in weapon), so the game only pays for the rest",
+                                carryRounds, restoreLoaded);
                     }
                     AmmoSlot seated;
                     const bool haveSeated = (targetMag && Ammo_ReadSlot(targetMag, seated)) || Ammo_Held(seated);
-                    if (settings.reloadKeepsRounds && haveSeated && seated.loaded > 0
+                    if (haveSeated && seated.loaded > 0
                         && (seated.reserve <= 0 || seated.loaded >= seated.capacity)) {
                         s_stage = 0;
                         s_mag = nullptr;
@@ -2644,20 +2652,9 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         Log_Printf("Reload: magazine in - %d of %d (nothing more to draw from spare)",
                             seated.loaded, seated.capacity);
                     } else {
-                        // WHAT WE HANDED THE GAME (2026-09-26, user: "when keep
-                        // ammunition is on, the weapon animation plays out, it
-                        // doesn't freeze mag as we intended").
-                        //
-                        // Because the next stage was waiting for the count to rise
-                        // above zero, and with the rounds carried over it was
-                        // already above zero on the frame it started. The reload
-                        // read as finished before it began, the freeze came off
-                        // immediately, and the animation had the magazine back.
-                        //
-                        // So it waits for the count to rise above what WE put
-                        // there, not above nothing. With the carry over off that is
-                        // zero and nothing changes.
-                        s_seatedWith = static_cast<int>(carryRounds);
+                        // Wait for the game to increment loaded above what is already in the gun
+                        // (carried-over magazine rounds + any chambered round).
+                        s_seatedWith = haveSeated ? seated.loaded : restoreLoaded;
                         ClearSavedEjectedRounds(targetKey);
                         g_ejectedRounds = 0;
                         g_ejectedMag = nullptr;
@@ -3031,11 +3028,13 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     ClearMagOut();
                 if (!g_slideLockedBack.load(std::memory_order_relaxed)
                     && curMagKey == s_prevMagKey && s_prevMagLoaded > 0 && curMag.loaded == 0
-                    && !g_magOutAt && !g_gameReloading) {
-                    ClearSavedEjectedRounds(curMagKey);
-                    g_ejectedRounds = 0;
-                    g_ejectedMag = nullptr;
-                    g_ejectedMagKey = nullptr;
+                    && !g_gameReloading) {
+                    if (!g_magOutAt) {
+                        ClearSavedEjectedRounds(curMagKey);
+                        g_ejectedRounds = 0;
+                        g_ejectedMag = nullptr;
+                        g_ejectedMagKey = nullptr;
+                    }
                     if (IsSlideHandgun(curGrip.weaponId)) {
                         g_slideLockedBack.store(true, std::memory_order_release);
                         g_slideLockedWeaponId = curGrip.weaponId;
@@ -3047,7 +3046,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     SetMagOut(nowPad, curMag.mag, curGrip.weaponId);
                     if (curGrip.weaponId == 0x13)
                         g_mp5BoltLocked.store(true, std::memory_order_release);
-                    if (curGrip.weaponId == 0x02) {
+                    if (IsSlideHandgun(curGrip.weaponId)) {
                         g_slideLockedBack.store(true, std::memory_order_release);
                         g_slideLockedWeaponId = curGrip.weaponId;
                     }
@@ -3108,7 +3107,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     s_prevMagLoaded = 0;
                     if (gripInfo.weaponId == 0x13)
                         g_mp5BoltLocked.store(true, std::memory_order_release);
-                    if (gripInfo.weaponId == 0x02) {
+                    if (IsSlideHandgun(gripInfo.weaponId)) {
                         g_slideLockedBack.store(true, std::memory_order_release);
                         g_slideLockedWeaponId = gripInfo.weaponId;
                     }
@@ -3116,6 +3115,25 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         Sound_Play("magout");
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.05f);
                     Log_Printf("Reload: empty magazine dropped");
+                } else if (IsSlideHandgun(gripInfo.weaponId)) {
+                    unsigned char* magKey = mag.owner ? mag.owner : mag.mag;
+                    const int magRounds = mag.loaded - 1;
+                    if (settings.reloadKeepsRounds && magRounds > 0)
+                        SaveEjectedRounds(magKey, magRounds);
+                    else
+                        ClearSavedEjectedRounds(magKey);
+                    g_ejectedRounds = magRounds;
+                    g_ejectedMag = mag.mag;
+                    g_ejectedMagKey = magKey;
+                    Ammo_SetLoadedFor(mag.mag, 1);
+                    SetMagOut(nowPad, mag.mag, gripInfo.weaponId);
+                    ejectedThisFrame = true;
+                    s_prevMagKey = magKey;
+                    s_prevMagLoaded = 1;
+                    if (settings.reloadSounds)
+                        Sound_Play("magout");
+                    XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.05f);
+                    Log_Printf("Reload: magazine dropped (%d in mag, 1 kept in chamber of %d)", magRounds, mag.capacity);
                 } else {
                     unsigned char* magKey = mag.owner ? mag.owner : mag.mag;
                     if (settings.reloadKeepsRounds)
@@ -3132,10 +3150,6 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     s_prevMagLoaded = 0;
                     if (gripInfo.weaponId == 0x13)
                         g_mp5BoltLocked.store(true, std::memory_order_release);
-                    if (gripInfo.weaponId == 0x02) {
-                        g_slideLockedBack.store(true, std::memory_order_release);
-                        g_slideLockedWeaponId = gripInfo.weaponId;
-                    }
                     if (settings.reloadSounds)
                         Sound_Play("magout");
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.05f);
@@ -3186,9 +3200,11 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 : (gripInfo.equippedCapacity > 0 && gripInfo.equippedLoaded >= 0 && gripInfo.equippedLoaded <= 0);
             const bool slideHeld = g_slideLockedBack.load(std::memory_order_acquire)
                 || g_mp5BoltLocked.load(std::memory_order_acquire);
+            const bool canFireChambered = IsSlideHandgun(gripInfo.weaponId) && !empty && !slideHeld;
+            const bool blockTrigger = empty || slideHeld || (g_magOutAt != 0 && !canFireChambered);
             static bool s_wasDryPull = false;
             static ULONGLONG s_clickAgain = 0;
-            if ((empty || slideHeld || g_magOutAt != 0) && aiming) {
+            if (blockTrigger && aiming) {
                 const bool pulling = pad.bRightTrigger > 128;
                 pad.bRightTrigger = 0;
                 if (pulling && !s_wasDryPull && nowPad > s_clickAgain) {
@@ -3204,7 +3220,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             } else {
                 s_wasDryPull = false;
             }
-            if (haveMag && mag.loaded > 0 && g_magOutAt && !ejectedThisFrame)
+            const bool onlyChambered = IsSlideHandgun(gripInfo.weaponId) && mag.loaded <= 1;
+            if (haveMag && mag.loaded > 0 && !onlyChambered && g_magOutAt && !ejectedThisFrame)
                 ClearMagOut();
         }
 

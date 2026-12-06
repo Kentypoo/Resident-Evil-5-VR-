@@ -110,6 +110,60 @@ int __fastcall LaserTrace_Hook(void* thisPtr, void* dummyEdx)
     return res;
 }
 
+constexpr DWORD kCreateEffectRva = 0x7570E0;
+typedef void(__thiscall* CreateEffectFn)(void* thisPtr, int effectId, void* transform);
+CreateEffectFn g_origCreateEffect = nullptr;
+
+void __fastcall CreateEffect_Hook(void* thisPtr, void* dummyEdx, int effectId, void* transform)
+{
+    (void)dummyEdx;
+    alignas(16) float vrBuf[16] = {};
+    void* actualTransform = transform;
+    if (CameraRigHook_IsVrActive() && thisPtr && transform && ArmIk_IsActiveWeapon(thisPtr)) {
+        bool isMat4x4 = false;
+        float deltaCm = 0.0f;
+        if (ArmIk_TransformWeaponEffectArg(thisPtr, transform, vrBuf, &isMat4x4, &deltaCm)) {
+            actualTransform = vrBuf;
+            static int s_efxLog1 = 0;
+            if (s_efxLog1 < 16) {
+                ++s_efxLog1;
+                Log_Printf("CreateEffectHook: fn=1 wep=%p efx=%d mat=%d delta=%.1f cm",
+                    thisPtr, effectId, isMat4x4 ? 1 : 0, deltaCm);
+            }
+        }
+    }
+    if (g_origCreateEffect) {
+        g_origCreateEffect(thisPtr, effectId, actualTransform);
+    }
+}
+
+constexpr DWORD kCreateEffect2Rva = 0x757110;
+typedef void(__thiscall* CreateEffect2Fn)(void* thisPtr, int effectId, void* transform, int parent);
+CreateEffect2Fn g_origCreateEffect2 = nullptr;
+
+void __fastcall CreateEffect2_Hook(void* thisPtr, void* dummyEdx, int effectId, void* transform, int parent)
+{
+    (void)dummyEdx;
+    alignas(16) float vrBuf[16] = {};
+    void* actualTransform = transform;
+    if (CameraRigHook_IsVrActive() && thisPtr && transform && ArmIk_IsActiveWeapon(thisPtr)) {
+        bool isMat4x4 = false;
+        float deltaCm = 0.0f;
+        if (ArmIk_TransformWeaponEffectArg(thisPtr, transform, vrBuf, &isMat4x4, &deltaCm)) {
+            actualTransform = vrBuf;
+            static int s_efxLog2 = 0;
+            if (s_efxLog2 < 16) {
+                ++s_efxLog2;
+                Log_Printf("CreateEffectHook: fn=2 wep=%p efx=%d mat=%d delta=%.1f cm",
+                    thisPtr, effectId, isMat4x4 ? 1 : 0, deltaCm);
+            }
+        }
+    }
+    if (g_origCreateEffect2) {
+        g_origCreateEffect2(thisPtr, effectId, actualTransform, parent);
+    }
+}
+
 struct Patch {
     DWORD rva;          // "test r8,r8 / je rel8"; the je opcode is at +2
     BYTE original[4];
@@ -191,6 +245,24 @@ void LaserPatch_Install()
     } else {
         Log_Printf("LaserPatch: failed to hook mouse laser trace (%d)", static_cast<int>(st));
     }
+
+    auto installHook = [&](DWORD rva, void* detour, void** orig, const char* name) {
+        void* target = exe + rva;
+        MH_STATUS hookSt = MH_CreateHook(target, detour, orig);
+        if (hookSt == MH_OK) {
+            if (Hooks_IsBatchHookInstall())
+                MH_QueueEnableHook(target);
+            else
+                MH_EnableHook(target);
+            Log_Printf("LaserPatch: hooked %s at re5dx9.exe+%lX", name, rva);
+        } else {
+            Log_Printf("LaserPatch: failed to hook %s (%d)", name, static_cast<int>(hookSt));
+        }
+    };
+    installHook(kCreateEffectRva, reinterpret_cast<void*>(&CreateEffect_Hook),
+        reinterpret_cast<void**>(&g_origCreateEffect), "cWp::createEffect");
+    installHook(kCreateEffect2Rva, reinterpret_cast<void*>(&CreateEffect2_Hook),
+        reinterpret_cast<void**>(&g_origCreateEffect2), "cWp::createEffect2");
 }
 
 bool LaserPatch_IsAvailable()

@@ -347,6 +347,16 @@ static bool IsPushableUOmHavok(void* unit)
         || fn65 == (g_moduleBase + kOffUOmHavokBaseHit);
 }
 
+static bool IsPhysicsPropUnit(void* unit)
+{
+    if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
+        return false;
+    if (IsNonMovableArchitecturalUnit(unit))
+        return false;
+    return IsPushableUOmHavok(unit)
+        || UnitInheritsFromDtiNamePtr(unit, kOffUOmBreakDtiNamePtr);
+}
+
 static UOmBreakHit_t GetPileOrRollHitFn(void* unit, bool requireUnexposed)
 {
     if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
@@ -1114,7 +1124,7 @@ static bool FindRigidBodyInWorldLocked(void* world, void* targetRb, uint8_t* out
 }
 
 static bool FindNearestGrabbableRbLocked(void* world, void* attacker, const float palmMeters[3], void** outRb,
-    uint8_t* outMtype, void** outUserData, float outCom[3])
+    uint8_t* outMtype, void** outUserData, float outCom[3], HkAabbPod* outAabb = nullptr)
 {
     constexpr float kGrabRadiusSq = 0.26f * 0.26f;
     float bestD2 = kGrabRadiusSq;
@@ -1122,6 +1132,7 @@ static bool FindNearestGrabbableRbLocked(void* world, void* attacker, const floa
     uint8_t bestMtype = 0;
     void* bestUserData = nullptr;
     float bestCom[3] = {};
+    HkAabbPod bestAabb = {};
 
     __try {
         const unsigned char* w = static_cast<const unsigned char*>(world);
@@ -1219,6 +1230,7 @@ static bool FindNearestGrabbableRbLocked(void* world, void* attacker, const floa
                             ? (aabb.min[1] + aabb.max[1]) * 0.5f : com[1];
                         bestCom[2] = (isWakeable && com == reinterpret_cast<const float*>(rb + 0x110))
                             ? (aabb.min[2] + aabb.max[2]) * 0.5f : com[2];
+                        bestAabb = aabb;
                     }
                 }
             }
@@ -1233,6 +1245,8 @@ static bool FindNearestGrabbableRbLocked(void* world, void* attacker, const floa
     *outMtype = bestMtype;
     *outUserData = bestUserData;
     std::memcpy(outCom, bestCom, sizeof(bestCom));
+    if (outAabb)
+        *outAabb = bestAabb;
     return true;
 }
 
@@ -1347,8 +1361,10 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
         uint8_t mtype = 0;
         void* userData = nullptr;
         float candCom[3] = {};
+        HkAabbPod candAabb = {};
         g_worldLock(world, nullptr);
-        const bool found = FindNearestGrabbableRbLocked(world, attacker, palmM, &candRb, &mtype, &userData, candCom);
+        const bool found = FindNearestGrabbableRbLocked(world, attacker, palmM, &candRb, &mtype, &userData, candCom,
+            &candAabb);
         if (found) {
             if ((mtype == 6 || mtype == 7) && attacker && g_havokBaseHit && IsPushableUOmHavok(userData)) {
                 alignas(16) float wakeImp[4] = { 0.0f, 0.25f, 0.0f, 0.0f };
@@ -1361,10 +1377,45 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
         g_worldUnlock(world, nullptr);
 
         if (found) {
-            float off[3] = { candCom[0] - palmM[0], candCom[1] - palmM[1], candCom[2] - palmM[2] };
+            constexpr float kHandClearance = 0.04f;
+            float eMin[3] = {};
+            float eMax[3] = {};
+            bool insideBox = true;
+            for (int k = 0; k < 3; ++k) {
+                eMin[k] = candAabb.min[k] - kHandClearance;
+                eMax[k] = candAabb.max[k] + kHandClearance;
+                if (palmM[k] < eMin[k] || palmM[k] > eMax[k])
+                    insideBox = false;
+            }
+            float grabPt[3] = {
+                std::clamp(palmM[0], eMin[0], eMax[0]),
+                std::clamp(palmM[1], eMin[1], eMax[1]),
+                std::clamp(palmM[2], eMin[2], eMax[2])
+            };
+            if (insideBox) {
+                int bestAxis = 0;
+                float bestFaceVal = eMin[0];
+                float bestFaceDist = FLT_MAX;
+                for (int k = 0; k < 3; ++k) {
+                    const float dMin = palmM[k] - eMin[k];
+                    const float dMax = eMax[k] - palmM[k];
+                    if (dMin < bestFaceDist) {
+                        bestFaceDist = dMin;
+                        bestAxis = k;
+                        bestFaceVal = eMin[k];
+                    }
+                    if (dMax < bestFaceDist) {
+                        bestFaceDist = dMax;
+                        bestAxis = k;
+                        bestFaceVal = eMax[k];
+                    }
+                }
+                grabPt[bestAxis] = bestFaceVal;
+            }
+            float off[3] = { candCom[0] - grabPt[0], candCom[1] - grabPt[1], candCom[2] - grabPt[2] };
             const float offLen = std::sqrt(off[0] * off[0] + off[1] * off[1] + off[2] * off[2]);
-            if (offLen > 0.28f) {
-                const float s = 0.28f / offLen;
+            if (offLen > 0.85f) {
+                const float s = 0.85f / offLen;
                 off[0] *= s;
                 off[1] *= s;
                 off[2] *= s;
@@ -1422,7 +1473,7 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
                 const float dPalmX = com[0] - palmM[0];
                 const float dPalmY = com[1] - palmM[1];
                 const float dPalmZ = com[2] - palmM[2];
-                if (dPalmX * dPalmX + dPalmY * dPalmY + dPalmZ * dPalmZ > 1.5f * 1.5f) {
+                if (dPalmX * dPalmX + dPalmY * dPalmY + dPalmZ * dPalmZ > 1.8f * 1.8f) {
                     stillValid = false;
                 } else {
                     float worldOff[3] = { g_heldProp.localOffset[0], g_heldProp.localOffset[1], g_heldProp.localOffset[2] };
@@ -2620,19 +2671,33 @@ static bool ArePartnerUnits(uintptr_t unitA, uintptr_t unitB, uintptr_t playerVt
     return false;
 }
 
+static bool IsPlayerVsPhysicsProp(uintptr_t unitA, uintptr_t unitB, uintptr_t playerVtable0)
+{
+    if (!unitA || !unitB || unitA == unitB || !CameraRigHook_IsVrActive())
+        return false;
+    const bool aPlayer = IsPlayerUnit(unitA, playerVtable0);
+    const bool bPlayer = IsPlayerUnit(unitB, playerVtable0);
+    if (aPlayer == bPlayer)
+        return false;
+    void* propUnit = reinterpret_cast<void*>(aPlayer ? unitB : unitA);
+    return IsPhysicsPropUnit(propUnit);
+}
+
 static void __fastcall hkRegisterContact(void* thisNode, void* edxUnused, void* otherNode, void* contactData)
 {
-    if (g_disablePartnerCollision.load(std::memory_order_relaxed) && thisNode && otherNode) {
+    const bool disablePartner = g_disablePartnerCollision.load(std::memory_order_relaxed);
+    if ((disablePartner || CameraRigHook_IsVrActive()) && thisNode && otherNode) {
         __try {
             uintptr_t unitA = ReadNodeUnit(thisNode);
             uintptr_t unitB = ReadNodeUnit(otherNode);
             const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
             const uintptr_t kPlayerVtable0 = base + kOffPlayerVtable0;
 
-            if (ArePartnerUnits(unitA, unitB, kPlayerVtable0)) {
+            if ((disablePartner && ArePartnerUnits(unitA, unitB, kPlayerVtable0))
+                || IsPlayerVsPhysicsProp(unitA, unitB, kPlayerVtable0)) {
                 unsigned long long c = ++s_suppressedCount;
                 if ((c % 300) == 1) {
-                    Log_Printf("PartnerCollision: suppressed partner collision contact (#%llu)", c);
+                    Log_Printf("PartnerCollision: suppressed capsule collision contact (#%llu)", c);
                 }
                 return;
             }
@@ -2648,7 +2713,8 @@ static void __fastcall hkRegisterContact(void* thisNode, void* edxUnused, void* 
 static unsigned char __fastcall hkObjAdjApply(void* thisObjAdj, void* edxUnused, float* pos,
     const float* prevPos, unsigned char useDelta, unsigned char allowY)
 {
-    if (g_disablePartnerCollision.load(std::memory_order_relaxed) && thisObjAdj) {
+    const bool disablePartner = g_disablePartnerCollision.load(std::memory_order_relaxed);
+    if ((disablePartner || CameraRigHook_IsVrActive()) && thisObjAdj) {
         bool isPlayer = false;
         __try {
             const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
@@ -2676,10 +2742,11 @@ static unsigned char __fastcall hkObjAdjApply(void* thisObjAdj, void* edxUnused,
                         for (uint32_t i = 0; i < cCount; ++i) {
                             uintptr_t entry = node + ((i + 3) << 6);
                             uintptr_t otherUnit = *reinterpret_cast<uintptr_t*>(entry + 0x30);
-                            if (ArePartnerUnits(ownerUnit, otherUnit, kPlayerVtable0)) {
+                            if ((disablePartner && ArePartnerUnits(ownerUnit, otherUnit, kPlayerVtable0))
+                                || IsPlayerVsPhysicsProp(ownerUnit, otherUnit, kPlayerVtable0)) {
                                 unsigned long long c = ++s_suppressedCount;
                                 if ((c % 300) == 1) {
-                                    Log_Printf("PartnerCollision: scrubbed residual partner contact (#%llu)", c);
+                                    Log_Printf("PartnerCollision: scrubbed residual capsule contact (#%llu)", c);
                                 }
                                 continue;
                             }

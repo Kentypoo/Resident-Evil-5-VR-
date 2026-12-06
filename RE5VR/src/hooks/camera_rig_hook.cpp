@@ -2019,9 +2019,30 @@ bool IsDoorOrChestActionName(const char* actName)
         || StartsWithCaseInsensitive(actName, "cOmChest");
 }
 
+bool IsPartnerHealOrSprayActionName(const char* actName)
+{
+    if (!actName || !actName[0])
+        return false;
+    return ContainsCaseInsensitive(actName, "spray")
+        || ContainsCaseInsensitive(actName, "herb")
+        || ContainsCaseInsensitive(actName, "first_aid")
+        || ContainsCaseInsensitive(actName, "firstaid")
+        || ContainsCaseInsensitive(actName, "coop_treat")
+        || ContainsCaseInsensitive(actName, "coop_heal")
+        || ContainsCaseInsensitive(actName, "coop_cure")
+        || ContainsCaseInsensitive(actName, "coop_aid")
+        || ContainsCaseInsensitive(actName, "coop_spray")
+        || ContainsCaseInsensitive(actName, "coop_herb")
+        || ContainsCaseInsensitive(actName, "heal_")
+        || ContainsCaseInsensitive(actName, "cure_")
+        || ContainsCaseInsensitive(actName, "treat_");
+}
+
 bool IsKnockdownOrHealActionName(const char* actName)
 {
     if (!actName || !actName[0])
+        return false;
+    if (IsPartnerHealOrSprayActionName(actName))
         return false;
     return ContainsCaseInsensitive(actName, "down")
         || ContainsCaseInsensitive(actName, "dying")
@@ -2030,8 +2051,6 @@ bool IsKnockdownOrHealActionName(const char* actName)
         || ContainsCaseInsensitive(actName, "dmg")
         || ContainsCaseInsensitive(actName, "die_")
         || ContainsCaseInsensitive(actName, "dead")
-        || ContainsCaseInsensitive(actName, "coop_treat")
-        || ContainsCaseInsensitive(actName, "heal_")
         || ContainsCaseInsensitive(actName, "revive_")
         || ContainsCaseInsensitive(actName, "rescue_")
         || ContainsCaseInsensitive(actName, "stagger")
@@ -2046,6 +2065,8 @@ std::atomic<bool> g_tpKnockdown{ false };
 bool IsActionSequenceName(const char* actName)
 {
     if (!actName || !actName[0])
+        return false;
+    if (IsPartnerHealOrSprayActionName(actName))
         return false;
     if (IsDoorOrChestActionName(actName))
         return g_tpDoorsAndChests.load(std::memory_order_relaxed);
@@ -2084,6 +2105,8 @@ bool IsTraversalOrScriptedActionName(const char* actName)
 {
     if (!actName || !actName[0])
         return false;
+    if (IsPartnerHealOrSprayActionName(actName))
+        return false;
     if (IsDoorOrChestActionName(actName) && !g_tpDoorsAndChests.load(std::memory_order_relaxed))
         return false;
     if (StartsWithCaseInsensitive(actName, "cOm"))
@@ -2109,6 +2132,8 @@ bool IsAttackedActionName(const char* actName)
 {
     if (!actName || !actName[0])
         return false;
+    if (IsPartnerHealOrSprayActionName(actName))
+        return false;
     return ContainsCaseInsensitive(actName, "damage_")
         || ContainsCaseInsensitive(actName, "die_")
         || ContainsCaseInsensitive(actName, "dying")
@@ -2132,8 +2157,6 @@ bool IsAttackedActionName(const char* actName)
         || std::strstr(actName, "Burnt") != nullptr
         || std::strstr(actName, "Burning") != nullptr
         || std::strstr(actName, "PlHit") != nullptr
-        || ContainsCaseInsensitive(actName, "coop_treat")
-        || ContainsCaseInsensitive(actName, "heal_")
         || ContainsCaseInsensitive(actName, "revive_")
         || ContainsCaseInsensitive(actName, "rescue_");
 }
@@ -2164,6 +2187,7 @@ struct ActionClassFlags {
     bool doorOrChest = false;
     bool knockdownOrHeal = false;
     bool actionSequence = false;
+    bool partnerHeal = false;
 };
 
 bool ReadPlayerActionVtable(const unsigned char* character, uintptr_t* outVt)
@@ -2201,6 +2225,7 @@ ActionClassFlags GetPlayerActionFlags(const unsigned char* character)
         return flags;
 
     flags.valid = true;
+    flags.partnerHeal = IsPartnerHealOrSprayActionName(actName);
     flags.attacked = IsAttackedActionName(actName);
     flags.normalRecoverable = IsNormalRecoverableActionName(actName);
     flags.contextualMelee = IsContextualMeleeActionName(actName);
@@ -2209,7 +2234,7 @@ ActionClassFlags GetPlayerActionFlags(const unsigned char* character)
     flags.jumping = IsJumpingActionName(actName);
     flags.doorOrChest = IsDoorOrChestActionName(actName);
     flags.knockdownOrHeal = IsKnockdownOrHealActionName(actName);
-    flags.actionSequence = !flags.doorOrChest && !flags.knockdownOrHeal && IsActionSequenceName(actName);
+    flags.actionSequence = !flags.partnerHeal && !flags.doorOrChest && !flags.knockdownOrHeal && IsActionSequenceName(actName);
 
     tl_lastVt = vt;
     tl_lastFlags = flags;
@@ -2247,7 +2272,8 @@ bool IsPlayerAttackedImpl(const unsigned char* character)
     const bool normalAction = af.valid && af.normalRecoverable;
     const bool hpCritical = haveHp && maxHp > 0 && maxHp <= 10000 && curHp <= 1;
     const bool gunMelee1p = CameraRigHook_IsGunMeleeFirstPersonActive() && af.valid && af.contextualMelee;
-    const bool scriptedAction = !gunMelee1p && (actionCamFlag != 0 && CameraRigHook_InScriptedCamera());
+    const bool partnerHeal1p = af.valid && af.partnerHeal;
+    const bool scriptedAction = !gunMelee1p && !partnerHeal1p && (actionCamFlag != 0 && CameraRigHook_InScriptedCamera());
     const bool attackedNow = actionAttacked || hpCritical || scriptedAction;
 
     AcquireSRWLockExclusive(&s_attackLock);
@@ -13657,6 +13683,8 @@ bool CameraRigHook_IsThirdPersonAction(const unsigned char* character)
         return false;
     const ActionClassFlags af = GetPlayerActionFlags(character);
     if (!af.valid)
+        return false;
+    if (af.partnerHeal)
         return false;
     if (CameraRigHook_IsGunMeleeFirstPersonActive() && af.contextualMelee)
         return false;
