@@ -120,3 +120,10 @@ bool Ammo_Seat(int* tookOut);
 // 0 = full / no ammo / unavailable.
 int Ammo_LoadOneShell(unsigned char* magPtr, unsigned ammoItemId,
     int* outLoaded, int* outCapacity, int* outTotalReserve);
+
+// Loads up to `maxToTake` rounds of `ammoItemId` directly from the player's
+// inventory slots into `magPtr` (updating both weapon count and reserve mirror)
+// without asking RE5 to play a stock reload animation or audio.
+// Returns the number of rounds taken (0 if unavailable/full/no stack).
+int Ammo_LoadFromInventory(unsigned char* magPtr, unsigned ammoItemId, int maxToTake,
+    int* outLoaded, int* outCapacity, int* outTotalReserve);

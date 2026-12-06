@@ -247,6 +247,7 @@ void KeepTheRigCollapsed()
 {
     if (!g_enabled || !CameraRigHook_GetPlayerController()
         || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        || CameraRigHook_IsDeathSequenceActive()
         || StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying())
         return;
     void* bases[8] = {};
@@ -961,8 +962,14 @@ bool IsVrThirdPersonCameraOffsetActive()
         && g_vrActive.load(std::memory_order_relaxed) && StereoTest_IsEnabled();
 }
 std::atomic<bool> g_tpHeadAimingNow{ false };
+std::atomic<bool> g_scopedSniperAiming{ false };
 std::atomic<float> g_tpHeadAimPitchVal{ 0.0f };
 std::atomic<unsigned long long> g_tpHeadAimPitchMs{ 0 };
+
+bool IsSniperWeaponId(int wid)
+{
+    return wid == 0x05 || wid == 0x1C || wid == 0x20;
+}
 
 // The head's forward direction in the game camera's own frame (right, up,
 // forward), published by the render thread. Double-buffered: a torn read
@@ -2038,6 +2045,33 @@ bool IsPartnerHealOrSprayActionName(const char* actName)
         || ContainsCaseInsensitive(actName, "treat_");
 }
 
+bool IsPartnerItemTransferActionName(const char* actName)
+{
+    if (!actName || !actName[0])
+        return false;
+    return ContainsCaseInsensitive(actName, "item_hand_partner")
+        || ContainsCaseInsensitive(actName, "item_put")
+        || ContainsCaseInsensitive(actName, "item_give")
+        || ContainsCaseInsensitive(actName, "item_pass")
+        || ContainsCaseInsensitive(actName, "item_trade")
+        || ContainsCaseInsensitive(actName, "item_send")
+        || ContainsCaseInsensitive(actName, "item_recv")
+        || ContainsCaseInsensitive(actName, "item_receive")
+        || ContainsCaseInsensitive(actName, "coop_item")
+        || ContainsCaseInsensitive(actName, "coop_give")
+        || ContainsCaseInsensitive(actName, "coop_pass")
+        || ContainsCaseInsensitive(actName, "coop_hand")
+        || ContainsCaseInsensitive(actName, "coop_trade")
+        || ContainsCaseInsensitive(actName, "partner_item")
+        || ContainsCaseInsensitive(actName, "partner_give")
+        || ContainsCaseInsensitive(actName, "partner_pass")
+        || ContainsCaseInsensitive(actName, "partner_hand")
+        || ContainsCaseInsensitive(actName, "partner_trade")
+        || ContainsCaseInsensitive(actName, "give_item")
+        || ContainsCaseInsensitive(actName, "pass_item")
+        || ContainsCaseInsensitive(actName, "hand_item");
+}
+
 bool IsKnockdownOrHealActionName(const char* actName)
 {
     if (!actName || !actName[0])
@@ -2066,7 +2100,7 @@ bool IsActionSequenceName(const char* actName)
 {
     if (!actName || !actName[0])
         return false;
-    if (IsPartnerHealOrSprayActionName(actName))
+    if (IsPartnerHealOrSprayActionName(actName) || IsPartnerItemTransferActionName(actName))
         return false;
     if (IsDoorOrChestActionName(actName))
         return g_tpDoorsAndChests.load(std::memory_order_relaxed);
@@ -2105,7 +2139,7 @@ bool IsTraversalOrScriptedActionName(const char* actName)
 {
     if (!actName || !actName[0])
         return false;
-    if (IsPartnerHealOrSprayActionName(actName))
+    if (IsPartnerHealOrSprayActionName(actName) || IsPartnerItemTransferActionName(actName))
         return false;
     if (IsDoorOrChestActionName(actName) && !g_tpDoorsAndChests.load(std::memory_order_relaxed))
         return false;
@@ -2132,7 +2166,7 @@ bool IsAttackedActionName(const char* actName)
 {
     if (!actName || !actName[0])
         return false;
-    if (IsPartnerHealOrSprayActionName(actName))
+    if (IsPartnerHealOrSprayActionName(actName) || IsPartnerItemTransferActionName(actName))
         return false;
     return ContainsCaseInsensitive(actName, "damage_")
         || ContainsCaseInsensitive(actName, "die_")
@@ -2188,6 +2222,7 @@ struct ActionClassFlags {
     bool knockdownOrHeal = false;
     bool actionSequence = false;
     bool partnerHeal = false;
+    bool partnerItem = false;
 };
 
 bool ReadPlayerActionVtable(const unsigned char* character, uintptr_t* outVt)
@@ -2226,6 +2261,7 @@ ActionClassFlags GetPlayerActionFlags(const unsigned char* character)
 
     flags.valid = true;
     flags.partnerHeal = IsPartnerHealOrSprayActionName(actName);
+    flags.partnerItem = IsPartnerItemTransferActionName(actName);
     flags.attacked = IsAttackedActionName(actName);
     flags.normalRecoverable = IsNormalRecoverableActionName(actName);
     flags.contextualMelee = IsContextualMeleeActionName(actName);
@@ -2234,12 +2270,14 @@ ActionClassFlags GetPlayerActionFlags(const unsigned char* character)
     flags.jumping = IsJumpingActionName(actName);
     flags.doorOrChest = IsDoorOrChestActionName(actName);
     flags.knockdownOrHeal = IsKnockdownOrHealActionName(actName);
-    flags.actionSequence = !flags.partnerHeal && !flags.doorOrChest && !flags.knockdownOrHeal && IsActionSequenceName(actName);
+    flags.actionSequence = !flags.partnerHeal && !flags.partnerItem && !flags.doorOrChest && !flags.knockdownOrHeal && IsActionSequenceName(actName);
 
     tl_lastVt = vt;
     tl_lastFlags = flags;
     return flags;
 }
+
+extern std::atomic<bool> g_tpPickups;
 
 bool IsPlayerAttackedImpl(const unsigned char* character)
 {
@@ -2273,7 +2311,10 @@ bool IsPlayerAttackedImpl(const unsigned char* character)
     const bool hpCritical = haveHp && maxHp > 0 && maxHp <= 10000 && curHp <= 1;
     const bool gunMelee1p = CameraRigHook_IsGunMeleeFirstPersonActive() && af.valid && af.contextualMelee;
     const bool partnerHeal1p = af.valid && af.partnerHeal;
-    const bool scriptedAction = !gunMelee1p && !partnerHeal1p && (actionCamFlag != 0 && CameraRigHook_InScriptedCamera());
+    const bool partnerItem1p = af.valid && af.partnerItem;
+    const bool pickup1p = af.valid && af.pickup && !g_tpPickups.load(std::memory_order_relaxed);
+    const bool scriptedAction = !gunMelee1p && !partnerHeal1p && !partnerItem1p && !pickup1p
+        && (actionCamFlag != 0 && CameraRigHook_InScriptedCamera());
     const bool attackedNow = actionAttacked || hpCritical || scriptedAction;
 
     AcquireSRWLockExclusive(&s_attackLock);
@@ -3960,6 +4001,8 @@ constexpr DWORD kOffControllerActionCam = 0x634;
 
 bool GameIsDrivingTheCamera()
 {
+    if (CameraRigHook_IsDeathSequenceActive())
+        return false;
     unsigned char* pc = static_cast<unsigned char*>(CameraRigHook_GetPlayerController());
     unsigned char flag = 1;
     if (!pc || !TryRead(&flag, pc + kOffControllerActionCam, sizeof(flag)))
@@ -4889,7 +4932,9 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
     // Downed, dying, dead, grabbed, or in ladder/traversal/cutscene: keep playspace heading steady for VR camera view
     // without turning Chris's body when the player turns their head.
-    if (IsPlayerAttackedImpl(character) || inTraversalAnim || inCutsceneOrTheatre) {
+    // Also yield while scoped with a sniper rifle so head-aiming owns Chris's azimuth 1:1 with zero deadzone.
+    if (IsPlayerAttackedImpl(character) || inTraversalAnim || inCutsceneOrTheatre
+        || g_scopedSniperAiming.load(std::memory_order_relaxed)) {
         s_lastTarget = theta;
         g_playspaceThetaDeg.store(s_heading, std::memory_order_relaxed);
         g_playspaceMs.store(nowMs, std::memory_order_relaxed);
@@ -4901,7 +4946,7 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
     // The headset's yaw against the room, from both eyes so the toe-in of the
     // lenses cancels. Positive is a turn to the RIGHT.
     XRBridgeEyeView hl, hr;
-    bool haveHead = VRBridge_GetEyeViews(hl, hr);
+    bool haveHead = StereoTest_GetFrameEyeViews(hl, hr) || VRBridge_GetEyeViews(hl, hr);
     float headRightDeg = 0.0f;
     if (haveHead) {
         const float fx = hl.rotationDelta[6] + hr.rotationDelta[6];
@@ -7272,15 +7317,20 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
         static bool s_tpWasAiming = false;
         static float s_tpPrevHeadRightDeg = 0.0f;
         const bool inSceneOrTheatre = StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
+        unsigned char aimFlagHead = 0;
+        const bool aimingHead = TryRead(&aimFlagHead, controller + kOffControllerAimFlag, sizeof(aimFlagHead)) && aimFlagHead == 1;
+        const int heldWid = ArmIk_GetWeaponGripInfo().weaponId;
         const bool tpWanted = !g_enabled && vrActive && StereoTest_IsEnabled()
             && g_vrThirdPersonHeadAim.load(std::memory_order_relaxed) && !inSceneOrTheatre;
-        if (tpWanted) {
-            unsigned char aimFlag = 0;
-            const bool aiming = TryRead(&aimFlag, controller + kOffControllerAimFlag, sizeof(aimFlag)) && aimFlag == 1;
+        const bool isScopedSniper = g_enabled && vrActive && StereoTest_IsEnabled()
+            && !inSceneOrTheatre && aimingHead && IsSniperWeaponId(heldWid);
+        g_scopedSniperAiming.store(isScopedSniper, std::memory_order_release);
+        if (tpWanted || isScopedSniper) {
             unsigned char* tpChar = nullptr;
             XRBridgeEyeView hl, hr;
-            const bool haveHead = aiming && VRBridge_GetEyeViews(hl, hr);
-            if (aiming && haveHead && TryRead(&tpChar, controller + kOffControllerCharacter, sizeof(tpChar)) && tpChar) {
+            const bool haveHead = aimingHead
+                && (StereoTest_GetFrameEyeViews(hl, hr) || VRBridge_GetEyeViews(hl, hr));
+            if (aimingHead && haveHead && TryRead(&tpChar, controller + kOffControllerCharacter, sizeof(tpChar)) && tpChar) {
                 float fwdY = (hl.rotationDelta[7] + hr.rotationDelta[7]) * 0.5f;
                 if (fwdY > 1.0f) fwdY = 1.0f;
                 if (fwdY < -1.0f) fwdY = -1.0f;
@@ -7310,6 +7360,16 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                     if (!s_tpWasAiming) {
                         s_tpPrevHeadRightDeg = headRightDeg;
                         s_tpWasAiming = true;
+                        if (isScopedSniper) {
+                            float playYawDeg = 0.0f, curBodyTheta = 0.0f;
+                            if (CameraRigHook_GetPlayspaceYawDeg(&playYawDeg)
+                                && BodyFacingDegrees(tpChar, &curBodyTheta)) {
+                                const float targetTheta = WrapDeg180(playYawDeg - headRightDeg);
+                                const float alignDelta = WrapDeg180(targetTheta - curBodyTheta);
+                                if (std::fabs(alignDelta) > 1e-3f)
+                                    TurnBodyBy(tpChar, alignDelta);
+                            }
+                        }
                     } else {
                         const float deltaRightDeg = WrapDeg180(headRightDeg - s_tpPrevHeadRightDeg);
                         s_tpPrevHeadRightDeg = headRightDeg;
@@ -7317,7 +7377,7 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                             TurnBodyBy(tpChar, -deltaRightDeg);
                     }
                 }
-                g_tpHeadAimingNow.store(true, std::memory_order_release);
+                g_tpHeadAimingNow.store(tpWanted, std::memory_order_release);
             } else {
                 s_tpWasAiming = false;
                 g_tpHeadAimingNow.store(false, std::memory_order_release);
@@ -8054,6 +8114,10 @@ bool BuildHeadLockedView(void* self, float* out)
 {
     if (!g_enabled || CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
         ViewRefused(CameraRigHook_IsCurrentPlayerInThirdPersonAction() ? "3rd-person action active" : "first person is off");
+        return false;
+    }
+    if (CameraRigHook_IsDeathSequenceActive()) {
+        ViewRefused("death sequence active");
         return false;
     }
     if (!g_keepCameraOnHead.load(std::memory_order_relaxed)) {
@@ -9835,13 +9899,14 @@ void AimAnglesWritten(unsigned char* aimStruct)
     g_aimStructMs.store(GetTickCount64(), std::memory_order_relaxed);
 
     const unsigned long long tpMs = g_tpHeadAimPitchMs.load(std::memory_order_relaxed);
-    if (tpMs && GetTickCount64() - tpMs <= 200 && !g_enabled
+    const bool scopedSniperNow = g_scopedSniperAiming.load(std::memory_order_relaxed);
+    if (tpMs && GetTickCount64() - tpMs <= 200 && (!g_enabled || scopedSniperNow)
         && g_vrActive.load(std::memory_order_relaxed) && StereoTest_IsEnabled()) {
         const float v = g_tpHeadAimPitchVal.load(std::memory_order_relaxed);
         TryWrite(aimStruct + 0x4B8, &v, sizeof(v));
     }
 #if RE5VR_DIAGNOSTICS
-    if (g_enabled) {
+    if (g_enabled && !scopedSniperNow) {
         // Absolute pitch (2026-09-17). The run paired the stored value against the
         // angle it produces: it is linear and inverted, saturating at exactly
         // 1.0000 when the rig sits at -50.1 degrees, so a degree is a fiftieth of a
@@ -10655,6 +10720,7 @@ void __cdecl LookAtSeen(void* self, const float* firstArg, const float* secondAr
     float kept[3] = {};
     if (ours && firstArg && secondArg && g_enabled && g_holdViewInMelee.load(std::memory_order_relaxed)
         && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        && !CameraRigHook_IsDeathSequenceActive()
         && !FilterPatch_IsCinemaScopeActive() && !FilterPatch_IsMoviePlaying() && !StereoTest_IsInTheatre()) {
         unsigned char* block = static_cast<unsigned char*>(self);
         float was[3] = {}, wasAt[3] = {};
@@ -13623,6 +13689,81 @@ bool CameraRigHook_IsPlayerAttacked(const unsigned char* character)
     return IsPlayerAttackedImpl(character);
 }
 
+bool CameraRigHook_IsCurrentPlayerAttacked()
+{
+    const unsigned char* controller = g_playerController;
+    unsigned char* character = nullptr;
+    if (!controller || !TryRead(&character, controller + kOffControllerCharacter, sizeof(character)) || !character)
+        return false;
+    return IsPlayerAttackedImpl(character);
+}
+
+static bool IsCharacterDeadOrDying(const unsigned char* ch)
+{
+    if (!ch || reinterpret_cast<uintptr_t>(ch) < 0x10000)
+        return false;
+    int16_t hpPair[2] = {};
+    if (TryRead(hpPair, ch + 0x1364, sizeof(hpPair))) {
+        const int16_t curHp = hpPair[0];
+        const int16_t maxHp = hpPair[1];
+        if (maxHp > 0 && maxHp <= 10000 && curHp <= 0)
+            return true;
+    }
+    char actName[96] = {};
+    if (ReadPlayerActionName(ch, actName, sizeof(actName))) {
+        if (ContainsCaseInsensitive(actName, "die")
+            || ContainsCaseInsensitive(actName, "dead")
+            || ContainsCaseInsensitive(actName, "death")
+            || ContainsCaseInsensitive(actName, "gameover")
+            || ContainsCaseInsensitive(actName, "dying"))
+            return true;
+    }
+    return false;
+}
+
+bool CameraRigHook_IsDeathSequenceActive()
+{
+    static ULONGLONG s_cachedMs = 0;
+    static bool s_cachedResult = false;
+    static bool s_wasDeadLog = false;
+    const ULONGLONG now = GetTickCount64();
+    if (s_cachedMs != 0 && (now - s_cachedMs) < 16ull)
+        return s_cachedResult;
+
+    bool dead = false;
+    const unsigned char* controller = g_playerController;
+    unsigned char* curChar = nullptr;
+    if (controller && TryRead(&curChar, controller + kOffControllerCharacter, sizeof(curChar)) && curChar) {
+        if (IsCharacterDeadOrDying(curChar))
+            dead = true;
+    }
+
+    if (!dead) {
+        const uintptr_t moduleBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+        unsigned char* sUnitPlayer = nullptr;
+        if (moduleBase && TryRead(&sUnitPlayer, reinterpret_cast<const void*>(moduleBase + 0xDB27DC), sizeof(sUnitPlayer))
+            && reinterpret_cast<uintptr_t>(sUnitPlayer) >= 0x10000) {
+            for (int i = 0; i < 4; ++i) {
+                unsigned char* pl = nullptr;
+                if (TryRead(&pl, sUnitPlayer + 0x24 + i * 4, sizeof(pl))
+                    && reinterpret_cast<uintptr_t>(pl) >= 0x10000
+                    && IsCharacterDeadOrDying(pl)) {
+                    dead = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (dead != s_wasDeadLog) {
+        s_wasDeadLog = dead;
+        Log_Printf("HeadLock: death sequence %s", dead ? "active (releasing camera head lock)" : "cleared");
+    }
+    s_cachedMs = now;
+    s_cachedResult = dead;
+    return dead;
+}
+
 bool CameraRigHook_IsPlayerInPickupAction(const unsigned char* character)
 {
     const ActionClassFlags af = GetPlayerActionFlags(character);
@@ -13684,7 +13825,7 @@ bool CameraRigHook_IsThirdPersonAction(const unsigned char* character)
     const ActionClassFlags af = GetPlayerActionFlags(character);
     if (!af.valid)
         return false;
-    if (af.partnerHeal)
+    if (af.partnerHeal || af.partnerItem)
         return false;
     if (CameraRigHook_IsGunMeleeFirstPersonActive() && af.contextualMelee)
         return false;
@@ -14068,4 +14209,9 @@ void CameraRigHook_GetStatus(CameraRigStatus& out)
 bool CameraRigHook_IsThirdPersonHeadAiming()
 {
     return g_tpHeadAimingNow.load(std::memory_order_acquire);
+}
+
+bool CameraRigHook_IsScopedSniperAiming()
+{
+    return g_scopedSniperAiming.load(std::memory_order_acquire);
 }

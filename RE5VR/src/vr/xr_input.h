@@ -605,6 +605,8 @@ unsigned long long XrInput_LastShotMs();
 // slide is locked back awaiting a manual slide release press after reload.
 bool XrInput_IsSlideLockedBack();
 bool XrInput_Mp5BoltLocked();
+bool XrInput_ShotgunNeedsPump();
+unsigned long long XrInput_ShotgunPumpAnimStartMs();
 // Monotonic counter incremented only when a magazine is freshly ejected/dropped,
 // so switching back to an already-magless weapon hides the mag without re-dropping it.
 uint32_t XrInput_MagDropSerial();

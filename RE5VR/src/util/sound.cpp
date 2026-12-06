@@ -226,15 +226,36 @@ BYTE* Synthesise(const char* name, DWORD& outBytes)
         // The magazine leaving the well afterwards, dragging as it goes.
         h[nh++] = { 0.0180f, 0.16f, 0.0260f };
     } else if (_stricmp(name, "sliderelease") == 0) {
-        seconds = 0.09f;
-        direct = 0.22f;
-        r[nr++] = { 850.0f, 4.0f, 0.35f, 0, 0 };
-        r[nr++] = { 1600.0f, 7.0f, 0.55f, 0, 0 };
-        r[nr++] = { 2900.0f, 10.0f, 0.60f, 0, 0 };
-        r[nr++] = { 4400.0f, 11.0f, 0.30f, 0, 0 };
-        h[nh++] = { 0.000f, 0.40f, 0.0012f };
-        h[nh++] = { 0.012f, 1.00f, 0.0010f };
-        h[nh++] = { 0.017f, 0.32f, 0.0008f };
+        seconds = 0.145f;
+        direct = 0.28f;
+        taps = 4;
+        r[nr++] = { 480.0f, 3.8f, 0.55f, 0, 0 };
+        r[nr++] = { 980.0f, 5.5f, 0.65f, 0, 0 };
+        r[nr++] = { 1850.0f, 7.5f, 0.72f, 0, 0 };
+        r[nr++] = { 3200.0f, 9.5f, 0.55f, 0, 0 };
+        r[nr++] = { 4900.0f, 11.0f, 0.28f, 0, 0 };
+        h[nh++] = { 0.000f, 0.35f, 0.0014f };
+        h[nh++] = { 0.005f, 0.16f, 0.0180f };
+        h[nh++] = { 0.026f, 1.00f, 0.0020f };
+        h[nh++] = { 0.031f, 0.52f, 0.0014f };
+        h[nh++] = { 0.038f, 0.24f, 0.0012f };
+    } else if (_stricmp(name, "shotgunpump") == 0) {
+        // Two-stroke pump-action rack: forend latch release -> rear rail glide
+        // -> lifter clack -> forward stroke -> heavy lockup slam (~235 ms).
+        seconds = 0.235f;
+        direct = 0.26f;
+        taps = 4;
+        r[nr++] = { 420.0f, 3.6f, 0.55f, 0, 0 };
+        r[nr++] = { 920.0f, 5.2f, 0.68f, 0, 0 };
+        r[nr++] = { 1750.0f, 7.2f, 0.72f, 0, 0 };
+        r[nr++] = { 3050.0f, 9.0f, 0.52f, 0, 0 };
+        r[nr++] = { 4600.0f, 10.5f, 0.24f, 0, 0 };
+        h[nh++] = { 0.000f, 0.42f, 0.0014f };
+        h[nh++] = { 0.014f, 0.20f, 0.0550f };
+        h[nh++] = { 0.095f, 0.85f, 0.0018f };
+        h[nh++] = { 0.115f, 0.22f, 0.0420f };
+        h[nh++] = { 0.165f, 1.00f, 0.0022f };
+        h[nh++] = { 0.172f, 0.48f, 0.0015f };
     } else if (_stricmp(name, "laserclick") == 0) {
         // Crisp two-stage tactical flashlight / laser paddle switch click.
         seconds = 0.038f;

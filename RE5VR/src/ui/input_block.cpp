@@ -828,8 +828,19 @@ DWORD WINAPI hkXInputGetState(DWORD index, XINPUT_STATE* state)
     if (r != ERROR_SUCCESS || !state || index >= XUSER_MAX_COUNT)
         return r;
     XINPUT_GAMEPAD& g = state->Gamepad;
-    if (index == 0)
-        MergeMotionPad(g);
+    if (index == 0) {
+        const XINPUT_GAMEPAD before = g;
+        if (MergeMotionPad(g)) {
+            static DWORD s_mergePacket = 0;
+            static XINPUT_GAMEPAD s_prevMerged = {};
+            if (std::memcmp(&g, &before, sizeof(g)) != 0
+                || std::memcmp(&g, &s_prevMerged, sizeof(g)) != 0) {
+                ++s_mergePacket;
+                s_prevMerged = g;
+            }
+            state->dwPacketNumber += s_mergePacket;
+        }
+    }
     if (StereoTest_IsEnabled() && CameraRigHook_IsEnabled())
         g.sThumbRY = 0;
     if (g_blocking.load(std::memory_order_relaxed)) {

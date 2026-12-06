@@ -91,8 +91,14 @@ bool StereoTest_GetLatchedHeadForward(float out[3]);
 // instantaneously without waiting for the game camera to catch up.
 bool StereoTest_GetLiveHmdWorldForward(float out[3]);
 
-// The pose id of that latch (0 if none).
+// Pose id of that latch (0 if none).
 unsigned long long StereoTest_GetLatchedPoseId();
+
+// Returns the eye views / hand pose latched for the active rendered frame at
+// StereoTest_OnPresent() so body-follow and arm IK stay lock-stepped with the stereo pass.
+struct XRBridgeEyeView;
+bool StereoTest_GetFrameEyeViews(XRBridgeEyeView& left, XRBridgeEyeView& right);
+bool StereoTest_GetFrameHandPose(int hand, float outPosMeters[3], float outRot[9]);
 
 // 6DOF head-lean delta in camera axes (right, up, forward in game units) for
 // VR Third-Person mode, applied natively to RE5's game camera rig so Z-prepass,

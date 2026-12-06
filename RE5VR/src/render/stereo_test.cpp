@@ -277,7 +277,9 @@ constexpr float kScreenSpaceScale = 0.8f;
 // If Present stops arriving (the game presenting some other way), fall back
 // to reading the pose live rather than freezing it.
 constexpr unsigned long long kPresentStaleMs = 250;
+static SRWLOCK s_framePoseLock = SRWLOCK_INIT;
 XRBridgeEyeView g_frameViews[2] = {};
+XRBridgeHandSnapshot g_frameHands[2] = {};
 bool g_haveFrameViews = false;
 // Which published pose g_frameViews came from, carried through to Present
 // so the submit path can tell the compositor the truth about this image.
@@ -833,14 +835,20 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     static bool s_frameInCutscene = false;
     static bool s_frameTpAction = false;
     static bool s_frameTpNow = false;
+    static bool s_frameDeathSeq = false;
+    static bool s_frameScopedSniper = false;
     if (g_presentCount != s_statePresentCount) {
         s_statePresentCount = g_presentCount;
         s_frameInCutscene = FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
         s_frameTpAction = CameraRigHook_IsCurrentPlayerInThirdPersonAction();
         s_frameTpNow = (s_frameTpAction && !s_frameInCutscene) || !CameraRigHook_IsEnabled();
+        s_frameDeathSeq = CameraRigHook_IsDeathSequenceActive();
+        s_frameScopedSniper = CameraRigHook_IsScopedSniperAiming();
     }
     const bool inCutscene = s_frameInCutscene;
     const bool tpNow = s_frameTpNow;
+    const bool deathSeq = s_frameDeathSeq;
+    const bool scopedSniper = s_frameScopedSniper;
     if (g_stereoCacheValid && g_stereoCachePresentCount == g_presentCount
         && g_stereoCacheEnabled == g_enabled && g_stereoCacheInTheatre == g_inTheatre
         && g_stereoCacheTp == tpNow && g_stereoCacheFrameFixes == g_frameFixes
@@ -950,7 +958,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             }
             s_wasInThirdPerson = inThirdPerson;
         }
-        if (flatLen > 1e-4f && rgtLen > 1e-4f && s_haveFrameHeading && !inThirdPerson && !inCutscene) {
+        if (flatLen > 1e-4f && rgtLen > 1e-4f && s_haveFrameHeading && !inThirdPerson && !inCutscene && !deathSeq) {
             constexpr float kPiF = 3.14159265358979f;
             const float want = (s_frameHeadingDeg - 90.0f) * kPiF / 180.0f;
             const float have = std::atan2(baseBasis.forward[0], baseBasis.forward[2]);
@@ -1090,7 +1098,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         }
     }
     const bool tpAction = s_frameTpAction;
-    bool haveBodyEye = !tpAction && !inCutscene && s_haveFrameBodyEye;
+    bool haveBodyEye = !tpAction && !inCutscene && !deathSeq && s_haveFrameBodyEye;
     float bodyEye[3] = { s_frameBodyEye[0], s_frameBodyEye[1], s_frameBodyEye[2] };
     float awayUnits = 0.0f;
     if (haveBodyEye) {
@@ -1409,6 +1417,17 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     const float hx = s_lastHx;
     const float hz = s_lastHz;
 
+    const float scopeZoom = (scopedSniper && baseBasis.scaleY > 3.6f)
+        ? std::clamp(baseBasis.scaleY / 2.4142f, 1.5f, 8.0f)
+        : 1.0f;
+    {
+        static bool s_wasScopeZoom = false;
+        const bool isZooming = scopeZoom > 1.01f;
+        if (isZooming && !s_wasScopeZoom)
+            Log_Printf("StereoTest: sniper scope zoom %.2fx (baseScaleY=%.2f)", scopeZoom, baseBasis.scaleY);
+        s_wasScopeZoom = isZooming;
+    }
+
     auto buildEyeBasis = [&](const XRBridgeEyeView& view, bool leftEye) {
         CameraBasis basis = baseBasis;
         if (haveBodyEye) {
@@ -1419,7 +1438,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         std::memcpy(delta.m, view.rotationDelta, sizeof(delta.m));
         ApplyHeadRotation(basis, delta);
 
-        const float offset = leftEye ? -g_halfSeparation : g_halfSeparation;
+        const float offset = (leftEye ? -g_halfSeparation : g_halfSeparation) / scopeZoom;
         for (int i = 0; i < 3; ++i)
             basis.camPos[i] += basis.right[i] * offset;
 
@@ -1737,8 +1756,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         const float tanR = std::tan(view.angleRight);
         const float tanU = std::tan(view.angleUp);
         const float tanD = std::tan(view.angleDown);
-        basis.scaleX = (2.0f / (tanR - tanL)) / g_fovWidenMultiplier;
-        basis.scaleY = (2.0f / (tanU - tanD)) / g_fovWidenMultiplier;
+        basis.scaleX = ((2.0f / (tanR - tanL)) / g_fovWidenMultiplier) * scopeZoom;
+        basis.scaleY = ((2.0f / (tanU - tanD)) / g_fovWidenMultiplier) * scopeZoom;
 
         // How far this eye ended up from the camera the game thinks it is
         // drawing from, for the culling.
@@ -2500,7 +2519,17 @@ bool TheatreNow()
     (void)quietFor;
     (void)hudGone;
     (void)acted;
-    const bool want = nobodyPlaying || moviePlaying || cinemaScope;
+    const bool cameraAway = g_cameraAwaySince != 0 && (now - g_cameraAwaySince) > 150ull;
+    const bool scriptedCam = CameraRigHook_InScriptedCamera();
+    const bool activeGameplay = !nobodyPlaying && !cameraAway && !scriptedCam;
+    if (cinemaScope && activeGameplay) {
+        static ULONGLONG s_lastScopeWarnMs = 0;
+        if (now - s_lastScopeWarnMs > 5000ull) {
+            s_lastScopeWarnMs = now;
+            Log_Printf("Theatre: ignoring uCinemaScope during active gameplay (cameraAway=0, scriptedCam=0)");
+        }
+    }
+    const bool want = nobodyPlaying || moviePlaying || (cinemaScope && !activeGameplay);
 #if RE5VR_DIAGNOSTICS
     // WHAT A PRE-RENDERED FILM LOOKS LIKE FROM IN HERE (2026-09-25, user: "the
     // theater mode still isn't catching pre-rendered cutscenes").
@@ -3451,14 +3480,44 @@ int StereoTest_GetPictureTurnMode()
 
 bool StereoTest_GetLatchedHeadForward(float out[3])
 {
-    if (!g_frameFixes || !g_haveFrameViews || GetTickCount64() - g_lastPresentMs >= kPresentStaleMs)
+    AcquireSRWLockShared(&s_framePoseLock);
+    const bool ok = g_frameFixes && g_haveFrameViews && (GetTickCount64() - g_lastPresentMs < kPresentStaleMs);
+    if (ok) {
+        // Row 2 of the rotation delta is forward, same convention the bridge
+        // publishes and camera_rig_hook consumes.
+        out[0] = g_frameViews[0].rotationDelta[6];
+        out[1] = g_frameViews[0].rotationDelta[7];
+        out[2] = g_frameViews[0].rotationDelta[8];
+    }
+    ReleaseSRWLockShared(&s_framePoseLock);
+    return ok;
+}
+
+bool StereoTest_GetFrameEyeViews(XRBridgeEyeView& left, XRBridgeEyeView& right)
+{
+    AcquireSRWLockShared(&s_framePoseLock);
+    const bool ok = g_haveFrameViews && (GetTickCount64() - g_lastPresentMs < kPresentStaleMs);
+    if (ok) {
+        left = g_frameViews[0];
+        right = g_frameViews[1];
+    }
+    ReleaseSRWLockShared(&s_framePoseLock);
+    return ok;
+}
+
+bool StereoTest_GetFrameHandPose(int hand, float outPosMeters[3], float outRot[9])
+{
+    if (hand < 0 || hand > 1 || !outPosMeters || !outRot)
         return false;
-    // Row 2 of the rotation delta is forward, same convention the bridge
-    // publishes and camera_rig_hook consumes.
-    out[0] = g_frameViews[0].rotationDelta[6];
-    out[1] = g_frameViews[0].rotationDelta[7];
-    out[2] = g_frameViews[0].rotationDelta[8];
-    return true;
+    AcquireSRWLockShared(&s_framePoseLock);
+    const bool ok = g_haveFrameViews && (GetTickCount64() - g_lastPresentMs < kPresentStaleMs)
+        && g_frameHands[hand].valid;
+    if (ok) {
+        std::memcpy(outPosMeters, g_frameHands[hand].posMeters, sizeof(float) * 3);
+        std::memcpy(outRot, g_frameHands[hand].rot, sizeof(float) * 9);
+    }
+    ReleaseSRWLockShared(&s_framePoseLock);
+    return ok;
 }
 
 bool StereoTest_GetLiveHmdWorldForward(float out[3])
@@ -3596,27 +3655,38 @@ void StereoTest_NotePresented()
 
 void StereoTest_OnPresent()
 {
-    // Views and their pose id together, in one read (2026-09-16). Asking for
-    // the id separately let the submit thread publish a new pose in between,
-    // so the picture was drawn with one head rotation and handed to the
-    // runtime labelled as another. See VRBridge_GetEyeViews.
+    // Views, matching hand poses, and their pose id together, in one read (2026-09-16).
+    XRBridgeEyeView latchedViews[2] = {};
+    XRBridgeHandSnapshot latchedHands[2] = {};
     XRBridgePoseId viewsPoseId = 0;
-    g_haveFrameViews = VRBridge_GetEyeViews(g_frameViews[0], g_frameViews[1], &viewsPoseId);
-    g_frameViewsPoseId = g_haveFrameViews ? viewsPoseId : 0;
+    const bool haveLatched = VRBridge_GetEyeViewsAndHands(latchedViews[0], latchedViews[1], latchedHands, &viewsPoseId);
+
+    AcquireSRWLockExclusive(&s_framePoseLock);
+    if (haveLatched) {
+        std::memcpy(g_frameViews, latchedViews, sizeof(g_frameViews));
+        std::memcpy(g_frameHands, latchedHands, sizeof(g_frameHands));
+    } else {
+        g_frameHands[0] = XRBridgeHandSnapshot{};
+        g_frameHands[1] = XRBridgeHandSnapshot{};
+    }
+    g_haveFrameViews = haveLatched;
+    g_frameViewsPoseId = haveLatched ? viewsPoseId : 0;
     g_lastPresentMs = GetTickCount64();
     ++g_presentCount;
+    ReleaseSRWLockExclusive(&s_framePoseLock);
+
     g_rt0ScreenShapedValid = false;
     g_haveCachedViewport = false;
     g_stereoCacheValid = false;
 
-    // Immediately refresh g_leanWorld / g_leanRoomDx / g_leanRoomDz from the
-    // newly latched g_frameViews so UpdateRoomscaleCapsule() and skeleton bodyEye
-    // never lag a full frame behind head/room movement during fast motion.
-    if (g_haveFrameViews && g_headPositionTracking && g_leanReferenceSet) {
+    // Immediately refresh g_leanWorld / g_leanRoomDx / g_leanRoomDz (and g_eyeShiftWorld) from the
+    // newly latched g_frameViews so UpdateRoomscaleCapsule() and ArmIk::RunSolve()
+    // never lag a full frame behind head/room movement during fast motion or Space Turn.
+    if (haveLatched && g_headPositionTracking && g_leanReferenceSet) {
         const float headMeters[3] = {
-            (g_frameViews[0].positionMeters[0] + g_frameViews[1].positionMeters[0]) * 0.5f,
-            (g_frameViews[0].positionMeters[1] + g_frameViews[1].positionMeters[1]) * 0.5f,
-            (g_frameViews[0].positionMeters[2] + g_frameViews[1].positionMeters[2]) * 0.5f
+            (latchedViews[0].positionMeters[0] + latchedViews[1].positionMeters[0]) * 0.5f,
+            (latchedViews[0].positionMeters[1] + latchedViews[1].positionMeters[1]) * 0.5f,
+            (latchedViews[0].positionMeters[2] + latchedViews[1].positionMeters[2]) * 0.5f
         };
         const float scale = 100.0f * g_leanScale;
         float trackFrame[9] = {};
@@ -3636,10 +3706,10 @@ void StereoTest_OnPresent()
         const float dz = relZ * scale;
         constexpr float kNeckAheadMeters = 0.09f;
         constexpr float kNeckAboveMeters = 0.15f;
-        const float hfX = (g_frameViews[0].rotationDelta[6] + g_frameViews[1].rotationDelta[6]) * 0.5f;
-        const float hfZ = (g_frameViews[0].rotationDelta[8] + g_frameViews[1].rotationDelta[8]) * 0.5f;
-        const float huX = (g_frameViews[0].rotationDelta[3] + g_frameViews[1].rotationDelta[3]) * 0.5f;
-        const float huZ = (g_frameViews[0].rotationDelta[5] + g_frameViews[1].rotationDelta[5]) * 0.5f;
+        const float hfX = (latchedViews[0].rotationDelta[6] + latchedViews[1].rotationDelta[6]) * 0.5f;
+        const float hfZ = (latchedViews[0].rotationDelta[8] + latchedViews[1].rotationDelta[8]) * 0.5f;
+        const float huX = (latchedViews[0].rotationDelta[3] + latchedViews[1].rotationDelta[3]) * 0.5f;
+        const float huZ = (latchedViews[0].rotationDelta[5] + latchedViews[1].rotationDelta[5]) * 0.5f;
         const float neckDx = dx - (hfX * kNeckAheadMeters + huX * kNeckAboveMeters) * scale;
         const float neckDz = dz - (hfZ * kNeckAheadMeters + huZ * kNeckAboveMeters) * scale;
 
@@ -3650,6 +3720,14 @@ void StereoTest_OnPresent()
             g_leanWorld[2] = g_leanRight[2] * neckDx + g_leanForward[2] * neckDz;
             g_leanRoomDx = neckDx;
             g_leanRoomDz = neckDz;
+            if (XrInput_GetSettings().roomStep && CameraRigHook_IsEnabled()
+                && !CameraRigHook_IsCurrentPlayerInThirdPersonAction() && !g_inTheatre) {
+                const float eyeDiffX = dx - neckDx;
+                const float eyeDiffZ = dz - neckDz;
+                g_eyeShiftWorld[0] = g_leanRight[0] * eyeDiffX + g_leanForward[0] * eyeDiffZ;
+                g_eyeShiftWorld[1] = dy;
+                g_eyeShiftWorld[2] = g_leanRight[2] * eyeDiffX + g_leanForward[2] * eyeDiffZ;
+            }
         }
         ReleaseSRWLockExclusive(&s_leanLock);
     }

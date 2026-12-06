@@ -91,7 +91,15 @@ using XRBridgePoseId = unsigned long long;
 // The pose id is the one these views were located with, read under the same
 // lock: tagging the drawn frame with anything else is a head-speed-sized
 // error in the compositor.
+struct XRBridgeHandSnapshot {
+    bool valid = false;
+    float posMeters[3] = { 0.0f, 0.0f, 0.0f };
+    float rot[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+};
+
 bool VRBridge_GetEyeViews(XRBridgeEyeView& outLeft, XRBridgeEyeView& outRight, XRBridgePoseId* outPoseId = nullptr);
+bool VRBridge_GetEyeViewsAndHands(XRBridgeEyeView& left, XRBridgeEyeView& right,
+    XRBridgeHandSnapshot hands[2], XRBridgePoseId* outPoseId = nullptr);
 
 // The yaw-only reference the head deltas are measured against: rows 0, 1 and
 // 2 are the right, up and forward axes of "straight ahead", in the runtime's

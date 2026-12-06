@@ -9,6 +9,7 @@
 #include <MinHook.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -565,12 +566,19 @@ bool Ammo_Seat(int* tookOut)
     return true;
 }
 
-int Ammo_LoadOneShell(unsigned char* magPtr, unsigned ammoItemId,
+int Ammo_LoadFromInventory(unsigned char* magPtr, unsigned ammoItemId, int maxToTake,
     int* outLoaded, int* outCapacity, int* outTotalReserve)
 {
+    if (maxToTake <= 0)
+        return 0;
+
     AmmoSlot s;
     const bool haveSlot = (magPtr && Ammo_ReadSlot(magPtr, s)) || Ammo_Held(s);
     if (!haveSlot || s.capacity <= 0 || s.loaded < 0 || s.loaded >= s.capacity || s.reserve <= 0)
+        return 0;
+
+    const int need = (std::min)(s.capacity - s.loaded, maxToTake);
+    if (need <= 0)
         return 0;
 
     void* ctrl = CameraRigHook_GetPlayerController();
@@ -580,10 +588,14 @@ int Ammo_LoadOneShell(unsigned char* magPtr, unsigned ammoItemId,
     if (!TryRead(static_cast<unsigned char*>(ctrl) + 0x140, &character, sizeof(character)) || !character)
         return 0;
 
+    struct MatchingSlot {
+        unsigned char* addr;
+        int count;
+    };
+    MatchingSlot matches[24] = {};
+    int matchCount = 0;
     int totalReserve = 0;
-    unsigned char* bestMultiSlot = nullptr;
-    int bestMultiCount = 0;
-    unsigned char* anyOneSlot = nullptr;
+
     for (int i = 0; i < 24; ++i) {
         unsigned char* slotAddr = character + 0x21A0 + 4 + i * 0x30;
         unsigned char slot[0x30] = {};
@@ -598,54 +610,61 @@ int Ammo_LoadOneShell(unsigned char* magPtr, unsigned ammoItemId,
         if (itemId != ammoItemId || count <= 0 || count > 1000)
             continue;
         totalReserve += count;
-        if (count > 1) {
-            if (!bestMultiSlot || count < bestMultiCount) {
-                bestMultiSlot = slotAddr;
-                bestMultiCount = count;
-            }
-        } else if (!anyOneSlot) {
-            anyOneSlot = slotAddr;
+        if (matchCount < 24)
+            matches[matchCount++] = { slotAddr, count };
+    }
+
+    if (totalReserve <= 0 || matchCount == 0)
+        return 0;
+
+    // Drain smallest non-empty stacks first (matches original shotgun behavior).
+    std::sort(matches, matches + matchCount, [](const MatchingSlot& a, const MatchingSlot& b) {
+        return a.count < b.count;
+    });
+
+    int remaining = (std::min)(need, totalReserve);
+    int taken = 0;
+    for (int i = 0; i < matchCount && remaining > 0; ++i) {
+        unsigned char* targetSlot = matches[i].addr;
+        const int targetCount = matches[i].count;
+        if (targetCount > remaining) {
+            if (!TryWriteInt(targetSlot + 0x08, targetCount - remaining))
+                break;
+            taken += remaining;
+            remaining = 0;
+        } else {
+            if (!TryWriteInt(targetSlot + 0x08, 0))
+                break;
+            TryWriteInt(targetSlot + 0x04, 0);
+            TryWriteInt(targetSlot + 0x0C, 0);
+            TryWriteByte(targetSlot + 0x29, 0);
+            taken += targetCount;
+            remaining -= targetCount;
         }
     }
 
-    if (totalReserve <= 0)
+    if (taken <= 0)
         return 0;
-    if (totalReserve == 1) {
-        if (outLoaded)
-            *outLoaded = s.loaded;
-        if (outCapacity)
-            *outCapacity = s.capacity;
-        if (outTotalReserve)
-            *outTotalReserve = 1;
-        return 2;
-    }
 
-    unsigned char* targetSlot = bestMultiSlot ? bestMultiSlot : anyOneSlot;
-    if (!targetSlot)
-        return 0;
-    const int targetCount = bestMultiSlot ? bestMultiCount : 1;
-    if (targetCount > 1) {
-        if (!TryWriteInt(targetSlot + 0x08, targetCount - 1))
-            return 0;
-    } else {
-        TryWriteInt(targetSlot + 0x08, 0);
-        TryWriteInt(targetSlot + 0x04, 0);
-        TryWriteInt(targetSlot + 0x0C, 0);
-        TryWriteByte(targetSlot + 0x29, 0);
-    }
-
-    if (!Ammo_SetLoadedFor(s.mag, s.loaded + 1))
+    if (!Ammo_SetLoadedFor(s.mag, s.loaded + taken))
         return 0;
     const int idx = SlotFor(s.mag);
-    TryWriteInt(s.mag + kOffReserve, totalReserve - 1);
+    const int newReserve = totalReserve - taken;
+    TryWriteInt(s.mag + kOffReserve, newReserve);
     if (idx >= 0)
-        g_slots[idx].reserve = totalReserve - 1;
+        g_slots[idx].reserve = newReserve;
 
     if (outLoaded)
-        *outLoaded = s.loaded + 1;
+        *outLoaded = s.loaded + taken;
     if (outCapacity)
         *outCapacity = s.capacity;
     if (outTotalReserve)
-        *outTotalReserve = totalReserve - 1;
-    return 1;
+        *outTotalReserve = newReserve;
+    return taken;
+}
+
+int Ammo_LoadOneShell(unsigned char* magPtr, unsigned ammoItemId,
+    int* outLoaded, int* outCapacity, int* outTotalReserve)
+{
+    return Ammo_LoadFromInventory(magPtr, ammoItemId, 1, outLoaded, outCapacity, outTotalReserve) > 0 ? 1 : 0;
 }

@@ -383,6 +383,7 @@ Mat3 ScaleRotation(const Mat3& m, float gain)
 }
 
 XRBridgeEyeView g_eyeViews[2] = {};
+XRBridgeHandSnapshot g_eyeViewHands[2] = {};
 // Written by the XR submit thread, read by the render thread: a pose must
 // be copied in or out whole, never half of one frame and half of the next.
 SRWLOCK g_eyeViewsLock = SRWLOCK_INIT;
@@ -2854,8 +2855,19 @@ void XrSubmitOneFrame()
                     }
                 }
 
+                XRBridgeHandSnapshot nextHands[2] = {};
+                for (int h = 0; h < 2; ++h) {
+                    XrHandPose hpSnap = {};
+                    if (XrInput_GetHandPose(h, hpSnap)) {
+                        nextHands[h].valid = true;
+                        std::memcpy(nextHands[h].posMeters, hpSnap.posMeters, sizeof(nextHands[h].posMeters));
+                        std::memcpy(nextHands[h].rot, hpSnap.rot, sizeof(nextHands[h].rot));
+                    }
+                }
+
                 AcquireSRWLockExclusive(&g_eyeViewsLock);
                 std::memcpy(g_eyeViews, next, sizeof(g_eyeViews));
+                std::memcpy(g_eyeViewHands, nextHands, sizeof(g_eyeViewHands));
                 g_upperBodyPose = nextUb;
                 g_eyeViewsPoseId = poseId;
                 g_haveEyeViews = true;
@@ -3926,6 +3938,27 @@ bool VRBridge_GetEyeViews(XRBridgeEyeView& outLeft, XRBridgeEyeView& outRight, X
     if (have) {
         outLeft = g_eyeViews[kEyeLeft];
         outRight = g_eyeViews[kEyeRight];
+        if (outPoseId)
+            *outPoseId = g_eyeViewsPoseId;
+    }
+    ReleaseSRWLockShared(&g_eyeViewsLock);
+    return have;
+}
+
+bool VRBridge_GetEyeViewsAndHands(XRBridgeEyeView& left, XRBridgeEyeView& right,
+    XRBridgeHandSnapshot hands[2], XRBridgePoseId* outPoseId)
+{
+    if (!g_xrOutputOn.load(std::memory_order_acquire))
+        return false;
+    AcquireSRWLockShared(&g_eyeViewsLock);
+    const bool have = g_haveEyeViews;
+    if (have) {
+        left = g_eyeViews[kEyeLeft];
+        right = g_eyeViews[kEyeRight];
+        if (hands) {
+            hands[0] = g_eyeViewHands[0];
+            hands[1] = g_eyeViewHands[1];
+        }
         if (outPoseId)
             *outPoseId = g_eyeViewsPoseId;
     }

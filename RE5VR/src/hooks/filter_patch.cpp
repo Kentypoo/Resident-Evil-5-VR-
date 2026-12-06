@@ -209,6 +209,312 @@ bool TryHookHazeFn(uintptr_t base, DWORD rva, const BYTE* expected, size_t expec
     return true;
 }
 
+constexpr int kMaxDynFilters = 16;
+HazeDrawFn g_dynOrigDraw[kMaxDynFilters] = {};
+char g_dynFilterNames[kMaxDynFilters][64] = {};
+bool g_dynSuppressedLogged[kMaxDynFilters] = {};
+int g_dynFilterCount = 0;
+
+template <int N>
+void __fastcall hkDynFilterDraw(void* self, void* edxUnused, void* arg)
+{
+    if (g_hazeOff.load(std::memory_order_relaxed) && CameraRigHook_IsVrActive()) {
+        if (!g_dynSuppressedLogged[N]) {
+            g_dynSuppressedLogged[N] = true;
+            Log_Printf("FilterPatch: suppressed dynamic %s::draw (VR)", g_dynFilterNames[N]);
+        }
+        return;
+    }
+    if (g_dynOrigDraw[N])
+        g_dynOrigDraw[N](self, edxUnused, arg);
+}
+
+using DynDetourFn = void(__fastcall*)(void*, void*, void*);
+constexpr DynDetourFn kDynDetours[kMaxDynFilters] = {
+    &hkDynFilterDraw<0>,  &hkDynFilterDraw<1>,  &hkDynFilterDraw<2>,  &hkDynFilterDraw<3>,
+    &hkDynFilterDraw<4>,  &hkDynFilterDraw<5>,  &hkDynFilterDraw<6>,  &hkDynFilterDraw<7>,
+    &hkDynFilterDraw<8>,  &hkDynFilterDraw<9>,  &hkDynFilterDraw<10>, &hkDynFilterDraw<11>,
+    &hkDynFilterDraw<12>, &hkDynFilterDraw<13>, &hkDynFilterDraw<14>, &hkDynFilterDraw<15>,
+};
+
+char AsciiLower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool ContainsTokenCI(const char* haystack, const char* needle)
+{
+    if (!haystack || !needle || !needle[0])
+        return false;
+    for (const char* h = haystack; *h; ++h) {
+        const char* p = h;
+        const char* q = needle;
+        while (*p && *q && AsciiLower(*p) == AsciiLower(*q)) {
+            ++p;
+            ++q;
+        }
+        if (!*q)
+            return true;
+    }
+    return false;
+}
+
+bool EndsWithCI(const char* str, const char* suffix)
+{
+    if (!str || !suffix)
+        return false;
+    const size_t sl = std::strlen(str);
+    const size_t su = std::strlen(suffix);
+    if (su > sl)
+        return false;
+    for (size_t i = 0; i < su; ++i) {
+        if (AsciiLower(str[sl - su + i]) != AsciiLower(suffix[i]))
+            return false;
+    }
+    return true;
+}
+
+bool SafeReadBytes(const void* addr, void* out, size_t len)
+{
+    if (!addr || reinterpret_cast<uintptr_t>(addr) < 0x10000)
+        return false;
+    __try {
+        std::memcpy(out, addr, len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TryReadFilterDtiName(uintptr_t vtableAddr, uintptr_t textLo, uintptr_t textHi,
+    uintptr_t modLo, uintptr_t modHi, char* outName, size_t outSize)
+{
+    uintptr_t fnGetDti = 0;
+    if (!SafeReadBytes(reinterpret_cast<const void*>(vtableAddr + 0x10), &fnGetDti, sizeof(fnGetDti)))
+        return false;
+    if (fnGetDti < textLo || fnGetDti + 6 > textHi)
+        return false;
+    unsigned char stub[6] = {};
+    if (!SafeReadBytes(reinterpret_cast<const void*>(fnGetDti), stub, sizeof(stub)))
+        return false;
+    // MT Framework getDTI(): mov eax, <dti>; ret
+    if (stub[0] != 0xB8 || stub[5] != 0xC3)
+        return false;
+    uintptr_t dti = 0;
+    std::memcpy(&dti, stub + 1, sizeof(dti));
+    if (dti < modLo || dti + 8 > modHi)
+        return false;
+    uintptr_t namePtr = 0;
+    if (!SafeReadBytes(reinterpret_cast<const void*>(dti + 4), &namePtr, sizeof(namePtr)))
+        return false;
+    if (namePtr < modLo || namePtr + 4 > modHi)
+        return false;
+    char buf[64] = {};
+    if (!SafeReadBytes(reinterpret_cast<const void*>(namePtr), buf, sizeof(buf) - 1))
+        return false;
+    buf[sizeof(buf) - 1] = '\0';
+    size_t len = 0;
+    while (len < sizeof(buf) - 1 && buf[len] != '\0') {
+        const unsigned char ch = static_cast<unsigned char>(buf[len]);
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9') || ch == '_' || ch == ':';
+        if (!ok)
+            return false;
+        ++len;
+    }
+    if (len < 3 || len >= outSize)
+        return false;
+    std::memcpy(outName, buf, len + 1);
+    return true;
+}
+
+bool IsFilterCandidateName(const char* name)
+{
+    if (EndsWithCI(name, "Filter"))
+        return true;
+    static const char* const kProbeTokens[] = {
+        "haze", "mirage", "distort", "refract", "heat", "shimmer",
+        "blur", "fog", "noise", "wave", "diffusion", "aberration"
+    };
+    for (const char* tok : kProbeTokens) {
+        if (ContainsTokenCI(name, tok))
+            return true;
+    }
+    return false;
+}
+
+bool ShouldAutoSuppressFilter(const char* name)
+{
+    static const char* const kAllowTokens[] = {
+        "color", "tone", "glow", "scatter", "gamma", "fade", "shadow",
+        "bloom", "hdr", "exposure", "scope", "sight", "reticle",
+        "cinema", "movie", "ui", "hud", "font", "copy", "clear",
+        "anti", "aa", "msaa", "light", "sun", "sky", "lut"
+    };
+    for (const char* allow : kAllowTokens) {
+        if (ContainsTokenCI(name, allow))
+            return false;
+    }
+    static const char* const kSuppressTokens[] = {
+        "haze", "mirage", "distort", "refract", "heat", "shimmer",
+        "wave", "blur", "dof", "fog", "noise", "diffusion",
+        "aberration", "ripple", "water", "air", "sand", "dust", "screen"
+    };
+    for (const char* sup : kSuppressTokens) {
+        if (ContainsTokenCI(name, sup))
+            return true;
+    }
+    return false;
+}
+
+int ScanAndHookExtraFilters(uintptr_t base)
+{
+    IMAGE_DOS_HEADER dos = {};
+    if (!SafeReadBytes(reinterpret_cast<const void*>(base), &dos, sizeof(dos))
+        || dos.e_magic != IMAGE_DOS_SIGNATURE)
+        return 0;
+    IMAGE_NT_HEADERS nt = {};
+    if (!SafeReadBytes(reinterpret_cast<const void*>(base + dos.e_lfanew), &nt, sizeof(nt))
+        || nt.Signature != IMAGE_NT_SIGNATURE)
+        return 0;
+
+    uintptr_t textLo = 0, textHi = 0;
+    struct Range { uintptr_t lo, hi; };
+    Range dataRanges[8] = {};
+    int dataCount = 0;
+
+    const uintptr_t secBase = base + dos.e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + nt.FileHeader.SizeOfOptionalHeader;
+    const uintptr_t modLo = base;
+    const uintptr_t modHi = base + nt.OptionalHeader.SizeOfImage;
+    for (int i = 0; i < nt.FileHeader.NumberOfSections && i < 32; ++i) {
+        IMAGE_SECTION_HEADER sec = {};
+        if (!SafeReadBytes(reinterpret_cast<const void*>(secBase + i * sizeof(IMAGE_SECTION_HEADER)), &sec, sizeof(sec)))
+            break;
+        const uintptr_t sLo = base + sec.VirtualAddress;
+        const uintptr_t sHi = sLo + sec.Misc.VirtualSize;
+        if (sLo < modLo || sHi > modHi || sHi <= sLo)
+            continue;
+        if ((sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0 && textLo == 0) {
+            textLo = sLo;
+            textHi = sHi;
+        }
+        if ((sec.Characteristics & (IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE)) == IMAGE_SCN_MEM_READ
+            && dataCount < 8) {
+            dataRanges[dataCount++] = { sLo, sHi };
+        }
+    }
+    if (!textLo || dataCount == 0)
+        return 0;
+
+    // Step 1: locate uHazeFilter::draw's vtable slot offset dynamically.
+    const uintptr_t hazeDraw = base + kRvaHazeDraw;
+    int drawSlotOff = -1;
+    for (int r = 0; r < dataCount && drawSlotOff < 0; ++r) {
+        for (uintptr_t p = dataRanges[r].lo; p + 4 <= dataRanges[r].hi; p += 4) {
+            uintptr_t val = 0;
+            if (!SafeReadBytes(reinterpret_cast<const void*>(p), &val, sizeof(val)) || val != hazeDraw)
+                continue;
+            for (int k = 0x14; k <= 0x60; k += 4) {
+                if (p < dataRanges[r].lo + static_cast<uintptr_t>(k))
+                    break;
+                char nm[64] = {};
+                if (TryReadFilterDtiName(p - k, textLo, textHi, modLo, modHi, nm, sizeof(nm))
+                    && std::strcmp(nm, "uHazeFilter") == 0) {
+                    drawSlotOff = k;
+                    break;
+                }
+            }
+            if (drawSlotOff >= 0)
+                break;
+        }
+    }
+    if (drawSlotOff < 0) {
+        Log_Printf("FilterPatch: could not resolve filter draw vtable offset from uHazeFilter");
+        return 0;
+    }
+    Log_Printf("FilterPatch: filter draw vtable slot offset = +0x%X", drawSlotOff);
+
+    const uintptr_t knownAddrs[] = {
+        base + kRvaBioHazeDraw,
+        base + kRvaHazeDraw,
+        base + kRvaVolumeNoiseDraw,
+        base + kRvaNoiseFogDraw,
+        base + kRvaDofDraw,
+        base + kRvaMotionBlurDraw,
+        base + kRvaFishEyeDraw,
+        base + kRvaMovieDraw,
+        base + kRvaCinemaScopeDraw,
+    };
+
+    uintptr_t seenDraw[64] = {};
+    int seenCount = 0;
+    int hooked = 0;
+
+    for (int r = 0; r < dataCount; ++r) {
+        for (uintptr_t vt = dataRanges[r].lo; vt + static_cast<uintptr_t>(drawSlotOff) + 4 <= dataRanges[r].hi; vt += 4) {
+            char name[64] = {};
+            if (!TryReadFilterDtiName(vt, textLo, textHi, modLo, modHi, name, sizeof(name)))
+                continue;
+            if (!IsFilterCandidateName(name))
+                continue;
+
+            uintptr_t drawAddr = 0;
+            if (!SafeReadBytes(reinterpret_cast<const void*>(vt + drawSlotOff), &drawAddr, sizeof(drawAddr)))
+                continue;
+            if (drawAddr < textLo || drawAddr >= textHi)
+                continue;
+
+            bool dup = false;
+            for (int s = 0; s < seenCount; ++s) {
+                if (seenDraw[s] == drawAddr) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup)
+                continue;
+            if (seenCount < 64)
+                seenDraw[seenCount++] = drawAddr;
+
+            const unsigned long rva = static_cast<unsigned long>(drawAddr - base);
+            Log_Printf("FilterPatch: discovered %s::draw at exe+%lX", name, rva);
+
+            bool alreadyKnown = false;
+            for (uintptr_t ka : knownAddrs) {
+                if (ka == drawAddr) {
+                    alreadyKnown = true;
+                    break;
+                }
+            }
+            if (alreadyKnown || !ShouldAutoSuppressFilter(name))
+                continue;
+
+            if (g_dynFilterCount >= kMaxDynFilters)
+                continue;
+
+            const int slot = g_dynFilterCount;
+            std::memcpy(g_dynFilterNames[slot], name, sizeof(g_dynFilterNames[slot]));
+            void* target = reinterpret_cast<void*>(drawAddr);
+            const MH_STATUS stCreate = MH_CreateHook(target,
+                reinterpret_cast<void*>(kDynDetours[slot]),
+                reinterpret_cast<void**>(&g_dynOrigDraw[slot]));
+            if (stCreate != MH_OK && stCreate != MH_ERROR_ALREADY_CREATED) {
+                Log_Printf("FilterPatch: MH_CreateHook(dynamic %s) failed -> %d", name, static_cast<int>(stCreate));
+                continue;
+            }
+            const MH_STATUS stEnable = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
+            if (stEnable != MH_OK && stEnable != MH_ERROR_ENABLED) {
+                Log_Printf("FilterPatch: MH_EnableHook(dynamic %s) failed -> %d", name, static_cast<int>(stEnable));
+                continue;
+            }
+            ++g_dynFilterCount;
+            ++hooked;
+            Log_Printf("FilterPatch: auto-hooked %s::draw at exe+%lX (slot %d)", name, rva, slot);
+        }
+    }
+    return hooked;
+}
+
 void InstallHazeHooks()
 {
     if (g_hazeAvailable)
@@ -239,7 +545,8 @@ void InstallHazeHooks()
         reinterpret_cast<void*>(&hkMovieDraw), &g_origMovieDraw, "uMovie::draw");
     TryHookHazeFn(base, kRvaCinemaScopeDraw, kCinemaScopePrologue, sizeof(kCinemaScopePrologue),
         reinterpret_cast<void*>(&hkCinemaScopeDraw), &g_origCinemaScopeDraw, "uCinemaScope::draw");
-    g_hazeAvailable = okBio || okHaze || okVol || okFog || okDof || okMotion || okFish;
+    const int dynHooked = ScanAndHookExtraFilters(base);
+    g_hazeAvailable = okBio || okHaze || okVol || okFog || okDof || okMotion || okFish || (dynHooked > 0);
 }
 constexpr int kJumpOffset = 4;                                // the je opcode within kOriginal
 constexpr BYTE kJmpShort = 0xEB;

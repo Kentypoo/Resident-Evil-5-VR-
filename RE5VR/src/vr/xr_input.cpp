@@ -61,6 +61,11 @@ bool IsShotgunWeaponId(int wid)
     }
 }
 
+bool IsPumpShotgun(int wid)
+{
+    return wid == 0x04 || wid == 0x16;
+}
+
 void ApplyLocalPitchDeg(float m[9], float deg)
 {
     constexpr float kPi = 3.14159265358979f;
@@ -188,6 +193,7 @@ struct WeaponMagState {
     long savedRounds = 0;
     bool magOut = false;
     bool slideLocked = false;
+    bool shotgunNeedsPump = false;
     int lastLoaded = -1;
 };
 WeaponMagState g_weaponMagState[16] = {};
@@ -265,8 +271,18 @@ void SetWeaponSlideLocked(unsigned char* key, bool locked)
     s->slideLocked = locked;
 }
 
+void SetWeaponShotgunNeedsPump(unsigned char* key, bool needs)
+{
+    WeaponMagState* s = needs ? GetOrCreateWeaponMagState(key) : FindWeaponMagState(key);
+    if (!s)
+        return;
+    s->shotgunNeedsPump = needs;
+}
+
 std::atomic<bool> g_slideLockedBack{ false };
 std::atomic<bool> g_mp5BoltLocked{ false };
+std::atomic<bool> g_shotgunNeedsPump{ false };
+std::atomic<unsigned long long> g_shotgunPumpAnimStartMs{ 0 };
 int g_slideLockedWeaponId = -1;
 // Set when the magazine reaches the weapon, read a few hundred lines later
 // where the pad is assembled. See the reload block for why the game is asked
@@ -1437,6 +1453,9 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     if (dpadFromMove) {
         pad.wButtons |= DpadFrom(moveX, moveY);
         moveX = moveY = 0.0f;
+    } else if (CameraRigHook_IsCurrentPlayerAttacked() && std::fabs(moveX) > 0.35f) {
+        // Enemy grab QTEs require crisp full-swing left/right stick reversals.
+        moveX = (moveX > 0.0f) ? 1.0f : -1.0f;
     }
 
     // The stick clicks, unless a click is the d-pad modifier: L3 and R3
@@ -1717,10 +1736,40 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     gripInfo.weaponId & 0xFF, l[0], l[1], l[2]);
             }
         }
-        s_wasGrip = gripNow;
-        g_twoHandHeld = s_held;
         if (s_held && !g_knifeLatched && !(isFrameController && hand[kRight].bumper))
             pad.wButtons &= ~static_cast<WORD>(XINPUT_GAMEPAD_LEFT_SHOULDER);
+
+        if (settings.manualReload && IsPumpShotgun(gripInfo.weaponId)
+            && g_shotgunNeedsPump.load(std::memory_order_acquire)
+            && gripNow && !s_wasGrip && tracked && !g_magInHand && !g_reloadCarrying
+            && !PartnerCollisionPatch_IsOffHandGrabbingProp() && dist > 0.01f) {
+            float lPump[3];
+            for (int r = 0; r < 3; ++r)
+                lPump[r] = R[r * 3] * d[0] + R[r * 3 + 1] * d[1] + R[r * 3 + 2] * d[2];
+            const bool onForend = s_held
+                || (lPump[2] >= 0.08f && lPump[2] <= 0.60f
+                    && std::sqrt(lPump[0] * lPump[0] + lPump[1] * lPump[1]) < 0.18f);
+            if (onForend) {
+                AmmoSlot curMag;
+                if (Ammo_Held(curMag) && curMag.loaded > 0
+                    && (!gripInfo.equippedOwner || !curMag.owner || curMag.owner == gripInfo.equippedOwner)) {
+                    unsigned char* magKey = curMag.owner ? curMag.owner : curMag.mag;
+                    g_shotgunNeedsPump.store(false, std::memory_order_release);
+                    SetWeaponShotgunNeedsPump(magKey, false);
+                    g_shotgunPumpAnimStartMs.store(GetTickCount64(), std::memory_order_release);
+                    if (settings.reloadSounds)
+                        Sound_Play("shotgunpump");
+                    XrInput_Pulse(oi, 0.9f, 0.06f);
+                    XrInput_Pulse(gi, 0.8f, 0.06f);
+                    Log_Printf("Reload: shotgun pumped (%d of %d ready)", curMag.loaded, curMag.capacity);
+                } else {
+                    XrInput_Pulse(oi, 0.25f, 0.02f);
+                    Log_Printf("Reload: shotgun empty - load a shell before pumping");
+                }
+            }
+        }
+        s_wasGrip = gripNow;
+        g_twoHandHeld = s_held;
 
         if (s_held && !g_twoHandCupped && dist > 0.05f) {
             // Where the held direction points now if only the gun hand moved,
@@ -2691,40 +2740,75 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         Log_Printf("Reload: magazine in - %d of %d (nothing more to draw from spare)",
                             seated.loaded, seated.capacity);
                     } else {
-                        // Wait for the game to increment loaded above what is already in the gun
-                        // (carried-over magazine rounds + any chambered round).
-                        s_seatedWith = haveSeated ? seated.loaded : restoreLoaded;
-                        ClearSavedEjectedRounds(targetKey);
-                        g_ejectedRounds = 0;
-                        g_ejectedMag = nullptr;
-                        g_ejectedMagKey = nullptr;
-                        s_stage = 2;
-                        s_stageAt = nowHol;
-                        g_reloadAskAt = nowHol;
-                        // AND THE MOD LETS GO HERE (2026-09-25, user: "the magazine
-                        // isn't disappearing from my hand and letting the animation
-                        // drive it once you get close to the gun - funnily enough,
-                        // the bullet does").
-                        //
-                        // It was held for the whole second the game took to load,
-                        // because carrying and reloading were the same flag. They
-                        // are two different things: your hand is finished the
-                        // moment the magazine touches the weapon, and from that
-                        // instant the animation owns it. The reload carries on, and
-                        // the wrist tap and the support hand stay suppressed until
-                        // it finishes, but nothing is written to the bone any more.
-                        g_magInHand = false;
-                        g_gameReloading = true;
-                        SetWeaponMagOut(targetKey, false, haveSeated ? seated.loaded : restoreLoaded);
-                        ClearMagOut();
-                        // The magazine going home. The game's reload starts on the
-                        // same frame, so this sits under the front of it rather
-                        // than replacing it.
-                        if (settings.reloadSounds)
-                            Sound_Play("magin");
-                        XrInput_Pulse(offIdx, 1.0f, 0.07f);
-                        XrInput_Pulse(gunIdx, 1.0f, 0.07f);
-                        Log_Printf("Reload: magazine in - asking the game to load it");
+                        // For slide handguns (e.g. P226, M92F, H&K P8, SIG P226, M93R),
+                        // load directly from inventory instead of sending LT+A so RE5
+                        // never plays its stock cocking animation or premature slide-rack sound
+                        // before the user presses the slide release (and on +1 reloads, keeps
+                        // the slide forward silently).
+                        const int curLoaded = haveSeated ? seated.loaded : restoreLoaded;
+                        const int need = (haveSeated && seated.capacity > curLoaded)
+                            ? (seated.capacity - curLoaded)
+                            : 0;
+                        int directLoaded = 0, directCap = 0, directReserve = 0;
+                        const int taken = (IsSlideHandgun(gripInfo.weaponId) && need > 0)
+                            ? Ammo_LoadFromInventory(targetMag, 0x0201u, need, &directLoaded, &directCap, &directReserve)
+                            : 0;
+                        if (taken > 0) {
+                            s_stage = 0;
+                            s_mag = nullptr;
+                            s_magKey = nullptr;
+                            ClearSavedEjectedRounds(targetKey);
+                            g_ejectedRounds = 0;
+                            g_ejectedMag = nullptr;
+                            g_ejectedMagKey = nullptr;
+                            g_magInHand = false;
+                            g_gameReloading = false;
+                            g_reloadCarrying = false;
+                            SetWeaponMagOut(targetKey, false, directLoaded);
+                            ClearMagOut();
+                            if (settings.reloadSounds)
+                                Sound_Play("magin");
+                            XrInput_Pulse(offIdx, 1.0f, 0.07f);
+                            XrInput_Pulse(gunIdx, 1.0f, 0.07f);
+                            Log_Printf("Reload: handgun magazine in directly - %d of %d (%d spare, slide %s)",
+                                directLoaded, directCap, directReserve,
+                                g_slideLockedBack.load(std::memory_order_acquire) ? "locked back" : "forward");
+                        } else {
+                            // Wait for the game to increment loaded above what is already in the gun
+                            // (carried-over magazine rounds + any chambered round).
+                            s_seatedWith = curLoaded;
+                            ClearSavedEjectedRounds(targetKey);
+                            g_ejectedRounds = 0;
+                            g_ejectedMag = nullptr;
+                            g_ejectedMagKey = nullptr;
+                            s_stage = 2;
+                            s_stageAt = nowHol;
+                            g_reloadAskAt = nowHol;
+                            // AND THE MOD LETS GO HERE (2026-09-25, user: "the magazine
+                            // isn't disappearing from my hand and letting the animation
+                            // drive it once you get close to the gun - funnily enough,
+                            // the bullet does").
+                            //
+                            // It was held for the whole second the game took to load,
+                            // because carrying and reloading were the same flag. They
+                            // are two different things: your hand is finished the
+                            // moment the magazine touches the weapon, and from that
+                            // instant the animation owns it. The reload carries on, and
+                            // the wrist tap and the support hand stay suppressed until
+                            // it finishes, but nothing is written to the bone any more.
+                            g_magInHand = false;
+                            g_gameReloading = true;
+                            SetWeaponMagOut(targetKey, false, curLoaded);
+                            ClearMagOut();
+                            // The magazine going home. The game's reload starts on the
+                            // same frame, so this sits under the front of it rather
+                            // than replacing it.
+                            if (settings.reloadSounds)
+                                Sound_Play("magin");
+                            XrInput_Pulse(offIdx, 1.0f, 0.07f);
+                            XrInput_Pulse(gunIdx, 1.0f, 0.07f);
+                            Log_Printf("Reload: magazine in - asking the game to load it");
+                        }
                     }
                     }
                 }
@@ -3050,6 +3134,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     g_slideLockedWeaponId = -1;
                 }
                 g_mp5BoltLocked.store(false, std::memory_order_release);
+                g_shotgunNeedsPump.store(false, std::memory_order_release);
             }
             AmmoSlot curMag;
             if (curIsFirearm && Ammo_Held(curMag) && curMag.capacity > 0
@@ -3076,6 +3161,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         g_slideLockedWeaponId = -1;
                     }
                     g_mp5BoltLocked.store(curGrip.weaponId == 0x13 && st && st->slideLocked, std::memory_order_release);
+                    g_shotgunNeedsPump.store(IsPumpShotgun(curGrip.weaponId) && st && st->shotgunNeedsPump,
+                        std::memory_order_release);
                 } else {
                     if (g_magOutAt != 0 && g_magOutMag && curMag.mag != g_magOutMag)
                         ClearMagOut();
@@ -3093,6 +3180,14 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             SetWeaponSlideLocked(curMagKey, true);
                             Log_Printf("Reload: slide locked back (0 of %d, wid 0x%02X)", curMag.capacity, curGrip.weaponId);
                         }
+                    }
+                    if (IsPumpShotgun(curGrip.weaponId)
+                        && !g_shotgunNeedsPump.load(std::memory_order_relaxed)
+                        && s_prevMagLoaded > 0 && curMag.loaded == 0 && !g_gameReloading) {
+                        g_shotgunNeedsPump.store(true, std::memory_order_release);
+                        SetWeaponShotgunNeedsPump(curMagKey, true);
+                        Log_Printf("Reload: shotgun empty (0 of %d, wid 0x%02X) - waiting for shell + left-grip pump",
+                            curMag.capacity, curGrip.weaponId);
                     }
                 }
                 if (st && !g_gameReloading)
@@ -3116,6 +3211,10 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 if (g_mp5BoltLocked.load(std::memory_order_relaxed)
                     && (!curIsFirearm || (curGrip.weaponId >= 0 && curGrip.weaponId != 0x13))) {
                     g_mp5BoltLocked.store(false, std::memory_order_release);
+                }
+                if (g_shotgunNeedsPump.load(std::memory_order_relaxed)
+                    && (!curIsFirearm || (curGrip.weaponId >= 0 && !IsPumpShotgun(curGrip.weaponId)))) {
+                    g_shotgunNeedsPump.store(false, std::memory_order_release);
                 }
                 s_prevMagKey = nullptr;
                 s_prevMagLoaded = -1;
@@ -3275,8 +3374,10 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 : (gripInfo.equippedCapacity > 0 && gripInfo.equippedLoaded >= 0 && gripInfo.equippedLoaded <= 0);
             const bool slideHeld = g_slideLockedBack.load(std::memory_order_acquire)
                 || g_mp5BoltLocked.load(std::memory_order_acquire);
+            const bool shotgunUnpumped = IsPumpShotgun(gripInfo.weaponId)
+                && g_shotgunNeedsPump.load(std::memory_order_acquire);
             const bool canFireChambered = IsSlideHandgun(gripInfo.weaponId) && !empty && !slideHeld;
-            const bool blockTrigger = empty || slideHeld || (g_magOutAt != 0 && !canFireChambered);
+            const bool blockTrigger = empty || slideHeld || shotgunUnpumped || (g_magOutAt != 0 && !canFireChambered);
             static bool s_wasDryPull = false;
             static ULONGLONG s_clickAgain = 0;
             if (blockTrigger && aiming) {
@@ -3326,6 +3427,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             g_slideLockedWeaponId = -1;
         }
         g_mp5BoltLocked.store(false, std::memory_order_release);
+        g_shotgunNeedsPump.store(false, std::memory_order_release);
+        g_shotgunPumpAnimStartMs.store(0, std::memory_order_release);
     }
 
     AcquireSRWLockExclusive(&g_lock);
@@ -3430,6 +3533,16 @@ bool XrInput_IsSlideLockedBack()
 bool XrInput_Mp5BoltLocked()
 {
     return g_mp5BoltLocked.load(std::memory_order_acquire);
+}
+
+bool XrInput_ShotgunNeedsPump()
+{
+    return g_shotgunNeedsPump.load(std::memory_order_acquire);
+}
+
+unsigned long long XrInput_ShotgunPumpAnimStartMs()
+{
+    return g_shotgunPumpAnimStartMs.load(std::memory_order_acquire);
 }
 
 uint32_t XrInput_MagDropSerial()

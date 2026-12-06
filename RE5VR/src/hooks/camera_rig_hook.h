@@ -56,6 +56,8 @@ bool CameraRigHook_IsVrAimHeld();
 bool CameraRigHook_GetPlayerActionName(const unsigned char* character, char* out, size_t outSize);
 // True while the player is taking damage, grabbed, held, staggered, or dying.
 bool CameraRigHook_IsPlayerAttacked(const unsigned char* character);
+bool CameraRigHook_IsCurrentPlayerAttacked();
+bool CameraRigHook_IsDeathSequenceActive();
 // True while the player is executing an item pickup / drop / hand-to-partner animation.
 bool CameraRigHook_IsPlayerInPickupAction(const unsigned char* character);
 bool CameraRigHook_IsCurrentPlayerInPickupAction();
@@ -343,6 +345,7 @@ CameraRigSettings CameraRigHook_GetSettings();
 void CameraRigHook_ApplySettings(const CameraRigSettings& s);
 void CameraRigHook_SetFirstPerson(bool on);
 bool CameraRigHook_IsThirdPersonHeadAiming();
+bool CameraRigHook_IsScopedSniperAiming();
 
 struct CameraRigStatus {
     int player = 0;             // 0 not identified yet, 1 Chris, 2 Sheva, 3 someone else
