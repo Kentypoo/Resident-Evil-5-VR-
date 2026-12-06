@@ -1008,9 +1008,13 @@ struct OffHandHeldProp {
     float prevRot[9] = {};
     bool haveRot = false;
     ULONGLONG lastTickMs = 0;
+    float smoothVelM[3] = {};
+    bool haveSmoothVel = false;
 };
 
 static OffHandHeldProp g_heldProp = {};
+static void* g_recentReleasedRb = nullptr;
+static ULONGLONG g_recentReleasedUntilMs = 0;
 
 static float DistSqPointToAabb(const float p[3], const HkAabbPod& box)
 {
@@ -1267,6 +1271,7 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
                 handOk ? geom.handVel[armIdx][1] * 0.01f : 0.0f,
                 handOk ? geom.handVel[armIdx][2] * 0.01f : 0.0f
             };
+            const float* relVel = g_heldProp.haveSmoothVel ? g_heldProp.smoothVelM : handVelM;
             g_worldLock(world, nullptr);
             uint8_t mtype = 0;
             void* userData = nullptr;
@@ -1279,19 +1284,22 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
                         float* angVel = reinterpret_cast<float*>(rb + 0x1B0);
                         if (IsFinite3(linVel) && IsFinite3(angVel)) {
                             const float spd = std::sqrt(
-                                handVelM[0] * handVelM[0] + handVelM[1] * handVelM[1] + handVelM[2] * handVelM[2]);
-                            if (spd < 0.45f) {
+                                relVel[0] * relVel[0] + relVel[1] * relVel[1] + relVel[2] * relVel[2]);
+                            if (spd < 0.20f) {
                                 // Gentle release/stack: settle velocity so placed objects don't bounce or tip.
-                                linVel[0] = handVelM[0] * 0.35f;
-                                linVel[1] = (std::min)(handVelM[1] * 0.35f, 0.10f);
-                                linVel[2] = handVelM[2] * 0.35f;
-                                angVel[0] *= 0.25f;
-                                angVel[1] *= 0.25f;
-                                angVel[2] *= 0.25f;
+                                linVel[0] = relVel[0] * 0.25f;
+                                linVel[1] = (std::min)(relVel[1] * 0.25f, 0.05f);
+                                linVel[2] = relVel[2] * 0.25f;
+                                angVel[0] *= 0.20f;
+                                angVel[1] *= 0.20f;
+                                angVel[2] *= 0.20f;
                             } else {
-                                float vx = handVelM[0] * 1.15f;
-                                float vy = handVelM[1] * 1.15f;
-                                float vz = handVelM[2] * 1.15f;
+                                const float scale = (spd < 0.45f)
+                                    ? (0.25f + (spd - 0.20f) / 0.25f * 0.75f)
+                                    : 1.0f;
+                                float vx = relVel[0] * scale;
+                                float vy = relVel[1] * scale;
+                                float vz = relVel[2] * scale;
                                 const float vMag = std::sqrt(vx * vx + vy * vy + vz * vz);
                                 if (vMag > 14.0f) {
                                     const float s = 14.0f / vMag;
@@ -1302,7 +1310,8 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
                                 linVel[0] = vx;
                                 linVel[1] = vy;
                                 linVel[2] = vz;
-                                throwPulse = std::clamp(spd * 0.08f, 0.08f, 0.35f);
+                                if (spd >= 0.80f)
+                                    throwPulse = std::clamp(spd * 0.06f, 0.06f, 0.30f);
                             }
                             g_entityActivate(g_heldProp.rb, nullptr);
                         }
@@ -1313,6 +1322,8 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
             g_worldUnlock(world, nullptr);
             if (throwPulse > 0.0f)
                 XrInput_Pulse(ctrlIdx, throwPulse, 0.025f);
+            g_recentReleasedRb = g_heldProp.rb;
+            g_recentReleasedUntilMs = GetTickCount64() + 350ull;
             ClearOffHandHeldProp();
         }
         return;
@@ -1362,6 +1373,12 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
             g_heldProp.rb = candRb;
             g_heldProp.world = world;
             g_heldProp.lastTickMs = now;
+            g_heldProp.smoothVelM[0] = 0.0f;
+            g_heldProp.smoothVelM[1] = 0.0f;
+            g_heldProp.smoothVelM[2] = 0.0f;
+            g_heldProp.haveSmoothVel = false;
+            g_recentReleasedRb = nullptr;
+            g_recentReleasedUntilMs = 0;
             if (geom.handRotValid[armIdx]) {
                 const float* r = geom.handRot[armIdx];
                 g_heldProp.localOffset[0] = off[0] * r[0] + off[1] * r[1] + off[2] * r[2];
@@ -1435,6 +1452,15 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
                     linVel[0] = vx;
                     linVel[1] = vy;
                     linVel[2] = vz;
+                    if (!g_heldProp.haveSmoothVel) {
+                        g_heldProp.smoothVelM[0] = handVelM[0];
+                        g_heldProp.smoothVelM[1] = handVelM[1];
+                        g_heldProp.smoothVelM[2] = handVelM[2];
+                        g_heldProp.haveSmoothVel = true;
+                    } else {
+                        for (int k = 0; k < 3; ++k)
+                            g_heldProp.smoothVelM[k] = g_heldProp.smoothVelM[k] * 0.55f + handVelM[k] * 0.45f;
+                    }
 
                     const float dt = std::clamp(static_cast<float>(now - g_heldProp.lastTickMs) * 0.001f, 0.004f, 0.05f);
                     if (g_heldProp.haveRot && geom.handRotValid[armIdx]) {
@@ -2512,8 +2538,12 @@ void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
                     bool breakPulse[2] = {};
                     const int skipHandArm = XrInput_IsOffHandWorldGrabHeld()
                         ? (settings.characterLeftHanded ? 1 : 0) : -1;
+                    const ULONGLONG nowPush = GetTickCount64();
+                    void* skipRb = g_heldProp.active
+                        ? g_heldProp.rb
+                        : ((nowPush < g_recentReleasedUntilMs) ? g_recentReleasedRb : nullptr);
                     PushHavokObjectsWithHandsAndGun(hkpWorld, geom, settings.swapHands, pulse, breakPulse,
-                        g_heldProp.active ? g_heldProp.rb : nullptr, skipHandArm);
+                        skipRb, skipHandArm);
                     static ULONGLONG s_lastPulseMs[2] = {};
                     const ULONGLONG now = GetTickCount64();
                     for (int c = 0; c < 2; ++c) {
