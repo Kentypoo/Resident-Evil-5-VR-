@@ -32,6 +32,7 @@
 #include <MinHook.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -229,6 +230,100 @@ HRESULT WINAPI hkReset(IDirect3DDevice9* This, D3DPRESENT_PARAMETERS* pPresentat
     RenderSize_OnReset(hr);
     return hr;
 }
+
+constexpr size_t kIDirect3DDevice9_SetGammaRamp = 21;
+constexpr DWORD kRvaSRenderPtr = 0xE345D4;
+constexpr DWORD kOffSRenderGamma = 0x6C;
+
+typedef void(WINAPI* SetGammaRamp_t)(IDirect3DDevice9* This, UINT iSwapChain, DWORD Flags, const D3DGAMMARAMP* pRamp);
+SetGammaRamp_t oSetGammaRamp = nullptr;
+D3DGAMMARAMP g_savedGameRamp = {};
+bool g_haveSavedRamp = false;
+
+void MakeIdentityGammaRamp(D3DGAMMARAMP& out)
+{
+    for (int i = 0; i < 256; ++i) {
+        const WORD v = static_cast<WORD>(i * 257);
+        out.red[i] = v;
+        out.green[i] = v;
+        out.blue[i] = v;
+    }
+}
+
+void WINAPI hkSetGammaRamp(IDirect3DDevice9* This, UINT iSwapChain, DWORD Flags, const D3DGAMMARAMP* pRamp)
+{
+    if (pRamp) {
+        g_savedGameRamp = *pRamp;
+        g_haveSavedRamp = true;
+        const double y = static_cast<double>(pRamp->red[128]) / 65535.0;
+        constexpr double x = 128.0 / 255.0;
+        if (y > 0.005 && y < 0.995) {
+            float invGamma = static_cast<float>(std::log(y) / std::log(x));
+            invGamma = (std::clamp)(invGamma, 0.25f, 4.0f);
+            static float s_lastRampInvGamma = -1.0f;
+            if (std::fabs(invGamma - s_lastRampInvGamma) > 0.01f) {
+                s_lastRampInvGamma = invGamma;
+                Log_Printf("hkSetGammaRamp: invGamma=%.3f (mid=%u)", invGamma,
+                    static_cast<unsigned>(pRamp->red[128]));
+            }
+            D3D12AddonBridge_SetGammaExponent(invGamma);
+        }
+    }
+    if (CameraRigHook_IsVrActive()) {
+        D3DGAMMARAMP ident = {};
+        MakeIdentityGammaRamp(ident);
+        oSetGammaRamp(This, iSwapChain, Flags, &ident);
+        return;
+    }
+    oSetGammaRamp(This, iSwapChain, Flags, pRamp);
+}
+
+bool ReadBytesSafe(const void* addr, void* out, size_t len)
+{
+    __try {
+        std::memcpy(out, addr, len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void SyncVrBrightnessFromSRender(IDirect3DDevice9* pDevice)
+{
+    static float s_lastInvGamma = -1.0f;
+    static int s_lastVrActive = -1;
+
+    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    unsigned char* sRender = nullptr;
+    float mGamma = 0.0f;
+    if (base && ReadBytesSafe(reinterpret_cast<const void*>(base + kRvaSRenderPtr), &sRender, sizeof(sRender))
+        && reinterpret_cast<uintptr_t>(sRender) >= 0x10000
+        && ReadBytesSafe(sRender + kOffSRenderGamma, &mGamma, sizeof(mGamma))
+        && std::isfinite(mGamma) && mGamma >= 0.35f && mGamma <= 3.0f) {
+        const float invGamma = (std::clamp)(1.0f / mGamma, 0.25f, 4.0f);
+        D3D12AddonBridge_SetGammaExponent(invGamma);
+        if (std::fabs(invGamma - s_lastInvGamma) > 0.01f) {
+            s_lastInvGamma = invGamma;
+            Log_Printf("Brightness: sRender->mGamma=%.3f -> VR invGamma=%.3f", mGamma, invGamma);
+        }
+    }
+
+    const int vrActive = CameraRigHook_IsVrActive() ? 1 : 0;
+    if (vrActive != s_lastVrActive) {
+        s_lastVrActive = vrActive;
+        if (oSetGammaRamp && pDevice) {
+            if (vrActive) {
+                D3DGAMMARAMP ident = {};
+                MakeIdentityGammaRamp(ident);
+                oSetGammaRamp(pDevice, 0, 0, &ident);
+                Log_Printf("Brightness: cleared windowed D3D9 gamma ramp for VR (single-pass VR blit)");
+            } else if (g_haveSavedRamp) {
+                oSetGammaRamp(pDevice, 0, 0, &g_savedGameRamp);
+                Log_Printf("Brightness: restored native D3D9 gamma ramp for Flat Vanilla");
+            }
+        }
+    }
+}
 // ---- IDirect3DDevice9::Present: the one true frame boundary ------------
 // EndScene fires several times per rendered frame here (once per pass), so
 // it can't mark "a new frame starts now". Present can: stereo_test latches
@@ -244,16 +339,6 @@ typedef void(__fastcall* SMainUpdateTimer_t)(void* sMain, void* edx);
 SMainUpdateTimer_t oSMainUpdateTimer = nullptr;
 bool g_smainTimerHooked = false;
 int g_smainTimerAttempts = 0;
-
-bool ReadBytesSafe(const void* addr, void* out, size_t len)
-{
-    __try {
-        std::memcpy(out, addr, len);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
 
 void __fastcall hkSMainUpdateTimer(void* sMain, void* edx)
 {
@@ -358,6 +443,7 @@ HRESULT WINAPI hkPresent(IDirect3DDevice9* This, const RECT* pSourceRect, const 
     HWND hDestWindowOverride, const RGNDATA* pDirtyRegion)
 {
     EnsureTimingHookInstalled();
+    SyncVrBrightnessFromSRender(This);
 
     // How many frames a second this machine is actually drawing (2026-09-24,
     // user: "I bet my game is getting 62fps vs his 120"). Worth settling with a
@@ -565,6 +651,12 @@ void Hooks_OnDeviceCreated(IDirect3DDevice9* pDevice)
     if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
         st = MH_QueueEnableHook(pReset);
     Log_Printf("Hooks_OnDeviceCreated: Reset hook queued -> %d", static_cast<int>(st));
+
+    void* pSetGammaRamp = VTableEntry(pDevice, kIDirect3DDevice9_SetGammaRamp);
+    st = MH_CreateHook(pSetGammaRamp, reinterpret_cast<void*>(&hkSetGammaRamp), reinterpret_cast<void**>(&oSetGammaRamp));
+    if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+        st = MH_QueueEnableHook(pSetGammaRamp);
+    Log_Printf("Hooks_OnDeviceCreated: SetGammaRamp hook queued -> %d", static_cast<int>(st));
 
     ConstantProbe_Install(pDevice);
 #if RE5VR_DIAGNOSTICS

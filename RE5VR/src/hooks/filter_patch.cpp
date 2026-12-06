@@ -50,12 +50,8 @@ constexpr DWORD kRvaDofDraw = 0x063DC0;                       // uDOFFilter::dra
 constexpr BYTE kDofPrologue[11] = { 0xA1, 0x2C, 0x45, 0x23, 0x01, 0x83, 0xB8, 0xD4, 0x68, 0x00, 0x00 };
 constexpr DWORD kRvaMotionBlurDraw = 0x070990;                // uMotionBlurFilter::draw
 constexpr BYTE kMotionBlurPrologue[11] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x8B, 0x15, 0x2C, 0x45, 0x23 };
-constexpr DWORD kRvaDirectionalGlowDraw = 0x078FE0;           // uDirectionalGlowFilter::draw
-constexpr BYTE kDirectionalGlowPrologue[11] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x34, 0x53, 0x56 };
 constexpr DWORD kRvaFishEyeDraw = 0x0799B0;                   // uFishEyeFilter::draw
 constexpr BYTE kFishEyePrologue[11] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x0C, 0x53, 0x56 };
-constexpr DWORD kRvaLightScatteringDraw = 0x0840B0;           // uLightScatteringFilter::draw
-constexpr BYTE kLightScatteringPrologue[11] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x54, 0x53, 0x56 };
 constexpr DWORD kRvaMovieDraw = 0x23F4D0;                     // uMovie::draw (ret 4)
 constexpr BYTE kMoviePrologue[12] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x74, 0x53, 0x56, 0x57 };
 constexpr DWORD kRvaCinemaScopeDraw = 0x44F9F0;               // uCinemaScope::draw (ret 4)
@@ -68,9 +64,7 @@ HazeDrawFn g_origVolumeNoiseDraw = nullptr;
 HazeDrawFn g_origNoiseFogDraw = nullptr;
 HazeDrawFn g_origDofDraw = nullptr;
 HazeDrawFn g_origMotionBlurDraw = nullptr;
-HazeDrawFn g_origDirectionalGlowDraw = nullptr;
 HazeDrawFn g_origFishEyeDraw = nullptr;
-HazeDrawFn g_origLightScatteringDraw = nullptr;
 HazeDrawFn g_origMovieDraw = nullptr;
 HazeDrawFn g_origCinemaScopeDraw = nullptr;
 bool g_hazeAvailable = false;
@@ -162,20 +156,6 @@ void __fastcall hkMotionBlurDraw(void* self, void* edxUnused, void* arg)
         g_origMotionBlurDraw(self, edxUnused, arg);
 }
 
-void __fastcall hkDirectionalGlowDraw(void* self, void* edxUnused, void* arg)
-{
-    if (g_hazeOff.load(std::memory_order_relaxed) && CameraRigHook_IsVrActive()) {
-        static bool s_logged = false;
-        if (!s_logged) {
-            s_logged = true;
-            Log_Printf("FilterPatch: suppressed uDirectionalGlowFilter::draw (VR)");
-        }
-        return;
-    }
-    if (g_origDirectionalGlowDraw)
-        g_origDirectionalGlowDraw(self, edxUnused, arg);
-}
-
 void __fastcall hkFishEyeDraw(void* self, void* edxUnused, void* arg)
 {
     if (g_hazeOff.load(std::memory_order_relaxed) && CameraRigHook_IsVrActive()) {
@@ -188,20 +168,6 @@ void __fastcall hkFishEyeDraw(void* self, void* edxUnused, void* arg)
     }
     if (g_origFishEyeDraw)
         g_origFishEyeDraw(self, edxUnused, arg);
-}
-
-void __fastcall hkLightScatteringDraw(void* self, void* edxUnused, void* arg)
-{
-    if (g_hazeOff.load(std::memory_order_relaxed) && CameraRigHook_IsVrActive()) {
-        static bool s_logged = false;
-        if (!s_logged) {
-            s_logged = true;
-            Log_Printf("FilterPatch: suppressed uLightScatteringFilter::draw (VR)");
-        }
-        return;
-    }
-    if (g_origLightScatteringDraw)
-        g_origLightScatteringDraw(self, edxUnused, arg);
 }
 
 void __fastcall hkMovieDraw(void* self, void* edxUnused, void* arg)
@@ -267,19 +233,13 @@ void InstallHazeHooks()
         reinterpret_cast<void*>(&hkDofDraw), &g_origDofDraw, "uDOFFilter::draw");
     const bool okMotion = TryHookHazeFn(base, kRvaMotionBlurDraw, kMotionBlurPrologue, sizeof(kMotionBlurPrologue),
         reinterpret_cast<void*>(&hkMotionBlurDraw), &g_origMotionBlurDraw, "uMotionBlurFilter::draw");
-    const bool okGlow = TryHookHazeFn(base, kRvaDirectionalGlowDraw, kDirectionalGlowPrologue,
-        sizeof(kDirectionalGlowPrologue), reinterpret_cast<void*>(&hkDirectionalGlowDraw), &g_origDirectionalGlowDraw,
-        "uDirectionalGlowFilter::draw");
     const bool okFish = TryHookHazeFn(base, kRvaFishEyeDraw, kFishEyePrologue, sizeof(kFishEyePrologue),
         reinterpret_cast<void*>(&hkFishEyeDraw), &g_origFishEyeDraw, "uFishEyeFilter::draw");
-    const bool okScatter = TryHookHazeFn(base, kRvaLightScatteringDraw, kLightScatteringPrologue,
-        sizeof(kLightScatteringPrologue), reinterpret_cast<void*>(&hkLightScatteringDraw), &g_origLightScatteringDraw,
-        "uLightScatteringFilter::draw");
     TryHookHazeFn(base, kRvaMovieDraw, kMoviePrologue, sizeof(kMoviePrologue),
         reinterpret_cast<void*>(&hkMovieDraw), &g_origMovieDraw, "uMovie::draw");
     TryHookHazeFn(base, kRvaCinemaScopeDraw, kCinemaScopePrologue, sizeof(kCinemaScopePrologue),
         reinterpret_cast<void*>(&hkCinemaScopeDraw), &g_origCinemaScopeDraw, "uCinemaScope::draw");
-    g_hazeAvailable = okBio || okHaze || okVol || okFog || okDof || okMotion || okGlow || okFish || okScatter;
+    g_hazeAvailable = okBio || okHaze || okVol || okFog || okDof || okMotion || okFish;
 }
 constexpr int kJumpOffset = 4;                                // the je opcode within kOriginal
 constexpr BYTE kJmpShort = 0xEB;

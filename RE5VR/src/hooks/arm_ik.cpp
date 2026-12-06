@@ -11670,14 +11670,55 @@ void MoveTheMagazine(const XrInputSettings& settings)
         }
         if (fromTheHand) {
             std::memcpy(g_magFallRot, g_magHeldRows, sizeof(g_magFallRot));
+            // A push down and away, so it clears the grip instead of sinking
+            // through it.
+            g_magFallVel[1] = -0.35f * upm;
         } else {
             for (int r = 0; r < 3; ++r)
                 for (int k = 0; k < 3; ++k)
                     g_magFallRot[r * 3 + k] = cur[r * 4 + k] / scale[r];
+
+            // Eject along the weapon's own magwell axis (down out of the grip)
+            // with spring velocity so tilted/sideways handguns kick the mag cleanly clear.
+            float ejectDir[3] = { 0.0f, -1.0f, 0.0f };
+            bool haveEjectDir = false;
+            float muzPos[3] = {}, boreDir[3] = {}, dummyBack[3] = {};
+            if (haveRoot && ReadWeaponLaserRay(sk->object, muzPos, boreDir, dummyBack)) {
+                const float v[3] = {
+                    rootPos[0] - muzPos[0],
+                    rootPos[1] - muzPos[1],
+                    rootPos[2] - muzPos[2]
+                };
+                const float proj = Dot3(v, boreDir);
+                float perp[3] = {
+                    v[0] - boreDir[0] * proj,
+                    v[1] - boreDir[1] * proj,
+                    v[2] - boreDir[2] * proj
+                };
+                if (Length3(perp) > 1.5f && Normalise3(perp)) {
+                    for (int k = 0; k < 3; ++k)
+                        ejectDir[k] = perp[k] * 0.98f - boreDir[k] * 0.18f;
+                    if (Normalise3(ejectDir))
+                        haveEjectDir = true;
+                }
+            }
+            if (!haveEjectDir) {
+                float gunWr[9] = {};
+                if (WorldRot(g_body.joints, gunArm.wrist, gunWr)) {
+                    float cand[3] = { -gunWr[6], -gunWr[7], -gunWr[8] };
+                    if (Normalise3(cand)) {
+                        std::memcpy(ejectDir, cand, sizeof(ejectDir));
+                        haveEjectDir = true;
+                    }
+                }
+            }
+            const float ejectSpeed = (IsSlideHandgunId(magWid) ? 1.65f : 1.25f) * upm;
+            const float ejectClear = 0.02f * upm;
+            for (int k = 0; k < 3; ++k) {
+                g_magFallPos[k] += ejectDir[k] * ejectClear;
+                g_magFallVel[k] = ejectDir[k] * ejectSpeed;
+            }
         }
-        // A push down and away, so it clears the grip instead of sinking
-        // through it.
-        g_magFallVel[1] = -0.35f * upm;
         g_magFalling = true;
         g_magFallLast = now;
     }

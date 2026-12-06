@@ -2,7 +2,11 @@
 #include "../util/log.h"
 
 #include <d3d11_1.h> // ID3D11Device1::OpenSharedResource1 - needed for the D3D12 NT shared handle
+#include <d3dcommon.h>
 #include <dxgi.h> // IDXGIDevice/IDXGIAdapter - adapter LUID diagnostic
+
+#include <atomic>
+#include <cmath>
 
 namespace {
 
@@ -32,6 +36,19 @@ PFN_GetFrontSlotAndPose g_pGetFrontSlotAndPose = nullptr;
 unsigned g_openedGeneration = 0;
 
 ID3D11Texture2D* g_fullFrameTex[2] = { nullptr, nullptr };
+ID3D11ShaderResourceView* g_fullFrameSrv[2] = { nullptr, nullptr };
+DXGI_FORMAT g_fullFrameSrcFmt[2] = { DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN };
+std::atomic<float> g_gammaExponent{ 1.0f };
+
+ID3D11VertexShader* g_gammaVS = nullptr;
+ID3D11PixelShader* g_gammaPS = nullptr;
+ID3D11Buffer* g_gammaCB = nullptr;
+ID3D11SamplerState* g_gammaSampler = nullptr;
+ID3D11RasterizerState* g_gammaRaster = nullptr;
+ID3D11DepthStencilState* g_gammaDepth = nullptr;
+ID3D11BlendState* g_gammaBlend = nullptr;
+bool g_gammaInitFailed = false;
+
 bool g_active = false;
 UINT g_frameWidth = 0;
 UINT g_frameHeight = 0;
@@ -44,14 +61,242 @@ ID3D11Query* g_syncQuery = nullptr;
 int g_pendingSlot = -1;
 bool g_readPending = false;
 
+DXGI_FORMAT ResolveViewFormat(DXGI_FORMAT texFmt, bool* outIsSrgb)
+{
+    if (outIsSrgb)
+        *outIsSrgb = false;
+    switch (texFmt) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+        return DXGI_FORMAT_B8G8R8X8_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        if (outIsSrgb)
+            *outIsSrgb = true;
+        return texFmt;
+    default:
+        return texFmt;
+    }
+}
+
 void ReleaseTextures()
 {
+    for (int i = 0; i < 2; ++i) {
+        if (g_fullFrameSrv[i]) {
+            g_fullFrameSrv[i]->Release();
+            g_fullFrameSrv[i] = nullptr;
+        }
+        g_fullFrameSrcFmt[i] = DXGI_FORMAT_UNKNOWN;
+    }
     for (auto& tex : g_fullFrameTex) {
         if (tex) {
             tex->Release();
             tex = nullptr;
         }
     }
+}
+
+void ReleaseGammaPipeline()
+{
+    auto releasePtr = [](auto*& p) {
+        if (p) {
+            p->Release();
+            p = nullptr;
+        }
+    };
+    releasePtr(g_gammaVS);
+    releasePtr(g_gammaPS);
+    releasePtr(g_gammaCB);
+    releasePtr(g_gammaSampler);
+    releasePtr(g_gammaRaster);
+    releasePtr(g_gammaDepth);
+    releasePtr(g_gammaBlend);
+    g_gammaInitFailed = false;
+}
+
+bool EnsureGammaPipeline(ID3D11Device* dev)
+{
+    if (g_gammaVS && g_gammaPS && g_gammaCB && g_gammaSampler && g_gammaRaster && g_gammaDepth && g_gammaBlend)
+        return true;
+    if (g_gammaInitFailed || !dev)
+        return false;
+
+    using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
+        LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+    HMODULE mod = GetModuleHandleA("d3dcompiler_47.dll");
+    if (!mod)
+        mod = LoadLibraryA("d3dcompiler_47.dll");
+    const auto compile = mod ? reinterpret_cast<PFN_D3DCompile>(GetProcAddress(mod, "D3DCompile")) : nullptr;
+    if (!compile) {
+        Log_Printf("D3D12AddonBridge: d3dcompiler_47.dll / D3DCompile unavailable - VR brightness disabled");
+        g_gammaInitFailed = true;
+        return false;
+    }
+
+    static constexpr char kVsSrc[] = R"(
+struct VOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+VOut main(uint id : SV_VertexID) {
+    VOut o;
+    float2 t = float2((id << 1) & 2, id & 2);
+    o.pos = float4(t * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    o.uv = t;
+    return o;
+}
+)";
+    static constexpr char kPsSrc[] = R"(
+Texture2D<float4> srcTex : register(t0);
+SamplerState samp : register(s0);
+cbuffer GammaCB : register(b0) { float4 params; };
+struct VOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+float4 main(VOut i) : SV_TARGET0 {
+    float2 uv = float2(params.x + i.uv.x * params.y, i.uv.y);
+    float3 c = srcTex.SampleLevel(samp, uv, 0).rgb;
+    float3 g = pow(max(saturate(c), 1e-6), params.z);
+    if (params.w > 0.5) {
+        float3 lo = g / 12.92;
+        float3 hi = pow((g + 0.055) / 1.055, 2.4);
+        g = lerp(hi, lo, step(g, 0.04045));
+    }
+    return float4(g, 1.0);
+}
+)";
+
+    ID3DBlob* vsBlob = nullptr;
+    ID3DBlob* psBlob = nullptr;
+    ID3DBlob* errBlob = nullptr;
+    HRESULT hr = compile(kVsSrc, sizeof(kVsSrc) - 1, "RE5VRGammaVS", nullptr, nullptr, "main", "vs_4_0", 0, 0, &vsBlob, &errBlob);
+    if (errBlob) {
+        if (FAILED(hr))
+            Log_Printf("D3D12AddonBridge: gamma VS compile failed -> %s", static_cast<const char*>(errBlob->GetBufferPointer()));
+        errBlob->Release();
+        errBlob = nullptr;
+    }
+    if (FAILED(hr) || !vsBlob) {
+        if (vsBlob)
+            vsBlob->Release();
+        g_gammaInitFailed = true;
+        return false;
+    }
+
+    hr = compile(kPsSrc, sizeof(kPsSrc) - 1, "RE5VRGammaPS", nullptr, nullptr, "main", "ps_4_0", 0, 0, &psBlob, &errBlob);
+    if (errBlob) {
+        if (FAILED(hr))
+            Log_Printf("D3D12AddonBridge: gamma PS compile failed -> %s", static_cast<const char*>(errBlob->GetBufferPointer()));
+        errBlob->Release();
+        errBlob = nullptr;
+    }
+    if (FAILED(hr) || !psBlob) {
+        vsBlob->Release();
+        if (psBlob)
+            psBlob->Release();
+        g_gammaInitFailed = true;
+        return false;
+    }
+
+    bool ok = SUCCEEDED(dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &g_gammaVS))
+        && SUCCEEDED(dev->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &g_gammaPS));
+    vsBlob->Release();
+    psBlob->Release();
+
+    D3D11_BUFFER_DESC cbDesc = {};
+    cbDesc.ByteWidth = 16;
+    cbDesc.Usage = D3D11_USAGE_DEFAULT;
+    cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    ok = ok && SUCCEEDED(dev->CreateBuffer(&cbDesc, nullptr, &g_gammaCB));
+
+    D3D11_SAMPLER_DESC sampDesc = {};
+    sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sampDesc.AddressU = sampDesc.AddressV = sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
+    ok = ok && SUCCEEDED(dev->CreateSamplerState(&sampDesc, &g_gammaSampler));
+
+    D3D11_RASTERIZER_DESC rastDesc = {};
+    rastDesc.FillMode = D3D11_FILL_SOLID;
+    rastDesc.CullMode = D3D11_CULL_NONE;
+    rastDesc.DepthClipEnable = FALSE;
+    ok = ok && SUCCEEDED(dev->CreateRasterizerState(&rastDesc, &g_gammaRaster));
+
+    D3D11_DEPTH_STENCIL_DESC dsDesc = {};
+    dsDesc.DepthEnable = FALSE;
+    dsDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    ok = ok && SUCCEEDED(dev->CreateDepthStencilState(&dsDesc, &g_gammaDepth));
+
+    D3D11_BLEND_DESC blendDesc = {};
+    blendDesc.RenderTarget[0].BlendEnable = FALSE;
+    blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    ok = ok && SUCCEEDED(dev->CreateBlendState(&blendDesc, &g_gammaBlend));
+
+    if (!ok) {
+        ReleaseGammaPipeline();
+        g_gammaInitFailed = true;
+        Log_Printf("D3D12AddonBridge: gamma D3D11 pipeline state creation failed");
+        return false;
+    }
+    return true;
+}
+
+bool BlitEyeWithGamma(ID3D11DeviceContext* ctx, ID3D11Device* dev, ID3D11ShaderResourceView* srcSrv,
+    DXGI_FORMAT srcFmt, ID3D11Texture2D* dstTex, float uOffset, float uScale, UINT eyeW, UINT eyeH, float invGamma)
+{
+    if (!ctx || !dev || !srcSrv || !dstTex || !EnsureGammaPipeline(dev))
+        return false;
+
+    D3D11_TEXTURE2D_DESC dstDesc = {};
+    dstTex->GetDesc(&dstDesc);
+    bool dstIsSrgb = false;
+    const DXGI_FORMAT rtvFmt = ResolveViewFormat(dstDesc.Format, &dstIsSrgb);
+    D3D11_RENDER_TARGET_VIEW_DESC rtvDesc = {};
+    rtvDesc.Format = rtvFmt;
+    rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    rtvDesc.Texture2D.MipSlice = 0;
+
+    ID3D11RenderTargetView* rtv = nullptr;
+    const HRESULT rtvHr = dev->CreateRenderTargetView(dstTex, &rtvDesc, &rtv);
+    if (FAILED(rtvHr) || !rtv) {
+        static bool s_loggedRtvFail = false;
+        if (!s_loggedRtvFail) {
+            s_loggedRtvFail = true;
+            Log_Printf("D3D12AddonBridge: CreateRenderTargetView failed (hr=0x%08lX, dstFmt=%d -> rtvFmt=%d)",
+                rtvHr, static_cast<int>(dstDesc.Format), static_cast<int>(rtvFmt));
+        }
+        return false;
+    }
+
+    const float cbData[4] = { uOffset, uScale, invGamma, dstIsSrgb ? 1.0f : 0.0f };
+    ctx->UpdateSubresource(g_gammaCB, 0, nullptr, cbData, 0, 0);
+
+    D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast<FLOAT>(eyeW), static_cast<FLOAT>(eyeH), 0.0f, 1.0f };
+    ctx->RSSetViewports(1, &vp);
+    ctx->RSSetState(g_gammaRaster);
+    ctx->OMSetDepthStencilState(g_gammaDepth, 0);
+    ctx->OMSetBlendState(g_gammaBlend, nullptr, 0xFFFFFFFFu);
+    ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    ctx->IASetInputLayout(nullptr);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(g_gammaVS, nullptr, 0);
+    ctx->PSSetShader(g_gammaPS, nullptr, 0);
+    ctx->PSSetConstantBuffers(0, 1, &g_gammaCB);
+    ctx->PSSetShaderResources(0, 1, &srcSrv);
+    ctx->PSSetSamplers(0, 1, &g_gammaSampler);
+    ctx->Draw(3, 0);
+
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    ID3D11RenderTargetView* nullRtv = nullptr;
+    ctx->PSSetShaderResources(0, 1, &nullSrv);
+    ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+    rtv->Release();
+
+    static bool s_loggedOk = false;
+    if (!s_loggedOk) {
+        s_loggedOk = true;
+        Log_Printf("D3D12AddonBridge: VR gamma blit active (invGamma=%.3f, srcFmt=%d, dstFmt=%d->%d)",
+            invGamma, static_cast<int>(srcFmt), static_cast<int>(dstDesc.Format), static_cast<int>(rtvFmt));
+    }
+    return true;
 }
 
 bool OpenBothSlots(ID3D11Device* d3d11Device, void* handle0, void* handle1)
@@ -407,26 +652,69 @@ bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
         return true;
     }
 
-    // --- Step 3: the slot is locked and GPU-ready. Copy both eyes.
+    // --- Step 3: the slot is locked and GPU-ready. Copy both eyes (applying VR gamma when != 1.0).
 
-    D3D11_BOX leftBox{ 0, 0, 0, eyeWidth, eyeHeight, 1 };
-    D3D11_BOX rightBox{ eyeWidth, 0, 0, eyeWidth * 2, eyeHeight, 1 };
-
-    if (verboseLog) {
-        Log_Printf("D3D12AddonBridge_CopyToEyeSlots #%u: about to copy left (frontSlot=%d, src=%p, leftDst=%p, box=%u,%u,%u..%u,%u,%u)",
-            s_copyCount, frontSlot, src, leftDst, leftBox.left, leftBox.top, leftBox.front, leftBox.right, leftBox.bottom, leftBox.back);
+    bool blittedGamma = false;
+    const float invGamma = g_gammaExponent.load(std::memory_order_relaxed);
+    if (std::fabs(invGamma - 1.0f) >= 0.005f && g_frameWidth > 0) {
+        ID3D11Device* dev = nullptr;
+        d3d11Context->GetDevice(&dev);
+        if (dev) {
+            if (!g_fullFrameSrv[frontSlot]) {
+                D3D11_TEXTURE2D_DESC srcDesc = {};
+                src->GetDesc(&srcDesc);
+                bool srcIsSrgb = false;
+                const DXGI_FORMAT srvFmt = ResolveViewFormat(srcDesc.Format, &srcIsSrgb);
+                g_fullFrameSrcFmt[frontSlot] = srvFmt;
+                D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+                srvDesc.Format = srvFmt;
+                srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                srvDesc.Texture2D.MostDetailedMip = 0;
+                srvDesc.Texture2D.MipLevels = 1;
+                const HRESULT srvHr = dev->CreateShaderResourceView(src, &srvDesc, &g_fullFrameSrv[frontSlot]);
+                if (FAILED(srvHr) || !g_fullFrameSrv[frontSlot]) {
+                    static bool s_loggedSrvFail = false;
+                    if (!s_loggedSrvFail) {
+                        s_loggedSrvFail = true;
+                        Log_Printf("D3D12AddonBridge: CreateShaderResourceView failed (hr=0x%08lX, srcFmt=%d -> srvFmt=%d)",
+                            srvHr, static_cast<int>(srcDesc.Format), static_cast<int>(srvFmt));
+                    }
+                }
+            }
+            if (g_fullFrameSrv[frontSlot]) {
+                const float uScale = static_cast<float>(eyeWidth) / static_cast<float>(g_frameWidth);
+                const bool okL = BlitEyeWithGamma(
+                    d3d11Context, dev, g_fullFrameSrv[frontSlot], g_fullFrameSrcFmt[frontSlot],
+                    leftDst, 0.0f, uScale, eyeWidth, eyeHeight, invGamma);
+                const bool okR = okL && BlitEyeWithGamma(
+                    d3d11Context, dev, g_fullFrameSrv[frontSlot], g_fullFrameSrcFmt[frontSlot],
+                    rightDst, uScale, uScale, eyeWidth, eyeHeight, invGamma);
+                blittedGamma = okR;
+            }
+            dev->Release();
+        }
     }
-    d3d11Context->CopySubresourceRegion(leftDst, 0, 0, 0, 0, src, 0, &leftBox);
-    if (verboseLog)
-        Log_Printf("D3D12AddonBridge_CopyToEyeSlots #%u: left copy returned OK", s_copyCount);
 
-    if (verboseLog) {
-        Log_Printf("D3D12AddonBridge_CopyToEyeSlots #%u: about to copy right (frontSlot=%d, src=%p, rightDst=%p, box=%u,%u,%u..%u,%u,%u)",
-            s_copyCount, frontSlot, src, rightDst, rightBox.left, rightBox.top, rightBox.front, rightBox.right, rightBox.bottom, rightBox.back);
+    if (!blittedGamma) {
+        D3D11_BOX leftBox{ 0, 0, 0, eyeWidth, eyeHeight, 1 };
+        D3D11_BOX rightBox{ eyeWidth, 0, 0, eyeWidth * 2, eyeHeight, 1 };
+
+        if (verboseLog) {
+            Log_Printf("D3D12AddonBridge_CopyToEyeSlots #%u: about to copy left (frontSlot=%d, src=%p, leftDst=%p, box=%u,%u,%u..%u,%u,%u)",
+                s_copyCount, frontSlot, src, leftDst, leftBox.left, leftBox.top, leftBox.front, leftBox.right, leftBox.bottom, leftBox.back);
+        }
+        d3d11Context->CopySubresourceRegion(leftDst, 0, 0, 0, 0, src, 0, &leftBox);
+        if (verboseLog)
+            Log_Printf("D3D12AddonBridge_CopyToEyeSlots #%u: left copy returned OK", s_copyCount);
+
+        if (verboseLog) {
+            Log_Printf("D3D12AddonBridge_CopyToEyeSlots #%u: about to copy right (frontSlot=%d, src=%p, rightDst=%p, box=%u,%u,%u..%u,%u,%u)",
+                s_copyCount, frontSlot, src, rightDst, rightBox.left, rightBox.top, rightBox.front, rightBox.right, rightBox.bottom, rightBox.back);
+        }
+        d3d11Context->CopySubresourceRegion(rightDst, 0, 0, 0, 0, src, 0, &rightBox);
+        if (verboseLog)
+            Log_Printf("D3D12AddonBridge_CopyToEyeSlots #%u: right copy returned OK", s_copyCount);
     }
-    d3d11Context->CopySubresourceRegion(rightDst, 0, 0, 0, 0, src, 0, &rightBox);
-    if (verboseLog)
-        Log_Printf("D3D12AddonBridge_CopyToEyeSlots #%u: right copy returned OK", s_copyCount);
     if (outCopied)
         *outCopied = true; // real pixels went into both destinations
 
@@ -481,6 +769,7 @@ void D3D12AddonBridge_Shutdown()
     }
 
     ReleaseTextures();
+    ReleaseGammaPipeline();
     g_active = false;
     g_pGetFrameInfo = nullptr;
     g_pGetFrontSlot = nullptr;
@@ -563,6 +852,17 @@ void D3D12AddonBridge_NotifyReset(bool resetting)
             return;
     }
     s_fn(resetting);
+}
+
+void D3D12AddonBridge_SetGammaExponent(float invGamma)
+{
+    if (!std::isfinite(invGamma))
+        invGamma = 1.0f;
+    if (invGamma < 0.25f)
+        invGamma = 0.25f;
+    if (invGamma > 4.0f)
+        invGamma = 4.0f;
+    g_gammaExponent.store(invGamma, std::memory_order_relaxed);
 }
 
 void D3D12AddonBridge_SetNextFramePoseId(uint64_t poseId)

@@ -86,6 +86,7 @@ void D3D12AddonBridge_SetDesktopView(bool enabled, int x, int y, int w, int h);
 // Around IDirect3DDevice9::Reset: tells the addon to leave dgVoodoo's
 // swapchain alone while it is rebuilt. Does nothing without the addon.
 void D3D12AddonBridge_NotifyReset(bool resetting);
+void D3D12AddonBridge_SetGammaExponent(float invGamma);
 
 // Call every frame before building the VR session; false means "come back next
 // frame". The addon only copies frames while something reads them, and it
