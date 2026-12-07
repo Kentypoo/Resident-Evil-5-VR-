@@ -1724,16 +1724,6 @@ void DrawCameraTab(AllSettings& s, bool& changed)
     changed |= ImGui::Checkbox("Show head during action cameras", &s.cam.showHeadDuringActions);
     HelpMarker("When the game swings its camera out for a kick, a vault or a grab, Chris's head pops back in so "
                "you don't see a headless body. Off keeps the head hidden no matter where the camera goes.");
-    // Nothing here is VR only: the game takes the camera on a flat screen
-    // exactly the same way (2026-09-28, user: "it should also work in
-    // flatscreen").
-    changed |= ImGui::Checkbox("Refuse the melee and jump cameras", &s.cam.holdViewInMelee);
-    HelpMarker("A stomp, an uppercut, a door kick or a vault hands the camera to the game, which swings it "
-               "round to frame the shot. In a headset that is a shove, and on a flat screen it is still a "
-               "view you did not ask for.\n\n"
-               "This refuses the handover outright. Your ordinary camera stays in charge for the whole "
-               "animation and you keep looking wherever you like, exactly as you can the rest of the time.\n\n"
-               "A cutscene cut, a teleport or a level load still places the camera normally.");
     changed |= ImGui::Checkbox("Partner locate does not move the camera", &s.cam.partnerNoCamera);
     HelpMarker("Holding locate swings the view onto your partner. On a flat screen that is a convenience; in "
                "a headset it is somebody taking hold of your head and turning it.\n\n"
@@ -1756,18 +1746,10 @@ void DrawCameraTab(AllSettings& s, bool& changed)
                "through a window - instead of leaving you behind to watch your own neck. Cutscenes framed from "
                "elsewhere are left alone.");
     ImGui::BeginDisabled(!s.cam.headLock);
-    changed |= ImGui::SliderFloat("Follow reach", &s.cam.headLockReach, 100.0f, 4000.0f, "%.0f units");
-    HelpMarker("How far the game may throw the camera and still have it brought back to your head. Going through a "
-               "window throws it a long way, and that is exactly when you want to go with it. Lower this only if a "
-               "cutscene gets dragged onto your head.");
     changed |= ImGui::SliderFloat("Swing limit", &s.cam.viewTurnLimitDeg, 0.0f, 2000.0f, "%.0f deg/sec");
     HelpMarker("The fastest the game may turn your view for you. A stomp was measured swinging it at 1353 degrees a "
                "second, which no stick or mouse could ask for. The view still gets where the game wants it, just at "
                "a speed a person could have asked for. 0 lets the game do as it likes.");
-    changed |= ImGui::Checkbox("Face where your character faces", &s.cam.headLockDirection);
-    HelpMarker("A scripted camera swings the world around you: fine on a monitor, a fairground ride in a headset. "
-               "While the game is driving, the view faces the way your character faces and your own head turning is "
-               "added on top, so a revive or a vault stops spinning you.");
     ImGui::EndDisabled();
     changed |= ImGui::SliderFloat("Near clip", &s.stereo.nearPlaneUnits, 0.0f, 40.0f, s.stereo.nearPlaneUnits <= 0.0f ? "Default (1 cm)" : "%.1f cm");
     HelpMarker("How close something can get before it is clipped away. Default is 1 cm, allowing hands and weapons "
@@ -1789,8 +1771,15 @@ void DrawCameraTab(AllSettings& s, bool& changed)
     ImGui::SeparatorText("Picture");
     ImGui::BeginDisabled(!FilterPatch_IsAvailable());
     changed |= ImGui::Checkbox("Remove RE5's colour filter", &s.filterRemoved);
+    ImGui::EndDisabled();
+    HelpMarker(FilterPatch_IsAvailable() ? "The heavy yellow grade over everything. Untick for the original look."
+                                         : "This game executable doesn't match the one the patch was made for.");
     ImGui::BeginDisabled(!LaserPatch_IsAvailable());
     changed |= ImGui::Checkbox("Force the laser sight on", &s.laserSight);
+    ImGui::EndDisabled();
+    HelpMarker("RE5 shows the laser only when you aim with a pad, so the mod forces it on. Turn this OFF "
+               "if another mod has its own laser setting - two of them writing the same three instructions "
+               "is worth being able to stop.");
     if (TremorPatch_IsAvailable()) {
         changed |= ImGui::Checkbox("Steady the hands", &s.steadyHands);
         HelpMarker("RE5 shakes the character's hands while the gun is up. On a gamepad that is a difficulty "
@@ -1801,13 +1790,6 @@ void DrawCameraTab(AllSettings& s, bool& changed)
     } else {
         ImGui::TextDisabled("Steady the hands - not available on this game build");
     }
-    HelpMarker("RE5 shows the laser only when you aim with a pad, so the mod forces it on. Turn this OFF "
-               "if another mod has its own laser setting - two of them writing the same three instructions "
-               "is worth being able to stop.");
-    ImGui::EndDisabled();
-    ImGui::EndDisabled();
-    HelpMarker(FilterPatch_IsAvailable() ? "The heavy yellow grade over everything. Untick for the original look."
-                                         : "This game executable doesn't match the one the patch was made for.");
     ImGui::BeginDisabled(!FilterPatch_IsHazeAvailable());
     changed |= ImGui::Checkbox("Remove heat haze / mirage effect", &s.hazeRemoved);
     ImGui::EndDisabled();
@@ -1915,21 +1897,19 @@ void DrawVrTab(AllSettings& s, bool& changed)
         HelpMarker("Your character's body always faces where your headset faces, and the right stick turns the "
                    "whole room. Your view, hands and walking direction all stay true to your real head. Not "
                    "applied while aiming - the gun takes the body then. Replaces 'Look to turn'.");
-        changed |= ImGui::Checkbox("Look to turn", &s.xrInput.headTurn);
-        HelpMarker("Turn your head and your character turns to face the same way, so his body is always where "
-                   "you are looking. Your thumb still works; the two add together. Turning back stops him, "
-                   "because he only turns while your head is ahead of him.");
-        ImGui::BeginDisabled(!s.xrInput.headTurn);
-        changed |= ImGui::SliderFloat("Before he turns", &s.xrInput.headTurnDeadDeg, 5.0f, 60.0f, "%.0f deg");
-        HelpMarker("How far you can glance without him following. Too small and he chases every look; too "
-                   "large and you have to crane round before anything happens.");
-        changed |= ImGui::SliderFloat("Full speed at", &s.xrInput.headTurnFullDeg, 20.0f, 120.0f, "%.0f deg");
-        HelpMarker("How far past that before he turns as fast as the stick would.");
-        ImGui::EndDisabled();
-        changed |= ImGui::Checkbox("Stick looks up and down", &s.xrInput.stickPitch);
-        HelpMarker("Off, the look stick only turns you left and right and your head does the rest. On, it also "
-                   "tilts the view up and down the way a pad does, which fights your head and is hard to put "
-                   "back level.");
+        if (!s.xrInput.bodyFollowsHead) {
+            changed |= ImGui::Checkbox("Look to turn", &s.xrInput.headTurn);
+            HelpMarker("Turn your head and your character turns to face the same way, so his body is always where "
+                       "you are looking. Your thumb still works; the two add together. Turning back stops him, "
+                       "because he only turns while your head is ahead of him.");
+            ImGui::BeginDisabled(!s.xrInput.headTurn);
+            changed |= ImGui::SliderFloat("Before he turns", &s.xrInput.headTurnDeadDeg, 5.0f, 60.0f, "%.0f deg");
+            HelpMarker("How far you can glance without him following. Too small and he chases every look; too "
+                       "large and you have to crane round before anything happens.");
+            changed |= ImGui::SliderFloat("Full speed at", &s.xrInput.headTurnFullDeg, 20.0f, 120.0f, "%.0f deg");
+            HelpMarker("How far past that before he turns as fast as the stick would.");
+            ImGui::EndDisabled();
+        }
         // 3DOF aiming, as one checkbox (2026-09-17). It used to be a pile of
         // ini keys because it was a servo chasing the gun around and needed
         // tuning per person. It is not that any more: the pitch is written
@@ -1975,7 +1955,6 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "measured arm, so raising it makes the character's arms SHORTER. If your arms come out "
                    "stubby, lower it and calibrate again. 0 trusts the measurement exactly.");
 #endif
-        changed |= ImGui::SliderFloat("Wrist pivot", &s.xrInput.armIkWristPivotM, 0.0f, 0.15f, "%.2f m");
         changed |= ImGui::Checkbox("Hands stop at people", &s.xrInput.armIkTouch);
         HelpMarker("Your hands hold at Sheva and at your own body instead of passing through. Your real hand "
                    "carries on, and the two parting company is what reads as something solid.");
@@ -1989,8 +1968,6 @@ void DrawVrTab(AllSettings& s, bool& changed)
         if (ImGui::TreeNode("Hand & Controller Alignment")) {
             changed |= ImGui::SliderFloat("Reach multiplier", &s.xrInput.armReachMult, 0.70f, 1.40f, "%.2fx");
             HelpMarker("1.00x gives true 1:1 hand tracking and allows elbows to bend immediately when hands are pulled toward the chest.");
-            changed |= ImGui::SliderFloat("Shoulder pull on reach", &s.xrInput.shoulderForwardPull, 0.0f, 1.5f, "%.2f");
-            HelpMarker("How much your shoulder bone slides forward as you reach your hands forward, giving extra natural reach.");
             changed |= ImGui::SliderFloat("Hand forward/back", &s.xrInput.handOffsetZCm, -30.0f, 30.0f, "%.1f cm");
             HelpMarker("Shifts Chris\'s hands forward or backward along the controller.");
             changed |= ImGui::SliderFloat("Hand up/down", &s.xrInput.handOffsetYCm, -30.0f, 30.0f, "%.1f cm");
@@ -2017,10 +1994,6 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "stay in the same place. Needs leaning and peeking on, since it follows the same head "
                    "movement, and it does nothing while you are aiming because the game will not let you walk "
                    "then. This is the only kind of dodging that moves what an enemy can hit.");
-        ImGui::BeginDisabled(!s.xrInput.roomStep);
-        changed |= ImGui::SliderFloat("Before he starts", &s.xrInput.roomStepDeadM, 0.00f, 0.40f, "%.2f m");
-        HelpMarker("How far you can lean and shift about before the capsule steps (0.00 m = direct 1:1 roomscale follow).");
-        ImGui::EndDisabled();
         changed |= ImGui::Checkbox("Holsters", &s.xrInput.holsters);
         HelpMarker("Reach to a spot on your body and squeeze the gun hand's grip to draw from it. Over your "
                    "left shoulder is the knife; your right hip, left hip, right shoulder and lower back are "
@@ -2279,23 +2252,7 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "or nothing.");
         changed |= ImGui::SliderFloat("Poke angle", &s.xrInput.armIkPokeDeg, -180.0f, 180.0f, "%.0f deg");
 #endif
-        HelpMarker("How far back from your controller the arm aims. A controller sits in your palm, so at 0 "
-                   "the arm ends where your palm is and flexing your wrist swings the whole arm. Raise it "
-                   "until the bend happens at your wrist instead of up your forearm - about 0.09 for most "
-                   "controllers. Raising it shortens reach a little, so check Arm reach afterwards.");
-        HelpMarker("Above 1 reaches further for the same real movement. Calibrating should make 1.00 right, "
-                   "so if the arms still come up short, nudge it and tell me by how much - that is a "
-                   "measurement, not a preference.");
-        HelpMarker("Takes the forearm's direction and roll from your controller, which turns the gun over. "
-                   "Known fault: the roll sits ninety degrees out, so the controller has to be held turned "
-                   "for it to look straight. Off by default until that is fixed.");
         ImGui::Unindent();
-        HelpMarker("Your controllers drive the character's arms: the hands go where you are holding them, "
-                   "the forearms turn as you turn your wrists, and whatever is being held comes along. Aiming "
-                   "still points the gun where you point it.");
-        HelpMarker("The gun goes where you point, up and down and left and right, instead of where the stick puts "
-                   "it. Chris turns to follow your hand. Raising the gun ties it to wherever you are pointing, so "
-                   "lower it and raise it again to recentre after you turn your chair.");
         ImGui::EndDisabled();
     }
 
@@ -2408,8 +2365,10 @@ void DrawVrTab(AllSettings& s, bool& changed)
     if (ImGui::Button("Recentre lean"))
         StereoTest_RecentreLean();
     ImGui::EndDisabled();
-    changed |= ImGui::SliderFloat("Eye height##vr", &s.cam.vrEyeUp, 0.0f, 3.0f, "%.2f");
-    changed |= ImGui::SliderFloat("Eye forward##vr", &s.cam.vrEyeAhead, -1.0f, 2.0f, "%.2f");
+    if (!s.cam.vrEyeOnNeck) {
+        changed |= ImGui::SliderFloat("Eye height##vr", &s.cam.vrEyeUp, 0.0f, 3.0f, "%.2f");
+        changed |= ImGui::SliderFloat("Eye forward##vr", &s.cam.vrEyeAhead, -1.0f, 2.0f, "%.2f");
+    }
     changed |= ImGui::SliderFloat("World scale", &s.stereo.halfSeparation, 0.5f, 8.0f, "%.2f");
     HelpMarker("Eye separation in game units. Higher makes the world look smaller, lower makes it look bigger. "
                "2.75 was measured to make Sheva, guns and doors feel life-size.");
@@ -2436,7 +2395,8 @@ void DrawVrTab(AllSettings& s, bool& changed)
         changed = true;
     }
 
-    ImGui::SeparatorText("Ammunition");
+#if RE5VR_DIAGNOSTICS
+    ImGui::SeparatorText("Ammunition (debug)");
     {
         // WHAT THE GUN IS HOLDING (2026-09-25). Manual reloading needs the
         // three numbers to be right before a gesture is worth writing, and the
@@ -2503,7 +2463,6 @@ void DrawVrTab(AllSettings& s, bool& changed)
         }
     }
 
-#if RE5VR_DIAGNOSTICS
     // A trainer in two buttons, and it calls into arm_ik.cpp helpers that are
     // themselves diagnostics only - so a release build would not link
     // (2026-09-28, found the first time one was ever built).
