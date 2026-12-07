@@ -1849,7 +1849,8 @@ void StepArmRecoil(const ArmIkBody& body, const XrInputSettings& settings)
     if (!body.joints || !body.character
         || g_playerAttacked.load(std::memory_order_relaxed)
         || g_playerTpAction.load(std::memory_order_relaxed)
-        || (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())) {
+        || (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
+        || CameraRigHook_IsDeathSequenceActive()) {
         zeroOutRecoil();
         g_armRecoil.prevAmmoMag = nullptr;
         g_armRecoil.prevLoaded = -1;
@@ -8494,9 +8495,10 @@ void ArmIk_SetBody(const ArmIkBody& body)
     const bool attacked = body.character && CameraRigHook_IsPlayerAttacked(body.character);
     const bool tpAction = body.character && CameraRigHook_IsThirdPersonAction(body.character);
     const bool scripted = CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera();
+    const bool deathSeq = CameraRigHook_IsDeathSequenceActive();
     const bool wasAttacked = g_playerAttacked.exchange(attacked, std::memory_order_relaxed);
-    const bool wasTpAction = g_playerTpAction.exchange(tpAction || scripted, std::memory_order_relaxed);
-    const bool yieldAnim = attacked || tpAction || scripted || !CameraRigHook_IsEnabled() || !settings.armIk;
+    const bool wasTpAction = g_playerTpAction.exchange(tpAction || scripted || deathSeq, std::memory_order_relaxed);
+    const bool yieldAnim = attacked || tpAction || scripted || deathSeq || !CameraRigHook_IsEnabled() || !settings.armIk;
     if (yieldAnim) {
         ClearVrHandAttachState();
         ResetGunRecoil();
@@ -8959,7 +8961,8 @@ bool CheckLivePlayerBlockedCached(unsigned char* character, bool* outAttacked, b
     }
     const bool liveAttacked = character && CameraRigHook_IsPlayerAttacked(character);
     const bool liveTp = character && CameraRigHook_IsThirdPersonAction(character);
-    const bool liveScripted = CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera();
+    const bool liveScripted = (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
+        || CameraRigHook_IsDeathSequenceActive();
     tl_ch = character;
     tl_ms = now;
     tl_attacked = liveAttacked;
@@ -9995,7 +9998,8 @@ void PublishVrHandAttachState()
     const XrInputSettings settings = XrInput_GetSettings();
     const bool attacked = g_playerAttacked.load(std::memory_order_relaxed);
     const bool tpAction = g_playerTpAction.load(std::memory_order_relaxed);
-    const bool scripted = CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera();
+    const bool scripted = (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
+        || CameraRigHook_IsDeathSequenceActive();
     if (!settings.armIk || attacked || tpAction || scripted || !g_haveBody || !g_body.joints
         || !g_body.character || !g_body.left.valid || !g_body.right.valid || g_body.jointCount < 8) {
         ClearVrHandAttachState();
@@ -12633,7 +12637,8 @@ void SteadyGunNow()
     const XrInputSettings settings = XrInput_GetSettings();
     const bool attacked = g_playerAttacked.load(std::memory_order_relaxed);
     const bool tpAction = g_playerTpAction.load(std::memory_order_relaxed);
-    const bool scripted = CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera();
+    const bool scripted = (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
+        || CameraRigHook_IsDeathSequenceActive();
 
     if (!settings.armIk || attacked || tpAction || scripted || !g_haveBody || !g_body.joints
         || !g_body.character || !g_body.left.valid || !g_body.right.valid) {
@@ -14621,6 +14626,7 @@ void ApplyFirstPersonHeadTrack(unsigned char* character, unsigned char* joints, 
         return;
     if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed)
         || (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
+        || CameraRigHook_IsDeathSequenceActive()
         || CameraRigHook_IsPlayerAttacked(character)
         || CameraRigHook_IsThirdPersonAction(character))
         return;
@@ -15390,6 +15396,7 @@ void ArmIk_LeanSpine()
         return;
     if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed)
         || (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
+        || CameraRigHook_IsDeathSequenceActive()
         || (g_body.character && (CameraRigHook_IsPlayerAttacked(g_body.character)
             || CameraRigHook_IsThirdPersonAction(g_body.character))))
         return;

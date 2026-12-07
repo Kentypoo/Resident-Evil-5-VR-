@@ -2103,59 +2103,6 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // That is the opposite of how the melee gesture had to behave, and the
     // reason is that this one has a button behind it.
     {
-        // Height. Shoulders are at head level, hips are two thirds of a metre
-        // below it, and the gap between is deliberately dead.
-        constexpr float kHighUp = -0.25f;
-        // Lower, and further out to the side, than the first measurements
-        // asked for (2026-09-23, user: "I was leaning over a ladder and trying
-        // to shoot someone and my grip was too close to the holster and
-        // wouldn't go to aim mode ... I think we need to shrink the holsters a
-        // bit"). Everything here is measured against your HEAD, so leaning
-        // forward over a rail brings your head down to meet a hand that never
-        // moved, and a hand held normally in front of you reads as a hand at
-        // your hip. Costing a little reach is the right trade: a holster you
-        // have to stretch for is an annoyance, a holster that eats the aim
-        // button while something is shooting at you is not.
-        constexpr float kLowUp = -0.55f;
-        // Side. The right hip measured +0.30 and the lower back -0.12.
-        constexpr float kRightSide = 0.22f;
-        constexpr float kLeftSide = -0.22f;
-        // The two shoulders get their own boundary, and it does not sit
-        // halfway between them (2026-09-19). Measured, the left shoulder is
-        // -0.30 and the right +0.06, so halfway would be -0.12 - but reaching
-        // ACROSS your body is a longer movement than reaching over your own
-        // shoulder, so a slightly short reach for the knife lands near the
-        // middle and came out as the wrong one: the user reached over the left
-        // shoulder and drew what was on the right. The boundary belongs nearer
-        // whichever zone is harder to reach.
-        constexpr float kShoulderSplit = -0.08f;
-        // Front to back. The left hip measured +0.10 and the lower back -0.33.
-        // The back asks for far less depth than that measurement suggests,
-        // because of WHERE it is (2026-09-19): reaching behind your own back
-        // puts the controller where the headset cannot see it, and an
-        // inside-out runtime coasts on the last pose it had. The hand stops
-        // updating somewhere around the hip, so it never reads as far back as
-        // it really is, and across a whole session the zone did not fire once.
-        // Asking for less depth is the fix that survives the tracking.
-        constexpr float kBehind = -0.05f;
-        // The back is also tested BEFORE the hips, and bounded by SIDE rather
-        // than by depth, because the right hip measures further back (-0.25)
-        // than anyone would guess and only its side tells the two apart.
-        constexpr float kBackSide = 0.22f;
-        // The centre of the chest was tried here and taken straight back out
-        // (2026-09-19), on the user's objection rather than on a test: "I'm
-        // afraid of the chest, due to the player aiming." Which is right. The
-        // band of height between the shoulders and the hips is empty and a
-        // chest zone fits it neatly, but the one pose a gun hand holds more
-        // than any other passes through exactly there, and a holster that
-        // sometimes fires while you aim is worse than a holster that is only
-        // hard to reach. The dead band stays dead.
-        // A raised gun sits around (+0.17, -0.20, +0.48), which is inside the
-        // shoulders' height band, so both shoulder zones have to exclude it on
-        // some other axis: the left one by side, the right one by depth.
-        constexpr float kShoulderFwd = -0.05f;
-        constexpr float kAcrossFwd = 0.25f;
-
         enum Zone { kNone, kKnife, kSlotRight, kSlotLeft, kSlotUp, kSlotDown };
 
         static bool s_wasGrip = false;
@@ -2189,71 +2136,91 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             const float* look = &eyeL.rotationDelta[6];
             headYaw = std::atan2(look[0], look[2]);
 
-            // The body follows the head lazily, and only past a deadband: you
-            // turn your head to look at things constantly and your hips do not
-            // go with it. Widened 40 -> 60 degrees after the measurement pass
-            // (2026-09-19). At a 79 degree head turn with the body deliberately
-            // held still, the old band had already dragged the model 15 degrees
-            // round, which moved the hip zone about ten centimetres and would
-            // have missed the draw. Looking over your shoulder is common and
-            // turning on the spot is not, so the band should cover the look.
             constexpr float kPiF = 3.14159265358979f;
-            constexpr float kDeadband = 60.0f * kPiF / 180.0f;
-            if (!s_haveYaw) {
-                s_bodyYaw = headYaw;
-                s_haveYaw = true;
-            } else {
-                float turn = headYaw - s_bodyYaw;
-                while (turn > kPiF)
-                    turn -= 2.0f * kPiF;
-                while (turn < -kPiF)
-                    turn += 2.0f * kPiF;
-                if (turn > kDeadband)
-                    s_bodyYaw += turn - kDeadband;
-                else if (turn < -kDeadband)
-                    s_bodyYaw += turn + kDeadband;
-            }
-
-            float rel[3];
-            for (int k = 0; k < 3; ++k)
-                rel[k] = handPose[gunIdx].posMeters[k] - head[k];
-            for (int axis = 0; axis < 3; ++axis)
+            XRBridgeUpperBodyPose ub = {};
+            const bool haveUb = VRBridge_GetUpperBodyPose(ub) && ub.active && ub.haveChest;
+            if (haveUb) {
+                const float anchor[3] = {
+                    ub.haveNeck ? ub.neckMeters[0] : head[0],
+                    ub.haveNeck ? (ub.neckMeters[1] + 0.14f) : head[1],
+                    ub.haveNeck ? ub.neckMeters[2] : head[2]
+                };
+                float relUb[3] = {};
                 for (int k = 0; k < 3; ++k)
-                    ref[axis] += rel[k] * frame[axis * 3 + k];
-            const float ca = std::cos(-s_bodyYaw), sa = std::sin(-s_bodyYaw);
-            bodyRight = ref[0] * ca + ref[2] * sa;
-            bodyUp = ref[1];
-            bodyFwd = -ref[0] * sa + ref[2] * ca;
+                    relUb[k] = handPose[gunIdx].posMeters[k] - anchor[k];
+                bodyRight = relUb[0] * ub.chestRight[0] + relUb[2] * ub.chestRight[2];
+                bodyUp = relUb[1];
+                bodyFwd = relUb[0] * ub.chestForward[0] + relUb[2] * ub.chestForward[2];
+                s_bodyYaw = ub.torsoYawDeg * (kPiF / 180.0f);
+                s_haveYaw = true;
+
+                float relHead[3] = {};
+                for (int k = 0; k < 3; ++k)
+                    relHead[k] = handPose[gunIdx].posMeters[k] - head[k];
+                for (int axis = 0; axis < 3; ++axis)
+                    for (int k = 0; k < 3; ++k)
+                        ref[axis] += relHead[k] * frame[axis * 3 + k];
+            } else {
+                constexpr float kDeadband = 40.0f * kPiF / 180.0f;
+                if (!s_haveYaw) {
+                    s_bodyYaw = headYaw;
+                    s_haveYaw = true;
+                } else {
+                    float turn = headYaw - s_bodyYaw;
+                    while (turn > kPiF)
+                        turn -= 2.0f * kPiF;
+                    while (turn < -kPiF)
+                        turn += 2.0f * kPiF;
+                    if (turn > kDeadband)
+                        s_bodyYaw += turn - kDeadband;
+                    else if (turn < -kDeadband)
+                        s_bodyYaw += turn + kDeadband;
+                }
+
+                float rel[3] = {};
+                for (int k = 0; k < 3; ++k)
+                    rel[k] = handPose[gunIdx].posMeters[k] - head[k];
+                for (int axis = 0; axis < 3; ++axis)
+                    for (int k = 0; k < 3; ++k)
+                        ref[axis] += rel[k] * frame[axis * 3 + k];
+                const float ca = std::cos(-s_bodyYaw), sa = std::sin(-s_bodyYaw);
+                bodyRight = ref[0] * ca + ref[2] * sa;
+                bodyUp = ref[1];
+                bodyFwd = -ref[0] * sa + ref[2] * ca;
+            }
             haveBody = true;
         }
 
-        // The player's own handedness mirrors the zones, because that is a
-        // property of the person and never changes between characters.
-        //
-        // The CHARACTER's handedness deliberately does not (2026-09-20).
-        // Mirroring for Sheva would be the anatomically natural thing, since a
-        // left hand reaches across to the RIGHT shoulder - but it would move
-        // every holster the moment you changed character, and staying put is
-        // worth more than being natural: "we should keep it consistent on the
-        // holsters, otherwise players may get confused". The knife is over your
-        // left shoulder whoever you are playing. Only the hand that draws it
-        // changes.
+        // The player's own handedness mirrors the zones, while the character's does not.
         const float side = settings.swapHands ? -bodyRight : bodyRight;
 
         Zone zone = kNone;
         if (haveBody) {
-            if (bodyUp > kHighUp) {
-                if (side < kShoulderSplit && bodyFwd < kAcrossFwd)
-                    zone = kKnife;
-                else if (side >= kShoulderSplit && bodyFwd < kShoulderFwd)
-                    zone = kSlotUp;
-            } else if (bodyUp < kLowUp) {
-                if (bodyFwd < kBehind && side < kBackSide)
-                    zone = kSlotDown;
-                else if (side > kRightSide)
-                    zone = kSlotRight;
-                else if (side < kLeftSide)
-                    zone = kSlotLeft;
+            struct HolsterZoneSpec {
+                Zone zone;
+                float cx, cy, cz;
+                float rx, ry, rz;
+                float maxFwd;
+            };
+            static constexpr HolsterZoneSpec kZones[] = {
+                { kKnife,     -0.24f, -0.10f, -0.08f, 0.14f, 0.14f, 0.15f, 0.08f }, // left shoulder
+                { kSlotUp,    +0.24f, -0.10f, -0.10f, 0.14f, 0.14f, 0.14f, 0.05f }, // right shoulder (d-pad up)
+                { kSlotRight, +0.26f, -0.68f, +0.02f, 0.13f, 0.14f, 0.14f, 0.16f }, // right hip (d-pad right)
+                { kSlotLeft,  -0.26f, -0.68f, +0.04f, 0.13f, 0.14f, 0.14f, 0.18f }, // left hip (d-pad left)
+                { kSlotDown,   0.00f, -0.34f, +0.10f, 0.12f, 0.11f, 0.11f, 0.21f }, // chest (d-pad down)
+            };
+            float bestD2 = 1.0f;
+            for (const auto& z : kZones) {
+                if (bodyFwd > z.maxFwd)
+                    continue;
+                const float dx = (side - z.cx) / z.rx;
+                const float dy = (bodyUp - z.cy) / z.ry;
+                const float dz = (bodyFwd - z.cz) / z.rz;
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 <= bestD2) {
+                    bestD2 = d2;
+                    zone = z.zone;
+                }
             }
         }
 
@@ -2273,7 +2240,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     }
                 }
                 static const char* const kZoneName[] = { "nothing", "knife", "right hip", "left hip",
-                    "right shoulder", "lower back" };
+                    "right shoulder", "chest" };
                 constexpr float kDeg = 57.2957795f;
                 Log_Printf("Holster: right %+.2f  up %+.2f  fwd %+.2f  (raw %+.2f %+.2f %+.2f)  "
                            "head %.0f deg  body %.0f deg | other hand %.2f m, in its own frame "
@@ -2282,13 +2249,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     s_bodyYaw * kDeg, wrist, wr, wu, wf, kZoneName[zone]);
             }
 
-            // A draw that lands nowhere is invisible, and a whole session went
-            // by without knowing why the lower back did nothing. So a grip
-            // that misses while the hand is somewhere holster-shaped says so.
-            // A raised gun sits around up -0.20 and well in front, which is
-            // neither, so ordinary aiming never reaches this.
             if (settings.holsters && zone == kNone && haveBody
-                && (bodyUp < kLowUp || (bodyUp > kHighUp && bodyFwd < kShoulderFwd))) {
+                && (bodyUp < -0.50f || bodyUp > -0.25f) && bodyFwd < 0.22f) {
                 static ULONGLONG s_saidMissedAt = 0;
                 if (nowHol - s_saidMissedAt > 700) {
                     s_saidMissedAt = nowHol;

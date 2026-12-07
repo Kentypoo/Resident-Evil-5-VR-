@@ -1996,9 +1996,8 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "then. This is the only kind of dodging that moves what an enemy can hit.");
         changed |= ImGui::Checkbox("Holsters", &s.xrInput.holsters);
         HelpMarker("Reach to a spot on your body and squeeze the gun hand's grip to draw from it. Over your "
-                   "left shoulder is the knife; your right hip, left hip, right shoulder and lower back are "
-                   "the four d-pad slots you assigned in the inventory. That grip does not raise your "
-                   "weapon while it is drawing.");
+                   "left shoulder is the knife; right shoulder is d-pad up, right hip is d-pad right, left hip "
+                   "is d-pad left, and chest is d-pad down. That grip does not raise your weapon while it is drawing.");
         changed |= ImGui::Checkbox("Two hands on the gun", &s.xrInput.twoHanded);
         HelpMarker("Put your other hand on the gun - cupping a pistol, or out along a rifle or shotgun - and "
                    "squeeze its grip. Long guns then point along the line between your hands. With holsters "

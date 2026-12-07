@@ -3455,6 +3455,7 @@ bool IsVrFirstPersonLocked()
         && g_enabled
         && g_keepCameraOnHead.load(std::memory_order_relaxed)
         && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        && !CameraRigHook_IsDeathSequenceActive()
         && !StereoTest_IsInTheatre()
         && !FilterPatch_IsCinemaScopeActive()
         && !FilterPatch_IsMoviePlaying();
@@ -3888,7 +3889,7 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     if (nearest) {
         unsigned char* headChar = nullptr;
         if (TryRead(&headChar, controller + kOffControllerCharacter, sizeof(headChar))
-            && headChar && CameraRigHook_IsThirdPersonAction(headChar)) {
+            && headChar && (CameraRigHook_IsThirdPersonAction(headChar) || CameraRigHook_IsDeathSequenceActive())) {
             track->headShown = true;
             track->histDistance = track->distance;
             track->histMs = now;
@@ -10273,7 +10274,7 @@ void HeadWatchdog_Tick()
         return;
     static unsigned long long s_awaySinceMs = 0;
     const unsigned long long now = GetTickCount64();
-    const bool forceTpVisible = CameraRigHook_IsCurrentPlayerInThirdPersonAction();
+    const bool forceTpVisible = CameraRigHook_IsCurrentPlayerInThirdPersonAction() || CameraRigHook_IsDeathSequenceActive();
     const bool vr1pLocked = !forceTpVisible && IsVrFirstPersonLocked();
     const bool hookQuiet = (now - g_lastPlayerHeadMs >= kHookQuietMs);
     if (!hookQuiet && !forceTpVisible && !(vr1pLocked && g_watchdogRestored)) {
@@ -13871,24 +13872,29 @@ bool CameraRigHook_IsCurrentPlayerAttacked()
     return IsPlayerAttackedImpl(character);
 }
 
-static bool IsCharacterDeadOrDying(const unsigned char* ch)
+static bool IsCharacterDeadOrDying(const unsigned char* ch, bool isLocalPlayer = true)
 {
+    (void)isLocalPlayer;
     if (!ch || reinterpret_cast<uintptr_t>(ch) < 0x10000)
+        return false;
+    char actName[96] = {};
+    const bool haveAct = ReadPlayerActionName(ch, actName, sizeof(actName));
+    const bool actIsDyingOnly = haveAct && (ContainsCaseInsensitive(actName, "dying")
+        || ContainsCaseInsensitive(actName, "help")
+        || ContainsCaseInsensitive(actName, "aid"));
+    const bool actIsDead = haveAct && !actIsDyingOnly && (ContainsCaseInsensitive(actName, "dead")
+        || ContainsCaseInsensitive(actName, "death")
+        || ContainsCaseInsensitive(actName, "gameover")
+        || ContainsCaseInsensitive(actName, "die"));
+    if (actIsDead)
+        return true;
+    if (actIsDyingOnly)
         return false;
     int16_t hpPair[2] = {};
     if (TryRead(hpPair, ch + 0x1364, sizeof(hpPair))) {
         const int16_t curHp = hpPair[0];
         const int16_t maxHp = hpPair[1];
         if (maxHp > 0 && maxHp <= 10000 && curHp <= 0)
-            return true;
-    }
-    char actName[96] = {};
-    if (ReadPlayerActionName(ch, actName, sizeof(actName))) {
-        if (ContainsCaseInsensitive(actName, "die")
-            || ContainsCaseInsensitive(actName, "dead")
-            || ContainsCaseInsensitive(actName, "death")
-            || ContainsCaseInsensitive(actName, "gameover")
-            || ContainsCaseInsensitive(actName, "dying"))
             return true;
     }
     return false;
@@ -13907,7 +13913,7 @@ bool CameraRigHook_IsDeathSequenceActive()
     const unsigned char* controller = g_playerController;
     unsigned char* curChar = nullptr;
     if (controller && TryRead(&curChar, controller + kOffControllerCharacter, sizeof(curChar)) && curChar) {
-        if (IsCharacterDeadOrDying(curChar))
+        if (IsCharacterDeadOrDying(curChar, true))
             dead = true;
     }
 
@@ -13920,7 +13926,7 @@ bool CameraRigHook_IsDeathSequenceActive()
                 unsigned char* pl = nullptr;
                 if (TryRead(&pl, sUnitPlayer + 0x24 + i * 4, sizeof(pl))
                     && reinterpret_cast<uintptr_t>(pl) >= 0x10000
-                    && IsCharacterDeadOrDying(pl)) {
+                    && IsCharacterDeadOrDying(pl, pl == curChar)) {
                     dead = true;
                     break;
                 }
