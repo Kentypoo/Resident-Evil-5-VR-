@@ -3736,6 +3736,17 @@ volatile unsigned long long g_solvedGunMs = 0;
 float g_barrelCtrl[3] = {};
 volatile unsigned long long g_barrelMs = 0;
 
+struct HolsterBodyFrame {
+    float eyeAnchor[3];
+    float right[3];
+    float up[3];
+    float forward[3];
+    float upm;
+    unsigned long long ms;
+    bool valid;
+};
+HolsterBodyFrame g_holsterBodyFrame = {};
+
 // ---- Holding the WHOLE body through a burst (2026-09-23) ----------------
 // Measured: the solve reaches its target every single frame (0.00 short) and
 // the pose is then lost by 1.4 to 7 cm a frame while firing, against 0.04 when
@@ -5025,6 +5036,16 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         }
     }
 
+    if (!remote) {
+        std::memcpy(g_holsterBodyFrame.eyeAnchor, eyeAnchor, sizeof(eyeAnchor));
+        std::memcpy(g_holsterBodyFrame.right, right, sizeof(g_holsterBodyFrame.right));
+        std::memcpy(g_holsterBodyFrame.up, up, sizeof(g_holsterBodyFrame.up));
+        std::memcpy(g_holsterBodyFrame.forward, forward, sizeof(g_holsterBodyFrame.forward));
+        g_holsterBodyFrame.upm = (g_solvedUpm > 1.0f) ? g_solvedUpm : unitsPerMetre;
+        g_holsterBodyFrame.ms = GetTickCount64();
+        g_holsterBodyFrame.valid = true;
+    }
+
 #if RE5VR_DIAGNOSTICS
     {
         float rows[12], sc[3];
@@ -5940,16 +5961,16 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 const bool isShotgun = !remote && !settings.characterLeftHanded
                     && (gripInfo.weaponId == 0x04 || gripInfo.weaponId == 0x16
                         || gripInfo.weaponId == 0x17 || gripInfo.weaponId == 0x19);
-                if (settings.characterLeftHanded) {
-                    std::memcpy(s_hold, rel, sizeof(s_hold));
-                    s_baseHoldZ = rel[2];
-                    s_grabLift = 0.0f;
-                    s_longHold = false;
-                } else if (cupped) {
+                if (!remote && cupped) {
                     s_hold[0] = 0.5f;
-                    s_hold[1] = -8.0f;
+                    s_hold[1] = settings.characterLeftHanded ? 8.0f : -8.0f;
                     s_hold[2] = -4.3f;
                     s_baseHoldZ = -4.3f;
+                    s_grabLift = 0.0f;
+                    s_longHold = false;
+                } else if (settings.characterLeftHanded) {
+                    std::memcpy(s_hold, rel, sizeof(s_hold));
+                    s_baseHoldZ = rel[2];
                     s_grabLift = 0.0f;
                     s_longHold = false;
                 } else if (!remote && gripInfo.kind == ArmIkWeaponGrip::TopHandle) {
@@ -5995,16 +6016,17 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 s_holdKind = gripInfo.kind;
                 s_haveRelRot = false;
                 if (isShotgun) {
-                    // Canonical palm-up under-barrel cupping left-hand basis rotated 45 deg toward
-                    // the right shoulder in gunWristRot coordinates (G_row0=-gunFwd, G_row1=+gunRight,
-                    // G_row2=+gunUp) so the fingers wrap comfortably around the shotgun forend.
+                    // Canonical palm-up under-barrel cupping left-hand basis rotated 15 deg inward
+                    // (33 deg total after neutral yaw) in gunWristRot coordinates (G_row0=-gunFwd,
+                    // G_row1=+gunRight, G_row2=+gunUp) so the fingers wrap cleanly under the forend
+                    // without the 30-degree over-twist.
                     constexpr float kDeg2Rad = 3.1415926535f / 180.0f;
-                    const float cy = std::cos(63.0f * kDeg2Rad), sy = std::sin(63.0f * kDeg2Rad);
+                    const float cy = std::cos(33.0f * kDeg2Rad), sy = std::sin(33.0f * kDeg2Rad);
                     const float cp = std::cos(6.0f * kDeg2Rad),  sp = std::sin(6.0f * kDeg2Rad);
                     const float cr = std::cos(80.0f * kDeg2Rad), sr = std::sin(80.0f * kDeg2Rad);
 
                     // Start from neutral left hand: r0=(0,1,0)=+gunRight, r1=(0,0,1)=+gunUp, r2=(-1,0,0)=+gunFwd.
-                    // 1) Yaw +18 deg inward (toward +gunRight) around +gunUp:
+                    // 1) Yaw +33 deg inward (toward +gunRight) around +gunUp:
                     const float r0y[3] = {  sy,  cy, 0.0f };
                     const float r1y[3] = { 0.0f, 0.0f, 1.0f };
                     const float r2y[3] = { -cy,  sy, 0.0f };
@@ -6017,6 +6039,42 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                         s_relRot[0 * 3 + k] = r0p[k] * cr + r1p[k] * sr;
                         s_relRot[1 * 3 + k] = r1p[k] * cr - r0p[k] * sr;
                         s_relRot[2 * 3 + k] = r2p[k];
+                    }
+                    s_haveRelRot = true;
+                } else if (!remote && cupped) {
+                    // Canonical pre-animated thumbs-forward cupped-pistol support pose: ignore arbitrary
+                    // off-hand controller angles and snap deterministically to the pistol grip.
+                    constexpr float kDeg2Rad = 3.1415926535f / 180.0f;
+                    const float cy = std::cos(24.0f * kDeg2Rad), sy = std::sin(24.0f * kDeg2Rad);
+                    const float cp = std::cos(-8.0f * kDeg2Rad), sp = std::sin(-8.0f * kDeg2Rad);
+                    const float cr = std::cos(14.0f * kDeg2Rad), sr = std::sin(14.0f * kDeg2Rad);
+                    if (!settings.characterLeftHanded) {
+                        // Gun in right hand (G_row0=-gunFwd, G_row1=+gunRight, G_row2=+gunUp), left support hand:
+                        const float r0y[3] = {  sy,  cy, 0.0f };
+                        const float r1y[3] = { 0.0f, 0.0f, 1.0f };
+                        const float r2y[3] = { -cy,  sy, 0.0f };
+                        const float r0p[3] = { r0y[0], r0y[1], r0y[2] };
+                        const float r1p[3] = { r1y[0] * cp - r2y[0] * sp, r1y[1] * cp - r2y[1] * sp, r1y[2] * cp - r2y[2] * sp };
+                        const float r2p[3] = { r2y[0] * cp + r1y[0] * sp, r2y[1] * cp + r1y[1] * sp, r2y[2] * cp + r1y[2] * sp };
+                        for (int k = 0; k < 3; ++k) {
+                            s_relRot[0 * 3 + k] = r0p[k] * cr + r1p[k] * sr;
+                            s_relRot[1 * 3 + k] = r1p[k] * cr - r0p[k] * sr;
+                            s_relRot[2 * 3 + k] = r2p[k];
+                        }
+                    } else {
+                        // Gun in left hand (G_row0=+gunFwd, G_row1=-gunRight, G_row2=+gunUp), mirrored right support hand:
+                        const float srNeg = -sr;
+                        const float r0y[3] = {  sy, -cy, 0.0f };
+                        const float r1y[3] = { 0.0f, 0.0f, 1.0f };
+                        const float r2y[3] = {  cy,  sy, 0.0f };
+                        const float r0p[3] = { r0y[0], r0y[1], r0y[2] };
+                        const float r1p[3] = { r1y[0] * cp - r2y[0] * sp, r1y[1] * cp - r2y[1] * sp, r1y[2] * cp - r2y[2] * sp };
+                        const float r2p[3] = { r2y[0] * cp + r1y[0] * sp, r2y[1] * cp + r1y[1] * sp, r2y[2] * cp + r1y[2] * sp };
+                        for (int k = 0; k < 3; ++k) {
+                            s_relRot[0 * 3 + k] = r0p[k] * cr + r1p[k] * srNeg;
+                            s_relRot[1 * 3 + k] = r1p[k] * cr - r0p[k] * srNeg;
+                            s_relRot[2 * 3 + k] = r2p[k];
+                        }
                     }
                     s_haveRelRot = true;
                 } else if (g_haveCtrl[slot]) {
@@ -10421,6 +10479,14 @@ struct VrHandAttachSlot {
     bool valid;
 };
 
+struct VrHolsterSlot {
+    unsigned char* object;
+    int weaponId;
+    int gridPos;        // 1=Up(R shoulder), 5=Right(R hip), 3=Left(L hip), 7=Down(Chest)
+    float worldMat[16]; // orthonormal 4x4 row-major VR holster matrix (unscaled)
+    bool valid;
+};
+
 struct VrHandAttachSnap {
     unsigned char* character;
     int gunHandIdx; // 0 = left, 1 = right
@@ -10430,11 +10496,61 @@ struct VrHandAttachSnap {
     int activeWeaponId;
     float upm;
     bool active;
+    VrHolsterSlot holsters[4];
+    bool showHolsters;
 };
 
 SRWLOCK g_vrAttachLock = SRWLOCK_INIT;
 VrHandAttachSnap g_vrAttachSnap = {};
 std::atomic<void*> g_vrAttachCharFast { nullptr };
+std::atomic<bool> g_vrHolstersActiveFast { false };
+unsigned char* g_forcedHolsterVis[8] = {};
+
+void RestoreForcedHolsterVisibility(const unsigned char* exceptActive, const VrHandAttachSnap* keepSnap)
+{
+    auto stillShown = [&](const unsigned char* obj) {
+        if (!keepSnap || !keepSnap->showHolsters)
+            return false;
+        for (int i = 0; i < 4; ++i) {
+            if (keepSnap->holsters[i].valid && keepSnap->holsters[i].object == obj)
+                return true;
+        }
+        return false;
+    };
+    for (int i = 0; i < 8; ++i) {
+        unsigned char* obj = g_forcedHolsterVis[i];
+        if (!obj)
+            continue;
+        if (obj == exceptActive) {
+            g_forcedHolsterVis[i] = nullptr;
+            continue;
+        }
+        if (stillShown(obj))
+            continue;
+        unsigned int flags = 0;
+        if (TryRead(&flags, obj + 4, sizeof(flags)) && (flags & 7u) == 2u) {
+            flags |= 0x800u; // bit 0x800 hides unequipped uWp items in RE5
+            TryWrite(obj + 4, &flags, sizeof(flags));
+        }
+        g_forcedHolsterVis[i] = nullptr;
+    }
+}
+
+void RecordForcedHolsterVisibility(unsigned char* obj)
+{
+    if (!obj)
+        return;
+    for (int i = 0; i < 8; ++i) {
+        if (g_forcedHolsterVis[i] == obj)
+            return;
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (!g_forcedHolsterVis[i]) {
+            g_forcedHolsterVis[i] = obj;
+            return;
+        }
+    }
+}
 
 void Mul4x4RowMajor(const float a[16], const float b[16], float out[16])
 {
@@ -10452,11 +10568,16 @@ void Mul4x4RowMajor(const float a[16], const float b[16], float out[16])
 void ClearVrHandAttachState()
 {
     g_vrAttachCharFast.store(nullptr, std::memory_order_release);
+    g_vrHolstersActiveFast.store(false, std::memory_order_release);
+    RestoreForcedHolsterVisibility(nullptr, nullptr);
     AcquireSRWLockExclusive(&g_vrAttachLock);
     g_vrAttachSnap.active = false;
+    g_vrAttachSnap.showHolsters = false;
     g_vrAttachSnap.character = nullptr;
     g_vrAttachSnap.activeWeapon = nullptr;
     g_vrAttachSnap.activeWeaponId = -1;
+    for (int i = 0; i < 4; ++i)
+        g_vrAttachSnap.holsters[i] = {};
     ReleaseSRWLockExclusive(&g_vrAttachLock);
     AcquireSRWLockExclusive(&g_weaponGripLock);
     g_weaponGripInfo = {};
@@ -10521,11 +10642,136 @@ void PublishVrHandAttachState()
         anyValid = true;
     }
 
+    bool anyHolster = false;
+    if (anyValid && settings.holsters && !settings.gamepadMode && g_holsterBodyFrame.valid
+        && (snap.ms - g_holsterBodyFrame.ms) < 250ull) {
+        const float side = settings.swapHands ? -1.0f : 1.0f;
+        const float* eye = g_holsterBodyFrame.eyeAnchor;
+        const float* R = g_holsterBodyFrame.right;
+        const float* U = g_holsterBodyFrame.up;
+        const float* F = g_holsterBodyFrame.forward;
+        const float hUpm = g_holsterBodyFrame.upm > 1.0f ? g_holsterBodyFrame.upm : snap.upm;
+
+        auto makeHolsterPose = [&](float ox, float oy, float oz, const float barrelIn[3],
+                                   const float upHintIn[3], float outMat[16]) {
+            float barrel[3] = { barrelIn[0], barrelIn[1], barrelIn[2] };
+            float upHint[3] = { upHintIn[0], upHintIn[1], upHintIn[2] };
+            if (!Normalise3(barrel) || !Normalise3(upHint))
+                return false;
+            float r0[3] = { -barrel[0], -barrel[1], -barrel[2] };
+            float r1[3];
+            Cross3(upHint, r0, r1);
+            if (!Normalise3(r1)) {
+                const float alt[3] = { R[0], R[1], R[2] };
+                Cross3(alt, r0, r1);
+                if (!Normalise3(r1))
+                    return false;
+            }
+            float r2[3];
+            Cross3(r0, r1, r2);
+            if (!Normalise3(r2))
+                return false;
+            outMat[0] = r0[0]; outMat[1] = r0[1]; outMat[2] = r0[2]; outMat[3] = 0.0f;
+            outMat[4] = r1[0]; outMat[5] = r1[1]; outMat[6] = r1[2]; outMat[7] = 0.0f;
+            outMat[8] = r2[0]; outMat[9] = r2[1]; outMat[10] = r2[2]; outMat[11] = 0.0f;
+            outMat[12] = eye[0] + (R[0] * ox + U[0] * oy + F[0] * oz) * hUpm;
+            outMat[13] = eye[1] + (R[1] * ox + U[1] * oy + F[1] * oz) * hUpm;
+            outMat[14] = eye[2] + (R[2] * ox + U[2] * oy + F[2] * oz) * hUpm;
+            outMat[15] = 1.0f;
+            return true;
+        };
+
+        for (int i = 0; i < 24; ++i) {
+            const unsigned char* slotAddr = g_body.character + 0x21A0 + 4 + i * 0x30;
+            unsigned char invSlot[0x30] = {};
+            if (!TryRead(invSlot, slotAddr, sizeof(invSlot)))
+                break;
+            if (invSlot[0x29] != 1)
+                continue;
+            unsigned int eq = 0, itemId = 0;
+            int gridPos = -1;
+            unsigned char* obj = nullptr;
+            std::memcpy(&itemId, invSlot + 0x04, sizeof(itemId));
+            std::memcpy(&gridPos, invSlot + 0x18, sizeof(gridPos));
+            std::memcpy(&eq, invSlot + 0x1C, sizeof(eq));
+            std::memcpy(&obj, invSlot + 0x2C, sizeof(obj));
+            if (eq == 1 || (itemId & 0xFF00u) != 0x0100u)
+                continue;
+            if (!obj || reinterpret_cast<uintptr_t>(obj) < 0x10000 || obj == snap.activeWeapon)
+                continue;
+
+            int hIdx = -1;
+            if (gridPos == 1) hIdx = 0;      // D-pad Up -> Right shoulder
+            else if (gridPos == 5) hIdx = 1; // D-pad Right -> Right hip
+            else if (gridPos == 3) hIdx = 2; // D-pad Left -> Left hip
+            else if (gridPos == 7) hIdx = 3; // D-pad Down -> Chest
+            if (hIdx < 0 || snap.holsters[hIdx].valid)
+                continue;
+
+            const int wid = static_cast<int>(itemId & 0xFFu);
+            const ArmIkWeaponGrip gripKind = ClassifyWeaponId(wid);
+            const bool showable = (gripKind == ArmIkWeaponGrip::Cupped
+                || gripKind == ArmIkWeaponGrip::Forward
+                || gripKind == ArmIkWeaponGrip::TopHandle
+                || gripKind == ArmIkWeaponGrip::Unknown
+                || wid == 0x0E || wid == 0x0F);
+            if (!showable)
+                continue;
+
+            unsigned int flags = 0;
+            if (!TryRead(&flags, obj + 4, sizeof(flags)) || (flags & 7u) != 2u)
+                continue;
+
+            float mat[16] = {};
+            bool poseOk = false;
+            if (hIdx == 0) {
+                const float b[3] = {
+                    -0.40f * side * R[0] - 0.88f * U[0] - 0.25f * F[0],
+                    -0.40f * side * R[1] - 0.88f * U[1] - 0.25f * F[1],
+                    -0.40f * side * R[2] - 0.88f * U[2] - 0.25f * F[2]
+                };
+                poseOk = makeHolsterPose(side * 0.20f, -0.14f, -0.12f, b, F, mat);
+            } else if (hIdx == 1) {
+                const float b[3] = {
+                    -0.94f * U[0] + 0.34f * F[0],
+                    -0.94f * U[1] + 0.34f * F[1],
+                    -0.94f * U[2] + 0.34f * F[2]
+                };
+                poseOk = makeHolsterPose(side * 0.23f, -0.64f, 0.02f, b, F, mat);
+            } else if (hIdx == 2) {
+                const float b[3] = {
+                    -0.94f * U[0] + 0.34f * F[0],
+                    -0.94f * U[1] + 0.34f * F[1],
+                    -0.94f * U[2] + 0.34f * F[2]
+                };
+                poseOk = makeHolsterPose(side * -0.23f, -0.64f, 0.04f, b, F, mat);
+            } else {
+                const float b[3] = {
+                    -0.85f * side * R[0] - 0.50f * U[0] + 0.15f * F[0],
+                    -0.85f * side * R[1] - 0.50f * U[1] + 0.15f * F[1],
+                    -0.85f * side * R[2] - 0.50f * U[2] + 0.15f * F[2]
+                };
+                poseOk = makeHolsterPose(0.00f, -0.34f, 0.13f, b, U, mat);
+            }
+            if (!poseOk)
+                continue;
+
+            snap.holsters[hIdx].object = obj;
+            snap.holsters[hIdx].weaponId = wid;
+            snap.holsters[hIdx].gridPos = gridPos;
+            std::memcpy(snap.holsters[hIdx].worldMat, mat, sizeof(mat));
+            snap.holsters[hIdx].valid = true;
+            anyHolster = true;
+        }
+        snap.showHolsters = anyHolster;
+    }
+
     snap.active = anyValid;
     AcquireSRWLockExclusive(&g_vrAttachLock);
     g_vrAttachSnap = snap;
     ReleaseSRWLockExclusive(&g_vrAttachLock);
     g_vrAttachCharFast.store(anyValid ? snap.character : nullptr, std::memory_order_release);
+    g_vrHolstersActiveFast.store(anyHolster, std::memory_order_release);
 }
 
 bool GetVrHandAttachSnap(VrHandAttachSnap& out)
@@ -10722,12 +10968,43 @@ void GetPerWeaponAttachAdjust(const VrHandAttachSnap& snap, const unsigned char*
 }
 
 // Shared helper that computes the authoritative VR hand world matrix for a held object
-// (gun, knife, grenade, herb, etc.). Holstered items return false so they stay untouched.
+// (gun, knife, grenade, herb, etc.), or VR holster matrix for holstered weapons.
 bool ComputeVrTargetWorldForObject(unsigned char* object, bool applyNativeScale, float outTarget[16],
     int* outMatchedHand = nullptr)
 {
     if (!object)
         return false;
+    if (g_vrHolstersActiveFast.load(std::memory_order_acquire)) {
+        VrHandAttachSnap snap = {};
+        if (GetVrHandAttachSnap(snap) && snap.showHolsters) {
+            for (int i = 0; i < 4; ++i) {
+                const VrHolsterSlot& h = snap.holsters[i];
+                if (!h.valid || h.object != object)
+                    continue;
+                std::memcpy(outTarget, h.worldMat, sizeof(float) * 16);
+                float nativeSc[3] = { 1.0f, 1.0f, 1.0f };
+                if (applyNativeScale && TryRead(nativeSc, object + 0x50, sizeof(nativeSc))) {
+                    for (int r = 0; r < 3; ++r) {
+                        if (!std::isfinite(nativeSc[r]) || nativeSc[r] < 0.05f || nativeSc[r] > 20.0f)
+                            nativeSc[r] = 1.0f;
+                    }
+                }
+                const float extraScale = g_gunScaleWanted * (h.weaponId == 0x11 ? 0.90f : 1.0f);
+                for (int r = 0; r < 3; ++r) {
+                    const float sc = nativeSc[r] * extraScale;
+                    if (std::fabs(sc - 1.0f) > 1e-4f) {
+                        outTarget[r * 4 + 0] *= sc;
+                        outTarget[r * 4 + 1] *= sc;
+                        outTarget[r * 4 + 2] *= sc;
+                    }
+                }
+                outTarget[15] = 1.0f;
+                if (outMatchedHand)
+                    *outMatchedHand = snap.gunHandIdx;
+                return true;
+            }
+        }
+    }
     void* const fastChar = g_vrAttachCharFast.load(std::memory_order_acquire);
     if (!fastChar)
         return false;
@@ -11137,6 +11414,75 @@ float* __fastcall GetJointMatrixByRemap_Hook(void* thisPtr, void* edxUnused, int
         }
     }
     return out;
+}
+
+constexpr DWORD kBombLaunchRva = 0x679870;
+typedef void (__thiscall* BombLaunchFn)(void* thisPtr, int a1, int a2, int a3, int a4,
+    const float* velPtr, const float* angVelPtr, float f7, int i8, int b9);
+BombLaunchFn g_origBombLaunch = nullptr;
+volatile LONG g_bombLaunchState = 0; // 0 not tried, 1 installed, -1 failed
+
+void __fastcall BombLaunch_Hook(void* thisPtr, void* edxUnused, int a1, int a2, int a3, int a4,
+    const float* velPtr, const float* angVelPtr, float f7, int i8, int b9)
+{
+    (void)edxUnused;
+    float vrVel[3] = {};
+    const float* useVel = velPtr;
+    const uintptr_t modBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    const uintptr_t callerRva = reinterpret_cast<uintptr_t>(_ReturnAddress()) - modBase;
+    if (callerRva == 0x3E87C8 && thisPtr && velPtr && CameraRigHook_IsVrActive()) {
+        void* owner = nullptr;
+        TryRead(&owner, static_cast<unsigned char*>(thisPtr) + 0xFDC, sizeof(owner));
+        VrHandAttachSnap snap = {};
+        if (GetVrHandAttachSnap(snap) && (!owner || owner == snap.character)) {
+            const int gunSlot = kPlayerSlot + snap.gunHandIdx;
+            if (g_haveCtrl[gunSlot]) {
+                float handFwd[3] = {
+                    g_ctrlWorld[gunSlot][6],
+                    g_ctrlWorld[gunSlot][7],
+                    g_ctrlWorld[gunSlot][8]
+                };
+                if (Normalise3(handFwd)) {
+                    float origVel[3] = {};
+                    float origSpeed = 1019.8f;
+                    bool haveOrig = false;
+                    if (TryRead(origVel, velPtr, sizeof(origVel))) {
+                        const float len = Length3(origVel);
+                        if (std::isfinite(len) && len > 50.0f && len < 5000.0f) {
+                            origSpeed = len;
+                            haveOrig = true;
+                        }
+                    }
+                    const float horiz = std::sqrt(handFwd[0] * handFwd[0] + handFwd[2] * handFwd[2]);
+                    float throwDir[3] = {
+                        handFwd[0],
+                        handFwd[1] + 0.20f * horiz,
+                        handFwd[2]
+                    };
+                    if (Normalise3(throwDir)) {
+                        vrVel[0] = throwDir[0] * origSpeed;
+                        vrVel[1] = throwDir[1] * origSpeed;
+                        vrVel[2] = throwDir[2] * origSpeed;
+                        useVel = vrVel;
+                        if (haveOrig) {
+                            constexpr float kRad2Deg = 57.2957795f;
+                            const float origYaw = std::atan2(-origVel[0], -origVel[2]) * kRad2Deg;
+                            const float vrYaw = std::atan2(-vrVel[0], -vrVel[2]) * kRad2Deg;
+                            float yawDelta = vrYaw - origYaw;
+                            while (yawDelta > 180.0f) yawDelta -= 360.0f;
+                            while (yawDelta < -180.0f) yawDelta += 360.0f;
+                            Log_Printf("GrenadeThrow: redirected vel (%.0f,%.0f,%.0f) -> (%.0f,%.0f,%.0f), yaw delta %+.1f deg",
+                                origVel[0], origVel[1], origVel[2], vrVel[0], vrVel[1], vrVel[2], yawDelta);
+                        } else {
+                            Log_Printf("GrenadeThrow: directed vel (%.0f,%.0f,%.0f)", vrVel[0], vrVel[1], vrVel[2]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (g_origBombLaunch)
+        g_origBombLaunch(thisPtr, a1, a2, a3, a4, useVel, angVelPtr, f7, i8, b9);
 }
 } // namespace
 
@@ -13197,6 +13543,24 @@ void SteadyGunNow()
             static_cast<unsigned long>(kGetJointMatrixRva), st == MH_OK ? "ON" : "FAILED", static_cast<int>(st));
     }
 
+    if (g_bombLaunchState == 0) {
+        unsigned char* const target = reinterpret_cast<unsigned char*>(GetModuleHandleA(nullptr)) + kBombLaunchRva;
+        static const unsigned char kExpected[12] = {
+            0x56, 0x8B, 0xF1, 0x8B, 0x06, 0x8B, 0x90, 0x90, 0x01, 0x00, 0x00, 0xFF
+        };
+        unsigned char code[12] = {};
+        MH_STATUS st = MH_ERROR_UNSUPPORTED_FUNCTION;
+        if (TryRead(code, target, sizeof(code)) && std::memcmp(code, kExpected, sizeof(kExpected)) == 0) {
+            st = MH_CreateHook(target, reinterpret_cast<void*>(&BombLaunch_Hook),
+                reinterpret_cast<void**>(&g_origBombLaunch));
+            if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+                st = MH_EnableHook(target);
+        }
+        InterlockedExchange(&g_bombLaunchState, st == MH_OK ? 1 : -1);
+        Log_Printf("GrenadeThrow: uWpBomb::launch hook at re5dx9.exe+%lX -> %s (%d)",
+            static_cast<unsigned long>(kBombLaunchRva), st == MH_OK ? "ON" : "FAILED", static_cast<int>(st));
+    }
+
     VrHandAttachSnap snap = {};
     if (!GetVrHandAttachSnap(snap) || snap.character != g_body.character)
         return;
@@ -13682,6 +14046,134 @@ void SteadyGunNow()
                     }
                 }
             }
+        }
+    }
+
+    RestoreForcedHolsterVisibility(activeWeapon, snap.showHolsters ? &snap : nullptr);
+    if (snap.showHolsters) {
+        int shownMask = 0;
+        for (int hi = 0; hi < 4; ++hi) {
+            const VrHolsterSlot& h = snap.holsters[hi];
+            if (!h.valid || !h.object || h.object == activeWeapon)
+                continue;
+            unsigned int flags = 0;
+            if (!TryRead(&flags, h.object + 4, sizeof(flags)) || (flags & 7u) != 2u)
+                continue;
+            if (flags & 0x800u) {
+                RecordForcedHolsterVisibility(h.object);
+                flags &= ~0x800u;
+                TryWrite(h.object + 4, &flags, sizeof(flags));
+            }
+            float nativeSc[3] = { 1.0f, 1.0f, 1.0f };
+            if (TryRead(nativeSc, h.object + 0x50, sizeof(nativeSc))) {
+                for (int r = 0; r < 3; ++r) {
+                    if (!std::isfinite(nativeSc[r]) || nativeSc[r] < 0.05f || nativeSc[r] > 20.0f)
+                        nativeSc[r] = 1.0f;
+                }
+            }
+            const float extraScale = g_gunScaleWanted * (h.weaponId == 0x11 ? 0.90f : 1.0f);
+            float targetWorld[16];
+            std::memcpy(targetWorld, h.worldMat, sizeof(targetWorld));
+            for (int r = 0; r < 3; ++r) {
+                const float sc = nativeSc[r] * extraScale;
+                targetWorld[r * 4 + 0] *= sc;
+                targetWorld[r * 4 + 1] *= sc;
+                targetWorld[r * 4 + 2] *= sc;
+            }
+            targetWorld[15] = 1.0f;
+
+            TryWrite(h.object + kOffAttachCurrent, targetWorld, sizeof(targetWorld));
+            TryWrite(h.object + kOffAttachWorld, targetWorld, sizeof(targetWorld));
+
+            unsigned char* wJoints = nullptr;
+            if (TryRead(&wJoints, h.object + kOffModelJoints, sizeof(wJoints))
+                && reinterpret_cast<uintptr_t>(wJoints) >= 0x10000
+                && wJoints != g_body.joints
+                && (!g_havePartnerBody || wJoints != g_partnerBody.joints)
+                && wJoints != g_otherJoints) {
+                int boneCount = 0;
+                for (int i = 0; i < kMaxGunJoints; ++i) {
+                    unsigned char e[kJointStride];
+                    if (!TryRead(e, wJoints + i * kJointStride, sizeof(e)))
+                        break;
+                    float q[4], w[16];
+                    std::memcpy(q, e + kOffJointLocalRot, sizeof(q));
+                    std::memcpy(w, e + kOffJointWorldMatrix, sizeof(w));
+                    const float ql = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+                    if (!(std::fabs(ql - 1.0f) < 0.05f) || !(std::fabs(w[15] - 1.0f) < 1e-2f) || !std::isfinite(w[12]))
+                        break;
+                    const unsigned char par = e[kOffJointLinks + 1];
+                    if (!(par == 0xFF || par <= i))
+                        break;
+                    ++boneCount;
+                }
+                if (boneCount > 0 && boneCount < kMaxGunJoints) {
+                    float skRoot[16] = {}, skR[9], skLen[3];
+                    float targetRoot[16] = {}, trR[9], trLen[3];
+                    if (TryRead(skRoot, wJoints + kOffJointWorldMatrix, sizeof(skRoot))
+                        && ExtractBasisAndLen(skRoot, skR, skLen)) {
+                        ComputeTargetBone0World(wJoints, targetWorld, targetRoot);
+                        if (ExtractBasisAndLen(targetRoot, trR, trLen)) {
+                            float srRatio = trLen[0] / skLen[0];
+                            if (!std::isfinite(srRatio) || srRatio < 0.25f || srRatio > 4.0f)
+                                srRatio = 1.0f;
+                            float skRT[9], skMove[9];
+                            Transpose3(skR, skRT);
+                            Mul3(skRT, trR, skMove);
+                            const float skPivot[3] = { skRoot[12], skRoot[13], skRoot[14] };
+                            const float skTargetP[3] = { targetRoot[12], targetRoot[13], targetRoot[14] };
+                            for (int i = 0; i < boneCount; ++i) {
+                                float w[16];
+                                if (!TryRead(w, wJoints + i * kJointStride + kOffJointWorldMatrix, sizeof(w))
+                                    || std::fabs(w[15] - 1.0f) > 1e-2f)
+                                    continue;
+                                float rows[9], rlen[3];
+                                bool rok = true;
+                                for (int r = 0; r < 3 && rok; ++r) {
+                                    float v[3] = { w[r * 4], w[r * 4 + 1], w[r * 4 + 2] };
+                                    rlen[r] = Length3(v);
+                                    rok = rlen[r] > 0.005f && Normalise3(v);
+                                    std::memcpy(rows + r * 3, v, sizeof(v));
+                                }
+                                if (!rok)
+                                    continue;
+                                float newRows[9];
+                                Mul3(rows, skMove, newRows);
+                                const float d[3] = { w[12] - skPivot[0], w[13] - skPivot[1], w[14] - skPivot[2] };
+                                float pos[3];
+                                for (int k = 0; k < 3; ++k)
+                                    pos[k] = skTargetP[k] + (d[0] * skMove[k] + d[1] * skMove[3 + k] + d[2] * skMove[6 + k]) * srRatio;
+                                for (int r = 0; r < 3; ++r) {
+                                    const float sl = rlen[r] * srRatio;
+                                    w[r * 4 + 0] = newRows[r * 3 + 0] * sl;
+                                    w[r * 4 + 1] = newRows[r * 3 + 1] * sl;
+                                    w[r * 4 + 2] = newRows[r * 3 + 2] * sl;
+                                }
+                                w[12] = pos[0];
+                                w[13] = pos[1];
+                                w[14] = pos[2];
+                                if (TryWrite(wJoints + i * kJointStride + kOffJointWorldMatrix, w, sizeof(w))) {
+                                    TryWrite(wJoints + i * kJointStride + kOffJointWorldPos, pos, sizeof(pos));
+                                }
+                            }
+                        }
+                    } else {
+                        if (TryWrite(wJoints + kOffJointWorldMatrix, targetWorld, sizeof(targetWorld))) {
+                            TryWrite(wJoints + kOffJointWorldPos, &targetWorld[12], sizeof(float) * 3);
+                        }
+                    }
+                }
+            }
+            shownMask |= ((h.weaponId & 0xFF) << (hi * 8));
+        }
+        static int s_lastHolsterMask = -1;
+        if (shownMask != s_lastHolsterMask) {
+            s_lastHolsterMask = shownMask;
+            Log_Printf("HolsterVis: showing R-sh=0x%02X R-hip=0x%02X L-hip=0x%02X chest=0x%02X",
+                snap.holsters[0].valid ? snap.holsters[0].weaponId : 0,
+                snap.holsters[1].valid ? snap.holsters[1].weaponId : 0,
+                snap.holsters[2].valid ? snap.holsters[2].weaponId : 0,
+                snap.holsters[3].valid ? snap.holsters[3].weaponId : 0);
         }
     }
 

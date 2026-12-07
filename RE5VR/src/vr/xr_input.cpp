@@ -1694,10 +1694,14 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             bool nextCupped = false;
             if (gripInfo.kind == ArmIkWeaponGrip::Cupped) {
                 // Single tight grab zone right at the pistol grip: reject grabs far
-                // behind the slide or out in front of the muzzle.
+                // behind the slide, out in front of the muzzle, or at unnatural wrist angles.
+                const float* Ro = handPose[oi].rot;
+                const float fwdDot = R[6] * Ro[6] + R[7] * Ro[7] + R[8] * Ro[8];
+                const float upDot  = R[3] * Ro[3] + R[4] * Ro[4] + R[5] * Ro[5];
                 accept = dist < kCupOnlyReach
                     && l[2] > -0.06f && l[2] < 0.10f
-                    && along > -0.08f && along < 0.11f;
+                    && along > -0.08f && along < 0.11f
+                    && fwdDot > 0.25f && upDot > -0.15f;
                 nextCupped = true;
             } else if (gripInfo.kind == ArmIkWeaponGrip::Forward) {
                 const bool isShotgun = IsShotgunWeaponId(gripInfo.weaponId);
