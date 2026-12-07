@@ -5676,8 +5676,8 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                                 minX = maxX;
                         }
                         s_hold[0] = std::clamp(rel[0], minX, maxX);
-                        s_hold[1] = haveRef ? std::clamp(barrelYCm - 3.6f, -7.2f, -4.2f) : -5.8f;
-                        s_baseHoldZ = haveRef ? std::clamp(underZCm - 6.8f, -4.5f, 1.5f) : -1.5f;
+                        s_hold[1] = haveRef ? std::clamp(barrelYCm - 8.64f, -13.5f, -8.5f) : -11.04f;
+                        s_baseHoldZ = haveRef ? std::clamp(underZCm - 6.3f, -4.0f, 2.0f) : -1.0f;
                     } else {
                         if (haveRef && barrelLenCm > 18.0f) {
                             minX = -(std::min)(barrelLenCm - 4.0f, 65.0f);
@@ -10159,9 +10159,9 @@ void GetPerWeaponAttachAdjust(const VrHandAttachSnap& snap, const unsigned char*
     float downCm = 0.0f;
     if (!isActiveKnife && matchedHand == snap.gunHandIdx && snap.activeWeaponId == 0x11
         && snap.activeWeapon && object == snap.activeWeapon) {
-        // SIG P226 (wid 0x11): 85% scale, shifted 0.33 in (0.8382 cm) down toward the bottom of the hand.
-        scaleMul = 0.85f;
-        downCm = 0.33f * 2.54f;
+        // SIG P226 (wid 0x11): 90% scale, shifted 0.23 in (0.5842 cm) down toward the bottom of the hand.
+        scaleMul = 0.90f;
+        downCm = 0.23f * 2.54f;
     }
     if (outScaleMul)
         *outScaleMul = scaleMul;
