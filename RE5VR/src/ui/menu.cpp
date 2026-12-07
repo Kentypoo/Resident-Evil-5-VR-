@@ -2040,10 +2040,10 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "the way into aim. The correction is made inside the game's own code, where it cannot be "
                    "overwritten before the frame is drawn.");
         ImGui::BeginDisabled(!s.xrInput.gunLock);
-        changed |= ImGui::SliderFloat("Firing kick, one hand", &s.xrInput.kickOneHanded, 0.0f, 1.0f, "%.2f");
+        changed |= ImGui::SliderFloat("Firing kick, one hand", &s.xrInput.kickOneHanded, 0.0f, 2.0f, "%.2f");
         HelpMarker("How much the gun jumps in your hand when it fires, held one-handed. 1 is the game's full kick, "
                    "0 holds it dead still.");
-        changed |= ImGui::SliderFloat("Firing kick, two hands", &s.xrInput.kickTwoHanded, 0.0f, 1.0f, "%.2f");
+        changed |= ImGui::SliderFloat("Firing kick, two hands", &s.xrInput.kickTwoHanded, 0.0f, 2.0f, "%.2f");
         HelpMarker("The same with your other hand on the gun.");
         ImGui::EndDisabled();
 #if RE5VR_DIAGNOSTICS

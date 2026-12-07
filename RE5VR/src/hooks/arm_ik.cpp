@@ -1690,15 +1690,15 @@ bool GetWeaponRecoilProfile(int wid, bool twoHanded, ArmRecoilProfile& out)
         break;
     }
 
-    if (twoHanded) {
-        out.kickBackCm *= 0.68f;
-        out.kickUpCm *= 0.62f;
-        out.kickPitchDeg *= 0.58f;
-        out.kickRollDeg *= 0.45f;
-        out.maxPitchDeg *= 0.72f;
-        out.maxBackCm *= 0.72f;
-        out.recoverRate *= 1.18f;
-    }
+    (void)twoHanded;
+    // Stronger, punchier recoil across all firearms, keeping two-handed kick equal to one-handed feel.
+    out.kickBackCm *= 1.45f;
+    out.kickUpCm *= 1.45f;
+    out.kickPitchDeg *= 1.45f;
+    out.kickRollDeg *= 1.45f;
+    out.maxPitchDeg *= 1.45f;
+    out.maxBackCm *= 1.45f;
+    out.recoverRate *= 0.90f;
     return true;
 }
 
@@ -1901,7 +1901,7 @@ void StepArmRecoil(const ArmIkBody& body, const XrInputSettings& settings)
     float scale = settings.gunLock
         ? (twoHanded ? settings.kickTwoHanded : settings.kickOneHanded)
         : 1.0f;
-    scale = std::clamp(scale, 0.0f, 1.0f);
+    scale = std::clamp(scale, 0.0f, 2.0f);
 
     const bool inFireAct = haveAct && std::strstr(actName, "weapon_fire") != nullptr;
     const unsigned long long shotMs = XrInput_LastShotMs();
@@ -1954,7 +1954,7 @@ void StepArmRecoil(const ArmIkBody& body, const XrInputSettings& settings)
         g_armRecoil.targetPitchDeg = (std::min)(prof.maxPitchDeg * scale, g_armRecoil.targetPitchDeg + prof.kickPitchDeg * scale);
         const float rollSign = (g_armRecoil.shotCount & 1u) ? 1.0f : -0.6f;
         g_armRecoil.targetRollDeg = std::clamp(g_armRecoil.targetRollDeg + prof.kickRollDeg * rollSign * scale,
-            -8.0f * scale, 8.0f * scale);
+            -12.0f * scale, 12.0f * scale);
         ++g_armRecoil.shotCount;
         g_armRecoil.lastKickMs = nowMs;
     }

@@ -361,7 +361,7 @@ struct XrInputSettings {
     // how much of the jitter gets through. The camera shake is not touched.
     bool steadyHandsFiring = false;
     float kickOneHanded = 0.5f;
-    float kickTwoHanded = 0.15f;
+    float kickTwoHanded = 0.5f;
     // A tap of the gun hand on the top of the other wrist opens the inventory,
     // the way you glance at a watch. Hand to hand needs no head pose and no
     // body yaw, only two tracked controllers, so it is the steadiest gesture
