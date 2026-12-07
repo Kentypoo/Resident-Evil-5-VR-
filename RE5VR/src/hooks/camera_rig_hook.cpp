@@ -13926,9 +13926,103 @@ void UpdateGunMeleeFirstPersonState(const unsigned char* character)
     }
 }
 
+std::atomic<const void*> g_minePlantActiveChar{ nullptr };
+
+bool ReadObjectDtiName(const void* obj, char* out, size_t outSize)
+{
+    if (!out || outSize == 0)
+        return false;
+    out[0] = '\0';
+    if (!obj || reinterpret_cast<uintptr_t>(obj) < 0x10000)
+        return false;
+
+    uintptr_t vt = 0;
+    if (!TryRead(&vt, obj, sizeof(vt)) || !vt)
+        return false;
+
+    uintptr_t fnGetDti = 0;
+    if (!TryRead(&fnGetDti, reinterpret_cast<const void*>(vt + 0x10), sizeof(fnGetDti)) || !fnGetDti)
+        return false;
+
+    unsigned char stub[6] = {};
+    if (!TryRead(stub, reinterpret_cast<const void*>(fnGetDti), sizeof(stub)))
+        return false;
+    // MT Framework GetDTI is: mov eax, <dti>; ret (B8 xx xx xx xx C3)
+    if (stub[0] != 0xB8 || stub[5] != 0xC3)
+        return false;
+
+    uintptr_t dti = 0;
+    std::memcpy(&dti, stub + 1, sizeof(dti));
+    if (!dti)
+        return false;
+
+    uintptr_t namePtr = 0;
+    if (!TryRead(&namePtr, reinterpret_cast<const void*>(dti + 4), sizeof(namePtr)) || !namePtr)
+        return false;
+
+    char buf[96] = {};
+    const size_t toRead = (outSize - 1) < (sizeof(buf) - 1) ? (outSize - 1) : (sizeof(buf) - 1);
+    if (toRead == 0 || !TryRead(buf, reinterpret_cast<const void*>(namePtr), toRead))
+        return false;
+    buf[toRead] = '\0';
+    std::memcpy(out, buf, toRead + 1);
+    return out[0] != '\0';
+}
+
+bool IsLandMineWeaponActive(const unsigned char* character)
+{
+    if (!character)
+        return false;
+    if (ReadCharacterEquippedWeaponId(character) == 0x0A)
+        return true;
+
+    const void* activeWeapon = nullptr;
+    if (!TryRead(&activeWeapon, character + 0x2634, sizeof(activeWeapon)) || !activeWeapon)
+        return false;
+
+    char dtiName[96] = {};
+    if (!ReadObjectDtiName(activeWeapon, dtiName, sizeof(dtiName)))
+        return false;
+    return ContainsCaseInsensitive(dtiName, "uWp0a") || ContainsCaseInsensitive(dtiName, "uWpMine");
+}
+
+bool IsPlantingLandMine(const unsigned char* character)
+{
+    if (!character)
+        return false;
+
+    char actName[96] = {};
+    const bool haveAct = ReadPlayerActionName(character, actName, sizeof(actName));
+    const bool isFireAct = haveAct && (std::strstr(actName, "weapon_fire") != nullptr);
+    if (!isFireAct) {
+        if (g_minePlantActiveChar.load(std::memory_order_relaxed) == character) {
+            const void* prev = character;
+            if (g_minePlantActiveChar.compare_exchange_strong(prev, nullptr, std::memory_order_acq_rel)) {
+                Log_Printf("CameraRig: land mine plant ended -> returning to 1st person (%s)",
+                    haveAct ? actName : "unknown");
+            }
+        }
+        return false;
+    }
+
+    if (IsLandMineWeaponActive(character)) {
+        const void* prev = g_minePlantActiveChar.exchange(character, std::memory_order_acq_rel);
+        if (prev != character) {
+            Log_Printf("CameraRig: land mine plant active (%s) -> forcing 3rd person", actName);
+        }
+        return true;
+    }
+
+    return g_minePlantActiveChar.load(std::memory_order_acquire) == character;
+}
+
 bool CameraRigHook_IsThirdPersonAction(const unsigned char* character)
 {
-    if (!g_thirdPersonActions.load(std::memory_order_relaxed) || !character)
+    if (!character)
+        return false;
+    if (IsPlantingLandMine(character))
+        return true;
+    if (!g_thirdPersonActions.load(std::memory_order_relaxed))
         return false;
     const ActionClassFlags af = GetPlayerActionFlags(character);
     if (!af.valid)
@@ -13954,13 +14048,14 @@ bool CameraRigHook_IsThirdPersonAction(const unsigned char* character)
 
 bool CameraRigHook_IsCurrentPlayerInThirdPersonAction()
 {
-    if (!g_enabled || !g_vrActive.load(std::memory_order_relaxed)
-        || !g_thirdPersonActions.load(std::memory_order_relaxed))
+    if (!g_enabled || !g_vrActive.load(std::memory_order_relaxed))
         return false;
     const unsigned char* controller = g_playerController;
     unsigned char* character = nullptr;
     if (controller && TryRead(&character, controller + kOffControllerCharacter, sizeof(character)) && character)
         return CameraRigHook_IsThirdPersonAction(character);
+    if (!g_thirdPersonActions.load(std::memory_order_relaxed))
+        return false;
     return g_playerInThirdPersonAction.load(std::memory_order_relaxed);
 }
 

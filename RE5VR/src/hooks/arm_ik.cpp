@@ -5599,6 +5599,24 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             }
         }
 
+        // Compute normalized shoulder->target arm direction to avoid pole collinearity
+        // when the player lowers their arms straight down by their sides.
+        float armVec[3] = { 0.0f, 0.0f, 0.0f };
+        bool haveArmVec = false;
+        {
+            float poleShoulder[3] = {};
+            if (JointWorldPos(body.joints, arm.shoulder, poleShoulder)) {
+                Sub3(target, poleShoulder, armVec);
+                haveArmVec = Normalise3(armVec);
+            }
+        }
+        // When the arm hangs downward by the sides, a downward pole becomes collinear
+        // with the arm vector and causes perp / hingeAxis to spin up to 180 deg, twisting
+        // the elbow. Smoothly rotate the pole to point backward and slightly outward
+        // (perpendicular to a hanging arm) as the arm points downward.
+        const float downDot = haveArmVec ? -Dot3(armVec, up) : 0.0f;
+        const float armDown = std::clamp((downDot - 0.35f) / 0.50f, 0.0f, 1.0f);
+
         // Elbows naturally hang down, a little out and behind the hand; when the
         // player rolls their palms face-down at chest height, flare the elbow
         // pole outward so the elbows rise level with the palms.
@@ -5609,17 +5627,29 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         }
         const float chestHeight = std::clamp((handLocalY + 0.55f) / 0.20f, 0.0f, 1.0f);
         const float flare = palmDown * chestHeight;
-        const float poleDown = (std::max)(0.12f, 1.0f - 0.88f * flare);
-        const float poleOut = 0.35f + 0.85f * flare;
-        const float poleBack = 0.25f + 0.20f * flare;
+        float poleDown = (std::max)(0.12f, 1.0f - 0.88f * flare);
+        float poleOut = 0.35f + 0.85f * flare;
+        float poleBack = 0.25f + 0.20f * flare;
+        poleDown *= (1.0f - armDown);
+        poleOut = poleOut * (1.0f - armDown) + 0.50f * armDown;
+        poleBack = poleBack * (1.0f - armDown) + 0.85f * armDown;
         float pole[3];
         for (int i = 0; i < 3; ++i)
             pole[i] = -up[i] * poleDown + right[i] * (outward * poleOut) - forward[i] * poleBack;
         Normalise3(pole);
         if (haveTrackedPole) {
-            for (int i = 0; i < 3; ++i)
-                pole[i] = trackedPoleWorld[i] * 0.80f + pole[i] * 0.20f;
-            Normalise3(pole);
+            // Fade out hardware shoulder->elbow pole when the arm is nearly straight
+            // so a collinear upper-arm vector never re-introduces elbow twist.
+            float trackW = 0.80f;
+            if (haveArmVec) {
+                const float trackPerp = 1.0f - std::fabs(Dot3(trackedPoleWorld, armVec));
+                trackW *= std::clamp((trackPerp - 0.08f) / 0.20f, 0.0f, 1.0f);
+            }
+            if (trackW > 0.001f) {
+                for (int i = 0; i < 3; ++i)
+                    pole[i] = trackedPoleWorld[i] * trackW + pole[i] * (1.0f - trackW);
+                Normalise3(pole);
+            }
         }
 
         float savedCtrlWorld[9] = {};
