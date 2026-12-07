@@ -1,4 +1,4 @@
-# Resident Evil 5 VR (Kentypoo Fork — WIP)
+# Resident Evil 5 VR (Kentyo Fork — WIP)
 
 **Work in Progress (WIP)** fork of [**SpreadTheBirb/ResidentEvil5VR**](https://github.com/SpreadTheBirb/ResidentEvil5VR) (`v0.5.0a`) for Resident Evil 5 (`re5dx9.exe`, 32-bit DX9).
 
