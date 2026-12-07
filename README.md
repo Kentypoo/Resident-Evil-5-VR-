@@ -1,9 +1,8 @@
 # Resident Evil 5 VR (Kentyo Fork — WIP)
 
-**Work in Progress (WIP)** fork of [**SpreadTheBirb/ResidentEvil5VR**](https://github.com/SpreadTheBirb/ResidentEvil5VR) (`v0.5.0a`) for Resident Evil 5 (`re5dx9.exe`, 32-bit DX9).
+**Work in Progress (WIP)** fork of [**SpreadTheBirb/ResidentEvil5VR**](https://github.com/SpreadTheBirb/ResidentEvil5VR) (`v0.5.0a`) for Resident Evil 5 
 
 [![Support on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/kentyo)
-*Want to help cover the AI/dev bill? Toss a tip on [Ko-fi](https://ko-fi.com/kentyo)!*
 
 ## Install
 1. Download **`RE5VR-Kentypoo-Full-VR.zip`** from **[Releases](../../releases)** and extract all 6 files into `...\Steam\steamapps\common\Resident Evil 5\` next to `re5dx9.exe`.
