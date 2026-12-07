@@ -5137,7 +5137,6 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     static float s_prevRoomDx = 0.0f;
     static float s_prevRoomDz = 0.0f;
     static bool s_prevLeanValid = false;
-    static unsigned long long s_prevWalkMs = 0;
     static unsigned long long s_lastWeaponOrAimMs = 0;
     static unsigned long long s_lastStickMs = 0;
     static float s_prevPosY = 0.0f;
@@ -5321,7 +5320,6 @@ void UpdateRoomscaleCapsule(unsigned char* character)
 
     if (!haveLean) {
         s_prevLeanValid = false;
-        s_prevWalkMs = 0;
         return;
     }
 
@@ -5329,21 +5327,15 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         s_prevRoomDx = roomDx;
         s_prevRoomDz = roomDz;
         s_prevLeanValid = true;
-        s_prevWalkMs = nowHook;
     } else {
         // Physical walk delta in room tracking space:
         const float dWalkX = roomDx - s_prevRoomDx;
         const float dWalkZ = roomDz - s_prevRoomDz;
         s_prevRoomDx = roomDx;
         s_prevRoomDz = roomDz;
-        const float dtWalk = (s_prevWalkMs && nowHook > s_prevWalkMs)
-            ? std::clamp(static_cast<float>(nowHook - s_prevWalkMs) * 0.001f, 0.008f, 0.080f)
-            : 0.014f;
-        s_prevWalkMs = nowHook;
-        const float maxStepCm = std::clamp(dtWalk * 420.0f, 7.5f, 22.0f);
-        if (dWalkX * dWalkX + dWalkZ * dWalkZ <= maxStepCm * maxStepCm) {
+        if (dWalkX * dWalkX + dWalkZ * dWalkZ <= 45.0f * 45.0f) {
             // Project genuine physical step into world space using current heading;
-            // larger jumps (> 4.2 m/s dt-scaled) are OVRAS space turns / redirected-walking snaps and are ignored.
+            // larger jumps (> 45cm/frame) are OVRAS space turns / redirected-walking snaps and are ignored.
             const float walkWorldX = bRight[0] * dWalkX + bFwd[0] * dWalkZ;
             const float walkWorldZ = bRight[2] * dWalkX + bFwd[2] * dWalkZ;
             g_rsWorldX += walkWorldX;
@@ -13262,7 +13254,7 @@ void CameraRigHook_OnEndScene()
     if (g_headFollow.load(std::memory_order_relaxed) || nowMs - s_lastVrCheckMs >= 100) {
         s_lastVrCheckMs = nowMs;
         XRBridgeEyeView left, right;
-        const bool haveViews = VRBridge_GetEyeViews(left, right);
+        const bool haveViews = StereoTest_GetFrameEyeViews(left, right) || VRBridge_GetEyeViews(left, right);
         g_vrActive.store(haveViews, std::memory_order_relaxed);
         if (haveViews)
             PublishHeadForward(left.rotationDelta);

@@ -48,6 +48,7 @@ constexpr uintptr_t kOffRegisterContact        = 0x00868ac0; // RVA: 0x00c68ac0 
 constexpr uintptr_t kOffObjAdjApply            = 0x00867640; // RVA: 0x00c67640 - 0x00400000
 constexpr uintptr_t kOffPlayerVtable0          = 0x0077fdf0; // RVA: 0x00b7fdf0 - 0x00400000
 constexpr uintptr_t kOffHavokUpdate            = 0x00908060; // sHavok::update (ret 0)
+constexpr uintptr_t kOffHavokProcessShapeQueries = 0x003790E0; // sHavok::processShapeQueries (0x007790E0)
 constexpr uintptr_t kOffHavokTlsSlot           = 0x00e0c7c4; // Havok TLS index slot
 constexpr uintptr_t kOffHavokWorldLock         = 0x00938350; // hkpWorld::lock
 constexpr uintptr_t kOffHavokWorldUnlock       = 0x00937130; // hkpWorld::unlock
@@ -94,6 +95,7 @@ typedef void(__fastcall* RegisterContact_t)(void* thisNode, void* edxUnused, voi
 typedef unsigned char(__fastcall* ObjAdjApply_t)(void* thisObjAdj, void* edxUnused, float* pos,
     const float* prevPos, unsigned char useDelta, unsigned char allowY);
 typedef void(__fastcall* HavokUpdate_t)(void* sHavok, void* edxUnused);
+typedef void(__fastcall* HavokProcessShapeQueries_t)(void* sHavok, void* edxUnused);
 typedef void(__fastcall* HavokWorldLock_t)(void* world, void* edxUnused);
 typedef void(__fastcall* HavokWorldUnlock_t)(void* world, void* edxUnused);
 typedef void(__fastcall* HavokEntityActivate_t)(void* entity, void* edxUnused);
@@ -125,6 +127,7 @@ typedef void(__fastcall* PlayMaterialSe_t)(void* sMatSe, void* edxUnused, uint32
 static RegisterContact_t g_origRegisterContact = nullptr;
 static ObjAdjApply_t g_origObjAdjApply = nullptr;
 static HavokUpdate_t g_origHavokUpdate = nullptr;
+static HavokProcessShapeQueries_t g_origHavokProcessShapeQueries = nullptr;
 static HavokWorldLock_t g_worldLock = nullptr;
 static HavokWorldUnlock_t g_worldUnlock = nullptr;
 static HavokEntityActivate_t g_entityActivate = nullptr;
@@ -354,6 +357,7 @@ static bool IsPhysicsPropUnit(void* unit)
     if (IsNonMovableArchitecturalUnit(unit))
         return false;
     return IsPushableUOmHavok(unit)
+        || UnitInheritsFromDtiNamePtr(unit, kOffUOmHavokDtiNamePtr)
         || UnitInheritsFromDtiNamePtr(unit, kOffUOmBreakDtiNamePtr);
 }
 
@@ -370,6 +374,48 @@ static UOmBreakHit_t GetPileOrRollHitFn(void* unit, bool requireUnexposed)
     if (requireUnexposed && *reinterpret_cast<const uint8_t*>(static_cast<const unsigned char*>(unit) + 0x19E0) != 0)
         return nullptr;
     return reinterpret_cast<UOmBreakHit_t>(fn65);
+}
+
+alignas(16) static const float kIdentityHkTransform[16] = {
+    1.0f, 0.0f, 0.0f, 0.0f,
+    0.0f, 1.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 1.0f, 0.0f,
+    0.0f, 0.0f, 0.0f, 0.0f
+};
+
+static bool ReadRbBasis(const unsigned char* rb, float B[3][3], float T[3])
+{
+    if (!rb)
+        return false;
+    for (int a = 0; a < 3; ++a) {
+        const float* row = reinterpret_cast<const float*>(rb + 0xE0 + a * 0x10);
+        B[a][0] = row[0];
+        B[a][1] = row[1];
+        B[a][2] = row[2];
+        const float lenSq = B[a][0] * B[a][0] + B[a][1] * B[a][1] + B[a][2] * B[a][2];
+        if (!std::isfinite(B[a][0]) || !std::isfinite(B[a][1]) || !std::isfinite(B[a][2])
+            || lenSq < 0.72f || lenSq > 1.32f)
+            return false;
+    }
+    const float* tr = reinterpret_cast<const float*>(rb + 0x110);
+    T[0] = tr[0];
+    T[1] = tr[1];
+    T[2] = tr[2];
+    return std::isfinite(T[0]) && std::isfinite(T[1]) && std::isfinite(T[2]);
+}
+
+static bool GetShapeLocalObb(void* shape, const uintptr_t* shapeVtbl, HkAabbPod& outLocal)
+{
+    if (!shape || !shapeVtbl)
+        return false;
+    reinterpret_cast<HavokShapeGetAabb_t>(shapeVtbl[7])(shape, nullptr, kIdentityHkTransform, 0.0f, &outLocal);
+    if (!IsFinite3(outLocal.min) || !IsFinite3(outLocal.max))
+        return false;
+    for (int k = 0; k < 3; ++k) {
+        if (outLocal.min[k] > outLocal.max[k] || (outLocal.max[k] - outLocal.min[k]) > 8.0f)
+            return false;
+    }
+    return true;
 }
 
 static bool ComputeClosestAabbContact(const PushPrimitive& prim, const HkAabbPod& aabb, float maxRadius,
@@ -455,7 +501,29 @@ static bool ComputeClosestAabbContact(const PushPrimitive& prim, const HkAabbPod
     return true;
 }
 
-static void EvaluatePusherOnAabb(const PushPrimitive& prim, const HkAabbPod& aabb, const float com[3],
+static bool ComputeClosestObbContact(const PushPrimitive& prim, const float B[3][3], const float T[3],
+    const HkAabbPod& localAabb, float maxRadius, float outPushN[3], float outCp[3], float outVPusher[3],
+    float* outPenetration)
+{
+    PushPrimitive localPrim = prim;
+    const float da[3] = { prim.a[0] - T[0], prim.a[1] - T[1], prim.a[2] - T[2] };
+    const float db[3] = { prim.b[0] - T[0], prim.b[1] - T[1], prim.b[2] - T[2] };
+    for (int k = 0; k < 3; ++k) {
+        localPrim.a[k] = da[0] * B[k][0] + da[1] * B[k][1] + da[2] * B[k][2];
+        localPrim.b[k] = db[0] * B[k][0] + db[1] * B[k][1] + db[2] * B[k][2];
+    }
+    float localN[3] = {}, localCp[3] = {};
+    if (!ComputeClosestAabbContact(localPrim, localAabb, maxRadius, localN, localCp, outVPusher, outPenetration))
+        return false;
+    for (int i = 0; i < 3; ++i) {
+        outPushN[i] = localN[0] * B[0][i] + localN[1] * B[1][i] + localN[2] * B[2][i];
+        outCp[i] = T[i] + localCp[0] * B[0][i] + localCp[1] * B[1][i] + localCp[2] * B[2][i];
+    }
+    return true;
+}
+
+static void EvaluatePusherOnAabb(const PushPrimitive& prim, const HkAabbPod& aabb, bool useObb,
+    const float B[3][3], const float T[3], const HkAabbPod& localAabb, const float com[3],
     const float linVel[3], const float angVel[3], float invMass, bool* outHit, float outImp[4], float outPt[4],
     float* outDvMag, float outBestCp[3], float outHitNormal[3], float* outPusherSpeed)
 {
@@ -465,7 +533,10 @@ static void EvaluatePusherOnAabb(const PushPrimitive& prim, const HkAabbPod& aab
 
     float pushN[3] = {}, bestCp[3] = {}, vPusher[3] = {};
     float penetration = 0.0f;
-    if (!ComputeClosestAabbContact(prim, aabb, prim.radius, pushN, bestCp, vPusher, &penetration))
+    const bool contacted = useObb
+        ? ComputeClosestObbContact(prim, B, T, localAabb, prim.radius, pushN, bestCp, vPusher, &penetration)
+        : ComputeClosestAabbContact(prim, aabb, prim.radius, pushN, bestCp, vPusher, &penetration);
+    if (!contacted)
         return;
 
     const float rVec[3] = { bestCp[0] - com[0], bestCp[1] - com[1], bestCp[2] - com[2] };
@@ -480,7 +551,9 @@ static void EvaluatePusherOnAabb(const PushPrimitive& prim, const HkAabbPod& aab
         vPusher[2] - vBody[2]
     };
     const float vRelN = vRel[0] * pushN[0] + vRel[1] * pushN[1] + vRel[2] * pushN[2];
-    const float vSep = std::clamp(penetration * 8.0f, 0.0f, 2.2f);
+    if (vRelN <= 0.05f && penetration < 0.010f)
+        return;
+    const float vSep = std::clamp(penetration * 2.5f, 0.0f, 0.65f);
     const float dvN = std::clamp((vRelN > 0.0f ? vRelN * 1.15f : 0.0f) + vSep, 0.0f, 7.5f);
 
     float vTan[3] = {
@@ -539,7 +612,7 @@ static void EvaluatePusherBreakOnAabb(const PushPrimitive& prim, const HkAabbPod
 
     float pushN[3] = {}, bestCp[3] = {}, vPusher[3] = {};
     float penetration = 0.0f;
-    if (!ComputeClosestAabbContact(prim, aabb, prim.radius + 0.025f, pushN, bestCp, vPusher, &penetration))
+    if (!ComputeClosestAabbContact(prim, aabb, prim.radius + 0.012f, pushN, bestCp, vPusher, &penetration))
         return;
 
     const float spd = std::sqrt(vPusher[0] * vPusher[0] + vPusher[1] * vPusher[1] + vPusher[2] * vPusher[2]);
@@ -800,6 +873,11 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
                     if (badAabb)
                         continue;
 
+                    float rbB[3][3] = {};
+                    float rbT[3] = {};
+                    HkAabbPod localAabb = {};
+                    const bool useObb = ReadRbBasis(rb, rbB, rbT) && GetShapeLocalObb(shape, shapeVtbl, localAabb);
+
                     PushHitPod best = {};
                     best.rb = rbVoid;
                     best.userData = userData;
@@ -819,8 +897,8 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
                         float candWpt[3] = {};
                         float candNorm[3] = {};
                         float candSpd = 0.0f;
-                        EvaluatePusherOnAabb(prims[p], aabb, com, linVel, angVel, invMass, &gotHit, candImp, candPt,
-                            &candDv, candWpt, candNorm, &candSpd);
+                        EvaluatePusherOnAabb(prims[p], aabb, useObb, rbB, rbT, localAabb, com, linVel, angVel, invMass,
+                            &gotHit, candImp, candPt, &candDv, candWpt, candNorm, &candSpd);
                         if (gotHit && candDv > best.dvMag) {
                             best.dvMag = candDv;
                             best.pusherSpeed = candSpd;
@@ -1015,11 +1093,17 @@ struct OffHandHeldProp {
     void* rb = nullptr;
     void* world = nullptr;
     float localOffset[3] = {};
-    float prevRot[9] = {};
+    float localRelRot[9] = {};
+    float prevHandRot[9] = {};
     bool haveRot = false;
     ULONGLONG lastTickMs = 0;
     float smoothVelM[3] = {};
     bool haveSmoothVel = false;
+    static constexpr int kVelHistLen = 6;
+    float velHist[kVelHistLen][3] = {};
+    ULONGLONG velHistMs[kVelHistLen] = {};
+    int velHistHead = 0;
+    int velHistCount = 0;
 };
 
 static OffHandHeldProp g_heldProp = {};
@@ -1124,15 +1208,19 @@ static bool FindRigidBodyInWorldLocked(void* world, void* targetRb, uint8_t* out
 }
 
 static bool FindNearestGrabbableRbLocked(void* world, void* attacker, const float palmMeters[3], void** outRb,
-    uint8_t* outMtype, void** outUserData, float outCom[3], HkAabbPod* outAabb = nullptr)
+    uint8_t* outMtype, void** outUserData, float outCom[3], HkAabbPod* outAabb = nullptr,
+    float outGrabWorldPt[3] = nullptr, float outBodyBasis[3][3] = nullptr, bool* outHaveBodyBasis = nullptr)
 {
-    constexpr float kGrabRadiusSq = 0.26f * 0.26f;
+    constexpr float kGrabRadiusSq = 0.035f * 0.035f;
     float bestD2 = kGrabRadiusSq;
     void* bestRb = nullptr;
     uint8_t bestMtype = 0;
     void* bestUserData = nullptr;
     float bestCom[3] = {};
     HkAabbPod bestAabb = {};
+    float bestGrabPt[3] = { palmMeters[0], palmMeters[1], palmMeters[2] };
+    float bestBasis[3][3] = {};
+    bool bestHaveBasis = false;
 
     __try {
         const unsigned char* w = static_cast<const unsigned char*>(world);
@@ -1204,33 +1292,82 @@ static bool FindNearestGrabbableRbLocked(void* world, void* attacker, const floa
                         || !IsValidHavokCodePtr(shapeVtbl[7]))
                         continue;
 
-                    alignas(16) HkAabbPod aabb = {};
-                    reinterpret_cast<HavokShapeGetAabb_t>(shapeVtbl[7])(shape, nullptr, rb + 0xE0, 0.0f, &aabb);
-                    if (!IsFinite3(aabb.min) || !IsFinite3(aabb.max))
-                        continue;
-                    bool bad = false;
-                    for (int k = 0; k < 3; ++k) {
-                        if (aabb.min[k] > aabb.max[k] || (aabb.max[k] - aabb.min[k]) > 5.0f) {
-                            bad = true;
-                            break;
+                    float B[3][3] = {};
+                    float T[3] = {};
+                    HkAabbPod localAabb = {};
+                    const bool haveBasis = ReadRbBasis(rb, B, T);
+                    const bool useObb = haveBasis && GetShapeLocalObb(shape, shapeVtbl, localAabb);
+
+                    float d2 = 1e9f;
+                    HkAabbPod candAabb = {};
+                    float candGrabPt[3] = { palmMeters[0], palmMeters[1], palmMeters[2] };
+                    if (useObb) {
+                        const float dp[3] = { palmMeters[0] - T[0], palmMeters[1] - T[1], palmMeters[2] - T[2] };
+                        float palmLocal[3] = {};
+                        for (int k = 0; k < 3; ++k)
+                            palmLocal[k] = dp[0] * B[k][0] + dp[1] * B[k][1] + dp[2] * B[k][2];
+                        d2 = DistSqPointToAabb(palmLocal, localAabb);
+                        if (d2 <= bestD2) {
+                            float cpLocal[3] = {
+                                std::clamp(palmLocal[0], localAabb.min[0], localAabb.max[0]),
+                                std::clamp(palmLocal[1], localAabb.min[1], localAabb.max[1]),
+                                std::clamp(palmLocal[2], localAabb.min[2], localAabb.max[2])
+                            };
+                            for (int i = 0; i < 3; ++i)
+                                candGrabPt[i] = T[i] + cpLocal[0] * B[0][i] + cpLocal[1] * B[1][i] + cpLocal[2] * B[2][i];
+                            candAabb = localAabb;
+                        }
+                    } else {
+                        alignas(16) HkAabbPod aabb = {};
+                        reinterpret_cast<HavokShapeGetAabb_t>(shapeVtbl[7])(shape, nullptr, rb + 0xE0, 0.0f, &aabb);
+                        if (!IsFinite3(aabb.min) || !IsFinite3(aabb.max))
+                            continue;
+                        bool bad = false;
+                        for (int k = 0; k < 3; ++k) {
+                            if (aabb.min[k] > aabb.max[k] || (aabb.max[k] - aabb.min[k]) > 5.0f) {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        if (bad)
+                            continue;
+                        d2 = DistSqPointToAabb(palmMeters, aabb);
+                        if (d2 <= bestD2) {
+                            for (int k = 0; k < 3; ++k)
+                                candGrabPt[k] = std::clamp(palmMeters[k], aabb.min[k], aabb.max[k]);
+                            candAabb = aabb;
                         }
                     }
-                    if (bad)
-                        continue;
 
-                    const float d2 = DistSqPointToAabb(palmMeters, aabb);
                     if (d2 <= bestD2) {
                         bestD2 = d2;
                         bestRb = rbVoid;
                         bestMtype = mtype;
                         bestUserData = userData;
-                        bestCom[0] = (isWakeable && com == reinterpret_cast<const float*>(rb + 0x110))
-                            ? (aabb.min[0] + aabb.max[0]) * 0.5f : com[0];
-                        bestCom[1] = (isWakeable && com == reinterpret_cast<const float*>(rb + 0x110))
-                            ? (aabb.min[1] + aabb.max[1]) * 0.5f : com[1];
-                        bestCom[2] = (isWakeable && com == reinterpret_cast<const float*>(rb + 0x110))
-                            ? (aabb.min[2] + aabb.max[2]) * 0.5f : com[2];
-                        bestAabb = aabb;
+                        if (isWakeable && com == reinterpret_cast<const float*>(rb + 0x110)) {
+                            if (useObb) {
+                                const float midL[3] = {
+                                    (localAabb.min[0] + localAabb.max[0]) * 0.5f,
+                                    (localAabb.min[1] + localAabb.max[1]) * 0.5f,
+                                    (localAabb.min[2] + localAabb.max[2]) * 0.5f
+                                };
+                                for (int i = 0; i < 3; ++i)
+                                    bestCom[i] = T[i] + midL[0] * B[0][i] + midL[1] * B[1][i] + midL[2] * B[2][i];
+                            } else {
+                                bestCom[0] = (candAabb.min[0] + candAabb.max[0]) * 0.5f;
+                                bestCom[1] = (candAabb.min[1] + candAabb.max[1]) * 0.5f;
+                                bestCom[2] = (candAabb.min[2] + candAabb.max[2]) * 0.5f;
+                            }
+                        } else {
+                            bestCom[0] = com[0];
+                            bestCom[1] = com[1];
+                            bestCom[2] = com[2];
+                        }
+                        bestAabb = candAabb;
+                        std::memcpy(bestGrabPt, candGrabPt, sizeof(bestGrabPt));
+                        bestHaveBasis = haveBasis;
+                        if (haveBasis)
+                            std::memcpy(bestBasis, B, sizeof(bestBasis));
                     }
                 }
             }
@@ -1247,6 +1384,12 @@ static bool FindNearestGrabbableRbLocked(void* world, void* attacker, const floa
     std::memcpy(outCom, bestCom, sizeof(bestCom));
     if (outAabb)
         *outAabb = bestAabb;
+    if (outGrabWorldPt)
+        std::memcpy(outGrabWorldPt, bestGrabPt, sizeof(bestGrabPt));
+    if (outBodyBasis && bestHaveBasis)
+        std::memcpy(outBodyBasis, bestBasis, sizeof(bestBasis));
+    if (outHaveBodyBasis)
+        *outHaveBodyBasis = bestHaveBasis;
     return true;
 }
 
@@ -1285,7 +1428,32 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
                 handOk ? geom.handVel[armIdx][1] * 0.01f : 0.0f,
                 handOk ? geom.handVel[armIdx][2] * 0.01f : 0.0f
             };
-            const float* relVel = g_heldProp.haveSmoothVel ? g_heldProp.smoothVelM : handVelM;
+            float peakVel[3] = {
+                g_heldProp.haveSmoothVel ? g_heldProp.smoothVelM[0] : handVelM[0],
+                g_heldProp.haveSmoothVel ? g_heldProp.smoothVelM[1] : handVelM[1],
+                g_heldProp.haveSmoothVel ? g_heldProp.smoothVelM[2] : handVelM[2]
+            };
+            float peakSpdSq = peakVel[0] * peakVel[0] + peakVel[1] * peakVel[1] + peakVel[2] * peakVel[2];
+            const float handSpdSq = handVelM[0] * handVelM[0] + handVelM[1] * handVelM[1] + handVelM[2] * handVelM[2];
+            if (handSpdSq > peakSpdSq) {
+                peakSpdSq = handSpdSq;
+                std::memcpy(peakVel, handVelM, sizeof(peakVel));
+            }
+            const ULONGLONG releaseNow = GetTickCount64();
+            const int histCount = (std::min)(g_heldProp.velHistCount, OffHandHeldProp::kVelHistLen);
+            for (int hi = 0; hi < histCount; ++hi) {
+                if (releaseNow - g_heldProp.velHistMs[hi] <= 90ull) {
+                    const float* hv = g_heldProp.velHist[hi];
+                    const float hvSq = hv[0] * hv[0] + hv[1] * hv[1] + hv[2] * hv[2];
+                    if (hvSq > peakSpdSq) {
+                        peakSpdSq = hvSq;
+                        peakVel[0] = hv[0];
+                        peakVel[1] = hv[1];
+                        peakVel[2] = hv[2];
+                    }
+                }
+            }
+            const float peakSpd = std::sqrt(peakSpdSq);
             g_worldLock(world, nullptr);
             uint8_t mtype = 0;
             void* userData = nullptr;
@@ -1297,26 +1465,24 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
                         float* linVel = reinterpret_cast<float*>(rb + 0x1A0);
                         float* angVel = reinterpret_cast<float*>(rb + 0x1B0);
                         if (IsFinite3(linVel) && IsFinite3(angVel)) {
-                            const float spd = std::sqrt(
-                                relVel[0] * relVel[0] + relVel[1] * relVel[1] + relVel[2] * relVel[2]);
-                            if (spd < 0.20f) {
+                            if (peakSpd < 0.25f) {
                                 // Gentle release/stack: settle velocity so placed objects don't bounce or tip.
-                                linVel[0] = relVel[0] * 0.25f;
-                                linVel[1] = (std::min)(relVel[1] * 0.25f, 0.05f);
-                                linVel[2] = relVel[2] * 0.25f;
+                                linVel[0] = peakVel[0] * 0.25f;
+                                linVel[1] = (std::min)(peakVel[1] * 0.25f, 0.05f);
+                                linVel[2] = peakVel[2] * 0.25f;
                                 angVel[0] *= 0.20f;
                                 angVel[1] *= 0.20f;
                                 angVel[2] *= 0.20f;
                             } else {
-                                const float scale = (spd < 0.45f)
-                                    ? (0.25f + (spd - 0.20f) / 0.25f * 0.75f)
-                                    : 1.0f;
-                                float vx = relVel[0] * scale;
-                                float vy = relVel[1] * scale;
-                                float vz = relVel[2] * scale;
+                                const float tBoost = std::clamp((peakSpd - 0.25f) / 0.60f, 0.0f, 1.0f);
+                                const float scale = 0.60f + tBoost * 1.30f;
+                                float vx = peakVel[0] * scale;
+                                float vz = peakVel[2] * scale;
+                                const float horizSpd = std::sqrt(vx * vx + vz * vz);
+                                float vy = peakVel[1] * scale + (std::min)(horizSpd * 0.12f, 1.8f);
                                 const float vMag = std::sqrt(vx * vx + vy * vy + vz * vz);
-                                if (vMag > 14.0f) {
-                                    const float s = 14.0f / vMag;
+                                if (vMag > 24.0f) {
+                                    const float s = 24.0f / vMag;
                                     vx *= s;
                                     vy *= s;
                                     vz *= s;
@@ -1324,8 +1490,16 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
                                 linVel[0] = vx;
                                 linVel[1] = vy;
                                 linVel[2] = vz;
-                                if (spd >= 0.80f)
-                                    throwPulse = std::clamp(spd * 0.06f, 0.06f, 0.30f);
+                                const float wMag = std::sqrt(angVel[0] * angVel[0] + angVel[1] * angVel[1]
+                                    + angVel[2] * angVel[2]);
+                                if (wMag > 12.0f) {
+                                    const float ws = 12.0f / wMag;
+                                    angVel[0] *= ws;
+                                    angVel[1] *= ws;
+                                    angVel[2] *= ws;
+                                }
+                                if (peakSpd >= 0.65f)
+                                    throwPulse = std::clamp(peakSpd * 0.08f, 0.08f, 0.40f);
                             }
                             g_entityActivate(g_heldProp.rb, nullptr);
                         }
@@ -1362,9 +1536,12 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
         void* userData = nullptr;
         float candCom[3] = {};
         HkAabbPod candAabb = {};
+        float candGrabPt[3] = { palmM[0], palmM[1], palmM[2] };
+        float candBodyBasis[3][3] = {};
+        bool haveBodyBasis = false;
         g_worldLock(world, nullptr);
         const bool found = FindNearestGrabbableRbLocked(world, attacker, palmM, &candRb, &mtype, &userData, candCom,
-            &candAabb);
+            &candAabb, candGrabPt, candBodyBasis, &haveBodyBasis);
         if (found) {
             if ((mtype == 6 || mtype == 7) && attacker && g_havokBaseHit && IsPushableUOmHavok(userData)) {
                 alignas(16) float wakeImp[4] = { 0.0f, 0.25f, 0.0f, 0.0f };
@@ -1377,45 +1554,17 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
         g_worldUnlock(world, nullptr);
 
         if (found) {
-            constexpr float kHandClearance = 0.04f;
-            float eMin[3] = {};
-            float eMax[3] = {};
-            bool insideBox = true;
-            for (int k = 0; k < 3; ++k) {
-                eMin[k] = candAabb.min[k] - kHandClearance;
-                eMax[k] = candAabb.max[k] + kHandClearance;
-                if (palmM[k] < eMin[k] || palmM[k] > eMax[k])
-                    insideBox = false;
+            float off[3] = { candCom[0] - candGrabPt[0], candCom[1] - candGrabPt[1], candCom[2] - candGrabPt[2] };
+            const float rawLen = std::sqrt(off[0] * off[0] + off[1] * off[1] + off[2] * off[2]);
+            if (rawLen > 0.06f) {
+                const float s = (rawLen - 0.015f) / rawLen;
+                off[0] *= s;
+                off[1] *= s;
+                off[2] *= s;
             }
-            float grabPt[3] = {
-                std::clamp(palmM[0], eMin[0], eMax[0]),
-                std::clamp(palmM[1], eMin[1], eMax[1]),
-                std::clamp(palmM[2], eMin[2], eMax[2])
-            };
-            if (insideBox) {
-                int bestAxis = 0;
-                float bestFaceVal = eMin[0];
-                float bestFaceDist = FLT_MAX;
-                for (int k = 0; k < 3; ++k) {
-                    const float dMin = palmM[k] - eMin[k];
-                    const float dMax = eMax[k] - palmM[k];
-                    if (dMin < bestFaceDist) {
-                        bestFaceDist = dMin;
-                        bestAxis = k;
-                        bestFaceVal = eMin[k];
-                    }
-                    if (dMax < bestFaceDist) {
-                        bestFaceDist = dMax;
-                        bestAxis = k;
-                        bestFaceVal = eMax[k];
-                    }
-                }
-                grabPt[bestAxis] = bestFaceVal;
-            }
-            float off[3] = { candCom[0] - grabPt[0], candCom[1] - grabPt[1], candCom[2] - grabPt[2] };
             const float offLen = std::sqrt(off[0] * off[0] + off[1] * off[1] + off[2] * off[2]);
-            if (offLen > 0.85f) {
-                const float s = 0.85f / offLen;
+            if (offLen > 0.38f) {
+                const float s = 0.38f / offLen;
                 off[0] *= s;
                 off[1] *= s;
                 off[2] *= s;
@@ -1428,6 +1577,8 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
             g_heldProp.smoothVelM[1] = 0.0f;
             g_heldProp.smoothVelM[2] = 0.0f;
             g_heldProp.haveSmoothVel = false;
+            g_heldProp.velHistHead = 0;
+            g_heldProp.velHistCount = 0;
             g_recentReleasedRb = nullptr;
             g_recentReleasedUntilMs = 0;
             if (geom.handRotValid[armIdx]) {
@@ -1435,8 +1586,19 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
                 g_heldProp.localOffset[0] = off[0] * r[0] + off[1] * r[1] + off[2] * r[2];
                 g_heldProp.localOffset[1] = off[0] * r[3] + off[1] * r[4] + off[2] * r[5];
                 g_heldProp.localOffset[2] = off[0] * r[6] + off[1] * r[7] + off[2] * r[8];
-                std::memcpy(g_heldProp.prevRot, r, sizeof(g_heldProp.prevRot));
-                g_heldProp.haveRot = true;
+                std::memcpy(g_heldProp.prevHandRot, r, sizeof(g_heldProp.prevHandRot));
+                if (haveBodyBasis) {
+                    for (int a = 0; a < 3; ++a) {
+                        for (int b = 0; b < 3; ++b) {
+                            const float* hb = r + b * 3;
+                            g_heldProp.localRelRot[a * 3 + b] = candBodyBasis[a][0] * hb[0]
+                                + candBodyBasis[a][1] * hb[1] + candBodyBasis[a][2] * hb[2];
+                        }
+                    }
+                    g_heldProp.haveRot = true;
+                } else {
+                    g_heldProp.haveRot = false;
+                }
             } else {
                 std::memcpy(g_heldProp.localOffset, off, sizeof(g_heldProp.localOffset));
                 g_heldProp.haveRot = false;
@@ -1490,12 +1652,12 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
                         palmM[1] + worldOff[1],
                         palmM[2] + worldOff[2]
                     };
-                    float vx = handVelM[0] + (targetCom[0] - com[0]) * 18.0f;
-                    float vy = handVelM[1] + (targetCom[1] - com[1]) * 18.0f;
-                    float vz = handVelM[2] + (targetCom[2] - com[2]) * 18.0f;
+                    float vx = handVelM[0] + (targetCom[0] - com[0]) * 22.0f;
+                    float vy = handVelM[1] + (targetCom[1] - com[1]) * 22.0f;
+                    float vz = handVelM[2] + (targetCom[2] - com[2]) * 22.0f;
                     const float vMag = std::sqrt(vx * vx + vy * vy + vz * vz);
-                    if (vMag > 18.0f) {
-                        const float s = 18.0f / vMag;
+                    if (vMag > 22.0f) {
+                        const float s = 22.0f / vMag;
                         vx *= s;
                         vy *= s;
                         vz *= s;
@@ -1503,52 +1665,140 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
                     linVel[0] = vx;
                     linVel[1] = vy;
                     linVel[2] = vz;
-                    if (!g_heldProp.haveSmoothVel) {
-                        g_heldProp.smoothVelM[0] = handVelM[0];
-                        g_heldProp.smoothVelM[1] = handVelM[1];
-                        g_heldProp.smoothVelM[2] = handVelM[2];
-                        g_heldProp.haveSmoothVel = true;
-                    } else {
-                        for (int k = 0; k < 3; ++k)
-                            g_heldProp.smoothVelM[k] = g_heldProp.smoothVelM[k] * 0.55f + handVelM[k] * 0.45f;
-                    }
 
                     const float dt = std::clamp(static_cast<float>(now - g_heldProp.lastTickMs) * 0.001f, 0.004f, 0.05f);
-                    if (g_heldProp.haveRot && geom.handRotValid[armIdx]) {
-                        const float* p = g_heldProp.prevRot;
-                        const float* c = geom.handRot[armIdx];
-                        float wx = 0.0f, wy = 0.0f, wz = 0.0f;
-                        for (int row = 0; row < 3; ++row) {
-                            const float* a = p + row * 3;
-                            const float* b = c + row * 3;
-                            wx += a[1] * b[2] - a[2] * b[1];
-                            wy += a[2] * b[0] - a[0] * b[2];
-                            wz += a[0] * b[1] - a[1] * b[0];
+                    float handW[3] = { 0.0f, 0.0f, 0.0f };
+                    float curB[3][3] = {};
+                    float curT[3] = {};
+                    const bool haveCurB = ReadRbBasis(rb, curB, curT);
+                    if (g_heldProp.haveRot && geom.handRotValid[armIdx] && haveCurB) {
+                        const float* h = geom.handRot[armIdx];
+                        float targetB[3][3] = {};
+                        for (int a = 0; a < 3; ++a) {
+                            for (int k = 0; k < 3; ++k) {
+                                targetB[a][k] = g_heldProp.localRelRot[a * 3 + 0] * h[0 + k]
+                                    + g_heldProp.localRelRot[a * 3 + 1] * h[3 + k]
+                                    + g_heldProp.localRelRot[a * 3 + 2] * h[6 + k];
+                            }
                         }
-                        const float inv2Dt = 0.5f / dt;
-                        wx *= inv2Dt;
-                        wy *= inv2Dt;
-                        wz *= inv2Dt;
+                        float sVec[3] = { 0.0f, 0.0f, 0.0f };
+                        float tr = 0.0f;
+                        for (int a = 0; a < 3; ++a) {
+                            sVec[0] += 0.5f * (curB[a][1] * targetB[a][2] - curB[a][2] * targetB[a][1]);
+                            sVec[1] += 0.5f * (curB[a][2] * targetB[a][0] - curB[a][0] * targetB[a][2]);
+                            sVec[2] += 0.5f * (curB[a][0] * targetB[a][1] - curB[a][1] * targetB[a][0]);
+                            tr += curB[a][0] * targetB[a][0] + curB[a][1] * targetB[a][1] + curB[a][2] * targetB[a][2];
+                        }
+                        const float sinT = std::sqrt(sVec[0] * sVec[0] + sVec[1] * sVec[1] + sVec[2] * sVec[2]);
+                        const float cosT = std::clamp((tr - 1.0f) * 0.5f, -1.0f, 1.0f);
+                        float rotErr[3] = { 0.0f, 0.0f, 0.0f };
+                        if (sinT > 1e-5f) {
+                            const float theta = std::atan2(sinT, cosT);
+                            const float k = theta / sinT;
+                            rotErr[0] = sVec[0] * k;
+                            rotErr[1] = sVec[1] * k;
+                            rotErr[2] = sVec[2] * k;
+                        } else if (cosT < 0.0f) {
+                            float bestLenSq = -1.0f;
+                            float bestAxis[3] = { 0.0f, 1.0f, 0.0f };
+                            for (int a = 0; a < 3; ++a) {
+                                const float sumA[3] = {
+                                    curB[a][0] + targetB[a][0],
+                                    curB[a][1] + targetB[a][1],
+                                    curB[a][2] + targetB[a][2]
+                                };
+                                const float lsq = sumA[0] * sumA[0] + sumA[1] * sumA[1] + sumA[2] * sumA[2];
+                                if (lsq > bestLenSq) {
+                                    bestLenSq = lsq;
+                                    bestAxis[0] = sumA[0];
+                                    bestAxis[1] = sumA[1];
+                                    bestAxis[2] = sumA[2];
+                                }
+                            }
+                            if (bestLenSq > 1e-6f) {
+                                const float invL = 3.14159265f / std::sqrt(bestLenSq);
+                                rotErr[0] = bestAxis[0] * invL;
+                                rotErr[1] = bestAxis[1] * invL;
+                                rotErr[2] = bestAxis[2] * invL;
+                            }
+                        }
+                        float wx = rotErr[0] * 24.0f;
+                        float wy = rotErr[1] * 24.0f;
+                        float wz = rotErr[2] * 24.0f;
                         const float wMag = std::sqrt(wx * wx + wy * wy + wz * wz);
-                        if (wMag > 15.0f) {
-                            const float s = 15.0f / wMag;
+                        if (wMag > 22.0f) {
+                            const float s = 22.0f / wMag;
                             wx *= s;
                             wy *= s;
                             wz *= s;
                         }
-                        angVel[0] = angVel[0] * 0.55f + wx * 0.45f;
-                        angVel[1] = angVel[1] * 0.55f + wy * 0.45f;
-                        angVel[2] = angVel[2] * 0.55f + wz * 0.45f;
-                        std::memcpy(g_heldProp.prevRot, c, sizeof(g_heldProp.prevRot));
-                    } else {
-                        angVel[0] *= 0.85f;
-                        angVel[1] *= 0.85f;
-                        angVel[2] *= 0.85f;
-                        if (geom.handRotValid[armIdx]) {
-                            std::memcpy(g_heldProp.prevRot, geom.handRot[armIdx], sizeof(g_heldProp.prevRot));
-                            g_heldProp.haveRot = true;
+                        angVel[0] = wx;
+                        angVel[1] = wy;
+                        angVel[2] = wz;
+
+                        const float* p = g_heldProp.prevHandRot;
+                        float hwx = 0.0f, hwy = 0.0f, hwz = 0.0f;
+                        for (int row = 0; row < 3; ++row) {
+                            const float* a = p + row * 3;
+                            const float* b = h + row * 3;
+                            hwx += a[1] * b[2] - a[2] * b[1];
+                            hwy += a[2] * b[0] - a[0] * b[2];
+                            hwz += a[0] * b[1] - a[1] * b[0];
                         }
+                        const float inv2Dt = 0.5f / dt;
+                        hwx *= inv2Dt;
+                        hwy *= inv2Dt;
+                        hwz *= inv2Dt;
+                        const float hwMag = std::sqrt(hwx * hwx + hwy * hwy + hwz * hwz);
+                        if (hwMag > 15.0f) {
+                            const float s = 15.0f / hwMag;
+                            hwx *= s;
+                            hwy *= s;
+                            hwz *= s;
+                        }
+                        handW[0] = hwx;
+                        handW[1] = hwy;
+                        handW[2] = hwz;
+                        std::memcpy(g_heldProp.prevHandRot, h, sizeof(g_heldProp.prevHandRot));
+                    } else {
+                        angVel[0] *= 0.5f;
+                        angVel[1] *= 0.5f;
+                        angVel[2] *= 0.5f;
+                        if (geom.handRotValid[armIdx])
+                            std::memcpy(g_heldProp.prevHandRot, geom.handRot[armIdx], sizeof(g_heldProp.prevHandRot));
                     }
+
+                    float tang[3] = {
+                        handW[1] * worldOff[2] - handW[2] * worldOff[1],
+                        handW[2] * worldOff[0] - handW[0] * worldOff[2],
+                        handW[0] * worldOff[1] - handW[1] * worldOff[0]
+                    };
+                    const float tMag = std::sqrt(tang[0] * tang[0] + tang[1] * tang[1] + tang[2] * tang[2]);
+                    if (tMag > 4.0f) {
+                        const float s = 4.0f / tMag;
+                        tang[0] *= s;
+                        tang[1] *= s;
+                        tang[2] *= s;
+                    }
+                    const float sampleV[3] = {
+                        handVelM[0] + tang[0],
+                        handVelM[1] + tang[1],
+                        handVelM[2] + tang[2]
+                    };
+                    if (!g_heldProp.haveSmoothVel) {
+                        std::memcpy(g_heldProp.smoothVelM, sampleV, sizeof(g_heldProp.smoothVelM));
+                        g_heldProp.haveSmoothVel = true;
+                    } else {
+                        for (int k = 0; k < 3; ++k)
+                            g_heldProp.smoothVelM[k] = g_heldProp.smoothVelM[k] * 0.55f + sampleV[k] * 0.45f;
+                    }
+                    const int slotIdx = g_heldProp.velHistHead % OffHandHeldProp::kVelHistLen;
+                    std::memcpy(g_heldProp.velHist[slotIdx], sampleV, sizeof(sampleV));
+                    g_heldProp.velHistMs[slotIdx] = now;
+                    g_heldProp.velHistHead = (slotIdx + 1) % OffHandHeldProp::kVelHistLen;
+                    if (g_heldProp.velHistCount < OffHandHeldProp::kVelHistLen)
+                        ++g_heldProp.velHistCount;
+
                     g_heldProp.lastTickMs = now;
                     g_entityActivate(g_heldProp.rb, nullptr);
                 }
@@ -1598,7 +1848,7 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
             pr.velA[k] = geom.handVel[i][k] * kToMeters;
             pr.velB[k] = pr.velA[k];
         }
-        pr.radius = 0.055f;
+        pr.radius = 0.024f;
         pr.boundR = pr.radius;
         pr.ctrlIdx = swapHands ? (1 - i) : i;
         pr.samples = 1;
@@ -2683,6 +2933,64 @@ static bool IsPlayerVsPhysicsProp(uintptr_t unitA, uintptr_t unitB, uintptr_t pl
     return IsPhysicsPropUnit(propUnit);
 }
 
+static void __fastcall hkHavokProcessShapeQueries(void* sHavok, void* edxUnused)
+{
+    const bool inCutsceneOrTheatre = StereoTest_IsInTheatre()
+        || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying()
+        || CameraRigHook_IsCurrentPlayerInThirdPersonAction();
+    if (!sHavok || !CameraRigHook_IsVrActive() || inCutsceneOrTheatre) {
+        g_origHavokProcessShapeQueries(sHavok, edxUnused);
+        return;
+    }
+
+    static constexpr int kMaxSavedQueries = 128;
+    void* saved[kMaxSavedQueries] = {};
+    int savedCount = 0;
+    int32_t origCount = 0;
+    int32_t keptCount = 0;
+    void** arr = nullptr;
+
+    __try {
+        uint8_t* sh = static_cast<uint8_t*>(sHavok);
+        origCount = *reinterpret_cast<const int32_t*>(sh + 0x50);
+        arr = *reinterpret_cast<void***>(sh + 0x5C);
+        if (arr && reinterpret_cast<uintptr_t>(arr) >= 0x10000 && origCount > 0 && origCount <= 512) {
+            const uintptr_t base = g_moduleBase ? g_moduleBase : reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+            const uintptr_t kPlayerVtable0 = base + kOffPlayerVtable0;
+            for (int32_t i = 0; i < origCount; ++i) {
+                void* entry = arr[i];
+                bool skip = false;
+                if (entry && reinterpret_cast<uintptr_t>(entry) >= 0x10000) {
+                    const uintptr_t ownerUnit = *reinterpret_cast<const uintptr_t*>(
+                        static_cast<const unsigned char*>(entry) + 8);
+                    if (IsPlayerUnit(ownerUnit, kPlayerVtable0) && savedCount < kMaxSavedQueries)
+                        skip = true;
+                }
+                if (skip)
+                    saved[savedCount++] = entry;
+                else
+                    arr[keptCount++] = entry;
+            }
+            if (savedCount > 0)
+                *reinterpret_cast<int32_t*>(sh + 0x50) = keptCount;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        savedCount = 0;
+    }
+
+    g_origHavokProcessShapeQueries(sHavok, edxUnused);
+
+    if (savedCount > 0 && arr) {
+        __try {
+            uint8_t* sh = static_cast<uint8_t*>(sHavok);
+            for (int i = 0; i < savedCount; ++i)
+                arr[keptCount + i] = saved[i];
+            *reinterpret_cast<int32_t*>(sh + 0x50) = origCount;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+}
+
 static void __fastcall hkRegisterContact(void* thisNode, void* edxUnused, void* otherNode, void* contactData)
 {
     const bool disablePartner = g_disablePartnerCollision.load(std::memory_order_relaxed);
@@ -2891,6 +3199,21 @@ void PartnerCollisionPatch_Install()
             st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(havokUpdateTarget) : MH_EnableHook(havokUpdateTarget);
         Log_Printf("PartnerCollisionPatch_Install: hooked sHavok::update for VR hand/gun object pushing -> %d",
             static_cast<int>(st));
+
+        void* shapeQueriesTarget = reinterpret_cast<void*>(base + kOffHavokProcessShapeQueries);
+        static const unsigned char kShapeQueriesPro[] = {
+            0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x81, 0xEC, 0x94, 0x06, 0x00, 0x00
+        };
+        if (std::memcmp(shapeQueriesTarget, kShapeQueriesPro, sizeof(kShapeQueriesPro)) == 0) {
+            MH_STATUS stSq = MH_CreateHook(shapeQueriesTarget, reinterpret_cast<void*>(&hkHavokProcessShapeQueries),
+                reinterpret_cast<void**>(&g_origHavokProcessShapeQueries));
+            if (stSq == MH_OK || stSq == MH_ERROR_ALREADY_CREATED)
+                stSq = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(shapeQueriesTarget) : MH_EnableHook(shapeQueriesTarget);
+            Log_Printf("PartnerCollisionPatch_Install: hooked sHavok::processShapeQueries (suppress player prop capsule push) -> %d",
+                static_cast<int>(stSq));
+        } else {
+            Log_Printf("PartnerCollisionPatch_Install: sHavok::processShapeQueries prologue mismatch - skipped");
+        }
 
         // Freeform gun melee on NPCs (uEnemy) via uWpShellCommon / cHit pipeline
         const unsigned char* shellAllocTarget = reinterpret_cast<const unsigned char*>(base + kOffShellAlloc);

@@ -3765,6 +3765,16 @@ void StereoTest_OnPresent()
             g_leanWorld[2] = g_leanRight[2] * neckDx + g_leanForward[2] * neckDz;
             g_leanRoomDx = neckDx;
             g_leanRoomDz = neckDz;
+            float rx = 0.0f, rz = 0.0f;
+            if (XrInput_GetSettings().roomStep && CameraRigHook_GetRoomscaleWorldXZ(&rx, &rz)
+                && CameraRigHook_IsEnabled() && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+                && !g_inTheatre) {
+                const float eyeDiffX = dx - neckDx;
+                const float eyeDiffZ = dz - neckDz;
+                g_eyeShiftWorld[0] = g_leanRight[0] * eyeDiffX + g_leanForward[0] * eyeDiffZ;
+                g_eyeShiftWorld[1] = dy;
+                g_eyeShiftWorld[2] = g_leanRight[2] * eyeDiffX + g_leanForward[2] * eyeDiffZ;
+            }
         }
         ReleaseSRWLockExclusive(&s_leanLock);
     }

@@ -2247,7 +2247,7 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     if (wanted > baseSpan) {
         // Equal 3-way stretch across shoulder, bicep, and forearm, capped so a
         // tracking/origin discontinuity can never rubber-band the arms across the map.
-        constexpr float kMaxExtraStretchUnits = 35.0f;
+        constexpr float kMaxExtraStretchUnits = 48.0f;
         const float deltaTotal = (std::min)(wanted - baseSpan, kMaxExtraStretchUnits);
         const float deltaEach = deltaTotal / 3.0f;
 
@@ -4989,7 +4989,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         // The slider applies to the measured scale too (2026-09-19). It was only
         // ever folded into the fallback, so the moment you calibrated, "Arm reach"
         // stopped doing anything at all - which is exactly what the user found.
-        float upm = 91.5f / (settings.armIkScale > 0.05f ? settings.armIkScale : 1.0f);
+        float upm = 100.0f / (settings.armIkScale > 0.05f ? settings.armIkScale : 1.0f);
 
         float target[3];
         float trackedPoleWorld[3] = {};
@@ -5697,11 +5697,11 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 s_holdKind = gripInfo.kind;
                 s_haveRelRot = false;
                 if (isShotgun) {
-                    // Canonical palm-up under-barrel cupping left-hand basis in gunWristRot
-                    // coordinates (G_row0=-gunFwd, G_row1=+gunRight, G_row2=+gunUp) so vertical
-                    // VR gunstock cups snap cleanly underneath the shotgun forend.
+                    // Canonical palm-up under-barrel cupping left-hand basis rotated 90 deg toward
+                    // the right shoulder in gunWristRot coordinates (G_row0=-gunFwd, G_row1=+gunRight,
+                    // G_row2=+gunUp) so the fingers wrap comfortably around the shotgun forend.
                     constexpr float kDeg2Rad = 3.1415926535f / 180.0f;
-                    const float cy = std::cos(18.0f * kDeg2Rad), sy = std::sin(18.0f * kDeg2Rad);
+                    const float cy = std::cos(108.0f * kDeg2Rad), sy = std::sin(108.0f * kDeg2Rad);
                     const float cp = std::cos(6.0f * kDeg2Rad),  sp = std::sin(6.0f * kDeg2Rad);
                     const float cr = std::cos(80.0f * kDeg2Rad), sr = std::sin(80.0f * kDeg2Rad);
 
@@ -10153,20 +10153,24 @@ bool ReadWeaponLaserRay(unsigned char* weapon, float outOrig[3], float outDir[3]
 }
 
 void GetPerWeaponAttachAdjust(const VrHandAttachSnap& snap, const unsigned char* object,
-    int matchedHand, bool isActiveKnife, float* outScaleMul, float* outDownCm)
+    int matchedHand, bool isActiveKnife, float* outScaleMul, float* outDownCm, float* outFwdCm = nullptr)
 {
     float scaleMul = 1.0f;
     float downCm = 0.0f;
+    float fwdCm = 0.0f;
     if (!isActiveKnife && matchedHand == snap.gunHandIdx && snap.activeWeaponId == 0x11
         && snap.activeWeapon && object == snap.activeWeapon) {
-        // SIG P226 (wid 0x11): 90% scale, shifted 0.23 in (0.5842 cm) down toward the bottom of the hand.
+        // SIG P226 (wid 0x11): 90% scale, shifted 0.23 in down and 0.75 in forward in the hand.
         scaleMul = 0.90f;
         downCm = 0.23f * 2.54f;
+        fwdCm = 0.75f * 2.54f;
     }
     if (outScaleMul)
         *outScaleMul = scaleMul;
     if (outDownCm)
         *outDownCm = downCm;
+    if (outFwdCm)
+        *outFwdCm = fwdCm;
 }
 
 // Shared helper that computes the authoritative VR hand world matrix for a held object
@@ -10236,17 +10240,27 @@ bool ComputeVrTargetWorldForObject(unsigned char* object, bool applyNativeScale,
     }
     float weaponScaleMul = 1.0f;
     float weaponDownCm = 0.0f;
-    GetPerWeaponAttachAdjust(snap, object, matchedHand, isActiveKnife, &weaponScaleMul, &weaponDownCm);
+    float weaponFwdCm = 0.0f;
+    GetPerWeaponAttachAdjust(snap, object, matchedHand, isActiveKnife, &weaponScaleMul, &weaponDownCm, &weaponFwdCm);
     const float extraScale = ((matchedHand == snap.gunHandIdx) ? g_gunScaleWanted : 1.0f) * weaponScaleMul;
 
     Mul4x4RowMajor(localMat, snap.hand[matchedHand].worldMat, outTarget);
-    if (std::fabs(weaponDownCm) > 1e-4f) {
+    if (std::fabs(weaponDownCm) > 1e-4f || std::fabs(weaponFwdCm) > 1e-4f) {
         const float upmSnap = snap.upm > 1.0f ? snap.upm : 85.8f;
-        const float downUnits = weaponDownCm * upmSnap / 100.0f;
         const float* hw = snap.hand[matchedHand].worldMat;
-        outTarget[12] -= hw[8] * downUnits;
-        outTarget[13] -= hw[9] * downUnits;
-        outTarget[14] -= hw[10] * downUnits;
+        if (std::fabs(weaponDownCm) > 1e-4f) {
+            const float downUnits = weaponDownCm * upmSnap / 100.0f;
+            outTarget[12] -= hw[8] * downUnits;
+            outTarget[13] -= hw[9] * downUnits;
+            outTarget[14] -= hw[10] * downUnits;
+        }
+        if (std::fabs(weaponFwdCm) > 1e-4f) {
+            const float fwdSign = (matchedHand == 0) ? 1.0f : -1.0f;
+            const float fwdUnits = weaponFwdCm * upmSnap / 100.0f;
+            outTarget[12] += fwdSign * hw[0] * fwdUnits;
+            outTarget[13] += fwdSign * hw[1] * fwdUnits;
+            outTarget[14] += fwdSign * hw[2] * fwdUnits;
+        }
     }
     for (int r = 0; r < 3; ++r) {
         const float sc = nativeSc[r] * extraScale;
@@ -12634,19 +12648,29 @@ void SteadyGunNow()
         }
         float weaponScaleMul = 1.0f;
         float weaponDownCm = 0.0f;
-        GetPerWeaponAttachAdjust(snap, object, matchedHand, isActiveKnife, &weaponScaleMul, &weaponDownCm);
+        float weaponFwdCm = 0.0f;
+        GetPerWeaponAttachAdjust(snap, object, matchedHand, isActiveKnife, &weaponScaleMul, &weaponDownCm, &weaponFwdCm);
         const float extraScale = ((matchedHand == snap.gunHandIdx) ? g_gunScaleWanted : 1.0f) * weaponScaleMul;
 
         // Exact authored target world matrix: [obj+0x60] * handWorldMat * nativeScale * extraScale (+ per-weapon hand offset).
         float targetWorld[16];
         Mul4x4RowMajor(localMat, snap.hand[matchedHand].worldMat, targetWorld);
-        if (std::fabs(weaponDownCm) > 1e-4f) {
+        if (std::fabs(weaponDownCm) > 1e-4f || std::fabs(weaponFwdCm) > 1e-4f) {
             const float upmSnap = snap.upm > 1.0f ? snap.upm : 85.8f;
-            const float downUnits = weaponDownCm * upmSnap / 100.0f;
             const float* hw = snap.hand[matchedHand].worldMat;
-            targetWorld[12] -= hw[8] * downUnits;
-            targetWorld[13] -= hw[9] * downUnits;
-            targetWorld[14] -= hw[10] * downUnits;
+            if (std::fabs(weaponDownCm) > 1e-4f) {
+                const float downUnits = weaponDownCm * upmSnap / 100.0f;
+                targetWorld[12] -= hw[8] * downUnits;
+                targetWorld[13] -= hw[9] * downUnits;
+                targetWorld[14] -= hw[10] * downUnits;
+            }
+            if (std::fabs(weaponFwdCm) > 1e-4f) {
+                const float fwdSign = (matchedHand == 0) ? 1.0f : -1.0f;
+                const float fwdUnits = weaponFwdCm * upmSnap / 100.0f;
+                targetWorld[12] += fwdSign * hw[0] * fwdUnits;
+                targetWorld[13] += fwdSign * hw[1] * fwdUnits;
+                targetWorld[14] += fwdSign * hw[2] * fwdUnits;
+            }
         }
         for (int r = 0; r < 3; ++r) {
             const float sc = nativeSc[r] * extraScale;
