@@ -242,21 +242,72 @@ std::atomic<int> g_diagSamplesRemaining{0};
 void ApplyOverride(void* structBase); // defined below
 bool IsVrThirdPersonCameraOffsetActive(); // defined below
 bool GameIsDrivingTheCamera();
+bool IsMainCameraAliveForRigCollapse(const unsigned char* playerCtrl);
+void ClearLiveBases();
+
+bool LooksLikeLiveCameraRig(const void* structBase)
+{
+    if (!structBase)
+        return false;
+    const unsigned char* base = static_cast<const unsigned char*>(structBase);
+    float hDist = 0.0f;
+    float vDist = 0.0f;
+    float dist = 0.0f;
+    float hAdj = 0.0f;
+    float vAdj = 0.0f;
+    float angle = 0.0f;
+    float fov = 0.0f;
+    __try {
+        hDist = *reinterpret_cast<const float*>(base + kOffHorizontalDistance);
+        vDist = *reinterpret_cast<const float*>(base + kOffVerticalDistance);
+        dist = *reinterpret_cast<const float*>(base + kOffDistance);
+        hAdj = *reinterpret_cast<const float*>(base + kOffHorizontalAdjust);
+        vAdj = *reinterpret_cast<const float*>(base + kOffVerticalAdjust);
+        angle = *reinterpret_cast<const float*>(base + kOffAngle);
+        fov = *reinterpret_cast<const float*>(base + kOffFOV);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!std::isfinite(hDist) || !std::isfinite(vDist) || !std::isfinite(dist)
+        || !std::isfinite(hAdj) || !std::isfinite(vAdj) || !std::isfinite(angle)
+        || !std::isfinite(fov))
+        return false;
+    return fov >= 15.0f && fov <= 120.0f
+        && dist >= -500.0f && dist <= 800.0f
+        && angle >= -360.0f && angle <= 720.0f
+        && std::fabs(hDist) <= 500.0f && std::fabs(vDist) <= 500.0f
+        && std::fabs(hAdj) <= 500.0f && std::fabs(vAdj) <= 500.0f;
+}
 
 void KeepTheRigCollapsed()
 {
-    if (!g_enabled || !CameraRigHook_GetPlayerController()
+    const unsigned char* playerCtrl = static_cast<const unsigned char*>(CameraRigHook_GetPlayerController());
+    if (!g_enabled || !playerCtrl
         || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
         || CameraRigHook_IsDeathSequenceActive()
         || StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying())
         return;
+    if (!IsMainCameraAliveForRigCollapse(playerCtrl)) {
+        ClearLiveBases();
+        return;
+    }
+    const void* expectNormal = playerCtrl + kOffNormalMiddle;
+    const void* expectAim = playerCtrl + kOffAimMiddle;
     void* bases[8] = {};
     bool aim[8] = {};
     const int n = CameraRigHook_GetLiveBases(bases, aim, 8);
     for (int i = 0; i < n; ++i) {
+        if (bases[i] != expectNormal && bases[i] != expectAim)
+            continue;
+        if (!LooksLikeLiveCameraRig(bases[i])) {
+            ClearLiveBases();
+            return;
+        }
         __try {
             ApplyOverride(bases[i]);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ClearLiveBases();
+            return;
         }
     }
 
@@ -322,21 +373,15 @@ struct LiveBase {
 LiveBase g_liveBases[kMaxLiveBases] = {};
 std::atomic<int> g_liveCount{0};
 
+void ClearLiveBases()
+{
+    g_liveCount.store(0, std::memory_order_release);
+}
+
 // How long a base stays eligible for the freeze after its last live hook
-// hit. The 20:25 trace showed why this cannot be "only this EndScene
-// call": EndScene runs several times per frame, and passes with no hook
-// hits logged "0 live struct(s) this frame", so the freeze wrote nothing
-// at all on those - which is exactly the gap the game's other write path
-// slipped through, reverting a struct to its third-person values and
-// popping the camera out.
-//
-// 250ms is chosen against measured behaviour, not guessed: the stubs fire
-// ~220 times/sec, so any genuinely live struct is re-hit within ~5ms. A
-// base silent for 250ms is 50x past that and is not in active use. This
-// is also two orders of magnitude tighter than the 2000ms window whose
-// stale pointers crashed the game at 20:01 (that log showed a base
-// ageMs=19453 - freed 19 seconds earlier and its memory reused).
-constexpr unsigned long long kLiveBaseExpiryMs = 250;
+// hit. Kept tight (35ms) so freed controllers during costume swaps or stage
+// reloads cannot sit in g_liveBases across a frame while memory is reused.
+constexpr unsigned long long kLiveBaseExpiryMs = 35;
 
 void RememberLiveBase(void* structBase, bool aim)
 {
@@ -3499,6 +3544,7 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
             if (best && (best->distance < 400.0f || best->direct) && best->controller != g_playerController) {
                 Log_Printf("CameraRigHook: player controller now %p (3rd-person %s, head %.1f from camera)",
                     best->controller, best->direct ? "main-camera candidate" : "fallback", best->distance);
+                ClearLiveBases();
                 g_playerController = best->controller;
                 g_playerFarSinceMs = 0;
             }
@@ -3701,6 +3747,8 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
         } else {
             Log_Printf("CameraRigHook: player controller now %p (%s, eye %.1f from the rendered camera)",
                 best->controller, best->direct ? "main-camera candidate" : "fallback", best->distance);
+            if (g_playerController != best->controller)
+                ClearLiveBases();
             g_playerController = best->controller;
             g_playerFarSinceMs = 0;
         }
@@ -9709,8 +9757,6 @@ float* __fastcall GetViewMatrixHook(void* self, void* /*edx*/, float* out)
     //
     // Here is immediately before the view is produced, which is the last
     // moment that matters.
-    if (mainCamera)
-        KeepTheRigCollapsed();
 #if RE5VR_DIAGNOSTICS
     NoteViewCaller(ret, mainCamera);
 #endif
@@ -9727,10 +9773,12 @@ float* __fastcall GetViewMatrixHook(void* self, void* /*edx*/, float* out)
         if (g_theCameraRaw != self) {
             g_haveGameEye = false;
             g_gameEyeFrom = nullptr;
+            ClearLiveBases();
         }
         g_theCamera.store(self, std::memory_order_release);
         g_theCameraRaw = self;
         g_theCameraMs.store(GetTickCount64(), std::memory_order_release);
+        KeepTheRigCollapsed();
     }
 #if RE5VR_DIAGNOSTICS
     // Is the view we are fixing even the one being drawn? (2026-09-17: the
@@ -10547,49 +10595,70 @@ constexpr DWORD kRvaMeleeParamTable = 0xCFE430;
 using ContextualMeleeUpdateFn = void(__fastcall*)(void* act, void* edx);
 ContextualMeleeUpdateFn g_origContextualMeleeUpdate = nullptr;
 
-void CheckPlayerActiveInUnitPlayer()
+bool IsMainCameraAliveForRigCollapse(const unsigned char* playerCtrl)
+{
+    if (!playerCtrl)
+        return false;
+    unsigned char* camera = static_cast<unsigned char*>(g_theCamera.load(std::memory_order_acquire));
+    const unsigned long long camMs = g_theCameraMs.load(std::memory_order_acquire);
+    if (!camera || camera != playerCtrl - kOffMainCameraPlayerController || camMs == 0)
+        return false;
+    if (GetTickCount64() - camMs > 60ull)
+        return false;
+    unsigned char* activeCtrl = nullptr;
+    return TryRead(&activeCtrl, camera + kOffMainCameraActiveController, sizeof(activeCtrl))
+        && activeCtrl == playerCtrl;
+}
+
+bool CheckPlayerActiveInUnitPlayer()
 {
     if (!g_playerController)
-        return;
+        return false;
 
     static ULONGLONG s_noPlayerSinceMs = 0;
     const uintptr_t moduleBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    unsigned char* ourChar = nullptr;
+    TryRead(&ourChar, g_playerController + kOffControllerCharacter, sizeof(ourChar));
     unsigned char* sUnitPlayer = nullptr;
-    bool anyActivePlayer = false;
-    if (moduleBase && TryRead(&sUnitPlayer, reinterpret_cast<const void*>(moduleBase + kRvaSUnitPlayer), sizeof(sUnitPlayer))
+    bool playerMatched = false;
+    if (reinterpret_cast<uintptr_t>(ourChar) >= 0x10000
+        && moduleBase
+        && TryRead(&sUnitPlayer, reinterpret_cast<const void*>(moduleBase + kRvaSUnitPlayer), sizeof(sUnitPlayer))
         && reinterpret_cast<uintptr_t>(sUnitPlayer) >= 0x10000) {
         for (int i = 0; i < 4; ++i) {
             unsigned char* pl = nullptr;
             if (TryRead(&pl, sUnitPlayer + 0x24 + i * 4, sizeof(pl))
-                && reinterpret_cast<uintptr_t>(pl) >= 0x10000) {
-                anyActivePlayer = true;
+                && pl == ourChar) {
+                playerMatched = true;
                 break;
             }
         }
     }
 
-    if (anyActivePlayer) {
+    if (playerMatched) {
         s_noPlayerSinceMs = 0;
-        return;
+        return true;
     }
 
+    ClearLiveBases();
     const ULONGLONG now = GetTickCount64();
     if (s_noPlayerSinceMs == 0) {
         s_noPlayerSinceMs = now;
-        return;
+        return false;
     }
     if (now - s_noPlayerSinceMs >= 250ull) {
         g_playerController = nullptr;
         g_theCamera.store(nullptr, std::memory_order_release);
         g_theCameraRaw = nullptr;
         g_theCameraMs.store(0, std::memory_order_release);
-        g_liveCount.store(0, std::memory_order_release);
+        ClearLiveBases();
         g_playerFarSinceMs = 0;
         g_playerWorldActive.store(false, std::memory_order_release);
         g_havePlayerWorld = false;
         s_noPlayerSinceMs = 0;
-        Log_Printf("CameraRigHook: no active player in sUnitPlayer - clearing player controller for menu/theatre");
+        Log_Printf("CameraRigHook: player controller no longer matches sUnitPlayer - clearing player state");
     }
+    return false;
 }
 
 void __fastcall hkContextualMeleeUpdate(void* act, void* edx)
@@ -13000,7 +13069,11 @@ void CameraRigHook_OnPresent()
 #if RE5VR_DIAGNOSTICS
     freezefind::Tick();
 #endif
-    CheckPlayerActiveInUnitPlayer();
+    if (!CheckPlayerActiveInUnitPlayer()) {
+        g_scopedSniperAiming.store(false, std::memory_order_release);
+        PinCameraToBody();
+        return;
+    }
     UpdateScopedSniperHeadAim(g_playerController);
     KeepTheRigCollapsed();
     TraceTheCamera();
