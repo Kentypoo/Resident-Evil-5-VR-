@@ -794,9 +794,12 @@ struct ArmIkLeg {
 
 struct ArmIkLowerBody {
     unsigned char* joints = nullptr;
+    unsigned char* character = nullptr;
+    int jointCount = 0;
     int root = 0, waist = 1, pelvis = -1;
     ArmIkLeg left, right;
     int watchJoint = -1;
+    unsigned char* standingRootJoints = nullptr;
     float standingRootX = 0.0f, standingRootY = 0.0f, standingRootZ = 0.0f;
     bool haveStandingRoot = false;
     bool haveLoggedStandingFeet = false;
@@ -3636,10 +3639,38 @@ void WriteJointWorldBasisPos(unsigned char* joints, int index, const float rot[9
 void FindLowerBody(unsigned char* joints, unsigned char* character, const unsigned char* parents, int count,
     const float right[3])
 {
-    if (g_lowerBody.joints == joints && g_lowerBody.valid)
+    const bool sameSkeleton = g_lowerBody.valid
+        && g_lowerBody.joints == joints
+        && g_lowerBody.character == character
+        && g_lowerBody.jointCount == count
+        && g_lowerBody.pelvis >= 0 && g_lowerBody.pelvis < count
+        && g_lowerBody.left.valid && g_lowerBody.right.valid
+        && g_lowerBody.left.ankle >= 0 && g_lowerBody.left.ankle < count
+        && g_lowerBody.right.ankle >= 0 && g_lowerBody.right.ankle < count
+        && parents[g_lowerBody.left.ankle] == g_lowerBody.left.knee
+        && parents[g_lowerBody.left.knee] == g_lowerBody.left.thigh
+        && parents[g_lowerBody.left.thigh] == g_lowerBody.pelvis
+        && parents[g_lowerBody.right.ankle] == g_lowerBody.right.knee
+        && parents[g_lowerBody.right.knee] == g_lowerBody.right.thigh
+        && parents[g_lowerBody.right.thigh] == g_lowerBody.pelvis;
+    if (sameSkeleton)
         return;
+
+    const bool keepRoot = g_lowerBody.haveStandingRoot && g_lowerBody.standingRootJoints == joints;
+    const float savedRx = g_lowerBody.standingRootX;
+    const float savedRy = g_lowerBody.standingRootY;
+    const float savedRz = g_lowerBody.standingRootZ;
     g_lowerBody = {};
     g_lowerBody.joints = joints;
+    g_lowerBody.character = character;
+    g_lowerBody.jointCount = count;
+    if (keepRoot) {
+        g_lowerBody.standingRootJoints = joints;
+        g_lowerBody.standingRootX = savedRx;
+        g_lowerBody.standingRootY = savedRy;
+        g_lowerBody.standingRootZ = savedRz;
+        g_lowerBody.haveStandingRoot = true;
+    }
     if (!joints || count < 12)
         return;
 
@@ -3832,6 +3863,8 @@ void UpdateStandingFeetCapture(const ArmIkBody& body, const float right[3], cons
             g_lowerBody.right.standingRight, g_lowerBody.right.standingFwd, g_lowerBody.right.standingYawRad * kRadToDeg, g_lowerBody.right.ankleAboveFloor);
     }
 }
+
+void Mul4x4RowMajor(const float a[16], const float b[16], float out[16]);
 
 void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int count,
     const float right[3], const float up[3], const float forward[3],
@@ -4112,6 +4145,70 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         WriteJointWorldBasisPos(body.joints, leg.thigh, wantThigh, hipPos);
         WriteJointWorldBasisPos(body.joints, leg.knee, wantKnee, kneePos);
         WriteJointWorldBasisPos(body.joints, leg.ankle, wantAnkle, solvedAnklePos);
+    }
+
+    // Propagate updated thigh/knee/ankle world matrices to descendant leg/foot bones
+    // (toes, boot bones, knee pads, thigh holsters/pouches) so skinning never stretches.
+    auto isCoreLegJoint = [&](int j) -> bool {
+        return j == g_lowerBody.pelvis
+            || j == g_lowerBody.left.thigh || j == g_lowerBody.left.knee || j == g_lowerBody.left.ankle
+            || j == g_lowerBody.right.thigh || j == g_lowerBody.right.knee || j == g_lowerBody.right.ankle;
+    };
+    auto isLegSubtreeChild = [&](int j) -> bool {
+        if (j < 0 || j >= count || isCoreLegJoint(j))
+            return false;
+        int cur = j;
+        for (int hop = 0; hop < 8; ++hop) {
+            const int p = parents[cur];
+            if (p >= count || p == cur)
+                return false;
+            if (p == g_lowerBody.left.thigh || p == g_lowerBody.left.knee || p == g_lowerBody.left.ankle
+                || p == g_lowerBody.right.thigh || p == g_lowerBody.right.knee || p == g_lowerBody.right.ankle)
+                return true;
+            if (p == g_lowerBody.pelvis || p == 0 || p == 1)
+                return false;
+            cur = p;
+        }
+        return false;
+    };
+
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < count; ++i) {
+            if (!isLegSubtreeChild(i))
+                continue;
+            const int p = parents[i];
+            float parW[16] = {};
+            if (!TryRead(parW, body.joints + p * kJointStride + kOffJointWorldMatrix, sizeof(parW))
+                || std::fabs(parW[15] - 1.0f) > 1e-2f)
+                continue;
+            float q[4] = {}, locPos[3] = {}, sc[3] = { 1.0f, 1.0f, 1.0f };
+            if (!TryRead(q, body.joints + i * kJointStride + kOffJointLocalRot, sizeof(q))
+                || !TryRead(locPos, body.joints + i * kJointStride + kOffJointLocalPos, sizeof(locPos)))
+                continue;
+            const float qLen = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+            if (!std::isfinite(qLen) || qLen < 0.90f || qLen > 1.10f
+                || !std::isfinite(locPos[0]) || !std::isfinite(locPos[1]) || !std::isfinite(locPos[2]))
+                continue;
+            if (TryRead(sc, body.joints + i * kJointStride + kOffJointScale, sizeof(sc))) {
+                for (int r = 0; r < 3; ++r) {
+                    if (!std::isfinite(sc[r]) || sc[r] < 0.05f || sc[r] > 20.0f)
+                        sc[r] = 1.0f;
+                }
+            }
+            float locR[9] = {};
+            QuatToMat3(q, g_quatConvention == 1, locR);
+            const float locM[16] = {
+                locR[0] * sc[0], locR[1] * sc[0], locR[2] * sc[0], 0.0f,
+                locR[3] * sc[1], locR[4] * sc[1], locR[5] * sc[1], 0.0f,
+                locR[6] * sc[2], locR[7] * sc[2], locR[8] * sc[2], 0.0f,
+                locPos[0],       locPos[1],       locPos[2],       1.0f
+            };
+            float worldM[16] = {};
+            Mul4x4RowMajor(locM, parW, worldM);
+            if (TryWrite(body.joints + i * kJointStride + kOffJointWorldMatrix, worldM, sizeof(worldM))) {
+                TryWrite(body.joints + i * kJointStride + kOffJointWorldPos, &worldM[12], sizeof(float) * 3);
+            }
+        }
     }
 }
 
@@ -14652,13 +14749,22 @@ void ArmIk_UntwistTorso()
         // and only if actually at standing height (never capture a crouch or dip!):
         const bool canCapture = !inAim && !inPickupAct && !s_isLocomoting && (s_stillFrames > 10) && duckDrop < 1.0f;
 
-        if (g_lowerBody.joints != g_body.joints)
-            g_lowerBody.haveStandingRoot = false;
+        // Costume swaps (e.g. Chapter 1-1 civilian -> BSAA gear) replace the skeleton
+        // with different joint indices. Reset BOTH leg discovery (g_lowerBody.valid)
+        // and standing root whenever the skeleton pointer, character, or joint count
+        // changes, and never overwrite g_lowerBody.joints before FindLowerBody runs.
+        if (g_lowerBody.standingRootJoints != g_body.joints
+            || (g_lowerBody.valid && (g_lowerBody.joints != g_body.joints
+                || g_lowerBody.character != g_body.character
+                || g_lowerBody.jointCount != count))) {
+            g_lowerBody = {};
+            g_lowerBodyDriven = false;
+        }
         if (!g_lowerBody.haveStandingRoot && !inAim && !inPickupAct && !s_isLocomoting && duckDrop < 1.0f) {
             float rootL[3] = {};
             if (TryRead(rootL, g_body.joints + 0 * kJointStride + kOffJointLocalPos, sizeof(rootL))
                 && rootL[1] > 60.0f && rootL[1] < 160.0f) {
-                g_lowerBody.joints = g_body.joints;
+                g_lowerBody.standingRootJoints = g_body.joints;
                 g_lowerBody.standingRootX = rootL[0];
                 g_lowerBody.standingRootY = rootL[1];
                 g_lowerBody.standingRootZ = rootL[2];
