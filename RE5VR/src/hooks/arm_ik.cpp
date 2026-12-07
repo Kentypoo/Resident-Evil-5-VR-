@@ -5639,6 +5639,9 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 float rel[3];
                 for (int r = 0; r < 3; ++r)
                     rel[r] = Dot3(gunWristRot + r * 3, d) * cmPerUnit;
+                const bool isShotgun = !remote && !settings.characterLeftHanded
+                    && (gripInfo.weaponId == 0x04 || gripInfo.weaponId == 0x16
+                        || gripInfo.weaponId == 0x17 || gripInfo.weaponId == 0x19);
                 if (settings.characterLeftHanded) {
                     std::memcpy(s_hold, rel, sizeof(s_hold));
                     s_baseHoldZ = rel[2];
@@ -5665,15 +5668,27 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                             &barrelLenCm, &underZCm, &barrelYCm);
                     float minX = -55.0f;
                     float maxX = -16.0f;
-                    if (haveRef && barrelLenCm > 18.0f) {
-                        minX = -(std::min)(barrelLenCm - 4.0f, 65.0f);
-                        maxX = -(std::min)(14.0f, barrelLenCm * 0.45f);
-                        if (minX > maxX)
-                            minX = maxX;
+                    if (isShotgun) {
+                        if (haveRef && barrelLenCm > 30.0f) {
+                            minX = -(std::min)(barrelLenCm - 10.0f, 58.0f);
+                            maxX = -22.0f;
+                            if (minX > maxX)
+                                minX = maxX;
+                        }
+                        s_hold[0] = std::clamp(rel[0], minX, maxX);
+                        s_hold[1] = haveRef ? std::clamp(barrelYCm - 3.6f, -7.2f, -4.2f) : -5.8f;
+                        s_baseHoldZ = haveRef ? std::clamp(underZCm - 6.8f, -4.5f, 1.5f) : -1.5f;
+                    } else {
+                        if (haveRef && barrelLenCm > 18.0f) {
+                            minX = -(std::min)(barrelLenCm - 4.0f, 65.0f);
+                            maxX = -(std::min)(14.0f, barrelLenCm * 0.45f);
+                            if (minX > maxX)
+                                minX = maxX;
+                        }
+                        s_hold[0] = std::clamp(rel[0], minX, maxX);
+                        s_hold[1] = haveRef ? std::clamp(barrelYCm - 6.1f, -10.5f, -6.5f) : -8.5f;
+                        s_baseHoldZ = haveRef ? std::clamp(underZCm - 5.5f, -2.5f, 3.5f) : 0.5f;
                     }
-                    s_hold[0] = std::clamp(rel[0], minX, maxX);
-                    s_hold[1] = haveRef ? std::clamp(barrelYCm - 6.1f, -10.5f, -6.5f) : -8.5f;
-                    s_baseHoldZ = haveRef ? std::clamp(underZCm - 5.5f, -2.5f, 3.5f) : 0.5f;
                     s_grabLift = 0.0f;
                     s_hold[2] = s_baseHoldZ + settings.twoHandRaiseCm;
                     s_longHold = true;
@@ -5681,7 +5696,32 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 s_holdWid = gripInfo.weaponId;
                 s_holdKind = gripInfo.kind;
                 s_haveRelRot = false;
-                if (g_haveCtrl[slot]) {
+                if (isShotgun) {
+                    // Canonical palm-up under-barrel cupping left-hand basis in gunWristRot
+                    // coordinates (G_row0=-gunFwd, G_row1=+gunRight, G_row2=+gunUp) so vertical
+                    // VR gunstock cups snap cleanly underneath the shotgun forend.
+                    constexpr float kDeg2Rad = 3.1415926535f / 180.0f;
+                    const float cy = std::cos(18.0f * kDeg2Rad), sy = std::sin(18.0f * kDeg2Rad);
+                    const float cp = std::cos(6.0f * kDeg2Rad),  sp = std::sin(6.0f * kDeg2Rad);
+                    const float cr = std::cos(80.0f * kDeg2Rad), sr = std::sin(80.0f * kDeg2Rad);
+
+                    // Start from neutral left hand: r0=(0,1,0)=+gunRight, r1=(0,0,1)=+gunUp, r2=(-1,0,0)=+gunFwd.
+                    // 1) Yaw +18 deg inward (toward +gunRight) around +gunUp:
+                    const float r0y[3] = {  sy,  cy, 0.0f };
+                    const float r1y[3] = { 0.0f, 0.0f, 1.0f };
+                    const float r2y[3] = { -cy,  sy, 0.0f };
+                    // 2) Pitch +6 deg up around r0y:
+                    const float r0p[3] = { r0y[0], r0y[1], r0y[2] };
+                    const float r1p[3] = { r1y[0] * cp - r2y[0] * sp, r1y[1] * cp - r2y[1] * sp, r1y[2] * cp - r2y[2] * sp };
+                    const float r2p[3] = { r2y[0] * cp + r1y[0] * sp, r2y[1] * cp + r1y[1] * sp, r2y[2] * cp + r1y[2] * sp };
+                    // 3) Supinate +80 deg around r2p (palm r0 points UP into underside of forend, thumb r1 points LEFT):
+                    for (int k = 0; k < 3; ++k) {
+                        s_relRot[0 * 3 + k] = r0p[k] * cr + r1p[k] * sr;
+                        s_relRot[1 * 3 + k] = r1p[k] * cr - r0p[k] * sr;
+                        s_relRot[2 * 3 + k] = r2p[k];
+                    }
+                    s_haveRelRot = true;
+                } else if (g_haveCtrl[slot]) {
                     float gunT[9];
                     Transpose3(gunWristRot, gunT);
                     Mul3(g_ctrlWorld[slot], gunT, s_relRot);
