@@ -65,16 +65,13 @@ This fork adds **200+ commits** of VR interactivity, manual reloading, Havok phy
 
 ## Getting the mod
 
-Grab the newest **[Release](../../releases)** (`RE5VR-Kentypoo-d3d9.zip`). It contains the fork's compiled `d3d9.dll` and a pre-tuned `re5vr.ini`.
-
-> **Prerequisite (base VR runtime files):** First-time installers should start from the [upstream v0.5.0a VR release](https://github.com/SpreadTheBirb/ResidentEvil5VR/releases) (`TrueFP-v0.5.0a-VR.zip`) so your game folder already has the companion runtime files (`d3d9_dgvoodoo.dll`, `dgVoodoo.conf`, `openxr_loader.dll`, and `SampleAddon.dll`), then overwrite with `d3d9.dll` and `re5vr.ini` from this fork's Release zip.
+Grab the newest **[Release](../../releases)** (`RE5VR-Kentypoo-Full-VR.zip`). It is an **all-in-one drop-in package** containing the fork's compiled `d3d9.dll`, pre-tuned `re5vr.ini`, and all required companion runtime files (`d3d9_dgvoodoo.dll`, `dgVoodoo.conf`, `openxr_loader.dll`, `SampleAddon.dll`, from [SpreadTheBirb/ResidentEvil5VR](https://github.com/SpreadTheBirb/ResidentEvil5VR) `v0.5.0a`). No separate upstream download is required.
 
 ### Which download?
 
 | Download | For | Files |
 |---|---|---|
-| `RE5VR-Kentypoo-d3d9.zip` *(this fork)* | Fork DLL + pre-tuned 6DOF/IK/gunstock settings (drop over upstream v0.5.0a VR files) | `d3d9.dll`, `re5vr.ini` |
-| `TrueFP-v0.5.0a-VR.zip` *(upstream base)* | Base Windows VR runtime files required alongside this fork | `d3d9_dgvoodoo.dll`, `dgVoodoo.conf`, `openxr_loader.dll`, `SampleAddon.dll` |
+| `RE5VR-Kentypoo-Full-VR.zip` *(this fork — all-in-one)* | Windows with a headset (plays flat-screen too). Everything needed in one zip. | `d3d9.dll`, `re5vr.ini`, `d3d9_dgvoodoo.dll`, `dgVoodoo.conf`, `openxr_loader.dll`, `SampleAddon.dll` |
 | `TrueFP-v0.5.0a-flatscreen.zip` *(upstream base)* | No headset, or **Linux / Steam Deck via Proton** | `d3d9.dll`, `openxr_loader.dll` |
 
 ### Do this first: the 4GB patch
@@ -94,15 +91,14 @@ tells you whether it's applied.
 ### Install
 
 1. Close the game.
-2. If you haven't already installed the base VR mod, extract `TrueFP-v0.5.0a-VR.zip` from [SpreadTheBirb/ResidentEvil5VR](https://github.com/SpreadTheBirb/ResidentEvil5VR/releases) into your game folder:
+2. Extract all files from **`RE5VR-Kentypoo-Full-VR.zip`** into your RE5 game folder next to `re5dx9.exe`:
    `...\Steam\steamapps\common\Resident Evil 5\`
-3. Extract `d3d9.dll` and `re5vr.ini` from this fork's **`RE5VR-Kentypoo-d3d9.zip`** into the same game folder, overwriting the existing files.
-4. Launch through Steam as normal. For the first 10 seconds a small note in
+3. Launch through Steam as normal. For the first 10 seconds a small note in
    the corner reminds you how to open the menu.
 
 **Uninstall:** delete the mod DLLs, `dgVoodoo.conf`, `SampleAddon.dll`, `openxr_loader.dll`, and `re5vr.ini`. No game files or saves are modified.
 
-**Updating from an older version:** overwrite `d3d9.dll` (and `re5vr.ini` if you want the updated fork defaults).
+**Updating from an older version:** extract `RE5VR-Kentypoo-Full-VR.zip` into the game folder and overwrite existing files.
 
 ---
 
