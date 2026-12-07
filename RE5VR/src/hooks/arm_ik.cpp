@@ -5697,11 +5697,11 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 s_holdKind = gripInfo.kind;
                 s_haveRelRot = false;
                 if (isShotgun) {
-                    // Canonical palm-up under-barrel cupping left-hand basis rotated 90 deg toward
+                    // Canonical palm-up under-barrel cupping left-hand basis rotated 45 deg toward
                     // the right shoulder in gunWristRot coordinates (G_row0=-gunFwd, G_row1=+gunRight,
                     // G_row2=+gunUp) so the fingers wrap comfortably around the shotgun forend.
                     constexpr float kDeg2Rad = 3.1415926535f / 180.0f;
-                    const float cy = std::cos(108.0f * kDeg2Rad), sy = std::sin(108.0f * kDeg2Rad);
+                    const float cy = std::cos(63.0f * kDeg2Rad), sy = std::sin(63.0f * kDeg2Rad);
                     const float cp = std::cos(6.0f * kDeg2Rad),  sp = std::sin(6.0f * kDeg2Rad);
                     const float cr = std::cos(80.0f * kDeg2Rad), sr = std::sin(80.0f * kDeg2Rad);
 
