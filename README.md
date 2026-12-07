@@ -2,6 +2,9 @@
 
 An enhanced fork of [**SpreadTheBirb/ResidentEvil5VR**](https://github.com/SpreadTheBirb/ResidentEvil5VR) — the native stereoscopic OpenXR + dgVoodoo2 VR mod for **Resident Evil 5** (`re5dx9.exe`, 32-bit DirectX 9).
 
+[![Support on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/kentyo)
+*Enjoying this fork? If you'd like to help cover the AI/development bill, you can toss a tip on [Ko-fi](https://ko-fi.com/kentyo)!*
+
 > **Base mod credit:** Built on top of SpreadTheBirb's `v0.5.0a` foundation.
 > **Mod menu:** Press **Insert**, **Ctrl+M**, or **click both sticks in (L3+R3)** to open or close the in-game VR menu.
 > **Antivirus note:** This mod uses **dgVoodoo2** (`d3d9_dgvoodoo.dll` from the upstream VR package) to bridge DX9 to DX12 for OpenXR capture, which can trigger false positives in some antivirus scanners.
