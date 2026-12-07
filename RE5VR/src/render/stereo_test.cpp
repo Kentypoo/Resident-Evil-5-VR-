@@ -1417,14 +1417,22 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     const float hx = s_lastHx;
     const float hz = s_lastHz;
 
-    const float scopeZoom = (scopedSniper && baseBasis.scaleY > 3.6f)
-        ? std::clamp(baseBasis.scaleY / 2.4142f, 1.5f, 8.0f)
+    const float scopeZoom = (scopedSniper && baseBasis.scaleY > 2.6f)
+        ? std::clamp(baseBasis.scaleY / 2.0f, 1.5f, 10.0f)
         : 1.0f;
     {
         static bool s_wasScopeZoom = false;
+        static float s_lastLoggedScaleY = 0.0f;
+        static ULONGLONG s_lastScopeLogMs = 0;
         const bool isZooming = scopeZoom > 1.01f;
-        if (isZooming && !s_wasScopeZoom)
+        const ULONGLONG nowScope = GetTickCount64();
+        if ((isZooming && !s_wasScopeZoom)
+            || (scopedSniper && std::fabs(baseBasis.scaleY - s_lastLoggedScaleY) >= 0.4f
+                && (nowScope - s_lastScopeLogMs) >= 500ull)) {
+            s_lastLoggedScaleY = baseBasis.scaleY;
+            s_lastScopeLogMs = nowScope;
             Log_Printf("StereoTest: sniper scope zoom %.2fx (baseScaleY=%.2f)", scopeZoom, baseBasis.scaleY);
+        }
         s_wasScopeZoom = isZooming;
     }
 
@@ -2383,7 +2391,8 @@ bool TheatreNow()
     const bool moviePlaying = FilterPatch_IsMoviePlaying();
     const bool cinemaScope = FilterPatch_IsCinemaScopeActive();
     if (!g_theatre || !g_enabled || g_suppressed
-        || (CameraRigHook_IsCurrentPlayerInThirdPersonAction() && !moviePlaying && !cinemaScope)) {
+        || (CameraRigHook_IsCurrentPlayerInThirdPersonAction() && !moviePlaying && !cinemaScope)
+        || (CameraRigHook_IsScopedSniperAiming() && !moviePlaying)) {
         s_on = false;
         s_quietSince = 0;
         g_haveScreenAnchor = false;
@@ -2628,6 +2637,30 @@ HudDrawClass ClassifyHudDraw(IDirect3DDevice9* pDevice, UINT prims)
 #endif
 }
 
+bool ShouldSuppressHazeRefractDraw(IDirect3DDevice9* device)
+{
+    if (!g_enabled || g_suppressed || !FilterPatch_IsHazeRemoved() || !HudShaders_IsHazeRefractDraw(device))
+        return false;
+    const unsigned long hash = HudShaders_GetBoundPsHash();
+    static unsigned long s_loggedHashes[32] = {};
+    static int s_loggedCount = 0;
+    if (hash != 0) {
+        bool seen = false;
+        for (int i = 0; i < s_loggedCount; ++i) {
+            if (s_loggedHashes[i] == hash) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            if (s_loggedCount < 32)
+                s_loggedHashes[s_loggedCount++] = hash;
+            Log_Printf("StereoTest: suppressed heat-haze/refraction draw (PS hash %08lX)", hash);
+        }
+    }
+    return true;
+}
+
 typedef HRESULT(WINAPI* DrawPrimitive_t)(IDirect3DDevice9* This, D3DPRIMITIVETYPE PrimitiveType, UINT StartVertex, UINT PrimitiveCount);
 DrawPrimitive_t oDrawPrimitive = nullptr;
 
@@ -2640,6 +2673,9 @@ HRESULT WINAPI hkDrawPrimitive(IDirect3DDevice9* This, D3DPRIMITIVETYPE Primitiv
     if (HeadHideHook_ShouldSkip(This))
         return D3D_OK;
 #endif
+
+    if (ShouldSuppressHazeRefractDraw(This))
+        return D3D_OK;
 
     const HudDrawClass hudClass = ClassifyHudDraw(This, PrimitiveCount);
     if (hudClass == kHudDrop)
@@ -2683,6 +2719,9 @@ HRESULT WINAPI hkDrawIndexedPrimitive(IDirect3DDevice9* This, D3DPRIMITIVETYPE T
     if (HeadHideHook_ShouldSkip(This))
         return D3D_OK;
 #endif
+
+    if (ShouldSuppressHazeRefractDraw(This))
+        return D3D_OK;
 
     const HudDrawClass hudClass = ClassifyHudDraw(This, primCount);
     if (hudClass == kHudDrop)
@@ -2732,6 +2771,9 @@ HRESULT WINAPI hkDrawPrimitiveUP(IDirect3DDevice9* This, D3DPRIMITIVETYPE Primit
         return D3D_OK;
 #endif
 
+    if (ShouldSuppressHazeRefractDraw(This))
+        return D3D_OK;
+
     const HudDrawClass hudClass = ClassifyHudDraw(This, PrimitiveCount);
     if (hudClass == kHudDrop)
         return D3D_OK;
@@ -2779,6 +2821,9 @@ HRESULT WINAPI hkDrawIndexedPrimitiveUP(IDirect3DDevice9* This, D3DPRIMITIVETYPE
     if (HeadHideHook_ShouldSkip(This))
         return D3D_OK;
 #endif
+
+    if (ShouldSuppressHazeRefractDraw(This))
+        return D3D_OK;
 
     const HudDrawClass hudClass = ClassifyHudDraw(This, PrimitiveCount);
     if (hudClass == kHudDrop)
@@ -3720,14 +3765,6 @@ void StereoTest_OnPresent()
             g_leanWorld[2] = g_leanRight[2] * neckDx + g_leanForward[2] * neckDz;
             g_leanRoomDx = neckDx;
             g_leanRoomDz = neckDz;
-            if (XrInput_GetSettings().roomStep && CameraRigHook_IsEnabled()
-                && !CameraRigHook_IsCurrentPlayerInThirdPersonAction() && !g_inTheatre) {
-                const float eyeDiffX = dx - neckDx;
-                const float eyeDiffZ = dz - neckDz;
-                g_eyeShiftWorld[0] = g_leanRight[0] * eyeDiffX + g_leanForward[0] * eyeDiffZ;
-                g_eyeShiftWorld[1] = dy;
-                g_eyeShiftWorld[2] = g_leanRight[2] * eyeDiffX + g_leanForward[2] * eyeDiffZ;
-            }
         }
         ReleaseSRWLockExclusive(&s_leanLock);
     }

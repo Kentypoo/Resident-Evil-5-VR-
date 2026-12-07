@@ -282,6 +282,7 @@ void SetWeaponShotgunNeedsPump(unsigned char* key, bool needs)
 std::atomic<bool> g_slideLockedBack{ false };
 std::atomic<bool> g_mp5BoltLocked{ false };
 std::atomic<bool> g_shotgunNeedsPump{ false };
+std::atomic<bool> g_aimTriggerHeld{ false };
 std::atomic<unsigned long long> g_shotgunPumpAnimStartMs{ 0 };
 int g_slideLockedWeaponId = -1;
 // Set when the magazine reaches the weapon, read a few hundred lines later
@@ -2639,21 +2640,6 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             XrInput_Pulse(gunIdx, 0.9f, 0.05f);
                             Log_Printf("Reload: shotgun shell in - %d of %d (%d spare)",
                                 newLoaded, cap, newReserve);
-                        } else if (res == 2) {
-                            s_seatedWith = newLoaded;
-                            s_stage = 2;
-                            s_stageAt = nowHol;
-                            s_shellMode = false;
-                            g_shellInHand = false;
-                            g_reloadAskAt = nowHol;
-                            g_magInHand = false;
-                            g_gameReloading = true;
-                            ClearMagOut();
-                            if (settings.reloadSounds)
-                                Sound_Play("magin");
-                            XrInput_Pulse(offIdx, 0.9f, 0.05f);
-                            XrInput_Pulse(gunIdx, 0.9f, 0.05f);
-                            Log_Printf("Reload: final shotgun shell - asking the game to load it");
                         } else {
                             Log_Printf("Reload: shotgun shell load failed (no matching shell stack found)");
                             s_stage = 0;
@@ -3161,8 +3147,14 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         g_slideLockedWeaponId = -1;
                     }
                     g_mp5BoltLocked.store(curGrip.weaponId == 0x13 && st && st->slideLocked, std::memory_order_release);
-                    g_shotgunNeedsPump.store(IsPumpShotgun(curGrip.weaponId) && st && st->shotgunNeedsPump,
-                        std::memory_order_release);
+                    if (IsPumpShotgun(curGrip.weaponId)) {
+                        const bool needPump = (st && st->shotgunNeedsPump) || curMag.loaded == 0;
+                        if (needPump)
+                            SetWeaponShotgunNeedsPump(curMagKey, true);
+                        g_shotgunNeedsPump.store(needPump, std::memory_order_release);
+                    } else {
+                        g_shotgunNeedsPump.store(false, std::memory_order_release);
+                    }
                 } else {
                     if (g_magOutAt != 0 && g_magOutMag && curMag.mag != g_magOutMag)
                         ClearMagOut();
@@ -3431,6 +3423,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         g_shotgunPumpAnimStartMs.store(0, std::memory_order_release);
     }
 
+    g_aimTriggerHeld.store(anyHand && pad.bLeftTrigger > 128, std::memory_order_release);
+
     AcquireSRWLockExclusive(&g_lock);
     g_pad = pad;
     g_padMs = anyHand ? GetTickCount64() : 0;
@@ -3506,6 +3500,7 @@ void XrInput_OnSessionEnding()
     AcquireSRWLockExclusive(&g_lock);
     g_padMs = 0;
     g_gunAimMs = 0;
+    g_aimTriggerHeld.store(false, std::memory_order_release);
     strcpy_s(g_status, "VR off");
     ReleaseSRWLockExclusive(&g_lock);
 }
@@ -3538,6 +3533,11 @@ bool XrInput_Mp5BoltLocked()
 bool XrInput_ShotgunNeedsPump()
 {
     return g_shotgunNeedsPump.load(std::memory_order_acquire);
+}
+
+bool XrInput_IsAimHeld()
+{
+    return g_aimTriggerHeld.load(std::memory_order_acquire);
 }
 
 unsigned long long XrInput_ShotgunPumpAnimStartMs()

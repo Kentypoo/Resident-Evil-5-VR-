@@ -606,6 +606,7 @@ unsigned long long XrInput_LastShotMs();
 bool XrInput_IsSlideLockedBack();
 bool XrInput_Mp5BoltLocked();
 bool XrInput_ShotgunNeedsPump();
+bool XrInput_IsAimHeld();
 unsigned long long XrInput_ShotgunPumpAnimStartMs();
 // Monotonic counter incremented only when a magazine is freshly ejected/dropped,
 // so switching back to an already-magless weapon hides the mag without re-dropping it.

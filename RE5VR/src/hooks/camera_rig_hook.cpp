@@ -5089,6 +5089,7 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     static float s_prevRoomDx = 0.0f;
     static float s_prevRoomDz = 0.0f;
     static bool s_prevLeanValid = false;
+    static unsigned long long s_prevWalkMs = 0;
     static unsigned long long s_lastWeaponOrAimMs = 0;
     static unsigned long long s_lastStickMs = 0;
     static float s_prevPosY = 0.0f;
@@ -5272,6 +5273,7 @@ void UpdateRoomscaleCapsule(unsigned char* character)
 
     if (!haveLean) {
         s_prevLeanValid = false;
+        s_prevWalkMs = 0;
         return;
     }
 
@@ -5279,15 +5281,21 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         s_prevRoomDx = roomDx;
         s_prevRoomDz = roomDz;
         s_prevLeanValid = true;
+        s_prevWalkMs = nowHook;
     } else {
         // Physical walk delta in room tracking space:
         const float dWalkX = roomDx - s_prevRoomDx;
         const float dWalkZ = roomDz - s_prevRoomDz;
         s_prevRoomDx = roomDx;
         s_prevRoomDz = roomDz;
-        if (dWalkX * dWalkX + dWalkZ * dWalkZ <= 45.0f * 45.0f) {
+        const float dtWalk = (s_prevWalkMs && nowHook > s_prevWalkMs)
+            ? std::clamp(static_cast<float>(nowHook - s_prevWalkMs) * 0.001f, 0.008f, 0.080f)
+            : 0.014f;
+        s_prevWalkMs = nowHook;
+        const float maxStepCm = std::clamp(dtWalk * 420.0f, 7.5f, 22.0f);
+        if (dWalkX * dWalkX + dWalkZ * dWalkZ <= maxStepCm * maxStepCm) {
             // Project genuine physical step into world space using current heading;
-            // larger jumps (> 45cm/frame) are OVRAS space turns / redirected-walking snaps and are ignored.
+            // larger jumps (> 4.2 m/s dt-scaled) are OVRAS space turns / redirected-walking snaps and are ignored.
             const float walkWorldX = bRight[0] * dWalkX + bFwd[0] * dWalkZ;
             const float walkWorldZ = bRight[2] * dWalkX + bFwd[2] * dWalkZ;
             g_rsWorldX += walkWorldX;
@@ -5317,7 +5325,7 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         if (flat > 1e-3f) {
             float pitchDownRetract = 0.0f;
             XRBridgeEyeView lv = {}, rv = {};
-            if (VRBridge_GetEyeViews(lv, rv)) {
+            if (StereoTest_GetFrameEyeViews(lv, rv) || VRBridge_GetEyeViews(lv, rv)) {
                 const float fwdY = (lv.rotationDelta[7] + rv.rotationDelta[7]) * 0.5f;
                 const float sinPitchDown = (fwdY < 0.0f) ? (-fwdY > 1.0f ? 1.0f : -fwdY) : 0.0f;
                 pitchDownRetract = sinPitchDown * 3.5f;
@@ -6499,9 +6507,112 @@ void AimFromController(unsigned char* controller)
     }
 }
 
+int ReadCharacterEquippedWeaponId(const unsigned char* character)
+{
+    if (!character || reinterpret_cast<uintptr_t>(character) < 0x10000)
+        return -1;
+    for (int i = 0; i < 24; ++i) {
+        const unsigned char* slotAddr = character + 0x21A0 + 4 + i * 0x30;
+        unsigned char slot[0x30] = {};
+        if (!TryRead(slot, slotAddr, sizeof(slot)))
+            break;
+        unsigned int eq = 0;
+        std::memcpy(&eq, slot + 0x1C, sizeof(eq));
+        if (slot[0x29] != 1 || eq != 1)
+            continue;
+        unsigned int itemId = 0;
+        std::memcpy(&itemId, slot + 0x04, sizeof(itemId));
+        if ((itemId & 0xFF00u) == 0x0100u)
+            return static_cast<int>(itemId & 0xFFu);
+    }
+    return -1;
+}
+
+void UpdateScopedSniperHeadAim(const unsigned char* controller)
+{
+    static int s_wasScoped = -1;
+    if (!controller) {
+        g_scopedSniperAiming.store(false, std::memory_order_release);
+        if (s_wasScoped == 1) {
+            s_wasScoped = 0;
+            Log_Printf("SniperScope: inactive (no controller)");
+        }
+        return;
+    }
+
+    unsigned char* tpChar = nullptr;
+    TryRead(&tpChar, controller + kOffControllerCharacter, sizeof(tpChar));
+    int heldWid = ArmIk_GetWeaponGripInfo().weaponId;
+    if (heldWid < 0 && tpChar)
+        heldWid = ReadCharacterEquippedWeaponId(tpChar);
+
+    const bool inSceneOrTheatre = StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
+    unsigned char aimFlagHead = 0;
+    const bool aimFlagOn = TryRead(&aimFlagHead, controller + kOffControllerAimFlag, sizeof(aimFlagHead)) && aimFlagHead == 1;
+    const bool vrActive = g_vrActive.load(std::memory_order_relaxed);
+    const bool isScopedSniper = g_enabled && vrActive && StereoTest_IsEnabled()
+        && !inSceneOrTheatre && !CameraRigHook_IsDeathSequenceActive()
+        && (aimFlagOn || XrInput_IsAimHeld()) && IsSniperWeaponId(heldWid);
+
+    g_scopedSniperAiming.store(isScopedSniper, std::memory_order_release);
+    if ((isScopedSniper ? 1 : 0) != s_wasScoped) {
+        s_wasScoped = isScopedSniper ? 1 : 0;
+        Log_Printf("SniperScope: %s (wid=0x%02X)", isScopedSniper ? "ACTIVE" : "inactive", heldWid);
+    }
+
+    if (!isScopedSniper || !tpChar)
+        return;
+
+    XRBridgeEyeView hl = {}, hr = {};
+    if (!(StereoTest_GetFrameEyeViews(hl, hr) || VRBridge_GetEyeViews(hl, hr)))
+        return;
+
+    float fwdY = (hl.rotationDelta[7] + hr.rotationDelta[7]) * 0.5f;
+    if (fwdY > 1.0f) fwdY = 1.0f;
+    if (fwdY < -1.0f) fwdY = -1.0f;
+    const float headPitchDeg = std::asin(fwdY) * (180.0f / kPi);
+    float pitchVal = -headPitchDeg / kAimPitchDegPerUnit;
+    if (pitchVal > 1.0f) pitchVal = 1.0f;
+    if (pitchVal < -1.0f) pitchVal = -1.0f;
+    const ULONGLONG nowMs = GetTickCount64();
+    g_tpHeadAimPitchVal.store(pitchVal, std::memory_order_relaxed);
+    g_tpHeadAimPitchMs.store(nowMs, std::memory_order_relaxed);
+
+    unsigned char* aimStruct = g_aimStruct.load(std::memory_order_relaxed);
+    const ULONGLONG aimMs = g_aimStructMs.load(std::memory_order_relaxed);
+    if (aimStruct && (nowMs - aimMs) <= 2000ull)
+        TryWrite(aimStruct + 0x4B8, &pitchVal, sizeof(pitchVal));
+
+    const float fx = hl.rotationDelta[6] + hr.rotationDelta[6];
+    const float fz = hl.rotationDelta[8] + hr.rotationDelta[8];
+    const float rx = hl.rotationDelta[0] + hr.rotationDelta[0];
+    const float rz = hl.rotationDelta[2] + hr.rotationDelta[2];
+    const float uy = hl.rotationDelta[4] + hr.rotationDelta[4];
+    const float flatF = std::sqrt(fx * fx + fz * fz);
+    float headRightDeg = 0.0f;
+    bool validYaw = false;
+    if (flatF >= 1.20f && uy > 1.0f) {
+        headRightDeg = std::atan2(fx, fz) * 180.0f / kPi;
+        validYaw = true;
+    } else if (rx * rx + rz * rz > 1e-4f) {
+        headRightDeg = std::atan2(-rz, rx) * 180.0f / kPi;
+        validYaw = true;
+    }
+    if (validYaw) {
+        float playYawDeg = 0.0f, curBodyTheta = 0.0f;
+        if (CameraRigHook_GetPlayspaceYawDeg(&playYawDeg) && BodyFacingDegrees(tpChar, &curBodyTheta)) {
+            const float targetTheta = WrapDeg180(playYawDeg - headRightDeg);
+            const float alignDelta = WrapDeg180(targetTheta - curBodyTheta);
+            if (std::fabs(alignDelta) > 0.02f)
+                TurnBodyBy(tpChar, alignDelta);
+        }
+    }
+}
+
 void AimWalk(unsigned char* controller)
 {
-    if (!kMoveWhileAiming || !IsPlayerController(controller))
+    if (!kMoveWhileAiming || !IsPlayerController(controller)
+        || g_scopedSniperAiming.load(std::memory_order_relaxed))
         return;
     // First person is what this was built for, but third person is how you
     // SEE it: whether the legs walk or the character slides is not a question
@@ -7319,74 +7430,67 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
         const bool inSceneOrTheatre = StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
         unsigned char aimFlagHead = 0;
         const bool aimingHead = TryRead(&aimFlagHead, controller + kOffControllerAimFlag, sizeof(aimFlagHead)) && aimFlagHead == 1;
-        const int heldWid = ArmIk_GetWeaponGripInfo().weaponId;
         const bool tpWanted = !g_enabled && vrActive && StereoTest_IsEnabled()
             && g_vrThirdPersonHeadAim.load(std::memory_order_relaxed) && !inSceneOrTheatre;
-        const bool isScopedSniper = g_enabled && vrActive && StereoTest_IsEnabled()
-            && !inSceneOrTheatre && aimingHead && IsSniperWeaponId(heldWid);
-        g_scopedSniperAiming.store(isScopedSniper, std::memory_order_release);
-        if (tpWanted || isScopedSniper) {
-            unsigned char* tpChar = nullptr;
-            XRBridgeEyeView hl, hr;
-            const bool haveHead = aimingHead
-                && (StereoTest_GetFrameEyeViews(hl, hr) || VRBridge_GetEyeViews(hl, hr));
-            if (aimingHead && haveHead && TryRead(&tpChar, controller + kOffControllerCharacter, sizeof(tpChar)) && tpChar) {
-                float fwdY = (hl.rotationDelta[7] + hr.rotationDelta[7]) * 0.5f;
-                if (fwdY > 1.0f) fwdY = 1.0f;
-                if (fwdY < -1.0f) fwdY = -1.0f;
-                const float headPitchDeg = std::asin(fwdY) * (180.0f / kPi);
-                float pitchVal = -headPitchDeg / kAimPitchDegPerUnit;
-                if (pitchVal > 1.0f) pitchVal = 1.0f;
-                if (pitchVal < -1.0f) pitchVal = -1.0f;
-                g_tpHeadAimPitchVal.store(pitchVal, std::memory_order_relaxed);
-                g_tpHeadAimPitchMs.store(GetTickCount64(), std::memory_order_relaxed);
+        if (g_enabled) {
+            s_tpWasAiming = false;
+            g_tpHeadAimingNow.store(false, std::memory_order_release);
+            UpdateScopedSniperHeadAim(controller);
+        } else {
+            g_scopedSniperAiming.store(false, std::memory_order_release);
+            if (tpWanted) {
+                unsigned char* tpChar = nullptr;
+                XRBridgeEyeView hl, hr;
+                const bool haveHead = aimingHead
+                    && (StereoTest_GetFrameEyeViews(hl, hr) || VRBridge_GetEyeViews(hl, hr));
+                if (aimingHead && haveHead && TryRead(&tpChar, controller + kOffControllerCharacter, sizeof(tpChar)) && tpChar) {
+                    float fwdY = (hl.rotationDelta[7] + hr.rotationDelta[7]) * 0.5f;
+                    if (fwdY > 1.0f) fwdY = 1.0f;
+                    if (fwdY < -1.0f) fwdY = -1.0f;
+                    const float headPitchDeg = std::asin(fwdY) * (180.0f / kPi);
+                    float pitchVal = -headPitchDeg / kAimPitchDegPerUnit;
+                    if (pitchVal > 1.0f) pitchVal = 1.0f;
+                    if (pitchVal < -1.0f) pitchVal = -1.0f;
+                    g_tpHeadAimPitchVal.store(pitchVal, std::memory_order_relaxed);
+                    g_tpHeadAimPitchMs.store(GetTickCount64(), std::memory_order_relaxed);
 
-                const float fx = hl.rotationDelta[6] + hr.rotationDelta[6];
-                const float fz = hl.rotationDelta[8] + hr.rotationDelta[8];
-                const float rx = hl.rotationDelta[0] + hr.rotationDelta[0];
-                const float rz = hl.rotationDelta[2] + hr.rotationDelta[2];
-                const float uy = hl.rotationDelta[4] + hr.rotationDelta[4];
-                const float flatF = std::sqrt(fx * fx + fz * fz);
-                float headRightDeg = 0.0f;
-                bool validYaw = false;
-                if (flatF >= 1.20f && uy > 1.0f) {
-                    headRightDeg = std::atan2(fx, fz) * 180.0f / kPi;
-                    validYaw = true;
-                } else if (rx * rx + rz * rz > 1e-4f) {
-                    headRightDeg = std::atan2(-rz, rx) * 180.0f / kPi;
-                    validYaw = true;
-                }
-                if (validYaw) {
-                    if (!s_tpWasAiming) {
-                        s_tpPrevHeadRightDeg = headRightDeg;
-                        s_tpWasAiming = true;
-                        if (isScopedSniper) {
-                            float playYawDeg = 0.0f, curBodyTheta = 0.0f;
-                            if (CameraRigHook_GetPlayspaceYawDeg(&playYawDeg)
-                                && BodyFacingDegrees(tpChar, &curBodyTheta)) {
-                                const float targetTheta = WrapDeg180(playYawDeg - headRightDeg);
-                                const float alignDelta = WrapDeg180(targetTheta - curBodyTheta);
-                                if (std::fabs(alignDelta) > 1e-3f)
-                                    TurnBodyBy(tpChar, alignDelta);
-                            }
-                        }
-                    } else {
-                        const float deltaRightDeg = WrapDeg180(headRightDeg - s_tpPrevHeadRightDeg);
-                        s_tpPrevHeadRightDeg = headRightDeg;
-                        if (std::fabs(deltaRightDeg) > 1e-4f && std::fabs(deltaRightDeg) < 45.0f)
-                            TurnBodyBy(tpChar, -deltaRightDeg);
+                    const float fx = hl.rotationDelta[6] + hr.rotationDelta[6];
+                    const float fz = hl.rotationDelta[8] + hr.rotationDelta[8];
+                    const float rx = hl.rotationDelta[0] + hr.rotationDelta[0];
+                    const float rz = hl.rotationDelta[2] + hr.rotationDelta[2];
+                    const float uy = hl.rotationDelta[4] + hr.rotationDelta[4];
+                    const float flatF = std::sqrt(fx * fx + fz * fz);
+                    float headRightDeg = 0.0f;
+                    bool validYaw = false;
+                    if (flatF >= 1.20f && uy > 1.0f) {
+                        headRightDeg = std::atan2(fx, fz) * 180.0f / kPi;
+                        validYaw = true;
+                    } else if (rx * rx + rz * rz > 1e-4f) {
+                        headRightDeg = std::atan2(-rz, rx) * 180.0f / kPi;
+                        validYaw = true;
                     }
+                    if (validYaw) {
+                        if (!s_tpWasAiming) {
+                            s_tpPrevHeadRightDeg = headRightDeg;
+                            s_tpWasAiming = true;
+                        } else {
+                            const float deltaRightDeg = WrapDeg180(headRightDeg - s_tpPrevHeadRightDeg);
+                            s_tpPrevHeadRightDeg = headRightDeg;
+                            if (std::fabs(deltaRightDeg) > 1e-4f && std::fabs(deltaRightDeg) < 45.0f)
+                                TurnBodyBy(tpChar, -deltaRightDeg);
+                        }
+                    }
+                    g_tpHeadAimingNow.store(true, std::memory_order_release);
+                } else {
+                    s_tpWasAiming = false;
+                    g_tpHeadAimingNow.store(false, std::memory_order_release);
+                    g_tpHeadAimPitchMs.store(0, std::memory_order_relaxed);
                 }
-                g_tpHeadAimingNow.store(tpWanted, std::memory_order_release);
             } else {
                 s_tpWasAiming = false;
                 g_tpHeadAimingNow.store(false, std::memory_order_release);
                 g_tpHeadAimPitchMs.store(0, std::memory_order_relaxed);
             }
-        } else {
-            s_tpWasAiming = false;
-            g_tpHeadAimingNow.store(false, std::memory_order_release);
-            g_tpHeadAimPitchMs.store(0, std::memory_order_relaxed);
         }
     }
     if (!g_enabled) {
@@ -8742,7 +8846,8 @@ bool BuildHeadLockedView(void* self, float* out)
                 // camera is running, and at no other time. Every heuristic
                 // this replaces - mouse movement, the servo, movement keys,
                 // hold expiry - existed only because we could not tell.
-                const bool gameDriving = GameIsDrivingTheCamera();
+                const bool gameDriving = GameIsDrivingTheCamera()
+                    && !g_scopedSniperAiming.load(std::memory_order_relaxed);
                 // Says when the flag flips, so "the melee cam was not being
                 // stopped" can be told apart from "the flag never said melee".
                 // Those want completely different work and the log can settle
@@ -8835,7 +8940,7 @@ bool BuildHeadLockedView(void* self, float* out)
             const float playRightZ = playFwdX;
 
             XRBridgeEyeView hl = {}, hr = {};
-            if (VRBridge_GetEyeViews(hl, hr)) {
+            if (StereoTest_GetFrameEyeViews(hl, hr) || VRBridge_GetEyeViews(hl, hr)) {
                 const float fx = (hl.rotationDelta[6] + hr.rotationDelta[6]) * 0.5f;
                 const float fy = (hl.rotationDelta[7] + hr.rotationDelta[7]) * 0.5f;
                 const float fz = (hl.rotationDelta[8] + hr.rotationDelta[8]) * 0.5f;
@@ -9296,7 +9401,7 @@ bool BuildThirdPersonActionView(void* self, float* out)
 void ApplyShadowPoleGuards(float shadowDir[3], bool haveLight, const float lightDir[3], float hx, float hz)
 {
     if (haveLight) {
-        constexpr float kMaxCosGamma = 0.78f; // guarantees sin(gamma) >= 0.625 for LiSPSM
+        constexpr float kMaxCosGamma = 0.72f; // keeps shadow view >= 44 deg away from sun direction for LiSPSM
         const float dotL = shadowDir[0] * lightDir[0] + shadowDir[1] * lightDir[1] + shadowDir[2] * lightDir[2];
         if (std::fabs(dotL) > kMaxCosGamma) {
             const float signL = (dotL >= 0.0f) ? 1.0f : -1.0f;
@@ -9347,10 +9452,10 @@ void ApplyShadowPoleGuards(float shadowDir[3], bool haveLight, const float light
                 shadowDir[i] = lightDir[i] * (signL * kMaxCosGamma) + dirPerp[i] * sinSafe;
         }
     }
-    if (std::fabs(shadowDir[1]) > 0.92f) {
-        shadowDir[1] = (shadowDir[1] >= 0.0f) ? 0.92f : -0.92f;
+    if (std::fabs(shadowDir[1]) > 0.42f) {
+        shadowDir[1] = (shadowDir[1] >= 0.0f) ? 0.42f : -0.42f;
         const float horizLen = std::sqrt(shadowDir[0] * shadowDir[0] + shadowDir[2] * shadowDir[2]);
-        const float targetHoriz = std::sqrt(1.0f - 0.92f * 0.92f);
+        const float targetHoriz = std::sqrt(1.0f - 0.42f * 0.42f);
         if (horizLen > 1e-4f) {
             shadowDir[0] = (shadowDir[0] / horizLen) * targetHoriz;
             shadowDir[2] = (shadowDir[2] / horizLen) * targetHoriz;
@@ -9461,7 +9566,7 @@ bool BuildShadowCascadeView(void* self, float* out)
     ReleaseSRWLockExclusive(&g_shadowCacheLock);
 
     const float pullBack = (CameraRigHook_IsCurrentPlayerInThirdPersonAction() || !g_enabled) ? 65.0f : 160.0f;
-    const float py = (std::max)(-0.707f, (std::min)(0.259f, fwd[1]));
+    const float py = (std::max)(-0.26f, (std::min)(0.20f, fwd[1]));
     const float cosP = std::sqrt((std::max)(0.0f, 1.0f - py * py));
     float shadowDir[3] = { hx * cosP, py, hz * cosP };
     ApplyShadowPoleGuards(shadowDir, haveLight, lightDir, hx, hz);
@@ -10720,6 +10825,7 @@ void __cdecl LookAtSeen(void* self, const float* firstArg, const float* secondAr
     float kept[3] = {};
     if (ours && firstArg && secondArg && g_enabled && g_holdViewInMelee.load(std::memory_order_relaxed)
         && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        && !g_scopedSniperAiming.load(std::memory_order_relaxed)
         && !CameraRigHook_IsDeathSequenceActive()
         && !FilterPatch_IsCinemaScopeActive() && !FilterPatch_IsMoviePlaying() && !StereoTest_IsInTheatre()) {
         unsigned char* block = static_cast<unsigned char*>(self);
@@ -12895,6 +13001,7 @@ void CameraRigHook_OnPresent()
     freezefind::Tick();
 #endif
     CheckPlayerActiveInUnitPlayer();
+    UpdateScopedSniperHeadAim(g_playerController);
     KeepTheRigCollapsed();
     TraceTheCamera();
     PinCameraToBody();
@@ -13290,7 +13397,8 @@ void FindTheRotation(unsigned char* camera)
 
 void PinCameraToBody()
 {
-    if (CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
+    if (CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        || g_scopedSniperAiming.load(std::memory_order_relaxed)) {
         g_killDelta = 0u;
         return;
     }

@@ -523,8 +523,8 @@ HRESULT WINAPI hkPresent(IDirect3DDevice9* This, const RECT* pSourceRect, const 
     VRBridge_WaitForNextFrameTick();
     LARGE_INTEGER afterPresent;
     QueryPerformanceCounter(&afterPresent);
-    CameraRigHook_OnPresent();
     StereoTest_OnPresent();
+    CameraRigHook_OnPresent();
     RenderSize_OnPresent(This);
     {
         LARGE_INTEGER now;

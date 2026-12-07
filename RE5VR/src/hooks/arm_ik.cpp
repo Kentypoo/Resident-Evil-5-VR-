@@ -3929,7 +3929,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     bool haveRoomXform = false;
     if (haveUb && ub.hardwareTracked) {
         XRBridgeEyeView lv = {}, rv = {};
-        if (VRBridge_GetTrackingFrame(frame) && VRBridge_GetEyeViews(lv, rv)) {
+        if (VRBridge_GetTrackingFrame(frame) && (StereoTest_GetFrameEyeViews(lv, rv) || VRBridge_GetEyeViews(lv, rv))) {
             headXr[0] = (lv.positionMeters[0] + rv.positionMeters[0]) * 0.5f;
             headXr[1] = (lv.positionMeters[1] + rv.positionMeters[1]) * 0.5f;
             headXr[2] = (lv.positionMeters[2] + rv.positionMeters[2]) * 0.5f;
@@ -11001,7 +11001,7 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
             return;
         }
         if (s_slideBone > 0 && s_slideBone < limit && s_haveSlideRest[s_slideBone]
-            && curMotId == 1 && (!lastShot || nowMs - lastShot > 250ull)) {
+            && (!lastShot || nowMs - lastShot > 250ull)) {
             float curPos[3];
             if (JointWorldPos(sk.joints, s_slideBone, curPos)) {
                 const float d[3] = { curPos[0] - rootPos[0], curPos[1] - rootPos[1], curPos[2] - rootPos[2] };
@@ -11047,8 +11047,19 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
                 }
                 if (!validBoneScale(len))
                     continue;
+                float relPos[3];
                 for (int r = 0; r < 3; ++r)
-                    s_slideRestPos[j][r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
+                    relPos[r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
+                if (j == s_slideBone && s_haveSlideRest[j]) {
+                    const float diff[3] = {
+                        relPos[0] - s_slideRestPos[j][0],
+                        relPos[1] - s_slideRestPos[j][1],
+                        relPos[2] - s_slideRestPos[j][2]
+                    };
+                    if (Dot3(diff, railRear) * 100.0f / upm > 0.5f)
+                        continue;
+                }
+                std::memcpy(s_slideRestPos[j], relPos, sizeof(relPos));
                 Mul3(rows, rootT, s_slideRestRot[j]);
                 std::memcpy(s_slideRestLen[j], len, sizeof(len));
                 s_haveSlideRest[j] = true;
@@ -11360,7 +11371,7 @@ void UpdateShotgunSmartPump(const GunSkeleton& sk, int magWid, float upm, bool m
         unsigned short motId = 0;
         float curF = 0.0f;
         if (TryRead(&motId, sk.object + 0x384, sizeof(motId)) && motId != 0
-            && TryRead(&curF, sk.object + 0x398, sizeof(curF)) && curF >= 5.0f) {
+            && TryRead(&curF, sk.object + 0x398, sizeof(curF)) && curF >= 1.5f) {
             CallWeaponSetMotion(sk.object, 0u, 0.0f, 0.0f, 1.0f, 4u);
             if (sk.object != s_loggedSuppressObj) {
                 s_loggedSuppressObj = sk.object;
@@ -11407,6 +11418,7 @@ void UpdateShotgunSmartPump(const GunSkeleton& sk, int magWid, float upm, bool m
     }
 
     if (s_pumpBone < 0) {
+        int id1Bone = -1;
         int bestBone = -1;
         float bestAlongCm = 0.0f;
         for (int j = 1; j < limit; ++j) {
@@ -11427,17 +11439,23 @@ void UpdateShotgunSmartPump(const GunSkeleton& sk, int magWid, float upm, bool m
             }
             if (!scaleOk)
                 continue;
+            if (links[3] == 1 && id1Bone < 0) {
+                id1Bone = j;
+                break;
+            }
             const float d[3] = { m[12] - rootPos[0], m[13] - rootPos[1], m[14] - rootPos[2] };
             float rel[3];
             for (int r = 0; r < 3; ++r)
                 rel[r] = rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2];
             const float alongCm = Dot3(rel, barrelRel) * 100.0f / upm;
-            if (alongCm >= 10.0f && alongCm <= 55.0f && (bestBone < 0 || alongCm > bestAlongCm)) {
+            if (alongCm >= 10.0f && alongCm <= 65.0f && (bestBone < 0 || alongCm > bestAlongCm)) {
                 bestBone = j;
                 bestAlongCm = alongCm;
             }
         }
-        if (bestBone > 0)
+        if (id1Bone > 0)
+            s_pumpBone = id1Bone;
+        else if (bestBone > 0)
             s_pumpBone = bestBone;
     }
 
@@ -11959,16 +11977,36 @@ void MoveTheMagazine(const XrInputSettings& settings)
                     for (int k = 0; k < 3; ++k)
                         g_magFallRot[r * 3 + k] = cur[r * 4 + k] / scale[r];
 
-                // Eject along the weapon's own magwell axis (down out of the grip)
-                // with spring velocity so tilted/sideways handguns kick the mag cleanly clear.
+                // Eject along the weapon's own centerline magwell axis (down out of the grip)
+                // using centered muzzle bone 101 + mag center so side-mounted laser emitters
+                // never impart lateral sideways velocity to the falling magazine.
                 float ejectDir[3] = { 0.0f, -1.0f, 0.0f };
                 bool haveEjectDir = false;
+                float muzzle101Pos[3] = {};
+                bool haveMuzzle101 = false;
+                const int skLimit = sk->count < kMaxGunJoints ? sk->count : kMaxGunJoints;
+                for (int b = 1; b < skLimit; ++b) {
+                    unsigned char links[4] = {};
+                    if (TryRead(links, sk->joints + b * kJointStride + kOffJointLinks, sizeof(links))
+                        && links[3] == 101
+                        && JointWorldPos(sk->joints, b, muzzle101Pos)) {
+                        haveMuzzle101 = true;
+                        break;
+                    }
+                }
                 float muzPos[3] = {}, boreDir[3] = {}, dummyBack[3] = {};
-                if (haveRoot && ReadWeaponLaserRay(sk->object, muzPos, boreDir, dummyBack)) {
+                bool haveBore = ReadWeaponLaserRay(sk->object, muzPos, boreDir, dummyBack);
+                if (!haveBore && haveMuzzle101 && haveRoot) {
+                    boreDir[0] = muzzle101Pos[0] - rootPos[0];
+                    boreDir[1] = muzzle101Pos[1] - rootPos[1];
+                    boreDir[2] = muzzle101Pos[2] - rootPos[2];
+                    haveBore = Normalise3(boreDir);
+                }
+                if (haveMuzzle101 && haveBore) {
                     const float v[3] = {
-                        rootPos[0] - muzPos[0],
-                        rootPos[1] - muzPos[1],
-                        rootPos[2] - muzPos[2]
+                        cur[12] - muzzle101Pos[0],
+                        cur[13] - muzzle101Pos[1],
+                        cur[14] - muzzle101Pos[2]
                     };
                     const float proj = Dot3(v, boreDir);
                     float perp[3] = {
@@ -14114,7 +14152,7 @@ void ApplyFirstPersonHeadTrack(unsigned char* character, unsigned char* joints, 
         return;
 
     XRBridgeEyeView lv = {}, rv = {};
-    if (!VRBridge_GetEyeViews(lv, rv))
+    if (!(StereoTest_GetFrameEyeViews(lv, rv) || VRBridge_GetEyeViews(lv, rv)))
         return;
 
     float dX[3] = {
@@ -14375,7 +14413,7 @@ void ArmIk_UntwistTorso()
         float rawDy = leanW[1];
         if (!(haveUbDuck && ubDuck.hardwareTracked && ubDuck.haveHips)) {
             XRBridgeEyeView lvD = {}, rvD = {};
-            if (VRBridge_GetEyeViews(lvD, rvD)) {
+            if (StereoTest_GetFrameEyeViews(lvD, rvD) || VRBridge_GetEyeViews(lvD, rvD)) {
                 const float hfY = (lvD.rotationDelta[7] + rvD.rotationDelta[7]) * 0.5f;
                 const float huY = (lvD.rotationDelta[4] + rvD.rotationDelta[4]) * 0.5f;
                 const float nodDeltaY = (hfY * 0.09f + (huY - 1.0f) * 0.15f) * 100.0f;
@@ -14877,7 +14915,7 @@ void ArmIk_LeanSpine()
     XRBridgeUpperBodyPose ub = {};
     float frame[9] = {};
     XRBridgeEyeView lv = {}, rv = {};
-    const bool haveViews = VRBridge_GetEyeViews(lv, rv);
+    const bool haveViews = StereoTest_GetFrameEyeViews(lv, rv) || VRBridge_GetEyeViews(lv, rv);
     const float fwdY = haveViews ? (lv.rotationDelta[7] + rv.rotationDelta[7]) * 0.5f : 0.0f;
     const float sinPitchDown = (fwdY < 0.0f) ? (-fwdY > 1.0f ? 1.0f : -fwdY) : 0.0f;
     // Damp forward spine lean when pitching the head down so looking down at your chest never bends the torso into view:
