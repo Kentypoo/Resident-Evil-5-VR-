@@ -988,6 +988,239 @@ bool WorldRot(const unsigned char* joints, int index, float out[9])
     return true;
 }
 
+std::atomic<bool> g_fbtCalibrating{ false };
+std::atomic<bool> g_fbtActive{ false };
+std::atomic<bool> g_fbtSnapPending{ false };
+std::atomic<bool> g_fbtWaitTriggerRelease{ true };
+int g_fbtChestPivot = -1;
+
+struct FbtCalibBone {
+    bool valid = false;
+    float posOffLocal[3] = {};
+    float rotOff[9] = { 1,0,0, 0,1,0, 0,0,1 };
+};
+
+struct FbtCalibration {
+    bool valid = false;
+    float fbtUpm = 91.5f;
+    FbtCalibBone waist;
+    FbtCalibBone chest;
+    FbtCalibBone foot[2];
+    FbtCalibBone knee[2];
+    FbtCalibBone elbow[2];
+    FbtCalibBone shoulder[2];
+    int trackerCount = 0;
+    unsigned int trackerMask = 0;
+};
+FbtCalibration g_fbtCal = {};
+
+struct FbtTPoseSnapshot {
+    bool valid = false;
+    float floorY = 0.0f;
+    float eyePos[3] = {};
+    float pelvisPos[3] = {}, pelvisRot[9] = {};
+    bool havePelvis = false;
+    float chestPos[3] = {}, chestRot[9] = {};
+    bool haveChest = false;
+    float anklePos[2][3] = {}, ankleRot[2][9] = {};
+    bool haveAnkle[2] = {};
+    float kneePos[2][3] = {}, kneeRot[2][9] = {};
+    bool haveKnee[2] = {};
+    float elbowPos[2][3] = {}, elbowRot[2][9] = {};
+    bool haveElbow[2] = {};
+    float shoulderPos[2][3] = {}, shoulderRot[2][9] = {};
+    bool haveShoulder[2] = {};
+};
+FbtTPoseSnapshot g_fbtTPoseSnap = {};
+
+void FbtTransformPoint(const float ptM[3], const float headXr[3], const float frame[9],
+    float cosY, float sinY, const float right[3], const float up[3], const float forward[3],
+    const float eyeAnchor[3], float upm, float outW[3])
+{
+    const float raw[3] = { ptM[0] - headXr[0], ptM[1] - headXr[1], ptM[2] - headXr[2] };
+    const float refV[3] = {
+        raw[0] * frame[0] + raw[1] * frame[1] + raw[2] * frame[2],
+        raw[0] * frame[3] + raw[1] * frame[4] + raw[2] * frame[5],
+        raw[0] * frame[6] + raw[1] * frame[7] + raw[2] * frame[8]
+    };
+    const float locV[3] = {
+        refV[0] * cosY - refV[2] * sinY,
+        refV[1],
+        refV[0] * sinY + refV[2] * cosY
+    };
+    for (int i = 0; i < 3; ++i)
+        outW[i] = eyeAnchor[i] + (right[i] * locV[0] + up[i] * locV[1] + forward[i] * locV[2]) * upm;
+}
+
+void FbtTransformRot(const float rotM[9], const float frame[9], float cosY, float sinY,
+    const float right[3], const float up[3], const float forward[3], float outRotW[9])
+{
+    for (int r = 0; r < 3; ++r) {
+        const float* src = rotM + r * 3;
+        const float refV[3] = {
+            src[0] * frame[0] + src[1] * frame[1] + src[2] * frame[2],
+            src[0] * frame[3] + src[1] * frame[4] + src[2] * frame[5],
+            src[0] * frame[6] + src[1] * frame[7] + src[2] * frame[8]
+        };
+        const float locV[3] = {
+            refV[0] * cosY - refV[2] * sinY,
+            refV[1],
+            refV[0] * sinY + refV[2] * cosY
+        };
+        for (int i = 0; i < 3; ++i)
+            outRotW[r * 3 + i] = right[i] * locV[0] + up[i] * locV[1] + forward[i] * locV[2];
+    }
+    if (!Normalise3(outRotW))
+        return;
+    const float d10 = Dot3(outRotW + 3, outRotW);
+    for (int i = 0; i < 3; ++i)
+        outRotW[3 + i] -= outRotW[i] * d10;
+    if (!Normalise3(outRotW + 3))
+        return;
+    Cross3(outRotW, outRotW + 3, outRotW + 6);
+    Normalise3(outRotW + 6);
+}
+
+void FbtCaptureBoneCalib(const float bonePosW[3], const float boneRotW[9],
+    const float trPosW[3], const float trRotW[9], bool haveTrRot, FbtCalibBone& outCal)
+{
+    const float d[3] = { bonePosW[0] - trPosW[0], bonePosW[1] - trPosW[1], bonePosW[2] - trPosW[2] };
+    float trR[9] = { 1,0,0, 0,1,0, 0,0,1 };
+    if (haveTrRot)
+        std::memcpy(trR, trRotW, sizeof(trR));
+    for (int r = 0; r < 3; ++r)
+        outCal.posOffLocal[r] = Dot3(trR + r * 3, d);
+    float trRT[9] = {};
+    Transpose3(trR, trRT);
+    Mul3(boneRotW, trRT, outCal.rotOff);
+    outCal.valid = true;
+}
+
+void FbtApplyBoneCalibPos(const FbtCalibBone& cal, const float trPosW[3], const float trRotW[9],
+    bool haveTrRot, float outBonePosW[3])
+{
+    if (!haveTrRot) {
+        std::memcpy(outBonePosW, trPosW, sizeof(float) * 3);
+        return;
+    }
+    for (int i = 0; i < 3; ++i) {
+        outBonePosW[i] = trPosW[i]
+            + trRotW[0 * 3 + i] * cal.posOffLocal[0]
+            + trRotW[1 * 3 + i] * cal.posOffLocal[1]
+            + trRotW[2 * 3 + i] * cal.posOffLocal[2];
+    }
+}
+
+void FbtApplyBoneCalibRot(const FbtCalibBone& cal, const float trRotW[9], float outBoneRotW[9])
+{
+    Mul3(cal.rotOff, trRotW, outBoneRotW);
+}
+
+bool FbtComputeRoomBasis(const float forward[3], float outFrame[9], float outHeadXr[3],
+    float* outCosY, float* outSinY)
+{
+    XRBridgeEyeView lv = {}, rv = {};
+    if (!VRBridge_GetTrackingFrame(outFrame) || !VRBridge_GetEyeViews(lv, rv))
+        return false;
+    outHeadXr[0] = (lv.positionMeters[0] + rv.positionMeters[0]) * 0.5f;
+    outHeadXr[1] = (lv.positionMeters[1] + rv.positionMeters[1]) * 0.5f;
+    outHeadXr[2] = (lv.positionMeters[2] + rv.positionMeters[2]) * 0.5f;
+    float cosY = 1.0f, sinY = 0.0f;
+    float playspaceDeg = 0.0f;
+    if (CameraRigHook_GetPlayspaceYawDeg(&playspaceDeg)) {
+        const float tRoom = playspaceDeg * (3.1415926535f / 180.0f);
+        const float roomFwdX = -std::cos(tRoom);
+        const float roomFwdZ = std::sin(tRoom);
+        const float roomRightX = -std::sin(tRoom);
+        const float roomRightZ = -std::cos(tRoom);
+        cosY = roomFwdX * forward[0] + roomFwdZ * forward[2];
+        sinY = roomRightX * forward[0] + roomRightZ * forward[2];
+    }
+    *outCosY = cosY;
+    *outSinY = sinY;
+    return true;
+}
+
+bool FbtGetLiveTrackerWorld(XrTrackerRole role, const float frame[9], const float headXr[3],
+    float cosY, float sinY, const float right[3], const float up[3], const float forward[3],
+    const float eyeAnchor[3], float upm, float outPosW[3], float outRotW[9], bool* outHaveRot)
+{
+    if (outHaveRot)
+        *outHaveRot = false;
+    XrHandPose tp = {};
+    if (XrInput_GetTrackerPose(role, tp)) {
+        FbtTransformPoint(tp.posMeters, headXr, frame, cosY, sinY, right, up, forward, eyeAnchor, upm, outPosW);
+        const float rSq = tp.rot[0] * tp.rot[0] + tp.rot[1] * tp.rot[1] + tp.rot[2] * tp.rot[2];
+        if (rSq > 0.5f) {
+            FbtTransformRot(tp.rot, frame, cosY, sinY, right, up, forward, outRotW);
+            if (outHaveRot)
+                *outHaveRot = true;
+        } else {
+            const float ident[9] = { 1,0,0, 0,1,0, 0,0,1 };
+            std::memcpy(outRotW, ident, sizeof(ident));
+        }
+        return true;
+    }
+    XRBridgeUpperBodyPose ub = {};
+    if (VRBridge_GetUpperBodyPose(ub) && ub.active && ub.hardwareTracked) {
+        const float* pM = nullptr;
+        const float* rM = nullptr;
+        bool hasP = false, hasR = false;
+        switch (role) {
+        case kTrackerWaist:
+            hasP = ub.haveHips; pM = ub.hipsMeters;
+            hasR = ub.haveHipsRot; rM = ub.hipsRot;
+            break;
+        case kTrackerChest:
+            hasP = ub.haveChest; pM = ub.chestMeters;
+            break;
+        case kTrackerLeftShoulder:
+            hasP = ub.haveShoulder[0]; pM = ub.shoulderMeters[0];
+            break;
+        case kTrackerRightShoulder:
+            hasP = ub.haveShoulder[1]; pM = ub.shoulderMeters[1];
+            break;
+        case kTrackerLeftElbow:
+            hasP = ub.haveElbow[0]; pM = ub.elbowMeters[0];
+            break;
+        case kTrackerRightElbow:
+            hasP = ub.haveElbow[1]; pM = ub.elbowMeters[1];
+            break;
+        case kTrackerLeftFoot:
+            hasP = ub.haveFoot[0]; pM = ub.footMeters[0];
+            rM = ub.footRot[0];
+            hasR = (rM[0] * rM[0] + rM[1] * rM[1] + rM[2] * rM[2]) > 0.5f;
+            break;
+        case kTrackerRightFoot:
+            hasP = ub.haveFoot[1]; pM = ub.footMeters[1];
+            rM = ub.footRot[1];
+            hasR = (rM[0] * rM[0] + rM[1] * rM[1] + rM[2] * rM[2]) > 0.5f;
+            break;
+        case kTrackerLeftKnee:
+            hasP = ub.haveKnee[0]; pM = ub.kneeMeters[0];
+            break;
+        case kTrackerRightKnee:
+            hasP = ub.haveKnee[1]; pM = ub.kneeMeters[1];
+            break;
+        default:
+            break;
+        }
+        if (hasP && pM) {
+            FbtTransformPoint(pM, headXr, frame, cosY, sinY, right, up, forward, eyeAnchor, upm, outPosW);
+            if (hasR && rM) {
+                FbtTransformRot(rM, frame, cosY, sinY, right, up, forward, outRotW);
+                if (outHaveRot)
+                    *outHaveRot = true;
+            } else {
+                const float ident[9] = { 1,0,0, 0,1,0, 0,0,1 };
+                std::memcpy(outRotW, ident, sizeof(ident));
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 // Once, on a joint whose local rotation, own world and parent's world are all
 // readable: whichever way round reproduces the world it actually has is the way
 // the game reads its quaternions.
@@ -3882,11 +4115,13 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
 
     XRBridgeUpperBodyPose ub = {};
     const bool haveUb = VRBridge_GetUpperBodyPose(ub) && ub.active;
+    const bool fbtMode = g_fbtActive.load(std::memory_order_relaxed);
+    const bool fbtCalib = g_fbtCalibrating.load(std::memory_order_relaxed);
     const bool haveFbtWaist = haveUb && ub.hardwareTracked && ub.haveHips;
     const bool haveFbtFeet = haveUb && ub.hardwareTracked && (ub.haveFoot[0] || ub.haveFoot[1]);
     const float duckDrop = g_currentDuckDrop.load(std::memory_order_relaxed);
     const bool inPickupAct = body.character && CameraRigHook_IsPlayerInPickupAction(body.character);
-    const bool wantLowerBody = duckDrop > 0.5f || haveFbtFeet || haveFbtWaist || inPickupAct || g_roomscaleDetached;
+    const bool wantLowerBody = fbtMode || fbtCalib || duckDrop > 0.5f || haveFbtFeet || haveFbtWaist || inPickupAct || g_roomscaleDetached;
 
     if (!wantLowerBody) {
         const bool wasDriven = g_lowerBodyDriven;
@@ -3946,73 +4181,60 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     };
     const float handed = Handedness(charBasis);
 
+    const float solveUpm = (fbtMode && !fbtCalib && g_fbtCal.valid && g_fbtCal.fbtUpm > 10.0f) ? g_fbtCal.fbtUpm : upm;
+
+    float frame[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+    float headXr[3] = {};
+    float cosY = 1.0f, sinY = 0.0f;
+    const bool haveRoomXform = FbtComputeRoomBasis(forward, frame, headXr, &cosY, &sinY);
+
     const float rootRx = g_lowerBody.standingRootX;
-    const float rootRy = g_lowerBody.standingRootY - g_currentHipDrop;
-    const float rootRz = g_lowerBody.standingRootZ - g_currentHipBack;
+    const float rootRy = g_lowerBody.standingRootY - (fbtCalib ? 0.0f : g_currentHipDrop);
+    const float rootRz = g_lowerBody.standingRootZ - (fbtCalib ? 0.0f : g_currentHipBack);
     float pelvisWorldPos[3] = {
         charPos[0] + across[0] * rootRx + up[0] * rootRy + forward[0] * rootRz,
         charPos[1] + across[1] * rootRx + up[1] * rootRy + forward[1] * rootRz,
         charPos[2] + across[2] * rootRx + up[2] * rootRy + forward[2] * rootRz
     };
 
-    const float wantPelvis[9] = {
+    float wantPelvis[9] = {
         charBasis[0], charBasis[1], charBasis[2],
         charBasis[3], charBasis[4], charBasis[5],
         charBasis[6], charBasis[7], charBasis[8]
     };
+    if (fbtMode && !fbtCalib && haveRoomXform && g_fbtCal.valid && g_fbtCal.waist.valid) {
+        float wPosW[3] = {}, wRotW[9] = {};
+        bool haveWRot = false;
+        if (FbtGetLiveTrackerWorld(kTrackerWaist, frame, headXr, cosY, sinY, right, up, forward, eyeAnchor, solveUpm,
+                wPosW, wRotW, &haveWRot)) {
+            FbtApplyBoneCalibPos(g_fbtCal.waist, wPosW, wRotW, haveWRot, pelvisWorldPos);
+            if (pelvisWorldPos[1] < charPos[1] + 22.0f)
+                pelvisWorldPos[1] = charPos[1] + 22.0f;
+            if (haveWRot)
+                FbtApplyBoneCalibRot(g_fbtCal.waist, wRotW, wantPelvis);
+        }
+    }
     WriteLocalRotation(body.joints, g_lowerBody.pelvis, wantPelvis, charBasis);
     WriteJointWorldBasisPos(body.joints, g_lowerBody.pelvis, wantPelvis, pelvisWorldPos);
 
-    float frame[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
-    float headXr[3] = {};
-    float cosY = 1.0f, sinY = 0.0f;
-    bool haveRoomXform = false;
-    if (haveUb && ub.hardwareTracked) {
-        XRBridgeEyeView lv = {}, rv = {};
-        if (VRBridge_GetTrackingFrame(frame) && VRBridge_GetEyeViews(lv, rv)) {
-            headXr[0] = (lv.positionMeters[0] + rv.positionMeters[0]) * 0.5f;
-            headXr[1] = (lv.positionMeters[1] + rv.positionMeters[1]) * 0.5f;
-            headXr[2] = (lv.positionMeters[2] + rv.positionMeters[2]) * 0.5f;
-            float playspaceDeg = 0.0f;
-            if (CameraRigHook_GetPlayspaceYawDeg(&playspaceDeg)) {
-                const float tRoom = playspaceDeg * (3.1415926535f / 180.0f);
-                const float roomFwdX = -std::cos(tRoom);
-                const float roomFwdZ = std::sin(tRoom);
-                const float roomRightX = -std::sin(tRoom);
-                const float roomRightZ = -std::cos(tRoom);
-                cosY = roomFwdX * forward[0] + roomFwdZ * forward[2];
-                sinY = roomRightX * forward[0] + roomRightZ * forward[2];
-            }
-            haveRoomXform = true;
-        }
-    }
     auto xrPointToWorld = [&](const float ptM[3], float out[3]) {
-        const float raw[3] = { ptM[0] - headXr[0], ptM[1] - headXr[1], ptM[2] - headXr[2] };
-        const float refV[3] = {
-            raw[0] * frame[0] + raw[1] * frame[1] + raw[2] * frame[2],
-            raw[0] * frame[3] + raw[1] * frame[4] + raw[2] * frame[5],
-            raw[0] * frame[6] + raw[1] * frame[7] + raw[2] * frame[8]
-        };
-        const float locV[3] = {
-            refV[0] * cosY - refV[2] * sinY,
-            refV[1],
-            refV[0] * sinY + refV[2] * cosY
-        };
-        for (int i = 0; i < 3; ++i)
-            out[i] = eyeAnchor[i] + (right[i] * locV[0] + up[i] * locV[1] + forward[i] * locV[2]) * upm;
+        FbtTransformPoint(ptM, headXr, frame, cosY, sinY, right, up, forward, eyeAnchor, solveUpm, out);
     };
 
     static float s_walkPhase = 0.0f;
-    if (g_lowerBodyLocomoting)
+    if (g_lowerBodyLocomoting && !fbtMode && !fbtCalib)
         s_walkPhase += g_lowerBodyMoveDist * 0.055f;
 
     constexpr float kDefaultOutwardCm = 19.0f;
     constexpr float kDefaultHalfStaggerCm = 10.0f;
     constexpr float kDefaultToeOutRad = 14.0f * (3.1415926535f / 180.0f);
     float targetRight[2] = { -kDefaultOutwardCm, kDefaultOutwardCm };
-    float targetFwd[2] = { kDefaultHalfStaggerCm, -kDefaultHalfStaggerCm };
-    float targetYaw[2] = { -kDefaultToeOutRad, kDefaultToeOutRad };
-    if (g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot) {
+    float targetFwd[2] = { fbtCalib ? 0.0f : kDefaultHalfStaggerCm, fbtCalib ? 0.0f : -kDefaultHalfStaggerCm };
+    float targetYaw[2] = { fbtCalib ? 0.0f : -kDefaultToeOutRad, fbtCalib ? 0.0f : kDefaultToeOutRad };
+    if (fbtCalib) {
+        targetRight[0] = -12.0f;
+        targetRight[1] = 12.0f;
+    } else if (g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot) {
         const float baseRight[2] = { g_lowerBody.left.standingRight, g_lowerBody.right.standingRight };
         const float baseFwd[2] = { g_lowerBody.left.standingFwd, g_lowerBody.right.standingFwd };
         const float baseYaw[2] = { g_lowerBody.left.standingYawRad, g_lowerBody.right.standingYawRad };
@@ -4055,15 +4277,38 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         };
 
         float ankleTarget[3] = {};
-        if (haveRoomXform && ub.haveFoot[side]) {
+        float fbtAnkleRot[9] = {};
+        bool haveFbtAnkleRot = false;
+        const XrTrackerRole footRole = (side == 0) ? kTrackerLeftFoot : kTrackerRightFoot;
+        const XrTrackerRole kneeRole = (side == 0) ? kTrackerLeftKnee : kTrackerRightKnee;
+        bool gotTrackedFoot = false;
+        if (!fbtCalib && haveRoomXform && fbtMode && g_fbtCal.valid && g_fbtCal.foot[side].valid) {
+            float fPosW[3] = {}, fRotW[9] = {};
+            bool haveFRot = false;
+            if (FbtGetLiveTrackerWorld(footRole, frame, headXr, cosY, sinY, right, up, forward, eyeAnchor, solveUpm,
+                    fPosW, fRotW, &haveFRot)) {
+                FbtApplyBoneCalibPos(g_fbtCal.foot[side], fPosW, fRotW, haveFRot, ankleTarget);
+                if (ankleTarget[1] < charPos[1] + 4.0f)
+                    ankleTarget[1] = charPos[1] + 4.0f;
+                if (haveFRot) {
+                    FbtApplyBoneCalibRot(g_fbtCal.foot[side], fRotW, fbtAnkleRot);
+                    haveFbtAnkleRot = true;
+                }
+                gotTrackedFoot = true;
+            }
+        }
+        if (!gotTrackedFoot && !fbtCalib && haveRoomXform && ub.hardwareTracked && ub.haveFoot[side]) {
             xrPointToWorld(ub.footMeters[side], ankleTarget);
             const float floorAnkleY = charPos[1] + leg.ankleAboveFloor;
             if (ankleTarget[1] < floorAnkleY)
                 ankleTarget[1] = floorAnkleY;
-        } else {
+            gotTrackedFoot = true;
+        }
+        if (!gotTrackedFoot) {
             float strideFwd = 0.0f;
             float liftY = 0.0f;
-            if (g_lowerBodyLocomoting) {
+            // In FBT mode or during FBT calibration, never play procedural walk strides or 1P leg animations.
+            if (g_lowerBodyLocomoting && !fbtMode && !fbtCalib) {
                 const float phase = s_walkPhase + (side ? 3.14159265f : 0.0f);
                 strideFwd = std::sin(phase) * std::clamp(g_lowerBodyMoveDist * 2.5f, 0.0f, 18.0f);
                 liftY = (std::max)(0.0f, std::cos(phase)) * std::clamp(g_lowerBodyMoveDist * 1.4f, 0.0f, 10.0f);
@@ -4096,17 +4341,33 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
 
         float pole[3] = {};
         bool havePole = false;
-        if (haveRoomXform && ub.haveKnee[side]) {
+        if (!fbtCalib && haveRoomXform && fbtMode && g_fbtCal.valid && g_fbtCal.knee[side].valid) {
+            float kPosW[3] = {}, kRotW[9] = {}, trackedKnee[3] = {};
+            bool haveKRot = false;
+            if (FbtGetLiveTrackerWorld(kneeRole, frame, headXr, cosY, sinY, right, up, forward, eyeAnchor, solveUpm,
+                    kPosW, kRotW, &haveKRot)) {
+                FbtApplyBoneCalibPos(g_fbtCal.knee[side], kPosW, kRotW, haveKRot, trackedKnee);
+                Sub3(trackedKnee, hipPos, pole);
+                havePole = Normalise3(pole);
+            }
+        }
+        if (!havePole && !fbtCalib && haveRoomXform && ub.hardwareTracked && ub.haveKnee[side]) {
             float trackedKnee[3] = {};
             xrPointToWorld(ub.kneeMeters[side], trackedKnee);
             Sub3(trackedKnee, hipPos, pole);
+            havePole = Normalise3(pole);
+        }
+        if (!havePole && haveFbtAnkleRot) {
+            pole[0] = fbtAnkleRot[6];
+            pole[1] = fbtAnkleRot[7];
+            pole[2] = fbtAnkleRot[8];
             havePole = Normalise3(pole);
         }
         if (!havePole) {
             const float poleYaw = std::clamp(targetYaw[side], -0.50f, 0.50f);
             const float pc = std::cos(poleYaw), ps = std::sin(poleYaw);
             for (int i = 0; i < 3; ++i)
-                pole[i] = forward[i] * pc + right[i] * (ps + sideOutward * 0.15f);
+                pole[i] = forward[i] * pc + right[i] * (ps + sideOutward * (fbtCalib ? 0.0f : 0.15f));
         }
         const float along = Dot3(pole, dir);
         float perp[3] = { pole[0] - dir[0] * along, pole[1] - dir[1] * along, pole[2] - dir[2] * along };
@@ -4137,12 +4398,16 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         BasisForBone(leg.upperAxis, leg.upperSign, thighDir, perp, nullptr, handed, wantThigh);
         BasisForBone(leg.lowerAxis, leg.lowerSign, shinDir, perp, nullptr, handed, wantKnee);
 
-        const float c = std::cos(targetYaw[side]);
-        const float s = std::sin(targetYaw[side]);
-        for (int i = 0; i < 3; ++i) {
-            wantAnkle[0 * 3 + i] = -right[i] * c + forward[i] * s;
-            wantAnkle[1 * 3 + i] = up[i];
-            wantAnkle[2 * 3 + i] = forward[i] * c + right[i] * s;
+        if (haveFbtAnkleRot) {
+            std::memcpy(wantAnkle, fbtAnkleRot, sizeof(wantAnkle));
+        } else {
+            const float c = std::cos(targetYaw[side]);
+            const float s = std::sin(targetYaw[side]);
+            for (int i = 0; i < 3; ++i) {
+                wantAnkle[0 * 3 + i] = -right[i] * c + forward[i] * s;
+                wantAnkle[1 * 3 + i] = up[i];
+                wantAnkle[2 * 3 + i] = forward[i] * c + right[i] * s;
+            }
         }
 
         WriteLocalRotation(body.joints, leg.thigh, wantThigh, wantPelvis);
@@ -5013,6 +5278,15 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 target[i] = shoulderPos[i] + forward[i] * (armUnits * 0.8f) + right[i] * (outward * armUnits * 0.25f);
             status.handTracked[hand] = true;
             g_haveCtrl[slot] = false;
+        } else if (!remote && g_fbtCalibrating.load(std::memory_order_relaxed)) {
+            // Chris stands in a clean horizontal T-pose so the player can step into his body.
+            float shoulderPos[3];
+            if (!JointWorldPos(body.joints, arm.shoulder, shoulderPos))
+                continue;
+            for (int i = 0; i < 3; ++i)
+                target[i] = shoulderPos[i] + right[i] * (outward * armUnits * 0.96f);
+            status.handTracked[hand] = true;
+            g_haveCtrl[slot] = false;
         } else if (remote) {
             // The partner, posed from hands that arrived over the network
             // (2026-09-20).
@@ -5378,7 +5652,20 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 g_haveTrackedClav[slot] = Normalise3(g_trackedClavDir[slot]);
                 g_trackedClavWeight[slot] = ub.hardwareTracked ? 0.85f : 0.65f;
             }
-            if (haveUb && ub.hardwareTracked && ub.haveElbow[xrHand] && ub.haveShoulder[xrHand]) {
+            if (g_fbtActive.load(std::memory_order_relaxed) && g_fbtCal.valid && g_fbtCal.elbow[hand].valid) {
+                float ePosW[3] = {}, eRotW[9] = {}, calElW[3] = {}, shNow[3] = {};
+                bool haveERot = false;
+                const XrTrackerRole elbowRole = (hand == 0) ? kTrackerLeftElbow : kTrackerRightElbow;
+                const float calUpm = (g_fbtCal.fbtUpm > 10.0f) ? g_fbtCal.fbtUpm : upm;
+                if (JointWorldPos(body.joints, arm.shoulder, shNow)
+                    && FbtGetLiveTrackerWorld(elbowRole, frame, headXr, cosY, sinY, right, up, forward, eyeAnchor,
+                        calUpm, ePosW, eRotW, &haveERot)) {
+                    FbtApplyBoneCalibPos(g_fbtCal.elbow[hand], ePosW, eRotW, haveERot, calElW);
+                    Sub3(calElW, shNow, trackedPoleWorld);
+                    haveTrackedPole = Normalise3(trackedPoleWorld);
+                }
+            }
+            if (!haveTrackedPole && haveUb && ub.hardwareTracked && ub.haveElbow[xrHand] && ub.haveShoulder[xrHand]) {
                 const float elRaw[3] = {
                     ub.elbowMeters[xrHand][0] - ub.shoulderMeters[xrHand][0],
                     ub.elbowMeters[xrHand][1] - ub.shoulderMeters[xrHand][1],
@@ -5830,9 +6117,15 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         poleOut = poleOut * (1.0f - armDown) + 0.50f * armDown;
         poleBack = poleBack * (1.0f - armDown) + 0.85f * armDown;
         float pole[3];
-        for (int i = 0; i < 3; ++i)
-            pole[i] = -up[i] * poleDown + right[i] * (outward * poleOut) - forward[i] * poleBack;
-        Normalise3(pole);
+        if (!remote && g_fbtCalibrating.load(std::memory_order_relaxed)) {
+            for (int i = 0; i < 3; ++i)
+                pole[i] = -forward[i] * 0.70f - up[i] * 0.30f;
+            Normalise3(pole);
+        } else {
+            for (int i = 0; i < 3; ++i)
+                pole[i] = -up[i] * poleDown + right[i] * (outward * poleOut) - forward[i] * poleBack;
+            Normalise3(pole);
+        }
         if (haveTrackedPole) {
             // Fade out hardware shoulder->elbow pole when the arm is nearly straight
             // so a collinear upper-arm vector never re-introduces elbow twist.
@@ -5985,6 +6278,100 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         SolveLowerBody(body, parents, count, right, up, forward, eyeAnchor, lowerUpm);
         PokeJoint(body, parents, count, up);
         PublishStatus(status);
+
+        if (g_fbtCalibrating.load(std::memory_order_relaxed)) {
+            ClearVrHandAttachState();
+            ResetGunRecoil();
+
+            float charPosSnap[4] = {};
+            const bool haveCharSnap = TryRead(charPosSnap, body.character + kOffBodyTransform + 0x30, sizeof(charPosSnap));
+            g_fbtTPoseSnap = {};
+            g_fbtTPoseSnap.floorY = haveCharSnap ? charPosSnap[1] : 0.0f;
+            std::memcpy(g_fbtTPoseSnap.eyePos, eyeAnchor, sizeof(g_fbtTPoseSnap.eyePos));
+            if (g_lowerBody.pelvis >= 0) {
+                g_fbtTPoseSnap.havePelvis = JointWorldPos(body.joints, g_lowerBody.pelvis, g_fbtTPoseSnap.pelvisPos)
+                    && WorldRot(body.joints, g_lowerBody.pelvis, g_fbtTPoseSnap.pelvisRot);
+            }
+            if (g_fbtChestPivot >= 0 && g_fbtChestPivot < count) {
+                g_fbtTPoseSnap.haveChest = JointWorldPos(body.joints, g_fbtChestPivot, g_fbtTPoseSnap.chestPos)
+                    && WorldRot(body.joints, g_fbtChestPivot, g_fbtTPoseSnap.chestRot);
+            }
+            const ArmIkLeg* snapLegs[2] = { &g_lowerBody.left, &g_lowerBody.right };
+            const ArmIkArm* snapArms[2] = { &body.left, &body.right };
+            for (int s = 0; s < 2; ++s) {
+                if (snapLegs[s]->valid) {
+                    g_fbtTPoseSnap.haveAnkle[s] = JointWorldPos(body.joints, snapLegs[s]->ankle, g_fbtTPoseSnap.anklePos[s])
+                        && WorldRot(body.joints, snapLegs[s]->ankle, g_fbtTPoseSnap.ankleRot[s]);
+                    g_fbtTPoseSnap.haveKnee[s] = JointWorldPos(body.joints, snapLegs[s]->knee, g_fbtTPoseSnap.kneePos[s])
+                        && WorldRot(body.joints, snapLegs[s]->knee, g_fbtTPoseSnap.kneeRot[s]);
+                }
+                if (snapArms[s]->valid) {
+                    g_fbtTPoseSnap.haveElbow[s] = JointWorldPos(body.joints, snapArms[s]->elbow, g_fbtTPoseSnap.elbowPos[s])
+                        && WorldRot(body.joints, snapArms[s]->elbow, g_fbtTPoseSnap.elbowRot[s]);
+                    g_fbtTPoseSnap.haveShoulder[s] = JointWorldPos(body.joints, snapArms[s]->shoulder, g_fbtTPoseSnap.shoulderPos[s])
+                        && WorldRot(body.joints, snapArms[s]->shoulder, g_fbtTPoseSnap.shoulderRot[s]);
+                }
+            }
+            g_fbtTPoseSnap.valid = g_fbtTPoseSnap.havePelvis || g_fbtTPoseSnap.haveChest;
+
+            if (g_fbtSnapPending.exchange(false, std::memory_order_acq_rel) && g_fbtTPoseSnap.valid) {
+                float snapFrame[9] = {}, snapHeadXr[3] = {}, sCosY = 1.0f, sSinY = 0.0f;
+                if (FbtComputeRoomBasis(forward, snapFrame, snapHeadXr, &sCosY, &sSinY)) {
+                    float minFootXrY = 0.0f;
+                    bool haveFootXrY = false;
+                    for (int s = 0; s < 2; ++s) {
+                        XrHandPose ftp = {};
+                        if (XrInput_GetTrackerPose(s == 0 ? kTrackerLeftFoot : kTrackerRightFoot, ftp)) {
+                            if (!haveFootXrY || ftp.posMeters[1] < minFootXrY) {
+                                minFootXrY = ftp.posMeters[1];
+                                haveFootXrY = true;
+                            }
+                        }
+                    }
+                    const float chrisEyeAboveFloor = (std::max)(80.0f, g_fbtTPoseSnap.eyePos[1] - g_fbtTPoseSnap.floorY);
+                    const float userEyeM = haveFootXrY
+                        ? std::clamp((snapHeadXr[1] - minFootXrY) + 0.10f, 1.15f, 2.25f)
+                        : std::clamp(snapHeadXr[1], 1.25f, 2.20f);
+                    const float newUpm = std::clamp(chrisEyeAboveFloor / userEyeM, 55.0f, 130.0f);
+
+                    g_fbtCal = {};
+                    g_fbtCal.fbtUpm = newUpm;
+
+                    auto capRole = [&](XrTrackerRole role, bool haveBone, const float bPos[3], const float bRot[9],
+                        FbtCalibBone& outCal) {
+                        if (!haveBone)
+                            return;
+                        float tPosW[3] = {}, tRotW[9] = {};
+                        bool haveTRot = false;
+                        if (FbtGetLiveTrackerWorld(role, snapFrame, snapHeadXr, sCosY, sSinY,
+                                right, up, forward, g_fbtTPoseSnap.eyePos, newUpm, tPosW, tRotW, &haveTRot)) {
+                            FbtCaptureBoneCalib(bPos, bRot, tPosW, tRotW, haveTRot, outCal);
+                            g_fbtCal.trackerMask |= (1u << static_cast<unsigned>(role));
+                            ++g_fbtCal.trackerCount;
+                        }
+                    };
+
+                    capRole(kTrackerWaist, g_fbtTPoseSnap.havePelvis, g_fbtTPoseSnap.pelvisPos, g_fbtTPoseSnap.pelvisRot, g_fbtCal.waist);
+                    capRole(kTrackerChest, g_fbtTPoseSnap.haveChest, g_fbtTPoseSnap.chestPos, g_fbtTPoseSnap.chestRot, g_fbtCal.chest);
+                    capRole(kTrackerLeftFoot, g_fbtTPoseSnap.haveAnkle[0], g_fbtTPoseSnap.anklePos[0], g_fbtTPoseSnap.ankleRot[0], g_fbtCal.foot[0]);
+                    capRole(kTrackerRightFoot, g_fbtTPoseSnap.haveAnkle[1], g_fbtTPoseSnap.anklePos[1], g_fbtTPoseSnap.ankleRot[1], g_fbtCal.foot[1]);
+                    capRole(kTrackerLeftKnee, g_fbtTPoseSnap.haveKnee[0], g_fbtTPoseSnap.kneePos[0], g_fbtTPoseSnap.kneeRot[0], g_fbtCal.knee[0]);
+                    capRole(kTrackerRightKnee, g_fbtTPoseSnap.haveKnee[1], g_fbtTPoseSnap.kneePos[1], g_fbtTPoseSnap.kneeRot[1], g_fbtCal.knee[1]);
+                    capRole(kTrackerLeftElbow, g_fbtTPoseSnap.haveElbow[0], g_fbtTPoseSnap.elbowPos[0], g_fbtTPoseSnap.elbowRot[0], g_fbtCal.elbow[0]);
+                    capRole(kTrackerRightElbow, g_fbtTPoseSnap.haveElbow[1], g_fbtTPoseSnap.elbowPos[1], g_fbtTPoseSnap.elbowRot[1], g_fbtCal.elbow[1]);
+                    capRole(kTrackerLeftShoulder, g_fbtTPoseSnap.haveShoulder[0], g_fbtTPoseSnap.shoulderPos[0], g_fbtTPoseSnap.shoulderRot[0], g_fbtCal.shoulder[0]);
+                    capRole(kTrackerRightShoulder, g_fbtTPoseSnap.haveShoulder[1], g_fbtTPoseSnap.shoulderPos[1], g_fbtTPoseSnap.shoulderRot[1], g_fbtCal.shoulder[1]);
+
+                    g_fbtCal.valid = true;
+                    g_fbtActive.store(true, std::memory_order_release);
+                    g_fbtCalibrating.store(false, std::memory_order_release);
+                    XrInput_Pulse(0, 0.9f, 0.12f);
+                    XrInput_Pulse(1, 0.9f, 0.12f);
+                    Log_Printf("FBT: snapped calibration! upm=%.1f trackers=%d mask=0x%03X",
+                        g_fbtCal.fbtUpm, g_fbtCal.trackerCount, g_fbtCal.trackerMask);
+                }
+            }
+        }
 
         float lwWorld[3] = {}, rwWorld[3] = {};
         const bool okL = body.left.valid && JointWorldPos(body.joints, body.left.wrist, lwWorld);
@@ -9366,6 +9753,89 @@ void ArmIk_ResetCalibration()
     }
     InterlockedExchange(&g_calibratePending, 0);
     Log_Printf("ArmIk: Calibration erased from re5vr.ini and reset to clean automatic aim-tie mode");
+}
+
+void ArmIk_StartFbtCalibration()
+{
+    g_fbtTPoseSnap = {};
+    g_fbtSnapPending.store(false, std::memory_order_release);
+    g_fbtWaitTriggerRelease.store(true, std::memory_order_release);
+    g_fbtCalibrating.store(true, std::memory_order_release);
+    Log_Printf("FBT: T-pose calibration started - step into Chris and pull both triggers");
+}
+
+void ArmIk_CancelFbtCalibration()
+{
+    g_fbtCalibrating.store(false, std::memory_order_release);
+    g_fbtSnapPending.store(false, std::memory_order_release);
+    Log_Printf("FBT: T-pose calibration cancelled");
+}
+
+bool ArmIk_IsFbtCalibrating()
+{
+    return g_fbtCalibrating.load(std::memory_order_acquire);
+}
+
+bool ArmIk_IsFbtActive()
+{
+    return g_fbtActive.load(std::memory_order_acquire);
+}
+
+void ArmIk_DisableFbt()
+{
+    g_fbtCalibrating.store(false, std::memory_order_release);
+    g_fbtActive.store(false, std::memory_order_release);
+    g_fbtSnapPending.store(false, std::memory_order_release);
+    g_fbtCal = {};
+    Log_Printf("FBT: disabled (returned to normal VR body mode)");
+}
+
+void ArmIk_NotifyFbtTriggers(float leftTrig, float rightTrig)
+{
+    if (!g_fbtCalibrating.load(std::memory_order_acquire))
+        return;
+    if (g_fbtWaitTriggerRelease.load(std::memory_order_acquire)) {
+        if (leftTrig < 0.30f && rightTrig < 0.30f)
+            g_fbtWaitTriggerRelease.store(false, std::memory_order_release);
+        return;
+    }
+    if (leftTrig > 0.70f && rightTrig > 0.70f) {
+        g_fbtWaitTriggerRelease.store(true, std::memory_order_release);
+        g_fbtSnapPending.store(true, std::memory_order_release);
+    }
+}
+
+void ArmIk_GetFbtSummary(char* buf, int bufSize)
+{
+    if (!buf || bufSize <= 0)
+        return;
+    if (g_fbtCalibrating.load(std::memory_order_acquire)) {
+        _snprintf_s(buf, bufSize, _TRUNCATE, "Calibrating: step into Chris & pull both triggers");
+        return;
+    }
+    if (!g_fbtActive.load(std::memory_order_acquire)) {
+        _snprintf_s(buf, bufSize, _TRUNCATE, "Off");
+        return;
+    }
+    const unsigned m = g_fbtCal.trackerMask;
+    char list[128] = "";
+    auto append = [&](const char* label) {
+        if (list[0])
+            strcat_s(list, ", ");
+        strcat_s(list, label);
+    };
+    if (m & (1u << kTrackerWaist)) append("Waist");
+    if (m & (1u << kTrackerChest)) append("Chest");
+    if ((m & ((1u << kTrackerLeftFoot) | (1u << kTrackerRightFoot))) == ((1u << kTrackerLeftFoot) | (1u << kTrackerRightFoot)))
+        append("L/R Feet");
+    else if (m & (1u << kTrackerLeftFoot)) append("L Foot");
+    else if (m & (1u << kTrackerRightFoot)) append("R Foot");
+    if (m & ((1u << kTrackerLeftKnee) | (1u << kTrackerRightKnee))) append("Knees");
+    if (m & ((1u << kTrackerLeftElbow) | (1u << kTrackerRightElbow))) append("Elbows");
+    if (!list[0])
+        _snprintf_s(buf, bufSize, _TRUNCATE, "Active (no trackers - 1P body anims stopped)");
+    else
+        _snprintf_s(buf, bufSize, _TRUNCATE, "Active (%s)", list);
 }
 
 void ArmIk_SetReachAllowance(float metres)
@@ -14777,7 +15247,9 @@ void ApplyFirstPersonHeadTrack(unsigned char* character, unsigned char* joints, 
 void ArmIk_UntwistTorso()
 {
     const XrInputSettings settings = XrInput_GetSettings();
-    if (!settings.untwistTorso || !g_haveBody || !g_body.joints || !g_body.character
+    const bool fbtMode = g_fbtActive.load(std::memory_order_relaxed);
+    const bool fbtCalib = g_fbtCalibrating.load(std::memory_order_relaxed);
+    if ((!settings.untwistTorso && !fbtMode && !fbtCalib) || !g_haveBody || !g_body.joints || !g_body.character
         || !g_body.left.valid || !g_body.right.valid)
         return;
     if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed)
@@ -14840,6 +15312,7 @@ void ArmIk_UntwistTorso()
     }
     if (chestPivot < 0)
         return;
+    g_fbtChestPivot = chestPivot;
 
     float row0[4] = {};
     if (!TryRead(row0, g_body.character + kOffBodyTransform, sizeof(row0)))
@@ -14914,18 +15387,18 @@ void ArmIk_UntwistTorso()
     g_smoothDuckDrop += (targetDuck - g_smoothDuckDrop) * 0.25f;
     if (!g_duckEngaged && g_smoothDuckDrop < 0.05f)
         g_smoothDuckDrop = 0.0f;
-    const float duckDrop = g_smoothDuckDrop;
-    const float hipBack = (std::min)(duckDrop * 0.22f, 12.0f);
-    const float torsoPitchRad = std::asin(std::clamp(hipBack / 42.0f, 0.0f, 0.37f));
+    float duckDrop = fbtCalib ? 0.0f : g_smoothDuckDrop;
+    float hipBack = fbtCalib ? 0.0f : (std::min)(duckDrop * 0.22f, 12.0f);
+    float torsoPitchRad = fbtCalib ? 0.0f : std::asin(std::clamp(hipBack / 42.0f, 0.0f, 0.37f));
     const float spineDrop = 41.0f * (1.0f - std::cos(torsoPitchRad));
-    const float hipDrop = (std::max)(0.0f, duckDrop - spineDrop);
+    float hipDrop = fbtCalib ? 0.0f : (std::max)(0.0f, duckDrop - spineDrop);
     g_currentDuckDrop.store(duckDrop, std::memory_order_relaxed);
     g_currentHipDrop = hipDrop;
     g_currentHipBack = hipBack;
     g_currentTorsoPitchRad = torsoPitchRad;
 
     const float cp = std::cos(torsoPitchRad), sp = std::sin(torsoPitchRad);
-    const float chestWantBasis[9] = {
+    float chestWantBasis[9] = {
         charBasis[0], charBasis[1], charBasis[2],
         charBasis[3] * cp + charBasis[6] * sp, charBasis[4] * cp + charBasis[7] * sp, charBasis[5] * cp + charBasis[8] * sp,
         charBasis[6] * cp - charBasis[3] * sp, charBasis[7] * cp - charBasis[4] * sp, charBasis[8] * cp - charBasis[5] * sp
@@ -14936,6 +15409,21 @@ void ArmIk_UntwistTorso()
         const float charRight[3] = { rDirX, 0.0f, rDirZ };
         const float charUp[3] = { 0.0f, 1.0f, 0.0f };
         const float charForward[3] = { -rDirZ, 0.0f, rDirX };
+        float fbtAnchorEye[3] = {};
+        if (JointWorldPos(g_body.joints, g_body.head, fbtAnchorEye)) {
+            if (fbtMode && !fbtCalib && g_fbtCal.valid && g_fbtCal.chest.valid) {
+                float cFrame[9] = {}, cHeadXr[3] = {}, cCosY = 1.0f, cSinY = 0.0f;
+                float cPosW[3] = {}, cRotW[9] = {};
+                bool cHaveRot = false;
+                const float chestUpm = (g_fbtCal.fbtUpm > 10.0f) ? g_fbtCal.fbtUpm : 91.5f;
+                if (FbtComputeRoomBasis(charForward, cFrame, cHeadXr, &cCosY, &cSinY)
+                    && FbtGetLiveTrackerWorld(kTrackerChest, cFrame, cHeadXr, cCosY, cSinY,
+                        charRight, charUp, charForward, fbtAnchorEye, chestUpm, cPosW, cRotW, &cHaveRot)
+                    && cHaveRot) {
+                    FbtApplyBoneCalibRot(g_fbtCal.chest, cRotW, chestWantBasis);
+                }
+            }
+        }
 
         static float s_standingChestRel[3] = { 0.0f, 0.0f, 0.0f };
         static bool s_haveStandingChestRel = false;
@@ -14985,10 +15473,10 @@ void ArmIk_UntwistTorso()
         g_lowerBodyLocomoting = s_isLocomoting;
         g_lowerBodyMoveDist = moveDist;
 
-        // Smooth lock weight: 0.0 = completely free walking, 1.0 = fully locked standing posture.
+        // In FBT mode or during FBT T-pose calibration, keep 100% locked upright/tracked pose with zero 1P animation bleed.
         static float s_lockWeight = 0.0f;
-        const bool wantLock = inAim || inPickupAct || !s_isLocomoting || (duckDrop > 0.5f);
-        if (inPickupAct) {
+        const bool wantLock = fbtMode || fbtCalib || inAim || inPickupAct || !s_isLocomoting || (duckDrop > 0.5f);
+        if (fbtMode || fbtCalib || inPickupAct) {
             s_lockWeight = 1.0f;
         } else if (wantLock) {
             s_lockWeight = (std::min)(1.0f, s_lockWeight + 0.1f); // smooth blend in over ~150ms
@@ -15384,13 +15872,22 @@ void ArmIk_UntwistTorso()
         }
     }
 
-    // ---- Full 1st-Person HMD Head & Neck Tracking (zero game head/idle animation) ----
-    ApplyFirstPersonHeadTrack(g_body.character, g_body.joints, s_parent, count, chestPivot, chestWantBasis,
-        settings.armIkWriteLocal);
+    // ---- Full 1st-Person HMD Head & Neck Tracking (upright in T-pose calibration) ----
+    if (!fbtCalib) {
+        ApplyFirstPersonHeadTrack(g_body.character, g_body.joints, s_parent, count, chestPivot, chestWantBasis,
+            settings.armIkWriteLocal);
+    } else if (g_body.head >= 0 && g_body.head < count) {
+        const int neckPar = s_parent[g_body.head];
+        if (neckPar >= 0 && neckPar < count && neckPar != chestPivot)
+            WriteLocalRotation(g_body.joints, neckPar, charBasis, charBasis);
+        WriteLocalRotation(g_body.joints, g_body.head, charBasis, charBasis);
+    }
 }
 
 void ArmIk_LeanSpine()
 {
+    if (g_fbtActive.load(std::memory_order_relaxed) || g_fbtCalibrating.load(std::memory_order_relaxed))
+        return;
     const XrInputSettings settings = XrInput_GetSettings();
     if (!settings.spineLean || !settings.armIk || !g_haveBody || !g_body.joints || g_body.head < 0)
         return;

@@ -2118,7 +2118,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         const int gunIdx = gunIsLeft ? kLeft : kRight;
         const int offIdx = 1 - gunIdx;
         const ULONGLONG nowHol = GetTickCount64();
-        const bool gripNow = gun.squeeze > 0.5f;
+        const bool gripNow = !ArmIk_IsFbtCalibrating() && (gun.squeeze > 0.5f);
 
         XRBridgeEyeView eyeL, eyeR;
         float frame[9];
@@ -3385,7 +3385,18 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         g_shotgunPumpAnimStartMs.store(0, std::memory_order_release);
     }
 
-    g_aimTriggerHeld.store(anyHand && pad.bLeftTrigger > 128, std::memory_order_release);
+    g_aimTriggerHeld.store(anyHand && !ArmIk_IsFbtCalibrating() && pad.bLeftTrigger > 128, std::memory_order_release);
+
+    if (ArmIk_IsFbtCalibrating()) {
+        ArmIk_NotifyFbtTriggers(hand[kLeft].trigger, hand[kRight].trigger);
+        pad.bLeftTrigger = 0;
+        pad.bRightTrigger = 0;
+        pad.sThumbLX = 0;
+        pad.sThumbLY = 0;
+        pad.sThumbRX = 0;
+        pad.sThumbRY = 0;
+        pad.wButtons = 0;
+    }
 
     AcquireSRWLockExclusive(&g_lock);
     g_pad = pad;

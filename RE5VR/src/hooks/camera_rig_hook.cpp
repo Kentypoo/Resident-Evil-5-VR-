@@ -3456,6 +3456,7 @@ bool IsVrFirstPersonLocked()
         && g_keepCameraOnHead.load(std::memory_order_relaxed)
         && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
         && !CameraRigHook_IsDeathSequenceActive()
+        && !ArmIk_IsFbtCalibrating()
         && !StereoTest_IsInTheatre()
         && !FilterPatch_IsCinemaScopeActive()
         && !FilterPatch_IsMoviePlaying();
@@ -3893,6 +3894,11 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
             track->headShown = true;
             track->histDistance = track->distance;
             track->histMs = now;
+            track->headNearSinceMs = 0;
+        } else if (ArmIk_IsFbtCalibrating()) {
+            // During FBT T-pose calibration, show Chris's head from outside so you can see where to step,
+            // and hide it once your eyes enter his head!
+            track->headShown = (track->distance > 30.0f);
             track->headNearSinceMs = 0;
         } else if (IsVrFirstPersonLocked()) {
             track->headShown = false;
@@ -4932,7 +4938,7 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
 
     // While paused or in a brief scripted gap, preserve the active playspace heading
     // for the same character so pausing does not snap camera yaw to the body's yaw.
-    if (CameraRigHook_InScriptedCamera()) {
+    if (CameraRigHook_InScriptedCamera() || ArmIk_IsFbtCalibrating()) {
         if (s_have && character == s_char) {
             g_playspaceThetaDeg.store(s_heading, std::memory_order_relaxed);
             g_playspaceMs.store(nowMs, std::memory_order_relaxed);
@@ -5132,7 +5138,7 @@ void RoomscaleCapsule_AddIntentionalStep(unsigned char* character, float stepX, 
 
 void UpdateRoomscaleCapsule(unsigned char* character)
 {
-    if (!character || !XrInput_GetSettings().roomStep)
+    if (!character || !XrInput_GetSettings().roomStep || ArmIk_IsFbtCalibrating())
         return;
 
     static float s_prevRoomDx = 0.0f;
@@ -10351,7 +10357,7 @@ void HeadWatchdog_Tick()
         }
         // The flicker guard outranks this: if two cameras are being read as one,
         // the watchdog would happily join in the strobing.
-        if (HeadLockedHidden(now) || !g_showHeadDuringActions.load(std::memory_order_relaxed))
+        if (!ArmIk_IsFbtCalibrating() && (HeadLockedHidden(now) || !g_showHeadDuringActions.load(std::memory_order_relaxed)))
             wantVisible = false;
     }
 

@@ -108,6 +108,14 @@ void ArmIk_SolvePartnerNow();
 void ArmIk_Calibrate();
 void ArmIk_ResetCalibration();
 
+void ArmIk_StartFbtCalibration();
+void ArmIk_CancelFbtCalibration();
+bool ArmIk_IsFbtCalibrating();
+bool ArmIk_IsFbtActive();
+void ArmIk_DisableFbt();
+void ArmIk_NotifyFbtTriggers(float leftTrig, float rightTrig);
+void ArmIk_GetFbtSummary(char* buf, int bufSize);
+
 // When a costume or character change last cleared the T-pose calibration, or 0.
 // The menu turns this into a prompt; clearing it dismisses that prompt.
 unsigned long long ArmIk_CostumeChangedMs();

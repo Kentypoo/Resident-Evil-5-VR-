@@ -146,6 +146,47 @@ void DrawTPoseOverlay(float secondsLeft)
     ImGui::End();
 }
 
+void DrawFbtCalibrationOverlay()
+{
+    const ImGuiIO& io = ImGui::GetIO();
+    const ImVec2 screen = io.DisplaySize;
+    if (screen.x < 1.0f || screen.y < 1.0f)
+        return;
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+    ImGui::SetNextWindowSize(screen);
+    ImGui::SetNextWindowBgAlpha(0.0f);
+    ImGui::Begin("##fbtcal", nullptr,
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav
+            | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus
+            | ImGuiWindowFlags_NoFocusOnAppearing);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    const char* title = "FULL BODY CALIBRATION";
+    const char* line1 = "Step inside Chris's T-pose to align with his body";
+    const char* line2 = "Pull BOTH triggers to snap  (open menu to cancel)";
+    const ImVec2 tt = ImGui::CalcTextSize(title);
+    const ImVec2 t1 = ImGui::CalcTextSize(line1);
+    const ImVec2 t2 = ImGui::CalcTextSize(line2);
+    const float cx = screen.x * 0.5f;
+    const float cy = screen.y * 0.22f;
+    const float pad = screen.y * 0.025f;
+    const float halfW = (std::max)(tt.x, (std::max)(t1.x, t2.x)) * 0.5f + pad * 1.4f;
+    const float boxH = tt.y + t1.y + t2.y + pad * 2.8f;
+
+    dl->AddRectFilled(ImVec2(cx - halfW, cy - pad), ImVec2(cx + halfW, cy + boxH),
+        IM_COL32(0, 0, 0, 175), pad * 0.6f);
+    dl->AddRect(ImVec2(cx - halfW, cy - pad), ImVec2(cx + halfW, cy + boxH),
+        IM_COL32(120, 215, 255, 220), pad * 0.6f, 0, 2.0f);
+
+    float y = cy;
+    dl->AddText(ImVec2(cx - tt.x * 0.5f, y), IM_COL32(120, 215, 255, 255), title);
+    y += tt.y * 1.35f;
+    dl->AddText(ImVec2(cx - t1.x * 0.5f, y), IM_COL32(255, 255, 255, 245), line1);
+    y += t1.y * 1.25f;
+    dl->AddText(ImVec2(cx - t2.x * 0.5f, y), IM_COL32(180, 255, 190, 245), line2);
+    ImGui::End();
+}
+
 
 constexpr const char* kTitle = "STB - TrueFP/VR Mod v" RE5VR_VERSION;
 
@@ -1813,6 +1854,38 @@ void DrawVrTab(AllSettings& s, bool& changed)
     DrawPlayModeSelector(s, changed);
     VRBridgeStatus vr;
     VRBridge_GetStatus(vr);
+
+    ImGui::SeparatorText("Full Body Tracking (FBT)");
+    if (!vr.available) {
+        ImGui::TextDisabled("Full body calibration requires VR mode.");
+    } else {
+        if (!ArmIk_IsFbtCalibrating()) {
+            ImGui::BeginDisabled(!vr.sessionRunning);
+            if (ImGui::Button("Calibrate Full Body (T-Pose)")) {
+                ArmIk_StartFbtCalibration();
+                OpenMenu(false);
+            }
+            ImGui::EndDisabled();
+        } else {
+            if (ImGui::Button("Cancel FBT Calibration"))
+                ArmIk_CancelFbtCalibration();
+        }
+        if (ArmIk_IsFbtActive()) {
+            ImGui::SameLine();
+            if (ImGui::Button("Exit FBT Mode"))
+                ArmIk_DisableFbt();
+        }
+        HelpMarker("Puts Chris into a T-pose. Step inside his body to align with him, then pull both triggers "
+                   "to snap his body to yours. While in FBT mode, 1st-person upper and lower body animations "
+                   "are stopped during normal gameplay.");
+        char fbtSummary[160] = "";
+        ArmIk_GetFbtSummary(fbtSummary, sizeof(fbtSummary));
+        ImGui::SameLine();
+        if (ArmIk_IsFbtActive())
+            ImGui::TextColored(kGood, "%s", fbtSummary);
+        else
+            ImGui::TextDisabled("%s", fbtSummary);
+    }
 
     ImGui::SeparatorText("Headset");
     if (!vr.available) {
@@ -3853,6 +3926,8 @@ void Menu_OnPresent(IDirect3DDevice9* device)
     // getting ready, not reading a menu.
     if (showCostume)
         DrawCostumeNotice(L, (std::min)(1.0f, (kCostumeSec - costumeAgeSec) / 1.5f));
+    if (!g_open && ArmIk_IsFbtCalibrating())
+        DrawFbtCalibrationOverlay();
     // Over everything, menu open or not.
     if (g_calFiresAtMs) {
         const ULONGLONG nowCal = GetTickCount64();
