@@ -242,21 +242,17 @@ char AsciiLower(char c)
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
 }
 
-bool ContainsTokenCI(const char* haystack, const char* needle)
+bool EqualsCI(const char* a, const char* b)
 {
-    if (!haystack || !needle || !needle[0])
+    if (!a || !b)
         return false;
-    for (const char* h = haystack; *h; ++h) {
-        const char* p = h;
-        const char* q = needle;
-        while (*p && *q && AsciiLower(*p) == AsciiLower(*q)) {
-            ++p;
-            ++q;
-        }
-        if (!*q)
-            return true;
+    while (*a && *b) {
+        if (AsciiLower(*a) != AsciiLower(*b))
+            return false;
+        ++a;
+        ++b;
     }
-    return false;
+    return *a == '\0' && *b == '\0';
 }
 
 bool EndsWithCI(const char* str, const char* suffix)
@@ -330,38 +326,21 @@ bool TryReadFilterDtiName(uintptr_t vtableAddr, uintptr_t textLo, uintptr_t text
 
 bool IsFilterCandidateName(const char* name)
 {
-    if (EndsWithCI(name, "Filter"))
-        return true;
-    static const char* const kProbeTokens[] = {
-        "haze", "mirage", "distort", "refract", "heat", "shimmer",
-        "blur", "fog", "noise", "wave", "diffusion", "aberration"
-    };
-    for (const char* tok : kProbeTokens) {
-        if (ContainsTokenCI(name, tok))
-            return true;
-    }
-    return false;
+    return name && name[0] == 'u' && EndsWithCI(name, "Filter") && std::strchr(name, ':') == nullptr;
 }
 
 bool ShouldAutoSuppressFilter(const char* name)
 {
-    static const char* const kAllowTokens[] = {
-        "color", "tone", "glow", "scatter", "gamma", "fade", "shadow",
-        "bloom", "hdr", "exposure", "scope", "sight", "reticle",
-        "cinema", "movie", "ui", "hud", "font", "copy", "clear",
-        "anti", "aa", "msaa", "light", "sun", "sky", "lut"
+    static const char* const kSuppressExact[] = {
+        "uBioBlurFilter",
+        "uBlurFilter",
+        "uRadialBlurFilter",
+        "uFeedbackBlurFilter",
+        "uMultiRadialBlurFilter",
+        "uTVNoiseFilter",
     };
-    for (const char* allow : kAllowTokens) {
-        if (ContainsTokenCI(name, allow))
-            return false;
-    }
-    static const char* const kSuppressTokens[] = {
-        "haze", "mirage", "distort", "refract", "heat", "shimmer",
-        "wave", "blur", "dof", "fog", "noise", "diffusion",
-        "aberration", "ripple", "water", "air", "sand", "dust", "screen"
-    };
-    for (const char* sup : kSuppressTokens) {
-        if (ContainsTokenCI(name, sup))
+    for (const char* target : kSuppressExact) {
+        if (EqualsCI(name, target))
             return true;
     }
     return false;
