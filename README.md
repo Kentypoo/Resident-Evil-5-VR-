@@ -1,71 +1,81 @@
-# Resident Evil 5 VR
+# Resident Evil 5 VR (Kentypoo Fork)
 
-A native stereoscopic VR mod for **Resident Evil 5** (`re5dx9.exe`, the 32-bit
-DirectX 9 build), driven through OpenXR, plus a true first-person mode that
-works just as well on a normal monitor.
+An enhanced fork of [**SpreadTheBirb/ResidentEvil5VR**](https://github.com/SpreadTheBirb/ResidentEvil5VR) — the native stereoscopic OpenXR + dgVoodoo2 VR mod for **Resident Evil 5** (`re5dx9.exe`, 32-bit DirectX 9).
 
-> **Status:** v0.5.0a, working and playable, still under active development.
-> There are no hotkeys: everything is in the in-game menu. Press **Insert**,
-> or click both sticks in on a controller.
+> **Base mod credit:** Built on top of SpreadTheBirb's `v0.5.0a` foundation.
+> **Mod menu:** Press **Insert**, **Ctrl+M**, or **click both sticks in (L3+R3)** to open or close the in-game VR menu.
+> **Antivirus note:** This mod uses **dgVoodoo2** (`d3d9_dgvoodoo.dll` from the upstream VR package) to bridge DX9 to DX12 for OpenXR capture, which can trigger false positives in some antivirus scanners.
 
-Quick note, yes, this is a vibecoded VR mod. Just a lot of debugging and steering Claude on my end. This was one of my favorite games to play growing up and I want to experience it in VR. I've tried to make sure that all of the first person features translate to flat screen as well, so it's totally playable in first person, with no weird camera pop out as others have done in the past. My plan is to get 6dof working, or at a minimum 3dof. This hasn't been tested online. For everyone to also be aware out the gate, my solution of using dgVoodoo2 to convert RE5 from d3d9 to d3d12 has some potential risks. I discovered that it existed through the recent DLSS5 modders, and it can flag as potential malware/trojan through your antivirus. Per the author, and various other users as I've read around, this is a false positive..but I'm throwing this out there so that it's clear from the gate. 
+---
 
-> **Update (v0.5.0):** **6DOF arms.** Your real arms drive your character's
-> arms, your wrists roll, the gun goes where your hand goes, and you reload
-> by reaching to your belt. **And the game stops taking your camera:** melee,
-> door kicks, jumping down, vaulting and partner locate all leave your view
-> where you put it. SteamVR works. Scoped weapons can stay in third person
-> so they are usable in a headset.
+## What's New in This Fork
 
-> **Update (v0.4.0):** the HUD now works in VR. Ammo, health, the inventory
-> and the pause screen all show on a panel in front of you.
+This fork adds **200+ commits** of VR interactivity, manual reloading, Havok physics, 1:1 full-body & arm IK, gunstock ergonomics, additional play modes, rendering/shader fixes, and stability improvements on top of upstream `v0.5.0a`:
 
-> **Update (v0.4.0a):** in VR the game window shows a single eye instead of
-> the side-by-side image, so streaming and recording look normal.
+### 6DOF Weapons, Aiming & Manual Reloading
+- **1:1 Rigid Weapon Tracking & Bore Alignment:** Weapons stay locked rigidly in hand with aligned barrel pitch/yaw/roll, bore-locked laser sights (with tactile toggle), aligned muzzle flash/smoke/shell ejection, procedural arm-bone & weapon-local firing recoil, and tuned SIG P226 scale and hand placement.
+- **Two-Handed Grips & Gunstock Support:** Per-weapon two-hand gripping (cupped pistol support, forward long-gun grip, and a gunstock-friendly palm-up shotgun forend grip).
+- **Manual Reloading:**
+  - **Magazines:** Drop mags with Reload and grab a fresh mag from your hip pouch with automatic per-weapon magbone learning and preserved rounds across reloads and weapon switches.
+  - **Handgun Slide Lock & Release:** Slide-lock hold and manual release for Beretta M92F, SIG P226, and non-Beretta handguns (including +1 chamber handling).
+  - **MP5:** Two-stage bolt hold and charging-handle manual reload.
+  - **Shotguns:** One-shell-at-a-time loading from your hip pouch with a 3D shell in hand and smart shotgun pumping.
+- **Sniper Scopes:** Head-aimed sniper scope handling with stereo zoom.
 
-> **Update (v0.4.1):** full resolution per eye. VR is now crisp: each eye
-> renders at the resolution your VR runtime asks for, so SteamVR's resolution
-> setting and Virtual Desktop's quality presets finally do something.
+### Physical VR Melee & Havok World Physics
+- **Physical Knife & Gun Melee:** Snappy freeform VR knife swings and hitboxes (ignoring idle wind-ups, with real 3D blade crate-breaking), co-op-safe freeform 1st-person gun melee on enemies, and gun world-impact smoke VFX with material clunk audio.
+- **Interactive Havok World Objects:** Physically push dynamic Havok props and smash breakable crates, barrels, and pots (`uOmBreak`) with your hands and guns, while protecting doors, gates, and shutters from accidental impulses.
+- **Off-Hand Prop Grabbing & Throwing:** Tight local-space Havok OBB colliders requiring actual geometry contact to pick up objects, snug hand attachment, closed-loop hand-rooted prop rotation, and peak-velocity boosted throwing.
+- **Zero Body-Bump Interference:** Disabled partner (Sheva) capsule collision and suppressed player body-capsule prop kicking so you can lean over and grab items off the ground cleanly.
 
-> **Update (v0.4.2a):** VR motion controllers now work as a gamepad, so you
-> can play without a pad in your hands (see [Motion
-> controllers](#motion-controllers)). PlayStation pads and other
-> non-XInput controllers can open and drive the mod menu. Fixes a crash at
-> launch on PCs running another program that hooks Direct3D 9.
+### Full-Body IK, 6DOF Roomscale & Tracking
+- **1:1 Arm & Full-Body IK:** True 1:1 controller reach across full arm extensions with 3-way arm stretch, natural arms-down elbow hang/twist behavior, decoupled head/torso yaw with natural untwisting, and lower-body duck/squat knee IK (with automatic leg re-discovery on costume swaps).
+- **Roomscale & Turning Stability:** `XR_REFERENCE_SPACE_TYPE_STAGE` floor locking, full visual skeleton detach when your collision capsule is blocked, head-centered turning, OVRAS Space Turn synchronization, and Meta recenter / SteamVR dashboard offset compensation without view snap-back.
+- **Smart 1st/3rd-Person Transitions:** Keeps partner healing and item handoffs in 1st-person while handling 3rd-person actions (such as land mine planting and jump-assist IK) and death-sequence head look smoothly.
 
-> **Update (v0.4.2):** no more things vanishing or popping in when you look
-> over your shoulder in VR, aiming included. Look around freely while you aim;
-> the gun, laser and walking stay with the mouse or stick. Changing resolution
-> in exclusive fullscreen no longer crashes. The menu now shows the mod's
-> version and tells you when a newer one is on Nexus.
+### Play Modes, VR Menu & Steam Frame / Quest Support
+- **PlayMode Selector:** Switch between **VR First-Person**, **VR Third-Person (Alpha)** (Xbox Gamepad mode, 6DOF stereo camera leaning, close over-the-shoulder aim camera glide, and 3D stereo aiming reticle), and **Flat Vanilla** (kept in OpenXR 2D Theatre so Steam Frame controllers and L3+R3 menu continue working).
+- **World-Locked VR Menu:** Enlarged world-locked VR menu with a 3D ray pointer, `Ctrl+M` toggle, desktop mouse-click support, live `re5vr.ini` hot-reload, and proper 16:9 2D UI/subtitle fitting on wide VR backbuffers.
+
+### Rendering, Shadows & Lighting
+- **Eliminated Flicker:** Fixed double-image ATW slot-tagging flicker, D3D12 1-frame black flicker, shadow-receiver LOD Z-fighting, and shadow cascade/look-down culling glitches, while restoring player head shadows and Sheva's necklace chain physics.
+- **Lighting & Shader Overhaul:** Restored live GPU occlusion lighting across maps, added VR exposure/contrast sliders and universal gamma handling, fixed VR ocean sun-glare bleach-out, suppressed disruptive VR heat haze/mirage/scatter/DOF filters (preserving mine glow), and locked smoke/dust billboards 1:1 to headset orientation.
+- **Decoupled Resolution:** Keeps VR render resolution independent from in-game display settings.
+
+### Stability & Bug Fixes
+- Repaired RE5's refresh-rate table so closing in VR/windowed mode never saves `Unknown` or `23Hz` to config.
+- Fixed `KeepTheRigCollapsed` use-after-free during chapter/costume reloads (`inflate: incorrect data check : -3`).
+- Fixed startup and gameplay crashes (`u*Filter` scanner bounds, stale camera pin `uIdMap00`, `WorldToRig`/`RigToWorld` `TryRead` guards, and 16-byte SSE alignment on `GetJointMatrixByRemap_Hook`).
+- Improved variable-refresh / 72Hz frame pacing and background window focus handling.
 
 ---
 
 ## Contents
 
+- [What's New in This Fork](#whats-new-in-this-fork)
 - [Getting the mod](#getting-the-mod)
 - [The mod menu](#the-mod-menu)
 - [Features](#features)
 - [Playing in VR](#playing-in-vr)
 - [Performance](#performance)
 - [Known issues](#known-issues) · [Reporting a problem](#reporting-a-problem)
-- [Next up](#next-up)
 - [How it works](#how-it-works) · [Repository layout](#repository-layout) · [Building from source](#building-from-source) · [Third-party components](#third-party-components)
 
 ---
 
 ## Getting the mod
 
-Grab the newest **[Release](../../releases)**. It contains the built DLLs and
-everything needed to run, so there is nothing to compile. You do **not** need
-to clone this repository to play.
+Grab the newest **[Release](../../releases)** (`RE5VR-Kentypoo-d3d9.zip`). It contains the fork's compiled `d3d9.dll` and a pre-tuned `re5vr.ini`.
+
+> **Prerequisite (base VR runtime files):** First-time installers should start from the [upstream v0.5.0a VR release](https://github.com/SpreadTheBirb/ResidentEvil5VR/releases) (`TrueFP-v0.5.0a-VR.zip`) so your game folder already has the companion runtime files (`d3d9_dgvoodoo.dll`, `dgVoodoo.conf`, `openxr_loader.dll`, and `SampleAddon.dll`), then overwrite with `d3d9.dll` and `re5vr.ini` from this fork's Release zip.
 
 ### Which download?
 
 | Download | For | Files |
 |---|---|---|
-| `TrueFP-v0.5.0a-VR.zip` | Windows with a headset. Plays flat-screen too, so take this one if you have VR at all. | `d3d9.dll`, `d3d9_dgvoodoo.dll`, `dgVoodoo.conf`, `openxr_loader.dll`, `SampleAddon.dll` |
-| `TrueFP-v0.5.0a-flatscreen.zip` | No headset, or **Linux / Steam Deck via Proton** (the only version that works there). No dgVoodoo2, so the antivirus note doesn't apply. | `d3d9.dll`, `openxr_loader.dll` |
+| `RE5VR-Kentypoo-d3d9.zip` *(this fork)* | Fork DLL + pre-tuned 6DOF/IK/gunstock settings (drop over upstream v0.5.0a VR files) | `d3d9.dll`, `re5vr.ini` |
+| `TrueFP-v0.5.0a-VR.zip` *(upstream base)* | Base Windows VR runtime files required alongside this fork | `d3d9_dgvoodoo.dll`, `dgVoodoo.conf`, `openxr_loader.dll`, `SampleAddon.dll` |
+| `TrueFP-v0.5.0a-flatscreen.zip` *(upstream base)* | No headset, or **Linux / Steam Deck via Proton** | `d3d9.dll`, `openxr_loader.dll` |
 
 ### Do this first: the 4GB patch
 
@@ -84,17 +94,15 @@ tells you whether it's applied.
 ### Install
 
 1. Close the game.
-2. Copy every file from the zip into the game folder, next to `re5dx9.exe`:
+2. If you haven't already installed the base VR mod, extract `TrueFP-v0.5.0a-VR.zip` from [SpreadTheBirb/ResidentEvil5VR](https://github.com/SpreadTheBirb/ResidentEvil5VR/releases) into your game folder:
    `...\Steam\steamapps\common\Resident Evil 5\`
-3. Launch through Steam as normal. For the first 10 seconds a small note in
+3. Extract `d3d9.dll` and `re5vr.ini` from this fork's **`RE5VR-Kentypoo-d3d9.zip`** into the same game folder, overwriting the existing files.
+4. Launch through Steam as normal. For the first 10 seconds a small note in
    the corner reminds you how to open the menu.
 
-**Uninstall:** delete those files (and `re5vr.ini` if you want your settings
-gone too). No game files or saves are modified.
+**Uninstall:** delete the mod DLLs, `dgVoodoo.conf`, `SampleAddon.dll`, `openxr_loader.dll`, and `re5vr.ini`. No game files or saves are modified.
 
-**Updating from an older version:** overwrite every file, including
-`dgVoodoo.conf` and `SampleAddon.dll`: full resolution per eye needs both.
-The old hotkeys are gone; everything they did is in the menu.
+**Updating from an older version:** overwrite `d3d9.dll` (and `re5vr.ini` if you want the updated fork defaults).
 
 ---
 
@@ -357,9 +365,6 @@ scaled down to the most that fits and the menu shows it in orange. The 4GB
 patch and `VRAM = 2048` in `dgVoodoo.conf` (as shipped) give it plenty of
 room; without the 4GB patch VR is held to 5 megapixels.
 
-**VR motion controllers are not supported yet.** Play with a gamepad (Xbox,
-PlayStation or similar), which is recommended, or mouse and keyboard.
-
 ---
 
 ## Performance
@@ -412,13 +417,6 @@ Please include these with any bug report or issue:
 
 Say roughly when it happened too (the logs have timestamps), and which
 download you're using.
-
----
-
-## Next up
-
-- Keeping the camera inside Chris during actions.
-- Motion controllers with arm IK.
 
 ---
 
@@ -481,6 +479,7 @@ Developer tab to the menu.
 
 | Component | Where | Notes |
 |---|---|---|
+| [SpreadTheBirb/ResidentEvil5VR](https://github.com/SpreadTheBirb/ResidentEvil5VR) | upstream | Original RE5 OpenXR + dgVoodoo2 VR mod that this fork is built upon |
 | [MinHook](https://github.com/TsudaKageyu/minhook) | `RE5VR/thirdparty/minhook` | vendored at `d94c64d` |
 | [Dear ImGui](https://github.com/ocornut/imgui) | `RE5VR/thirdparty/imgui` | v1.91.9, core plus the DX9 and Win32 backends (MIT) |
 | [OpenXR SDK](https://github.com/KhronosGroup/OpenXR-SDK) | `RE5VR/thirdparty/openxr` | vendored at `288d3a7` (SDK 1.0.34), including the prebuilt Win32 loader |
