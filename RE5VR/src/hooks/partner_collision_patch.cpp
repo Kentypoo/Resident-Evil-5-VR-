@@ -550,20 +550,32 @@ static void EvaluatePusherOnAabb(const PushPrimitive& prim, const HkAabbPod& aab
         vPusher[1] - vBody[1],
         vPusher[2] - vBody[2]
     };
+    const float pusherSpd = std::sqrt(vPusher[0] * vPusher[0] + vPusher[1] * vPusher[1] + vPusher[2] * vPusher[2]);
     const float vRelN = vRel[0] * pushN[0] + vRel[1] * pushN[1] + vRel[2] * pushN[2];
     if (vRelN <= 0.05f && penetration < 0.010f)
         return;
-    const float vSep = std::clamp(penetration * 2.5f, 0.0f, 0.65f);
-    const float dvN = std::clamp((vRelN > 0.0f ? vRelN * 1.15f : 0.0f) + vSep, 0.0f, 7.5f);
+
+    const float whipT = prim.isWeapon ? std::clamp((pusherSpd - 0.85f) / 1.80f, 0.0f, 1.0f) : 0.0f;
+    const float sepGain = prim.isWeapon ? 3.5f : 2.5f;
+    const float sepCap = prim.isWeapon ? 0.95f : 0.65f;
+    const float nGain = 1.15f + whipT * 1.45f;
+    const float dvNMax = 7.5f + whipT * 8.5f;
+    const float tanGain = 0.35f + whipT * 0.65f;
+    const float tanMax = 2.5f + whipT * 6.5f;
+    const float dvMax = 8.0f + whipT * 9.0f;
+    const float pusherMass = 28.0f + whipT * 42.0f;
+
+    const float vSep = std::clamp(penetration * sepGain, 0.0f, sepCap);
+    const float dvN = std::clamp((vRelN > 0.0f ? vRelN * nGain : 0.0f) + vSep, 0.0f, dvNMax);
 
     float vTan[3] = {
-        (vRel[0] - pushN[0] * vRelN) * 0.35f,
-        (vRel[1] - pushN[1] * vRelN) * 0.35f,
-        (vRel[2] - pushN[2] * vRelN) * 0.35f
+        (vRel[0] - pushN[0] * vRelN) * tanGain,
+        (vRel[1] - pushN[1] * vRelN) * tanGain,
+        (vRel[2] - pushN[2] * vRelN) * tanGain
     };
     const float tanMag = std::sqrt(vTan[0] * vTan[0] + vTan[1] * vTan[1] + vTan[2] * vTan[2]);
-    if (tanMag > 2.5f) {
-        const float s = 2.5f / tanMag;
+    if (tanMag > tanMax) {
+        const float s = tanMax / tanMag;
         vTan[0] *= s;
         vTan[1] *= s;
         vTan[2] *= s;
@@ -574,19 +586,22 @@ static void EvaluatePusherOnAabb(const PushPrimitive& prim, const HkAabbPod& aab
         pushN[1] * dvN + vTan[1],
         pushN[2] * dvN + vTan[2]
     };
+    if (prim.isWeapon && whipT > 0.2f && vRelN > 0.5f) {
+        dv[1] += whipT * (std::min)(pusherSpd, 4.0f) * 0.45f;
+    }
     float dvMag = std::sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]);
     if (dvMag <= 0.08f)
         return;
-    if (dvMag > 8.0f) {
-        const float s = 8.0f / dvMag;
+    if (dvMag > dvMax) {
+        const float s = dvMax / dvMag;
         dv[0] *= s;
         dv[1] *= s;
         dv[2] *= s;
-        dvMag = 8.0f;
+        dvMag = dvMax;
     }
 
     const float mass = 1.0f / invMass;
-    const float effMass = (mass * 28.0f) / (mass + 28.0f);
+    const float effMass = (mass * pusherMass) / (mass + pusherMass);
     outImp[0] = dv[0] * effMass;
     outImp[1] = dv[1] * effMass;
     outImp[2] = dv[2] * effMass;
@@ -599,7 +614,7 @@ static void EvaluatePusherOnAabb(const PushPrimitive& prim, const HkAabbPod& aab
         outBestCp[k] = bestCp[k] * 100.0f;
         outHitNormal[k] = -pushN[k];
     }
-    *outPusherSpeed = std::sqrt(vPusher[0] * vPusher[0] + vPusher[1] * vPusher[1] + vPusher[2] * vPusher[2]);
+    *outPusherSpeed = pusherSpd;
     *outDvMag = dvMag;
     *outHit = true;
 }
@@ -1830,7 +1845,7 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
     if (!world || !g_worldLock || !g_worldUnlock || !g_entityActivate)
         return;
 
-    PushPrimitive prims[3] = {};
+    PushPrimitive prims[5] = {};
     int primCount = 0;
     constexpr float kToMeters = 0.01f;
 
@@ -1869,14 +1884,49 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
             const float hk = (pr.b[k] - pr.a[k]) * 0.5f;
             halfSq += hk * hk;
         }
-        pr.radius = 0.032f;
-        pr.boundR = std::sqrt(halfSq) + pr.radius;
+        const float halfLen = std::sqrt(halfSq);
+        const float gunLen = halfLen * 2.0f;
+        const bool isLongGun = (gunLen >= 0.48f);
+        pr.radius = isLongGun ? 0.038f : 0.034f;
+        pr.boundR = halfLen + pr.radius;
         pr.ctrlIdx = swapHands ? (1 - geom.gunHandIdx) : geom.gunHandIdx;
         if (pr.ctrlIdx < 0 || pr.ctrlIdx > 1)
             pr.ctrlIdx = 1;
-        pr.samples = 7;
+        pr.samples = isLongGun ? 13 : 7;
         pr.isWeapon = true;
         pr.tag = "gun";
+
+        if (isLongGun && primCount + 2 <= 5) {
+            PushPrimitive& muzEnd = prims[primCount++];
+            for (int k = 0; k < 3; ++k) {
+                muzEnd.a[k] = pr.b[k];
+                muzEnd.b[k] = pr.b[k];
+                muzEnd.center[k] = pr.b[k];
+                muzEnd.velA[k] = pr.velB[k];
+                muzEnd.velB[k] = pr.velB[k];
+            }
+            muzEnd.radius = 0.056f;
+            muzEnd.boundR = muzEnd.radius;
+            muzEnd.ctrlIdx = pr.ctrlIdx;
+            muzEnd.samples = 1;
+            muzEnd.isWeapon = true;
+            muzEnd.tag = "gun muzzle";
+
+            PushPrimitive& stockEnd = prims[primCount++];
+            for (int k = 0; k < 3; ++k) {
+                stockEnd.a[k] = pr.a[k];
+                stockEnd.b[k] = pr.a[k];
+                stockEnd.center[k] = pr.a[k];
+                stockEnd.velA[k] = pr.velA[k];
+                stockEnd.velB[k] = pr.velA[k];
+            }
+            stockEnd.radius = 0.058f;
+            stockEnd.boundR = stockEnd.radius;
+            stockEnd.ctrlIdx = pr.ctrlIdx;
+            stockEnd.samples = 1;
+            stockEnd.isWeapon = true;
+            stockEnd.tag = "gun stock";
+        }
     }
 
     if (primCount == 0)

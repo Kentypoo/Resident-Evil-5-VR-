@@ -4994,7 +4994,7 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
     // The headset's yaw against the room, from both eyes so the toe-in of the
     // lenses cancels. Positive is a turn to the RIGHT.
     XRBridgeEyeView hl, hr;
-    bool haveHead = StereoTest_GetFrameEyeViews(hl, hr) || VRBridge_GetEyeViews(hl, hr);
+    bool haveHead = VRBridge_GetEyeViews(hl, hr);
     float headRightDeg = 0.0f;
     if (haveHead) {
         const float fx = hl.rotationDelta[6] + hr.rotationDelta[6];
@@ -5365,7 +5365,7 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         if (flat > 1e-3f) {
             float pitchDownRetract = 0.0f;
             XRBridgeEyeView lv = {}, rv = {};
-            if (StereoTest_GetFrameEyeViews(lv, rv) || VRBridge_GetEyeViews(lv, rv)) {
+            if (VRBridge_GetEyeViews(lv, rv)) {
                 const float fwdY = (lv.rotationDelta[7] + rv.rotationDelta[7]) * 0.5f;
                 const float sinPitchDown = (fwdY < 0.0f) ? (-fwdY > 1.0f ? 1.0f : -fwdY) : 0.0f;
                 pitchDownRetract = sinPitchDown * 3.5f;
@@ -6604,7 +6604,7 @@ void UpdateScopedSniperHeadAim(const unsigned char* controller)
         return;
 
     XRBridgeEyeView hl = {}, hr = {};
-    if (!(StereoTest_GetFrameEyeViews(hl, hr) || VRBridge_GetEyeViews(hl, hr)))
+    if (!VRBridge_GetEyeViews(hl, hr))
         return;
 
     float fwdY = (hl.rotationDelta[7] + hr.rotationDelta[7]) * 0.5f;
@@ -7482,7 +7482,7 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                 unsigned char* tpChar = nullptr;
                 XRBridgeEyeView hl, hr;
                 const bool haveHead = aimingHead
-                    && (StereoTest_GetFrameEyeViews(hl, hr) || VRBridge_GetEyeViews(hl, hr));
+                    && VRBridge_GetEyeViews(hl, hr);
                 if (aimingHead && haveHead && TryRead(&tpChar, controller + kOffControllerCharacter, sizeof(tpChar)) && tpChar) {
                     float fwdY = (hl.rotationDelta[7] + hr.rotationDelta[7]) * 0.5f;
                     if (fwdY > 1.0f) fwdY = 1.0f;
@@ -8980,7 +8980,7 @@ bool BuildHeadLockedView(void* self, float* out)
             const float playRightZ = playFwdX;
 
             XRBridgeEyeView hl = {}, hr = {};
-            if (StereoTest_GetFrameEyeViews(hl, hr) || VRBridge_GetEyeViews(hl, hr)) {
+            if (VRBridge_GetEyeViews(hl, hr)) {
                 const float fx = (hl.rotationDelta[6] + hr.rotationDelta[6]) * 0.5f;
                 const float fy = (hl.rotationDelta[7] + hr.rotationDelta[7]) * 0.5f;
                 const float fz = (hl.rotationDelta[8] + hr.rotationDelta[8]) * 0.5f;
@@ -13254,7 +13254,7 @@ void CameraRigHook_OnEndScene()
     if (g_headFollow.load(std::memory_order_relaxed) || nowMs - s_lastVrCheckMs >= 100) {
         s_lastVrCheckMs = nowMs;
         XRBridgeEyeView left, right;
-        const bool haveViews = StereoTest_GetFrameEyeViews(left, right) || VRBridge_GetEyeViews(left, right);
+        const bool haveViews = VRBridge_GetEyeViews(left, right);
         g_vrActive.store(haveViews, std::memory_order_relaxed);
         if (haveViews)
             PublishHeadForward(left.rotationDelta);
