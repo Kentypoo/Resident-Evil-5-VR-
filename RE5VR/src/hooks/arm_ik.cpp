@@ -9696,6 +9696,9 @@ struct VrHandAttachSnap {
     int gunHandIdx; // 0 = left, 1 = right
     VrHandAttachSlot hand[2];
     unsigned long long ms;
+    unsigned char* activeWeapon;
+    int activeWeaponId;
+    float upm;
     bool active;
 };
 
@@ -9722,6 +9725,8 @@ void ClearVrHandAttachState()
     AcquireSRWLockExclusive(&g_vrAttachLock);
     g_vrAttachSnap.active = false;
     g_vrAttachSnap.character = nullptr;
+    g_vrAttachSnap.activeWeapon = nullptr;
+    g_vrAttachSnap.activeWeaponId = -1;
     ReleaseSRWLockExclusive(&g_vrAttachLock);
     AcquireSRWLockExclusive(&g_weaponGripLock);
     g_weaponGripInfo = {};
@@ -9744,6 +9749,10 @@ void PublishVrHandAttachState()
     snap.character = g_body.character;
     snap.gunHandIdx = settings.characterLeftHanded ? 0 : 1;
     snap.ms = GetTickCount64();
+    snap.activeWeapon = nullptr;
+    TryRead(&snap.activeWeapon, g_body.character + 0x2634, sizeof(snap.activeWeapon));
+    snap.activeWeaponId = ReadEquippedWeaponId(g_body.character);
+    snap.upm = g_solvedUpm > 1.0f ? g_solvedUpm : 85.8f;
 
     const int count = g_body.jointCount < kMaxJoints ? g_body.jointCount : kMaxJoints;
     const ArmIkArm arms[2] = { g_body.left, g_body.right };
@@ -9928,6 +9937,23 @@ bool ReadWeaponLaserRay(unsigned char* weapon, float outOrig[3], float outDir[3]
     return true;
 }
 
+void GetPerWeaponAttachAdjust(const VrHandAttachSnap& snap, const unsigned char* object,
+    int matchedHand, bool isActiveKnife, float* outScaleMul, float* outDownCm)
+{
+    float scaleMul = 1.0f;
+    float downCm = 0.0f;
+    if (!isActiveKnife && matchedHand == snap.gunHandIdx && snap.activeWeaponId == 0x11
+        && snap.activeWeapon && object == snap.activeWeapon) {
+        // SIG P226 (wid 0x11): 85% scale, shifted 0.33 in (0.8382 cm) down toward the bottom of the hand.
+        scaleMul = 0.85f;
+        downCm = 0.33f * 2.54f;
+    }
+    if (outScaleMul)
+        *outScaleMul = scaleMul;
+    if (outDownCm)
+        *outDownCm = downCm;
+}
+
 // Shared helper that computes the authoritative VR hand world matrix for a held object
 // (gun, knife, grenade, herb, etc.). Holstered items return false so they stay untouched.
 bool ComputeVrTargetWorldForObject(unsigned char* object, bool applyNativeScale, float outTarget[16],
@@ -9993,9 +10019,20 @@ bool ComputeVrTargetWorldForObject(unsigned char* object, bool applyNativeScale,
                 nativeSc[r] = 1.0f;
         }
     }
-    const float extraScale = (matchedHand == snap.gunHandIdx) ? g_gunScaleWanted : 1.0f;
+    float weaponScaleMul = 1.0f;
+    float weaponDownCm = 0.0f;
+    GetPerWeaponAttachAdjust(snap, object, matchedHand, isActiveKnife, &weaponScaleMul, &weaponDownCm);
+    const float extraScale = ((matchedHand == snap.gunHandIdx) ? g_gunScaleWanted : 1.0f) * weaponScaleMul;
 
     Mul4x4RowMajor(localMat, snap.hand[matchedHand].worldMat, outTarget);
+    if (std::fabs(weaponDownCm) > 1e-4f) {
+        const float upmSnap = snap.upm > 1.0f ? snap.upm : 85.8f;
+        const float downUnits = weaponDownCm * upmSnap / 100.0f;
+        const float* hw = snap.hand[matchedHand].worldMat;
+        outTarget[12] -= hw[8] * downUnits;
+        outTarget[13] -= hw[9] * downUnits;
+        outTarget[14] -= hw[10] * downUnits;
+    }
     for (int r = 0; r < 3; ++r) {
         const float sc = nativeSc[r] * extraScale;
         if (std::fabs(sc - 1.0f) > 1e-4f) {
@@ -10880,13 +10917,13 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
     }
 
     auto validBoneScale = [](const float len[3]) -> bool {
-        return len[0] >= 0.5f && len[0] <= 2.0f
-            && len[1] >= 0.5f && len[1] <= 2.0f
-            && len[2] >= 0.5f && len[2] <= 2.0f;
+        return len[0] >= 0.35f && len[0] <= 2.0f
+            && len[1] >= 0.35f && len[1] <= 2.0f
+            && len[2] >= 0.35f && len[2] <= 2.0f;
     };
     auto sanitizeScale = [](const float len[3], float out[3]) {
         for (int r = 0; r < 3; ++r)
-            out[r] = (len[r] >= 0.5f && len[r] <= 2.0f) ? len[r] : 1.0f;
+            out[r] = (len[r] >= 0.35f && len[r] <= 2.0f) ? len[r] : 1.0f;
     };
 
     const ULONGLONG nowMs = GetTickCount64();
@@ -12380,11 +12417,22 @@ void SteadyGunNow()
                     nativeSc[r] = 1.0f;
             }
         }
-        const float extraScale = (matchedHand == snap.gunHandIdx) ? g_gunScaleWanted : 1.0f;
+        float weaponScaleMul = 1.0f;
+        float weaponDownCm = 0.0f;
+        GetPerWeaponAttachAdjust(snap, object, matchedHand, isActiveKnife, &weaponScaleMul, &weaponDownCm);
+        const float extraScale = ((matchedHand == snap.gunHandIdx) ? g_gunScaleWanted : 1.0f) * weaponScaleMul;
 
-        // Exact authored target world matrix: [obj+0x60] * handWorldMat * nativeScale * extraScale.
+        // Exact authored target world matrix: [obj+0x60] * handWorldMat * nativeScale * extraScale (+ per-weapon hand offset).
         float targetWorld[16];
         Mul4x4RowMajor(localMat, snap.hand[matchedHand].worldMat, targetWorld);
+        if (std::fabs(weaponDownCm) > 1e-4f) {
+            const float upmSnap = snap.upm > 1.0f ? snap.upm : 85.8f;
+            const float downUnits = weaponDownCm * upmSnap / 100.0f;
+            const float* hw = snap.hand[matchedHand].worldMat;
+            targetWorld[12] -= hw[8] * downUnits;
+            targetWorld[13] -= hw[9] * downUnits;
+            targetWorld[14] -= hw[10] * downUnits;
+        }
         for (int r = 0; r < 3; ++r) {
             const float sc = nativeSc[r] * extraScale;
             targetWorld[r * 4 + 0] *= sc;
