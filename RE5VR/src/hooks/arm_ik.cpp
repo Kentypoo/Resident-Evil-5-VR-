@@ -5398,6 +5398,54 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                         + gripBack[i];
                 }
             }
+            // When the player lowers their arms straight down by their sides, Chris's
+            // eyeAnchor sits higher above his shoulder than the player's eyes sit above
+            // theirs (EyeAboveNeck + neck-to-shoulder ~33 units vs ~23 units), and the
+            // -13.54 cm controller-forward wrist shift + 91.5 upm shortens pure downward
+            // reach, leaving his elbows visibly bent at the sides. Smoothly restore
+            // downward reach below waist level near the sides without affecting aiming
+            // or chest/eye-level 1:1 alignment, capped at natural arm length.
+            {
+                float liveShPos[3] = {};
+                if (JointWorldPos(body.joints, arm.shoulder, liveShPos) && armUnits > 10.0f) {
+                    const float userShX = g_haveShoulderFromHead[slot] ? g_shoulderFromHead[slot][0] : (outward * 0.19f);
+                    const float userShY = g_haveShoulderFromHead[slot] ? g_shoulderFromHead[slot][1] : -0.22f;
+                    const float userEyeToShM = std::clamp(-userShY, 0.16f, 0.32f);
+                    const float userDownFromShM = (-userEyeToShM) - local[1];
+                    const float dxSh = local[0] - userShX;
+                    const float horizFromShM = std::sqrt(dxSh * dxSh + local[2] * local[2]);
+                    const float downRamp = std::clamp((userDownFromShM - 0.20f) / 0.24f, 0.0f, 1.0f);
+                    const float sideMask = std::clamp((0.36f - horizFromShM) / 0.16f, 0.0f, 1.0f);
+                    const float hangBlend = downRamp * sideMask;
+                    if (hangBlend > 0.001f) {
+                        const float charEyeToShU = std::clamp(eyeAnchor[1] - liveShPos[1], 15.0f, 45.0f);
+                        const float eyeGapU = (std::max)(0.0f, charEyeToShU - userEyeToShM * upm);
+                        const float extraDownU = (eyeGapU + 14.0f) * hangBlend;
+                        float toTgt[3];
+                        Sub3(target, liveShPos, toTgt);
+                        const float curDist = Length3(toTgt);
+                        const float maxHangDist = armUnits * 0.99f;
+                        if (curDist < maxHangDist) {
+                            float cand[3] = {
+                                target[0] - up[0] * extraDownU,
+                                target[1] - up[1] * extraDownU,
+                                target[2] - up[2] * extraDownU
+                            };
+                            float candV[3];
+                            Sub3(cand, liveShPos, candV);
+                            const float candDist = Length3(candV);
+                            if (candDist > maxHangDist && candDist > curDist + 1e-4f) {
+                                const float frac = std::clamp((maxHangDist - curDist) / (candDist - curDist), 0.0f, 1.0f);
+                                const float clampedDown = extraDownU * frac;
+                                for (int i = 0; i < 3; ++i)
+                                    target[i] -= up[i] * clampedDown;
+                            } else {
+                                std::memcpy(target, cand, sizeof(target));
+                            }
+                        }
+                    }
+                }
+            }
             status.handTracked[hand] = true;
             // The controller's own axes, carried into the world the same way its
             // position was: read off against the recentre reference, rotated by
