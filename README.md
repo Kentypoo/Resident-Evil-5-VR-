@@ -13,7 +13,7 @@
 > **Antivirus note:** `d3d9_dgvoodoo.dll` (dgVoodoo2) can trigger false positives in some AV scanners.
 
 ## What's Changed (WIP)
-- **Weapons & Manual Reloading:** 1:1 weapon grip, bore-aligned lasers, gunstock-tweaked two-hand grips, hip-pouch reloads, pistol slide-lock/release, MP5 charging handle, shell-by-shell shotgun loading + pump, and head-aimed sniper scoping. *(Tuned on M92F, SIG P226, MP5, VZ61, shotguns, and sniper; other guns may still need tweaks.)*
+- **Weapons & Manual Reloading:** 1:1 weapon grip, can manualy toggle lasers on and off by, Tweaked some two-hand grips for a Protube gunstock, pistol slide-lock button release, MP5 charging handle, shell-by-shell shotgun loading + pump, and head-aimed sniper scoping. *(Tuned on M92F, SIG P226, MP5, VZ61, shotguns, and sniper; other guns may still need tweaks.)*
 - **Melee & Physics:** Freeform VR knife swings, 1st-person gun melee, pushing Havok props & smashing breakables, off-hand prop grabbing/throwing, and disabled Sheva/player prop bumping.
 - **IK, Play Modes & Controls:** 1:1 arm reach & squat knee IK, `STAGE` roomscale & OVRAS Space Turn support, Quest & Steam Frame controller layouts, world-locked VR menu with ray pointer, plus **VR 1P / Alpha VR 3P / Flat 2D Theatre** modes.
 - **Visual & Crash Fixes:** Flicker & shadow culling fixes, heat haze removal, GPU occlusion lighting + exposure/contrast sliders, refresh-rate table repair, and reload crash fixes.
