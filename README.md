@@ -15,8 +15,8 @@
 ## What's Changed (WIP)
 - **Weapons & Reloading:** 1:1 weapon grip, can manualy toggle lasers, Tweaked some two-hand grips for a real life gunstock, pistol slide-lock button release, MP5 charge button, shell-by-shell shotgun loading + smart auto pumping, and head-aimed sniper scoping(not completely accurate yet). *(Tuned on M92F, SIG P226, MP5, VZ61, shotguns, and sniper; other guns may still need tweaks.)*
 - **Melee & Physics:** Freeform VR knife swings, 1st-person gun melee, pushing Havok props & smashing breakables, off-hand prop grabbing/throwing, and disabled Sheva bumping.
-- **IK, Play Modes & Controls:** 1:1 arm reach & squat knee IK, `STAGE` roomscale & OVRAS Space Turn support, Quest & Steam Frame controller layouts, world-locked VR menu with ray pointer, plus **VR 1P / Alpha VR 3P / Flat 2D Theatre** modes.
-- **Visual & Crash Fixes:** Flicker & shadow culling fixes, heat haze removal, GPU occlusion lighting + exposure/contrast sliders, refresh-rate table repair, and reload crash fixes.
+- **IK, Play Modes & Controls:** 1:1 arm reach & squat knee IK, `STAGE` roomscale & OVRAS Space Turn support, Quest & Steam Frame controller layouts, world-locked VR menu with ray pointer, 3rd person action toggles, fixed cutscenes, plus **VR 1st Person / Alpha VR 3rd Person with head aiming/ Flat Vanilla 2D Theatre** modes.
+- **Visual & Crash Fixes:** Flicker & shadow culling fixes, heat haze removal, GPU occlusion lighting, refresh-rate table repair, and reload crash fixes.
 
 ## Known Limitations (WIP)
 - Tested primarily on **Chris (single-player)** — Sheva (left-handed) and online co-op are untested.
