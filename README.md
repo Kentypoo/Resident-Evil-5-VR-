@@ -1,6 +1,6 @@
 # Resident Evil 5 VR (Kentyo Fork — WIP)
 
-**Work in Progress (WIP)** fork of [**SpreadTheBirb/ResidentEvil5VR**](https://github.com/SpreadTheBirb/ResidentEvil5VR) (`v0.5.0a`)
+**Work in Progress** fork of [**SpreadTheBirb/ResidentEvil5VR**](https://github.com/SpreadTheBirb/ResidentEvil5VR) (`v0.5.0a`)
 
 [![Support on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/kentyo)
 
