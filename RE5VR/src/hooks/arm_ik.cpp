@@ -12089,6 +12089,23 @@ bool IsSlideHandgunId(int wid)
     }
 }
 
+bool IsMagazineSlideWeaponId(int wid)
+{
+    if (IsSlideHandgunId(wid))
+        return true;
+    switch (wid) {
+    case 0x03: // VZ61 Scorpion
+    case 0x05: // S75
+    case 0x09: // AK-74
+    case 0x1C: // Dragunov SVD
+    case 0x1D: // SIG 556
+    case 0x20: // H&K PSG-1
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool CallWeaponSetMotion(unsigned char* weapon, unsigned int motionId, float blend,
     float startFrame, float speed, unsigned int flags);
 
@@ -12118,9 +12135,11 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
     };
     static CachedSlideMeta s_cachedMeta[8] = {};
 
+    const bool isHandgun = IsSlideHandgunId(slideWid);
     const float minShiftCm = (slideWid == 0x02) ? 3.5f : 2.8f;
-    const float maxShiftCm = (slideWid == 0x02) ? 4.8f : 4.2f;
-    const float defaultShiftCm = (slideWid == 0x02) ? 4.5f : 3.6f;
+    const float maxShiftCm = (slideWid == 0x02) ? 4.8f : (isHandgun ? 4.2f : 7.5f);
+    const float defaultShiftCm = (slideWid == 0x02) ? 4.5f : (isHandgun ? 3.6f : 5.0f);
+    const float maxBoneDistCm = isHandgun ? 30.0f : 50.0f;
 
     auto resetSlideState = [&]() {
         s_slideBone = -1;
@@ -12133,7 +12152,7 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
         std::memset(s_haveSlideRest, 0, sizeof(s_haveSlideRest));
     };
 
-    if (!IsSlideHandgunId(slideWid)) {
+    if (!IsMagazineSlideWeaponId(slideWid)) {
         s_wasLockedBack = false;
         s_slideSnapStartMs = 0;
         s_slideCloseHoldUntilMs = 0;
@@ -12275,7 +12294,7 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
                 continue;
             const float d[3] = { m[12] - rootPos[0], m[13] - rootPos[1], m[14] - rootPos[2] };
             const float distFromRootCm = Length3(d) * 100.0f / upm;
-            if (!(distFromRootCm < 30.0f))
+            if (!(distFromRootCm < maxBoneDistCm))
                 continue;
             float len[3];
             for (int r = 0; r < 3; ++r)
@@ -12382,7 +12401,7 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
     if (magState != 3)
         sampleRearwardMover();
 
-    if ((s_slideBone <= 0 || s_slideBone >= limit) && limit > 1) {
+    if (isHandgun && (s_slideBone <= 0 || s_slideBone >= limit) && limit > 1) {
         int fallbackJ = -1;
         for (int j = 1; j < limit; ++j) {
             unsigned char id = 0;
@@ -12586,7 +12605,7 @@ void UpdateHandgunSlideSnap(unsigned char* weapon, int magWid, bool manualReload
     static bool s_wasLocked = false;
     static ULONGLONG s_releaseWindowUntilMs = 0;
 
-    if (!manualReload || !weapon || !IsSlideHandgunId(magWid)) {
+    if (!manualReload || !weapon || !IsMagazineSlideWeaponId(magWid)) {
         s_slideSnapObj = nullptr;
         s_wasLocked = false;
         s_releaseWindowUntilMs = 0;
@@ -13065,7 +13084,7 @@ void MoveTheMagazine(const XrInputSettings& settings)
 
     const bool pinSeated = (state == 0)
         && ((magWid == 0x13 && XrInput_Mp5BoltLocked())
-            || (IsSlideHandgunId(magWid) && XrInput_IsSlideLockedBack()));
+            || (IsMagazineSlideWeaponId(magWid) && XrInput_IsSlideLockedBack()));
     if (state == 3 || pinSeated) {
         // Pinned. The magazine was put here by your hand and the animation is
         // not allowed to argue with that.
