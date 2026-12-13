@@ -4717,7 +4717,7 @@ void ApplyCockingHandFingerPose(const ArmIkBody& body, const unsigned char* pare
         if (inPureIdle && leftHandNaturallyFree && s_idleSinceMs != 0 && (nowMs - s_idleSinceMs >= 220ull)) {
             if (captureNativeFingers(s_cachedIdlePose))
                 s_haveIdlePose = true;
-        } else if (inAimTwoHand && s_aimTwoHandSinceMs != 0 && (nowMs - s_aimTwoHandSinceMs >= 280ull)
+        } else if (inAimTwoHand && s_aimTwoHandSinceMs != 0 && (nowMs - s_aimTwoHandSinceMs >= 150ull)
             && grip.weaponId >= 0 && grip.weaponId < 256) {
             if (captureNativeFingers(s_cachedGripPose[grip.weaponId]))
                 s_haveGripPose[grip.weaponId] = true;

@@ -2062,7 +2062,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 const bool isShotgun = IsShotgunWeaponId(gripInfo.weaponId);
                 const bool isMp5 = (gripInfo.weaponId == 0x13);
                 const float minAlong = isMp5 ? 0.17f : (isShotgun ? 0.18f : 0.08f);
-                const float sleeveRadius = isMp5 ? 0.10f : (isShotgun ? 0.12f : kSleeveRadius);
+                const float sleeveRadius = isMp5 ? 0.13f : (isShotgun ? 0.12f : kSleeveRadius);
                 const float maxFar = isMp5
                     ? 0.39f
                     : (gripInfo.barrelLenCm > 15.0f
@@ -2070,7 +2070,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             ? std::clamp(gripInfo.barrelLenCm * 0.01f + 0.08f, 0.35f, 0.65f)
                             : std::clamp(gripInfo.barrelLenCm * 0.01f + 0.14f, 0.42f, 0.80f))
                         : (isShotgun ? 0.60f : kSleeveFar));
-                const bool mp5BelowHandle = !isMp5 || (perpY < 0.02f);
+                const bool mp5BelowHandle = !isMp5 || (perpY < 0.095f);
                 accept = along > minAlong && along < maxFar && lateral < sleeveRadius && mp5BelowHandle;
                 nextCupped = false;
             } else if (gripInfo.kind == ArmIkWeaponGrip::TopHandle) {
