@@ -1894,26 +1894,20 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         if (Ammo_Held(mag) && mag.capacity > 0
                             && (!gripInfo.equippedOwner || !mag.owner || mag.owner == gripInfo.equippedOwner)) {
                             unsigned char* magKey = mag.owner ? mag.owner : mag.mag;
-                            if (g_chamberEmpty.load(std::memory_order_acquire)) {
-                                if (mag.loaded > 0 && g_magOutAt == 0) {
-                                    g_chamberEmpty.store(false, std::memory_order_release);
-                                    SetWeaponChamberEmpty(magKey, false);
-                                    Log_Printf("SlideRack: manually cocked & chambered round (%d of %d, wid=0x%02X)",
-                                        mag.loaded, mag.capacity, s_rackWid & 0xFF);
+                            auto lockSlideForRack = [&]() {
+                                if (s_rackWid == 0x13) {
+                                    g_mp5BoltLocked.store(true, std::memory_order_release);
                                 } else {
-                                    SetWeaponChamberEmpty(magKey, true);
-                                    if (g_magOutAt == 0) {
-                                        if (s_rackWid == 0x13) {
-                                            g_mp5BoltLocked.store(true, std::memory_order_release);
-                                        } else {
-                                            g_slideLockedBack.store(true, std::memory_order_release);
-                                            g_slideLockedWeaponId = s_rackWid;
-                                        }
-                                        SetWeaponSlideLocked(magKey, true);
-                                    }
-                                    Log_Printf("SlideRack: racked empty chamber (magOut=%d, wid=0x%02X)",
-                                        g_magOutAt != 0 ? 1 : 0, s_rackWid & 0xFF);
+                                    g_slideLockedBack.store(true, std::memory_order_release);
+                                    g_slideLockedWeaponId = s_rackWid;
                                 }
+                                SetWeaponSlideLocked(magKey, true);
+                            };
+                            if (g_chamberEmpty.load(std::memory_order_acquire) && mag.loaded > 0 && g_magOutAt == 0) {
+                                g_chamberEmpty.store(false, std::memory_order_release);
+                                SetWeaponChamberEmpty(magKey, false);
+                                Log_Printf("SlideRack: manually cocked & chambered round (%d of %d, wid=0x%02X)",
+                                    mag.loaded, mag.capacity, s_rackWid & 0xFF);
                             } else if (mag.loaded > 0) {
                                 ArmIk_NotifyEjectedRound(s_rackWid, false, false);
                                 const int afterLoaded = mag.loaded - 1;
@@ -1926,31 +1920,16 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                                 if (afterLoaded == 0) {
                                     g_chamberEmpty.store(true, std::memory_order_release);
                                     SetWeaponChamberEmpty(magKey, true);
-                                    if (g_magOutAt == 0) {
-                                        if (s_rackWid == 0x13) {
-                                            g_mp5BoltLocked.store(true, std::memory_order_release);
-                                        } else {
-                                            g_slideLockedBack.store(true, std::memory_order_release);
-                                            g_slideLockedWeaponId = s_rackWid;
-                                        }
-                                        SetWeaponSlideLocked(magKey, true);
-                                    }
+                                    lockSlideForRack();
                                 }
-                                Log_Printf("SlideRack: ejected live chambered round (%d -> %d of %d, wid=0x%02X, magOut=%d)",
+                                Log_Printf("SlideRack: ejected round (%d -> %d of %d, wid=0x%02X, magOut=%d)",
                                     mag.loaded, afterLoaded, mag.capacity, s_rackWid & 0xFF, g_magOutAt != 0 ? 1 : 0);
                             } else {
                                 g_chamberEmpty.store(true, std::memory_order_release);
                                 SetWeaponChamberEmpty(magKey, true);
-                                if (g_magOutAt == 0) {
-                                    if (s_rackWid == 0x13) {
-                                        g_mp5BoltLocked.store(true, std::memory_order_release);
-                                    } else {
-                                        g_slideLockedBack.store(true, std::memory_order_release);
-                                        g_slideLockedWeaponId = s_rackWid;
-                                    }
-                                    SetWeaponSlideLocked(magKey, true);
-                                    Log_Printf("SlideRack: empty mag locked slide/bolt back (wid=0x%02X)", s_rackWid & 0xFF);
-                                }
+                                lockSlideForRack();
+                                Log_Printf("SlideRack: empty gun locked slide/bolt back (wid=0x%02X, magOut=%d)",
+                                    s_rackWid & 0xFF, g_magOutAt != 0 ? 1 : 0);
                             }
                         }
                     } else if (s_rackHitRear && rackFrac <= 0.18f
@@ -3727,7 +3706,9 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     Log_Printf("Reload: empty magazine dropped");
                 } else if (IsMagazineWeapon(gripInfo.weaponId)) {
                     unsigned char* magKey = mag.owner ? mag.owner : mag.mag;
-                    const int magRounds = mag.loaded - 1;
+                    const bool keepChambered = !(settings.realisticReload && g_chamberEmpty.load(std::memory_order_acquire));
+                    const int keptInChamber = keepChambered ? 1 : 0;
+                    const int magRounds = mag.loaded - keptInChamber;
                     if (settings.reloadKeepsRounds && magRounds > 0)
                         SaveEjectedRounds(magKey, magRounds);
                     else
@@ -3735,16 +3716,17 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     g_ejectedRounds = magRounds;
                     g_ejectedMag = mag.mag;
                     g_ejectedMagKey = magKey;
-                    Ammo_SetLoadedFor(mag.mag, 1);
+                    Ammo_SetLoadedFor(mag.mag, keptInChamber);
                     SetMagOut(nowPad, mag.mag, gripInfo.weaponId, true);
-                    SetWeaponMagOut(magKey, true, 1);
+                    SetWeaponMagOut(magKey, true, keptInChamber);
                     ejectedThisFrame = true;
                     g_prevTrackedMagKey = magKey;
-                    g_prevTrackedMagLoaded = 1;
+                    g_prevTrackedMagLoaded = keptInChamber;
                     if (settings.reloadSounds)
                         Sound_Play("magout");
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.05f);
-                    Log_Printf("Reload: magazine dropped (%d in mag, 1 kept in chamber of %d)", magRounds, mag.capacity);
+                    Log_Printf("Reload: magazine dropped (%d in mag, %d kept in chamber of %d)",
+                        magRounds, keptInChamber, mag.capacity);
                 } else {
                     unsigned char* magKey = mag.owner ? mag.owner : mag.mag;
                     if (settings.reloadKeepsRounds)
