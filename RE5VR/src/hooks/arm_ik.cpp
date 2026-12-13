@@ -6328,9 +6328,9 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     slidePos[1] + (signLeft * gunWristRot[1]) * (rearShiftCm * cmToU),
                     slidePos[2] + (signLeft * gunWristRot[2]) * (rearShiftCm * cmToU)
                 };
-                const float fwdOff = (isHandgun ? 11.0f : 7.2f) * cmToU;
-                const float palmOff = (isHandgun ? 4.5f : 2.2f) * cmToU;
-                const float upOff = (isHandgun ? 2.2f : 0.5f) * cmToU;
+                const float fwdOff = (isHandgun ? 11.0f : 11.0f) * cmToU;
+                const float palmOff = (isHandgun ? 4.5f : 3.8f) * cmToU;
+                const float upOff = (isHandgun ? 2.2f : 1.8f) * cmToU;
                 for (int k = 0; k < 3; ++k) {
                     target[k] = grabPos[k]
                         - g_ctrlWorld[slot][6 + k] * fwdOff
