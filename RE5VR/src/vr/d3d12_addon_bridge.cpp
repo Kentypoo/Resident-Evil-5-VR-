@@ -62,6 +62,7 @@ UINT g_frameHeight = 0;
 ID3D11Query* g_syncQuery = nullptr;
 int g_pendingSlot = -1;
 bool g_readPending = false;
+ULONGLONG g_readPendingStartMs = 0;
 
 DXGI_FORMAT ResolveViewFormat(DXGI_FORMAT texFmt, bool* outIsSrgb)
 {
@@ -367,6 +368,7 @@ bool RefreshSharedTextures(ID3D11DeviceContext* d3d11Context)
         g_pEndReadSlot(g_pendingSlot);
     g_pendingSlot = -1;
     g_readPending = false;
+    g_readPendingStartMs = 0;
     ReleaseTextures();
 
     ID3D11Device* device = nullptr;
@@ -598,13 +600,30 @@ bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
                 g_pEndReadSlot(g_pendingSlot);
             g_pendingSlot = -1;
             g_readPending = false;
+            g_readPendingStartMs = 0;
         } else {
-            static UINT s_notDoneCount = 0;
-            ++s_notDoneCount;
-            if (s_notDoneCount <= 10 || (s_notDoneCount % 300) == 0)
-                Log_Printf("D3D12AddonBridge_CopyToEyeSlots #%u: previous read of slot=%d not finished on GPU yet, reusing last frame (skip #%u)",
-                    s_copyCount, g_pendingSlot, s_notDoneCount);
-            return true;
+            const ULONGLONG nowMs = GetTickCount64();
+            const ULONGLONG heldMs = g_readPendingStartMs ? (nowMs - g_readPendingStartMs) : 0ull;
+            if (FAILED(hr) || heldMs >= 250ull) {
+                Log_Printf("D3D12AddonBridge_CopyToEyeSlots #%u: slot=%d sync query %s after %llu ms - force-releasing reader lock to prevent freeze",
+                    s_copyCount, g_pendingSlot, FAILED(hr) ? "failed" : "stalled", heldMs);
+                if (g_pEndReadSlot && g_pendingSlot >= 0)
+                    g_pEndReadSlot(g_pendingSlot);
+                g_pendingSlot = -1;
+                g_readPending = false;
+                g_readPendingStartMs = 0;
+                if (FAILED(hr) && g_syncQuery) {
+                    g_syncQuery->Release();
+                    g_syncQuery = nullptr;
+                }
+            } else {
+                static UINT s_notDoneCount = 0;
+                ++s_notDoneCount;
+                if (s_notDoneCount <= 10 || (s_notDoneCount % 300) == 0)
+                    Log_Printf("D3D12AddonBridge_CopyToEyeSlots #%u: previous read of slot=%d not finished on GPU yet, reusing last frame (skip #%u)",
+                        s_copyCount, g_pendingSlot, s_notDoneCount);
+                return true;
+            }
         }
     }
 
@@ -749,6 +768,7 @@ bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
         d3d11Context->Flush();
         g_pendingSlot = frontSlot;
         g_readPending = true;
+        g_readPendingStartMs = GetTickCount64();
     } else {
         if (verboseLog)
             Log_Printf("D3D12AddonBridge_CopyToEyeSlots #%u: no sync query available - releasing slot=%d immediately (small overwrite race, but never a stall)",
@@ -784,6 +804,7 @@ void D3D12AddonBridge_Shutdown()
         g_pEndReadSlot(g_pendingSlot);
     g_pendingSlot = -1;
     g_readPending = false;
+    g_readPendingStartMs = 0;
 
     if (g_syncQuery) {
         g_syncQuery->Release();
@@ -865,6 +886,12 @@ bool D3D12AddonBridge_WarmUp()
 
 void D3D12AddonBridge_NotifyReset(bool resetting)
 {
+    if (resetting && g_readPending && g_pEndReadSlot && g_pendingSlot >= 0) {
+        g_pEndReadSlot(g_pendingSlot);
+        g_pendingSlot = -1;
+        g_readPending = false;
+        g_readPendingStartMs = 0;
+    }
     using PFN_SetResetting = void(__cdecl*)(bool);
     static PFN_SetResetting s_fn = nullptr;
     if (!s_fn) {

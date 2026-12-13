@@ -9337,7 +9337,8 @@ void ArmIk_SetBody(const ArmIkBody& body)
         g_poseQuatMs[kPlayerBody] = 0;
         ++g_cacheCleared;
         g_lastClearSite = __LINE__;
-        PoseGuard_Clear();
+        if (yieldAnim || !settings.armIk || !settings.armIkWriteLocal)
+            PoseGuard_Clear();
         // Everything below is keyed to the old array: which joints have been
         // built this frame, and a cached pose for indices that now mean other
         // bones. Carrying either over is how the arm ended up frozen in a pose

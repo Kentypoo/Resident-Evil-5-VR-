@@ -2776,7 +2776,9 @@ bool LastCameraPosition(float out[3])
     if (ConstantProbe_GetCachedCameraMatrix(m)) {
         const float sx = Length3(&m[0]), sy = Length3(&m[4]), sf = Length3(&m[8]);
         const bool identityish = std::fabs(sx - 1.0f) < 0.01f && std::fabs(sy - 1.0f) < 0.01f;
-        if (sx > 0.05f && sy > 0.05f && sf > 0.9f && sf < 1.1f && !identityish) {
+        // Reject upside-down / planar reflection matrices (e.g. floor puddles) so they
+        // never poison g_camRight / g_camForward.
+        if (sx > 0.05f && sy > 0.05f && sf > 0.9f && sf < 1.1f && !identityish && (m[5] / sy) > 0.15f) {
             const float rhs0 = -m[3] / sx, rhs1 = -m[7] / sy, rhs2 = -m[15];
             for (int i = 0; i < 3; ++i) {
                 s_pos[i] = (m[i] / sx) * rhs0 + (m[4 + i] / sy) * rhs1 + m[8 + i] * rhs2;
@@ -6691,31 +6693,54 @@ void AimWalk(unsigned char* controller)
         speedScale = std::sqrt(forward * forward + strafe * strafe);
     }
 
-    float fx = g_camForward[0], fz = g_camForward[2];
-    float rx = g_camRight[0], rz = g_camRight[2];
-    const float fl = std::sqrt(fx * fx + fz * fz), rl = std::sqrt(rx * rx + rz * rz);
-    if (fl < 1e-3f || rl < 1e-3f)
+    unsigned char* character = nullptr;
+    if (!TryRead(&character, controller + kOffControllerCharacter, sizeof(character)) || !character)
         return;
-    fx /= fl; fz /= fl; rx /= rl; rz /= rl;
-    // View-only (2026-09-15): the drawn camera follows the head, so walking
-    // "forward" while aiming went where you looked. The user wants walking to
-    // always follow Chris' body forward - the game camera - aiming or not. Walk relative to the
-    // game camera - the gun's direction - instead: turn both drawn axes by the
-    // yaw from the drawn forward to the controller's own eye->target
-    // (+0x170 -> +0x190), which needs no knowledge of the world's handedness.
-    if (g_aimViewTest.load(std::memory_order_relaxed)) {
-        float eye[3], target[3];
-        if (TryRead(eye, controller + 0x170, sizeof(eye)) && TryRead(target, controller + 0x190, sizeof(target))) {
-            float gx = target[0] - eye[0], gz = target[2] - eye[2];
-            const float gl = std::sqrt(gx * gx + gz * gz);
-            if (gl > 1e-3f) {
-                gx /= gl;
-                gz /= gl;
-                const float c = fx * gx + fz * gz;
-                const float s = fx * gz - fz * gx;
-                const float nfx = c * fx - s * fz, nfz = s * fx + c * fz;
-                const float nrx = c * rx - s * rz, nrz = s * rx + c * rz;
-                fx = nfx; fz = nfz; rx = nrx; rz = nrz;
+
+    float fx = 0.0f, fz = 0.0f, rx = 0.0f, rz = 0.0f;
+    bool haveBodyBasis = false;
+    if (g_vrActive.load(std::memory_order_relaxed) && XrInput_GetSettings().bodyFollowsHead) {
+        float row0[4] = {};
+        if (TryRead(row0, character + kOffBodyTransform[0], sizeof(row0))) {
+            const float flat = std::sqrt(row0[0] * row0[0] + row0[2] * row0[2]);
+            if (flat > 1e-3f) {
+                fx = -row0[2] / flat;
+                fz = row0[0] / flat;
+                rx = -row0[0] / flat;
+                rz = -row0[2] / flat;
+                haveBodyBasis = true;
+            }
+        }
+    }
+    if (!haveBodyBasis) {
+        fx = g_camForward[0];
+        fz = g_camForward[2];
+        rx = g_camRight[0];
+        rz = g_camRight[2];
+        const float fl = std::sqrt(fx * fx + fz * fz), rl = std::sqrt(rx * rx + rz * rz);
+        if (fl < 1e-3f || rl < 1e-3f)
+            return;
+        fx /= fl; fz /= fl; rx /= rl; rz /= rl;
+        // View-only (2026-09-15): the drawn camera follows the head, so walking
+        // "forward" while aiming went where you looked. The user wants walking to
+        // always follow Chris' body forward - the game camera - aiming or not. Walk relative to the
+        // game camera - the gun's direction - instead: turn both drawn axes by the
+        // yaw from the drawn forward to the controller's own eye->target
+        // (+0x170 -> +0x190), which needs no knowledge of the world's handedness.
+        if (g_aimViewTest.load(std::memory_order_relaxed)) {
+            float eye[3], target[3];
+            if (TryRead(eye, controller + 0x170, sizeof(eye)) && TryRead(target, controller + 0x190, sizeof(target))) {
+                float gx = target[0] - eye[0], gz = target[2] - eye[2];
+                const float gl = std::sqrt(gx * gx + gz * gz);
+                if (gl > 1e-3f) {
+                    gx /= gl;
+                    gz /= gl;
+                    const float c = fx * gx + fz * gz;
+                    const float s = fx * gz - fz * gx;
+                    const float nfx = c * fx - s * fz, nfz = s * fx + c * fz;
+                    const float nrx = c * rx - s * rz, nrz = s * rx + c * rz;
+                    fx = nfx; fz = nfz; rx = nrx; rz = nrz;
+                }
             }
         }
     }
@@ -6727,9 +6752,6 @@ void AimWalk(unsigned char* controller)
     dx /= dl;
     dz /= dl;
 
-    unsigned char* character = nullptr;
-    if (!TryRead(&character, controller + kOffControllerCharacter, sizeof(character)) || !character)
-        return;
     float* pos = reinterpret_cast<float*>(character + kOffCharacterPos);
     const float stepX = dx * kAimWalkSpeed * speedScale * dt;
     const float stepZ = dz * kAimWalkSpeed * speedScale * dt;
@@ -10654,6 +10676,15 @@ bool CheckPlayerActiveInUnitPlayer()
         g_playerFarSinceMs = 0;
         g_playerWorldActive.store(false, std::memory_order_release);
         g_havePlayerWorld = false;
+        g_lastPlayerHead = nullptr;
+        g_lastPlayerJoints = nullptr;
+        g_lastPlayerChar = nullptr;
+        g_lastPlayerJointCount = 0;
+        g_lastPlayerHeadIdx = -1;
+        g_lastPlayerHeadMs = 0;
+        g_playerSkeleton = SkeletonId{};
+        g_playerSkeletonSeenMs = 0;
+        ArmIk_ForgetSkeleton();
         s_noPlayerSinceMs = 0;
         Log_Printf("CameraRigHook: player controller no longer matches sUnitPlayer - clearing player state");
     }
