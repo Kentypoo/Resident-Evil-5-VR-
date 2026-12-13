@@ -4599,6 +4599,10 @@ void ApplyCockingHandFingerPose(const ArmIkBody& body, const unsigned char* pare
     static int s_snapWid = -1;
     static bool s_snapWasSlap = false;
     static float s_lastFrac = 0.0f;
+    static float s_cachedIdlePose[16][4] = {};
+    static bool s_haveIdlePose = false;
+    static float s_cachedGripPose[256][16][4] = {};
+    static bool s_haveGripPose[256] = {};
 
     auto releaseAll = [&]() {
         if (!s_holding)
@@ -4628,6 +4632,9 @@ void ApplyCockingHandFingerPose(const ArmIkBody& body, const unsigned char* pare
     const bool inSnap = (nowMs < s_snapUntilMs);
     const bool holdingShell = XrInput_ShellInHand();
     const bool holdingMag = (XrInput_MagazineHeld() == 1);
+    bool twoHandCupped = false;
+    const bool twoHanded = XrInput_GetTwoHand(&twoHandCupped);
+    const bool aimHeld = XrInput_IsAimHeld();
     const bool canDrive = !settings.characterLeftHanded && body.left.valid
         && body.left.wrist >= 0 && body.left.wrist < count
         && body.joints && parents && g_solvingJoints == body.joints
@@ -4635,9 +4642,68 @@ void ApplyCockingHandFingerPose(const ArmIkBody& body, const unsigned char* pare
         && !g_playerAttacked.load(std::memory_order_relaxed)
         && !g_playerTpAction.load(std::memory_order_relaxed);
 
-    if (!canDrive || (!racking && !inSnap && !holdingShell && !holdingMag)) {
+    if (!canDrive) {
         releaseAll();
         return;
+    }
+
+    bool isWristDesc[kMaxJoints] = {};
+    unsigned char boneIdForJoint[kMaxJoints] = {};
+    const int lim = count < kMaxJoints ? count : kMaxJoints;
+    for (int j = 0; j < lim; ++j) {
+        if (j == body.left.wrist)
+            continue;
+        int cur = j;
+        for (int hop = 0; hop < 6; ++hop) {
+            const int p = parents[cur];
+            if (p < 0 || p >= lim || p == cur)
+                break;
+            if (p == body.left.wrist) {
+                isWristDesc[j] = true;
+                break;
+            }
+            cur = p;
+        }
+        if (isWristDesc[j]) {
+            unsigned char links[4] = {};
+            if (TryRead(links, body.joints + j * kJointStride + kOffJointLinks, sizeof(links)))
+                boneIdForJoint[j] = links[3];
+        }
+    }
+
+    if (!s_holding) {
+        auto captureNativeFingers = [&](float outQ[16][4]) -> bool {
+            for (int f = 0; f < 16; ++f) {
+                outQ[f][0] = 0.0f; outQ[f][1] = 0.0f; outQ[f][2] = 0.0f; outQ[f][3] = 1.0f;
+            }
+            int readCount = 0;
+            for (int j = 0; j < lim; ++j) {
+                if (!isWristDesc[j])
+                    continue;
+                const unsigned char bid = boneIdForJoint[j];
+                if (bid < 40 || bid > 55)
+                    continue;
+                float q[4] = {};
+                if (!TryRead(q, body.joints + j * kJointStride + kOffJointLocalRot, sizeof(q)))
+                    continue;
+                const float qLen = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+                if (!std::isfinite(qLen) || qLen < 0.90f || qLen > 1.10f)
+                    continue;
+                for (int k = 0; k < 4; ++k)
+                    outQ[bid - 40][k] = q[k] / qLen;
+                ++readCount;
+            }
+            return readCount >= 12;
+        };
+
+        if (!aimHeld && !twoHanded && !racking && !inSnap && !holdingShell && !holdingMag) {
+            if (captureNativeFingers(s_cachedIdlePose))
+                s_haveIdlePose = true;
+        } else if (aimHeld && !racking && !inSnap && !holdingShell && !holdingMag
+            && grip.weaponId >= 0 && grip.weaponId < 256) {
+            if (captureNativeFingers(s_cachedGripPose[grip.weaponId]))
+                s_haveGripPose[grip.weaponId] = true;
+        }
     }
 
     float targetQ[16][4] = {};
@@ -4683,43 +4749,45 @@ void ApplyCockingHandFingerPose(const ArmIkBody& body, const unsigned char* pare
             }
             targetQ[f][0] = x; targetQ[f][1] = y; targetQ[f][2] = z; targetQ[f][3] = w;
         }
-    } else {
-        const StaticHandPose* staticPose = holdingShell
-            ? GetShellHoldHandPose()
-            : GetMagHoldHandPoseForWeapon(grip.weaponId);
+    } else if (holdingShell) {
+        const StaticHandPose* staticPose = GetShellHoldHandPose();
         if (!staticPose) {
             releaseAll();
             return;
         }
         std::memcpy(targetQ, staticPose->q, sizeof(targetQ));
+    } else if (holdingMag) {
+        const StaticHandPose* staticPose = GetMagHoldHandPoseForWeapon(grip.weaponId);
+        if (!staticPose) {
+            releaseAll();
+            return;
+        }
+        std::memcpy(targetQ, staticPose->q, sizeof(targetQ));
+    } else if (twoHanded && !aimHeld) {
+        if (grip.weaponId >= 0 && grip.weaponId < 256 && s_haveGripPose[grip.weaponId]) {
+            std::memcpy(targetQ, s_cachedGripPose[grip.weaponId], sizeof(targetQ));
+        } else {
+            const StaticHandPose* staticPose = GetMagHoldHandPoseForWeapon(grip.weaponId);
+            if (!staticPose) {
+                releaseAll();
+                return;
+            }
+            std::memcpy(targetQ, staticPose->q, sizeof(targetQ));
+        }
+    } else if (aimHeld && !twoHanded) {
+        if (s_haveIdlePose) {
+            std::memcpy(targetQ, s_cachedIdlePose, sizeof(targetQ));
+        } else {
+            releaseAll();
+            return;
+        }
+    } else {
+        releaseAll();
+        return;
     }
 
     if (s_holding && s_heldJoints != body.joints)
         releaseAll();
-
-    bool isWristDesc[kMaxJoints] = {};
-    unsigned char boneIdForJoint[kMaxJoints] = {};
-    const int lim = count < kMaxJoints ? count : kMaxJoints;
-    for (int j = 0; j < lim; ++j) {
-        if (j == body.left.wrist)
-            continue;
-        int cur = j;
-        for (int hop = 0; hop < 6; ++hop) {
-            const int p = parents[cur];
-            if (p < 0 || p >= lim || p == cur)
-                break;
-            if (p == body.left.wrist) {
-                isWristDesc[j] = true;
-                break;
-            }
-            cur = p;
-        }
-        if (isWristDesc[j]) {
-            unsigned char links[4] = {};
-            if (TryRead(links, body.joints + j * kJointStride + kOffJointLinks, sizeof(links)))
-                boneIdForJoint[j] = links[3];
-        }
-    }
 
     s_heldCount = 0;
     s_heldJoints = body.joints;
@@ -6360,9 +6428,9 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                         s_hold[1] = haveRef ? std::clamp(barrelYCm - 5.465f, -10.325f, -5.325f) : -7.865f;
                         s_baseHoldZ = haveRef ? std::clamp(underZCm - 6.3f, -4.0f, 2.0f) : -1.0f;
                     } else if (isMp5) {
-                        // Snap left hand cleanly onto MP5's predefined forend grip (shifted 1.5 in left & 1.5 in up).
+                        // Snap left hand cleanly onto MP5's predefined forend grip (centered laterally, 1.5 in up).
                         s_hold[0] = -28.0f;
-                        s_hold[1] = haveRef ? std::clamp(barrelYCm - 6.735f, -11.5f, -5.5f) : -9.135f;
+                        s_hold[1] = haveRef ? std::clamp(barrelYCm - 2.925f, -7.325f, -3.325f) : -5.325f;
                         s_baseHoldZ = haveRef ? std::clamp(underZCm - 1.69f, 0.5f, 7.0f) : 4.31f;
                     } else {
                         if (haveRef && barrelLenCm > 18.0f) {
