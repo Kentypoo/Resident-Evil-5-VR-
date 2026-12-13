@@ -4671,6 +4671,23 @@ void ApplyCockingHandFingerPose(const ArmIkBody& body, const unsigned char* pare
         }
     }
 
+    static ULONGLONG s_idleSinceMs = 0;
+    static ULONGLONG s_aimTwoHandSinceMs = 0;
+    const bool inPureIdle = !aimHeld && !twoHanded && !racking && !inSnap && !holdingShell && !holdingMag;
+    const bool inAimTwoHand = aimHeld && twoHanded && !racking && !inSnap && !holdingShell && !holdingMag;
+    if (inPureIdle && !s_holding) {
+        if (s_idleSinceMs == 0)
+            s_idleSinceMs = nowMs;
+    } else {
+        s_idleSinceMs = 0;
+    }
+    if (inAimTwoHand && !s_holding) {
+        if (s_aimTwoHandSinceMs == 0)
+            s_aimTwoHandSinceMs = nowMs;
+    } else {
+        s_aimTwoHandSinceMs = 0;
+    }
+
     if (!s_holding) {
         auto captureNativeFingers = [&](float outQ[16][4]) -> bool {
             for (int f = 0; f < 16; ++f) {
@@ -4696,10 +4713,10 @@ void ApplyCockingHandFingerPose(const ArmIkBody& body, const unsigned char* pare
             return readCount >= 12;
         };
 
-        if (!aimHeld && !twoHanded && !racking && !inSnap && !holdingShell && !holdingMag) {
+        if (inPureIdle && s_idleSinceMs != 0 && (nowMs - s_idleSinceMs >= 220ull)) {
             if (captureNativeFingers(s_cachedIdlePose))
                 s_haveIdlePose = true;
-        } else if (aimHeld && !racking && !inSnap && !holdingShell && !holdingMag
+        } else if (inAimTwoHand && s_aimTwoHandSinceMs != 0 && (nowMs - s_aimTwoHandSinceMs >= 280ull)
             && grip.weaponId >= 0 && grip.weaponId < 256) {
             if (captureNativeFingers(s_cachedGripPose[grip.weaponId]))
                 s_haveGripPose[grip.weaponId] = true;
@@ -6328,7 +6345,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     slidePos[1] + (signLeft * gunWristRot[1]) * (rearShiftCm * cmToU),
                     slidePos[2] + (signLeft * gunWristRot[2]) * (rearShiftCm * cmToU)
                 };
-                const float fwdOff = (isHandgun ? 11.0f : 11.0f) * cmToU;
+                const float fwdOff = (isHandgun ? 14.8f : 14.8f) * cmToU;
                 const float palmOff = (isHandgun ? 4.5f : 3.8f) * cmToU;
                 const float upOff = (isHandgun ? 2.2f : 1.8f) * cmToU;
                 for (int k = 0; k < 3; ++k) {
@@ -17930,7 +17947,7 @@ bool ArmIk_IsOffHandNearSlide(float* outDistCm)
     const float toCm = 100.0f / upm;
     const float cmToU = upm / 100.0f;
     const bool isHandgun = IsSlideHandgunId(wid);
-    const float maxDistCm = isHandgun ? 10.5f : 12.5f;
+    const float maxDistCm = (wid == 0x13) ? 6.5f : (isHandgun ? 10.5f : 9.5f);
 
     float slidePos[3] = {};
     bool haveLiveSlide = false;
@@ -17979,6 +17996,11 @@ bool ArmIk_IsOffHandNearSlide(float* outDistCm)
         } else {
             for (int pi = 0; pi < numPts; ++pi) {
                 const float d[3] = { pts[pi][0] - slidePos[0], pts[pi][1] - slidePos[1], pts[pi][2] - slidePos[2] };
+                if (wid == 0x13 && haveBasis) {
+                    const float upRelCm = Dot3(d, gunUp) * toCm;
+                    if (upRelCm < -3.0f)
+                        continue;
+                }
                 const float dCm = Length3(d) * toCm;
                 if (dCm < minDistCm)
                     minDistCm = dCm;

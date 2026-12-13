@@ -1816,6 +1816,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         float l[3] = {};
         float along = 0.0f;
         float lateral = 999.0f;
+        float perpY = 0.0f;
         float fwdDot = 0.0f;
         float upDot = 0.0f;
         float sideOffset = -999.0f;
@@ -1832,6 +1833,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             for (int rIdx = 0; rIdx < 3; ++rIdx)
                 perp[rIdx] = l[rIdx] - b[rIdx] * along;
             lateral = std::sqrt(perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2]);
+            perpY = perp[1];
             const float* Ro = handPose[oi].rot;
             fwdDot = R[6] * Ro[6] + R[7] * Ro[7] + R[8] * Ro[8];
             upDot = R[3] * Ro[3] + R[4] * Ro[4] + R[5] * Ro[5];
@@ -2058,14 +2060,18 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             bool nextCupped = false;
             if (gripInfo.kind == ArmIkWeaponGrip::Forward) {
                 const bool isShotgun = IsShotgunWeaponId(gripInfo.weaponId);
-                const float minAlong = isShotgun ? 0.18f : 0.08f;
-                const float sleeveRadius = isShotgun ? 0.12f : kSleeveRadius;
-                const float maxFar = gripInfo.barrelLenCm > 15.0f
-                    ? (isShotgun
-                        ? std::clamp(gripInfo.barrelLenCm * 0.01f + 0.08f, 0.35f, 0.65f)
-                        : std::clamp(gripInfo.barrelLenCm * 0.01f + 0.14f, 0.42f, 0.80f))
-                    : (isShotgun ? 0.60f : kSleeveFar);
-                accept = along > minAlong && along < maxFar && lateral < sleeveRadius;
+                const bool isMp5 = (gripInfo.weaponId == 0x13);
+                const float minAlong = isMp5 ? 0.17f : (isShotgun ? 0.18f : 0.08f);
+                const float sleeveRadius = isMp5 ? 0.10f : (isShotgun ? 0.12f : kSleeveRadius);
+                const float maxFar = isMp5
+                    ? 0.39f
+                    : (gripInfo.barrelLenCm > 15.0f
+                        ? (isShotgun
+                            ? std::clamp(gripInfo.barrelLenCm * 0.01f + 0.08f, 0.35f, 0.65f)
+                            : std::clamp(gripInfo.barrelLenCm * 0.01f + 0.14f, 0.42f, 0.80f))
+                        : (isShotgun ? 0.60f : kSleeveFar));
+                const bool mp5BelowHandle = !isMp5 || (perpY < 0.02f);
+                accept = along > minAlong && along < maxFar && lateral < sleeveRadius && mp5BelowHandle;
                 nextCupped = false;
             } else if (gripInfo.kind == ArmIkWeaponGrip::TopHandle) {
                 accept = along > 0.05f && along < 0.70f && lateral < 0.35f;
