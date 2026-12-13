@@ -5476,11 +5476,7 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         if (haveHeadYawNow) {
             if (s_prevHeadYawValid) {
                 const float dYawDeg = std::fabs(WrapDeg180(curHeadYawDeg - s_prevHeadYawDeg));
-                const float stepCm = std::sqrt(stepSq);
-                // OVRAS Space Turn rotates head yaw in lockstep with translating the tracking
-                // origin around a virtual pivot; catch slow/medium smooth turns too so they
-                // never inject fake walking offsets that fight bodyFollowsHead.
-                if ((dYawDeg > 0.45f && stepCm > 0.35f) || (dYawDeg > 1.2f && stepCm > 0.15f))
+                if (dYawDeg > 2.2f && stepSq > (2.2f * 2.2f))
                     spaceTurnArtifact = true;
             }
             s_prevHeadYawDeg = curHeadYawDeg;
