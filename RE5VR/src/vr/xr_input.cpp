@@ -1397,7 +1397,11 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         pad.bLeftTrigger = static_cast<BYTE>((lt > 1.0f ? 1.0f : (lt < 0.0f ? 0.0f : lt)) * 255.0f);
         pad.bRightTrigger = static_cast<BYTE>((rt > 1.0f ? 1.0f : (rt < 0.0f ? 0.0f : rt)) * 255.0f);
     } else {
-        pad.bLeftTrigger = (inActiveGameplay && gun.squeeze > 0.5f) ? 255 : 0;
+        const bool menuLtFromTrigger = !inActiveGameplay && (padLeft.trigger > 0.5f);
+        const bool menuLtFromGrip = !inActiveGameplay && !padRight.primary
+            && (gun.squeeze > (isIndexController ? 0.85f : 0.5f));
+        const bool aimFromGrip = inActiveGameplay && (gun.squeeze > 0.5f);
+        pad.bLeftTrigger = (aimFromGrip || menuLtFromTrigger || menuLtFromGrip) ? 255 : 0;
         pad.bRightTrigger = static_cast<BYTE>((gun.trigger > 1.0f ? 1.0f : gun.trigger) * 255.0f);
     }
 

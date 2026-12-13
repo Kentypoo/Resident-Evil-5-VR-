@@ -6228,9 +6228,9 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             if (haveSlide) {
                 const bool isHandgun = IsSlideHandgunId(rackGrip.weaponId);
                 constexpr float kDeg2Rad = 3.1415926535f / 180.0f;
-                const float yawDeg = isHandgun ? 85.0f : 70.0f;
-                const float pitchDeg = isHandgun ? -10.0f : 0.0f;
-                const float rollDeg = isHandgun ? -75.0f : -45.0f;
+                const float yawDeg = isHandgun ? 78.0f : 70.0f;
+                const float pitchDeg = isHandgun ? -8.0f : 0.0f;
+                const float rollDeg = isHandgun ? -72.0f : -45.0f;
                 const float signLeft = settings.characterLeftHanded ? -1.0f : 1.0f;
                 const float cy = std::cos(yawDeg * kDeg2Rad), sy = std::sin(yawDeg * kDeg2Rad);
                 const float cp = std::cos(pitchDeg * kDeg2Rad), sp = std::sin(pitchDeg * kDeg2Rad);
@@ -6260,9 +6260,9 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     slidePos[1] + (signLeft * gunWristRot[1]) * (rearShiftCm * cmToU),
                     slidePos[2] + (signLeft * gunWristRot[2]) * (rearShiftCm * cmToU)
                 };
-                const float fwdOff = (isHandgun ? 7.5f : 7.2f) * cmToU;
-                const float palmOff = (isHandgun ? 2.5f : 2.2f) * cmToU;
-                const float upOff = (isHandgun ? 1.0f : 0.5f) * cmToU;
+                const float fwdOff = (isHandgun ? 11.0f : 7.2f) * cmToU;
+                const float palmOff = (isHandgun ? 4.5f : 2.2f) * cmToU;
+                const float upOff = (isHandgun ? 2.2f : 0.5f) * cmToU;
                 for (int k = 0; k < 3; ++k) {
                     target[k] = grabPos[k]
                         - g_ctrlWorld[slot][6 + k] * fwdOff
