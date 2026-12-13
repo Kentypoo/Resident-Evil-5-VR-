@@ -10459,7 +10459,15 @@ void HeadWatchdog_Tick()
     if (forceTpVisible) {
         wantVisible = true;
     } else if (vr1pLocked) {
-        wantVisible = false;
+        if (hookQuiet && !CameraRigHook_IsCurrentPlayerAttacked()) {
+            // While paused (hook quiet), let Chris's head appear as soon as the player's
+            // 6DOF headset view moves away from inside his head, with hysteresis to prevent clipping.
+            float shift[3] = {};
+            const float shiftDist = StereoTest_GetEyeShiftWorld(shift) ? Length3(shift) : 0.0f;
+            wantVisible = g_watchdogRestored ? (shiftDist > 12.0f) : (shiftDist > 18.0f);
+        } else {
+            wantVisible = false;
+        }
         s_awaySinceMs = 0;
     } else {
         float pivot[3], cam[3];

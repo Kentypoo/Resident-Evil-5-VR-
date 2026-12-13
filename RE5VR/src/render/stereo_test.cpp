@@ -1666,7 +1666,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                     basis.camPos[i] += eyeShiftWorld[i];
                 }
                 g_haveTpLean.store(false, std::memory_order_release);
-            } else if (tpActionShift || inCutscene) {
+            } else if (tpActionShift || inCutscene || (!capsuleLive && CameraRigHook_InScriptedCamera())) {
                 g_haveTpLean.store(false, std::memory_order_release);
                 if (CameraRigHook_IsCurrentPlayerAttacked()) {
                     // Preserve 6DOF freeze when grabbed, attacked, or knocked down so the
