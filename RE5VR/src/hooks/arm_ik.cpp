@@ -780,6 +780,10 @@ float g_currentHipBack = 0.0f;
 float g_currentTorsoPitchRad = 0.0f;
 bool g_lowerBodyDriven = false;
 bool g_roomscaleDetached = false;
+std::atomic<bool> g_suppressFootAdjust{ false };
+bool g_detachRootActive = false;
+float g_clampedCharWorldXZ[2] = {};
+bool g_haveClampedCharWorldXZ = false;
 bool g_lowerBodyLocomoting = false;
 float g_lowerBodyMoveDist = 0.0f;
 
@@ -3999,20 +4003,29 @@ void FindLowerBody(unsigned char* joints, unsigned char* character, const unsign
         return;
 
     int leftIdx = idxA, rightIdx = idxB;
-    float pPos[3] = {}, tAPos[3] = {}, tBPos[3] = {};
-    if (JointWorldPos(joints, cands[idxA].pelvis, pPos)
-        && JointWorldPos(joints, cands[idxA].thigh, tAPos)
-        && JointWorldPos(joints, cands[idxB].thigh, tBPos)) {
-        float dA[3], dB[3];
-        Sub3(tAPos, pPos, dA);
-        Sub3(tBPos, pPos, dB);
-        if (Dot3(dA, right) > Dot3(dB, right)) {
+    if (cands[idxA].thighBind[0] * cands[idxB].thighBind[0] < 0.0f) {
+        // Bind-pose +X is character LEFT (across) and -X is RIGHT.
+        // Always authoritative and immune to Frame-1 BodyFollowsHead rotation or map spawn yaw.
+        if (cands[idxA].thighBind[0] < cands[idxB].thighBind[0]) {
             leftIdx = idxB;
             rightIdx = idxA;
         }
-    } else if (cands[idxA].thighBind[0] < 0.0f) {
-        leftIdx = idxB;
-        rightIdx = idxA;
+    } else {
+        float pPos[3] = {}, tAPos[3] = {}, tBPos[3] = {};
+        if (JointWorldPos(joints, cands[idxA].pelvis, pPos)
+            && JointWorldPos(joints, cands[idxA].thigh, tAPos)
+            && JointWorldPos(joints, cands[idxB].thigh, tBPos)) {
+            float dA[3], dB[3];
+            Sub3(tAPos, pPos, dA);
+            Sub3(tBPos, pPos, dB);
+            if (Dot3(dA, right) > Dot3(dB, right)) {
+                leftIdx = idxB;
+                rightIdx = idxA;
+            }
+        } else if (cands[idxA].thighBind[0] < 0.0f) {
+            leftIdx = idxB;
+            rightIdx = idxA;
+        }
     }
 
     float charPos[4] = {};
@@ -4045,10 +4058,10 @@ void FindLowerBody(unsigned char* joints, unsigned char* character, const unsign
     g_lowerBody.watchJoint = (std::max)(g_lowerBody.left.ankle, g_lowerBody.right.ankle);
     g_lowerBody.valid = true;
 
-    Log_Printf("LowerBodyIk: found pelvis J%d, left J%d->J%d->J%d (%.1f/%.1f), right J%d->J%d->J%d (%.1f/%.1f), watch J%d",
+    Log_Printf("LowerBodyIk: found pelvis J%d, left J%d->J%d->J%d (%.1f/%.1f bindX=%.1f), right J%d->J%d->J%d (%.1f/%.1f bindX=%.1f), watch J%d",
         g_lowerBody.pelvis,
-        g_lowerBody.left.thigh, g_lowerBody.left.knee, g_lowerBody.left.ankle, g_lowerBody.left.upperLen, g_lowerBody.left.lowerLen,
-        g_lowerBody.right.thigh, g_lowerBody.right.knee, g_lowerBody.right.ankle, g_lowerBody.right.upperLen, g_lowerBody.right.lowerLen,
+        g_lowerBody.left.thigh, g_lowerBody.left.knee, g_lowerBody.left.ankle, g_lowerBody.left.upperLen, g_lowerBody.left.lowerLen, g_lowerBody.left.bindFromPelvis[0],
+        g_lowerBody.right.thigh, g_lowerBody.right.knee, g_lowerBody.right.ankle, g_lowerBody.right.upperLen, g_lowerBody.right.lowerLen, g_lowerBody.right.bindFromPelvis[0],
         g_lowerBody.watchJoint);
 }
 
@@ -4089,6 +4102,11 @@ void UpdateStandingFeetCapture(const ArmIkBody& body, const float right[3], cons
         }
         capYaw[s] = yaw;
     }
+
+    // Reject inverted/unaligned frames (e.g. Frame 1 right after a map load / BodyFollowsHead turn)
+    // where left ankle does not lie to the left of right ankle in character space.
+    if (capR[0] >= capR[1] - 4.0f || capR[0] > 4.0f || capR[1] < -4.0f)
+        return;
 
     for (int s = 0; s < 2; ++s) {
         ArmIkLeg& dst = *mutLegs[s];
@@ -4137,7 +4155,8 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     if (!wantLowerBody) {
         const bool wasDriven = g_lowerBodyDriven;
         if (g_lowerBodyDriven) {
-            ReleaseJointPos(body.joints, 0);
+            if (!g_detachRootActive)
+                ReleaseJointPos(body.joints, 0);
             ReleaseJointPose(body.joints, g_lowerBody.pelvis);
             const ArmIkLeg* legs[2] = { &g_lowerBody.left, &g_lowerBody.right };
             for (int s = 0; s < 2; ++s) {
@@ -4147,10 +4166,12 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             }
             g_lowerBodyDriven = false;
         }
+        g_suppressFootAdjust.store(g_detachRootActive || g_roomscaleDetached, std::memory_order_relaxed);
         if (!wasDriven && !g_lowerBodyLocomoting && !g_roomscaleDetached && duckDrop < 0.1f && !inPickupAct && !body.aiming)
             UpdateStandingFeetCapture(body, right, up, forward);
         return;
     }
+    g_suppressFootAdjust.store(true, std::memory_order_relaxed);
 
     DecideQuatConvention(body.joints, parents, count, body.right.elbow);
     if (g_boneInRow < 0 && g_lowerBody.left.knee >= 0 && g_lowerBody.left.knee < count) {
@@ -4166,7 +4187,10 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     if (!TryRead(charPos, body.character + kOffBodyTransform + 0x30, sizeof(charPos)))
         return;
 
-    {
+    if (g_haveClampedCharWorldXZ) {
+        charPos[0] = g_clampedCharWorldXZ[0];
+        charPos[2] = g_clampedCharWorldXZ[1];
+    } else {
         float rsX = 0.0f, rsZ = 0.0f;
         if (CameraRigHook_GetRoomscaleWorldXZ(&rsX, &rsZ)) {
             float dx = rsX - charPos[0];
@@ -4225,7 +4249,11 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                 FbtApplyBoneCalibRot(g_fbtCal.waist, wRotW, wantPelvis);
         }
     }
-    WriteLocalRotation(body.joints, g_lowerBody.pelvis, wantPelvis, charBasis);
+    float pelvisParentRot[9] = {};
+    const int pelvisParent = (g_lowerBody.pelvis >= 0 && g_lowerBody.pelvis < count) ? parents[g_lowerBody.pelvis] : -1;
+    const float* pelvisParentBasis = (pelvisParent >= 0 && pelvisParent < count
+        && WorldRot(body.joints, pelvisParent, pelvisParentRot)) ? pelvisParentRot : charBasis;
+    WriteLocalRotation(body.joints, g_lowerBody.pelvis, wantPelvis, pelvisParentBasis);
     WriteJointWorldBasisPos(body.joints, g_lowerBody.pelvis, wantPelvis, pelvisWorldPos);
 
     auto xrPointToWorld = [&](const float ptM[3], float out[3]) {
@@ -4246,7 +4274,10 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         targetRight[0] = -12.0f;
         targetRight[1] = 12.0f;
     } else if (g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot) {
-        const float baseRight[2] = { g_lowerBody.left.standingRight, g_lowerBody.right.standingRight };
+        const float baseRight[2] = {
+            (std::min)(g_lowerBody.left.standingRight, -6.0f),
+            (std::max)(g_lowerBody.right.standingRight, 6.0f)
+        };
         const float baseFwd[2] = { g_lowerBody.left.standingFwd, g_lowerBody.right.standingFwd };
         const float baseYaw[2] = { g_lowerBody.left.standingYawRad, g_lowerBody.right.standingYawRad };
 
@@ -4455,7 +4486,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         return false;
     };
 
-    for (int pass = 0; pass < 2; ++pass) {
+    for (int pass = 0; pass < 4; ++pass) {
         for (int i = 0; i < count; ++i) {
             if (!isLegSubtreeChild(i))
                 continue;
@@ -4621,6 +4652,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
     // Player hands are transformed into the player's head horizontal frame and mapped to Chris's body axes.
     (void)remote;
     float right[3] = { -across[0], 0.0f, -across[2] };
+    const float rawRight[3] = { right[0], right[1], right[2] };
     // Unchanged, and deliberately still built from row 0 as it lies: this is
     // the direction the head lock confirmed the character faces.
     float forward[3] = { -across[2], 0.0f, across[0] };
@@ -4638,6 +4670,13 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         const float yaw = std::atan2(forward[0], forward[2]);
         static float s_steadyYaw = 0.0f, s_prevYaw = 0.0f, s_prevCtrlYaw = 0.0f;
         static bool s_haveYaw = false, s_haveCtrlYaw = false;
+        static unsigned char* s_steadyYawChar = nullptr;
+        static unsigned char* s_steadyYawJoints = nullptr;
+        if (body.character != s_steadyYawChar || body.joints != s_steadyYawJoints) {
+            s_steadyYawChar = body.character;
+            s_steadyYawJoints = body.joints;
+            s_haveYaw = false;
+        }
         const auto wrap = [](float a) {
             while (a > 3.14159265f)
                 a -= 6.28318531f;
@@ -6332,7 +6371,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
     // letting the partner's solve write it would overwrite yours every frame.
     if (!remote) {
         const float lowerUpm = 91.5f / (settings.armIkScale > 0.05f ? settings.armIkScale : 1.0f);
-        FindLowerBody(body.joints, body.character, parents, count, right);
+        FindLowerBody(body.joints, body.character, parents, count, rawRight);
         SolveLowerBody(body, parents, count, right, up, forward, eyeAnchor, lowerUpm);
         PokeJoint(body, parents, count, up);
         PublishStatus(status);
@@ -7365,7 +7404,7 @@ bool PushOutOfBodies(float target[3], const ArmIkBody& body, const unsigned char
     float deepest = 0.0f;
     // Two passes, so a hand wedged between two bones settles instead of being
     // shoved straight back into the one it just left.
-    for (int pass = 0; pass < 2; ++pass) {
+    for (int pass = 0; pass < 4; ++pass) {
         const unsigned char* sets[2] = { body.joints, g_otherJoints };
         const int counts[2] = { count, (GetTickCount64() - g_otherMs < 500) ? g_otherCount : 0 };
         for (int s = 1; s < 2; ++s) {
@@ -8958,6 +8997,9 @@ void ArmIk_SetBody(const ArmIkBody& body)
         g_currentTorsoPitchRad = 0.0f;
         g_lowerBodyDriven = false;
         g_roomscaleDetached = false;
+        g_suppressFootAdjust.store(false, std::memory_order_relaxed);
+        g_detachRootActive = false;
+        g_haveClampedCharWorldXZ = false;
     } else if (wasAttacked || wasTpAction) {
         g_untwistedThisFrame = false;
     }
@@ -15752,6 +15794,9 @@ void ArmIk_UntwistTorso()
         ReleaseJointPos(g_body.joints, 1);
         ReleaseJointPose(g_body.joints, 1);
         g_roomscaleDetached = false;
+        g_suppressFootAdjust.store(false, std::memory_order_relaxed);
+        g_detachRootActive = false;
+        g_haveClampedCharWorldXZ = false;
         return;
     }
     // Once per frame only: the second call (the camera hook's, after the solve)
@@ -16016,6 +16061,7 @@ void ArmIk_UntwistTorso()
         float rsX = 0.0f, rsZ = 0.0f;
         const bool haveRs = CameraRigHook_GetRoomscaleWorldXZ(&rsX, &rsZ);
         float detachWorldX = 0.0f, detachWorldZ = 0.0f;
+        g_haveClampedCharWorldXZ = false;
         if (haveRs && haveCurJ0 && haveCurRootL && g_lowerBody.haveStandingRoot) {
             // Recover exact cModel root XZ that built Joint 0 this frame (the Havok-resolved
             // capsule) so adding detachLocal can never double-shift or feedback-oscillate.
@@ -16034,6 +16080,9 @@ void ArmIk_UntwistTorso()
             // chestPivot align directly above Joint 0 with zero horizontal belt stretch.
             charPos[0] = modelX + detachWorldX;
             charPos[2] = modelZ + detachWorldZ;
+            g_clampedCharWorldXZ[0] = charPos[0];
+            g_clampedCharWorldXZ[1] = charPos[2];
+            g_haveClampedCharWorldXZ = true;
         }
         const float detachLen = std::sqrt(detachWorldX * detachWorldX + detachWorldZ * detachWorldZ);
         const bool prevDetached = g_roomscaleDetached;
@@ -16044,6 +16093,8 @@ void ArmIk_UntwistTorso()
 
         const bool wantDuckRoot = (duckDrop > 0.5f || inPickupAct) && g_lowerBody.valid && g_lowerBody.haveStandingRoot;
         const bool wantDetachRoot = (detachLen > 0.5f) && g_lowerBody.haveStandingRoot;
+        g_detachRootActive = wantDetachRoot;
+        g_suppressFootAdjust.store(wantDetachRoot || roomscaleDetached || wantDuckRoot || g_lowerBodyDriven, std::memory_order_relaxed);
         if (wantDuckRoot || wantDetachRoot) {
             const float hipBackUse = wantDuckRoot ? effHipBack : 0.0f;
             const float rootY = wantDuckRoot ? (g_lowerBody.standingRootY - effHipDrop)
@@ -16690,6 +16741,9 @@ void ArmIk_ForgetSkeleton()
     g_currentTorsoPitchRad = 0.0f;
     g_lowerBodyDriven = false;
     g_roomscaleDetached = false;
+    g_suppressFootAdjust.store(false, std::memory_order_relaxed);
+    g_detachRootActive = false;
+    g_haveClampedCharWorldXZ = false;
     std::memset(g_posePosValid, 0, sizeof(g_posePosValid));
     // NOT THE ARM LENGTH (2026-09-25, user: "level transition definitely still
     // break the aim ik"). The fourth place doing this, and the one the canary
@@ -16711,6 +16765,14 @@ void ArmIk_ForgetSkeleton()
 float ArmIk_GetCurrentDuckDrop()
 {
     return g_currentDuckDrop.load(std::memory_order_relaxed);
+}
+
+bool ArmIk_ShouldSuppressFootAdjust()
+{
+    return g_suppressFootAdjust.load(std::memory_order_relaxed)
+        || g_fbtActive.load(std::memory_order_relaxed)
+        || g_fbtCalibrating.load(std::memory_order_relaxed)
+        || g_currentDuckDrop.load(std::memory_order_relaxed) > 0.5f;
 }
 
 void ArmIk_NoteSkeletonHooked(bool hooked)

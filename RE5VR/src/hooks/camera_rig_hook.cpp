@@ -11679,6 +11679,64 @@ void InstallKnifePickupPatch(uintptr_t moduleBase)
     }
 }
 
+namespace footadjust {
+
+constexpr DWORD kRvaModelAdjustFootJoint = 0x19AE50;
+static const unsigned char kExpectedAdjustFootPrologue[12] = {
+    0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x81, 0xEC, 0xB4, 0x01, 0x00, 0x00
+};
+
+using AdjustFootJointFn = bool(__fastcall*)(void* self, void* edxUnused, void* joint, const float* rayOrigin);
+AdjustFootJointFn g_origAdjustFootJoint = nullptr;
+bool g_adjustFootHooked = false;
+
+bool __fastcall AdjustFootJointHook(void* self, void* edxUnused, void* joint, const float* rayOrigin)
+{
+    if (self && (self == g_lastPlayerChar || self == g_rsLastChar)) {
+        if (ArmIk_ShouldSuppressFootAdjust())
+            return false;
+        float rsX = 0.0f, rsZ = 0.0f;
+        if (HasLiveRoomscaleWorldXZ(rsX, rsZ)) {
+            float pos[4] = {};
+            if (TryRead(pos, static_cast<unsigned char*>(self) + kOffCharacterPos, sizeof(pos))) {
+                const float dx = rsX - pos[0];
+                const float dz = rsZ - pos[2];
+                if (dx * dx + dz * dz > 0.5f * 0.5f)
+                    return false;
+            }
+        }
+    }
+    return g_origAdjustFootJoint ? g_origAdjustFootJoint(self, edxUnused, joint, rayOrigin) : false;
+}
+
+void Install(uintptr_t moduleBase, bool sayIt)
+{
+    if (g_adjustFootHooked || !moduleBase)
+        return;
+
+    const auto enableHook = [](void* target) -> MH_STATUS {
+        return Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
+    };
+
+    unsigned char* at = reinterpret_cast<unsigned char*>(moduleBase + kRvaModelAdjustFootJoint);
+    unsigned char sig[12] = {};
+    if (TryRead(sig, at, sizeof(sig))
+        && std::memcmp(sig, kExpectedAdjustFootPrologue, sizeof(kExpectedAdjustFootPrologue)) == 0) {
+        MH_STATUS st = MH_CreateHook(at, reinterpret_cast<void*>(&AdjustFootJointHook),
+            reinterpret_cast<void**>(&g_origAdjustFootJoint));
+        if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+            st = enableHook(at);
+        g_adjustFootHooked = (st == MH_OK);
+        if (g_adjustFootHooked || sayIt)
+            Log_Printf("FootAdjust: uModel::adjustFootJoint hook at exe+19AE50 -> %s (%d)",
+                g_adjustFootHooked ? "OK" : "FAILED", static_cast<int>(st));
+    } else if (sayIt) {
+        Log_Printf("FootAdjust: uModel::adjustFootJoint prologue mismatch at exe+19AE50");
+    }
+}
+
+} // namespace footadjust
+
 void CameraRigHook_Install()
 {
     MH_STATUS initSt = MH_Initialize();
@@ -11988,6 +12046,7 @@ void CameraRigHook_Install()
     }
 
     headshadow::Install(moduleBase, sayIt);
+    footadjust::Install(moduleBase, sayIt);
 
     if (!kInstallLegacyWriteHooks)
         return;

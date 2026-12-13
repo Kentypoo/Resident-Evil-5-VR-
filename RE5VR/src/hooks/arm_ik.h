@@ -116,6 +116,10 @@ void ArmIk_DisableFbt();
 void ArmIk_NotifyFbtTriggers(float leftTrig, float rightTrig);
 void ArmIk_GetFbtSummary(char* buf, int bufSize);
 
+// True when lower-body IK, roomscale detach, ducking, or FBT owns the player's feet,
+// so RE5's built-in collision raycast foot adjustment (uModel::adjustFootJoint) must be suppressed.
+bool ArmIk_ShouldSuppressFootAdjust();
+
 // When a costume or character change last cleared the T-pose calibration, or 0.
 // The menu turns this into a prompt; clearing it dismisses that prompt.
 unsigned long long ArmIk_CostumeChangedMs();
