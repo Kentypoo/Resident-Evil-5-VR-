@@ -3361,11 +3361,16 @@ void StereoTest_RecenterTheatre()
     g_haveScreenAnchor = false;
 }
 
+namespace {
+void ReleaseCapcomShellAssets();
+}
+
 void StereoTest_OnBeforeDeviceReset()
 {
     // A default-pool render target has to be gone before Reset, or Reset fails
     // and takes the device with it.
     ReleaseTheatreCopy();
+    ReleaseCapcomShellAssets();
 }
 
 void StereoTest_OnDeviceReset()
@@ -4193,6 +4198,263 @@ SRWLOCK g_ejectedRoundLock = SRWLOCK_INIT;
 EjectedRoundState g_ejectedRounds[kMaxEjectedRounds] = {};
 int g_ejectedRoundNext = 0;
 
+struct CapcomTri {
+    float p[3][3];
+    float n[3][3];
+    float uv[3][2];
+};
+constexpr int kMaxCapcomShellTris = 128;
+bool g_capcomShellTried = false;
+bool g_capcomMeshReady = false;
+CapcomTri g_capcomShellTris[kMaxCapcomShellTris] = {};
+int g_capcomShellTriCount = 0;
+IDirect3DDevice9* g_capcomTexDev = nullptr;
+IDirect3DTexture9* g_capcomBrassTex = nullptr;
+IDirect3DTexture9* g_capcomShotgunTex = nullptr;
+
+void ReleaseCapcomShellAssets()
+{
+    if (g_capcomBrassTex) {
+        g_capcomBrassTex->Release();
+        g_capcomBrassTex = nullptr;
+    }
+    if (g_capcomShotgunTex) {
+        g_capcomShotgunTex->Release();
+        g_capcomShotgunTex = nullptr;
+    }
+    g_capcomTexDev = nullptr;
+}
+
+bool EnsureCapcomShellAssets(IDirect3DDevice9* dev)
+{
+    if (!dev)
+        return false;
+    if (g_capcomTexDev && g_capcomTexDev != dev)
+        ReleaseCapcomShellAssets();
+    if (g_capcomMeshReady && g_capcomBrassTex && g_capcomTexDev == dev)
+        return true;
+    if (g_capcomShellTried && !g_capcomMeshReady)
+        return false;
+
+    auto readBinaryFile = [](const char* path, DWORD maxBytes, BYTE*& outBuf, DWORD& outSize) -> bool {
+        outBuf = nullptr;
+        outSize = 0;
+        HANDLE hf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE)
+            return false;
+        LARGE_INTEGER fsz = {};
+        if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 32 || fsz.QuadPart > static_cast<LONGLONG>(maxBytes)) {
+            CloseHandle(hf);
+            return false;
+        }
+        BYTE* buf = static_cast<BYTE*>(std::malloc(static_cast<size_t>(fsz.QuadPart)));
+        DWORD got = 0;
+        if (!buf || !ReadFile(hf, buf, static_cast<DWORD>(fsz.QuadPart), &got, nullptr)
+            || got != static_cast<DWORD>(fsz.QuadPart)) {
+            std::free(buf);
+            CloseHandle(hf);
+            return false;
+        }
+        CloseHandle(hf);
+        outBuf = buf;
+        outSize = got;
+        return true;
+    };
+    auto rd16 = [](const BYTE* p) -> unsigned short {
+        return static_cast<unsigned short>(p[0] | (p[1] << 8));
+    };
+    auto rd32 = [](const BYTE* p) -> DWORD {
+        return static_cast<DWORD>(p[0])
+            | (static_cast<DWORD>(p[1]) << 8)
+            | (static_cast<DWORD>(p[2]) << 16)
+            | (static_cast<DWORD>(p[3]) << 24);
+    };
+    auto halfToFloat = [](unsigned short h) -> float {
+        const unsigned sign = (h & 0x8000u) << 16;
+        unsigned exp = (h >> 10) & 0x1Fu;
+        unsigned mant = h & 0x03FFu;
+        unsigned bits = 0;
+        if (exp == 0) {
+            if (mant != 0) {
+                exp = 1;
+                while ((mant & 0x0400u) == 0) {
+                    mant <<= 1;
+                    --exp;
+                }
+                mant &= 0x03FFu;
+                bits = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+            } else {
+                bits = sign;
+            }
+        } else if (exp == 31) {
+            bits = sign | 0x7F800000u | (mant << 13);
+        } else {
+            bits = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+        }
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    };
+
+    char gameDir[MAX_PATH] = {};
+    if (!GetModuleFileNameA(nullptr, gameDir, MAX_PATH))
+        return false;
+    if (char* slash = std::strrchr(gameDir, '\\'))
+        slash[1] = 0;
+
+    if (!g_capcomShellTried) {
+        g_capcomShellTried = true;
+        char modPath[MAX_PATH] = {};
+        _snprintf_s(modPath, sizeof(modPath), _TRUNCATE, "%snativePC_MT\\effect\\mod\\0064\\md0064.mod", gameDir);
+        BYTE* raw = nullptr;
+        DWORD rawLen = 0;
+        if (readBinaryFile(modPath, 262144, raw, rawLen)) {
+            if (rawLen >= 0x48 && std::memcmp(raw, "MOD\0", 4) == 0) {
+                const DWORD vcnt = rd32(raw + 12);
+                const DWORD fcnt = rd32(raw + 16);
+                const DWORD vbufSz = rd32(raw + 24);
+                const DWORD vbOff = rd32(raw + 0x3C);
+                const DWORD ibOff = rd32(raw + 0x44);
+                if (vcnt >= 3 && vcnt <= 256 && vbufSz == vcnt * 32u
+                    && vbOff <= rawLen && vbufSz <= rawLen - vbOff
+                    && ibOff + 6u <= rawLen) {
+                    const DWORD nIdx = (std::min)(fcnt, (rawLen - ibOff) / 2u);
+                    g_capcomShellTriCount = 0;
+                    for (DWORD i = 0; i + 2u < nIdx && g_capcomShellTriCount < kMaxCapcomShellTris; ++i) {
+                        const WORD i0 = rd16(raw + ibOff + i * 2u);
+                        const WORD i1 = rd16(raw + ibOff + (i + 1u) * 2u);
+                        const WORD i2 = rd16(raw + ibOff + (i + 2u) * 2u);
+                        if (i0 == i1 || i1 == i2 || i0 == i2 || i0 >= vcnt || i1 >= vcnt || i2 >= vcnt)
+                            continue;
+                        const WORD vIdx[3] = { i0, (i & 1u) ? i2 : i1, (i & 1u) ? i1 : i2 };
+                        CapcomTri tri = {};
+                        for (int k = 0; k < 3; ++k) {
+                            const BYTE* vp = raw + vbOff + static_cast<DWORD>(vIdx[k]) * 32u;
+                            std::memcpy(tri.p[k], vp, sizeof(float) * 3);
+                            tri.n[k][0] = (static_cast<float>(vp[12]) - 127.5f) / 127.5f;
+                            tri.n[k][1] = (static_cast<float>(vp[13]) - 127.5f) / 127.5f;
+                            tri.n[k][2] = (static_cast<float>(vp[14]) - 127.5f) / 127.5f;
+                            const float nl = Length3(tri.n[k]);
+                            if (nl > 1e-4f) {
+                                tri.n[k][0] /= nl;
+                                tri.n[k][1] /= nl;
+                                tri.n[k][2] /= nl;
+                            } else {
+                                tri.n[k][1] = 1.0f;
+                            }
+                            tri.uv[k][0] = halfToFloat(rd16(vp + 24));
+                            tri.uv[k][1] = halfToFloat(rd16(vp + 26));
+                        }
+                        g_capcomShellTris[g_capcomShellTriCount++] = tri;
+                    }
+                    g_capcomMeshReady = (g_capcomShellTriCount > 0);
+                }
+            }
+            std::free(raw);
+        }
+        Log_Printf("ShellMesh: md0064.mod %s (%d tris)", g_capcomMeshReady ? "loaded" : "unavailable", g_capcomShellTriCount);
+    }
+
+    if (!g_capcomMeshReady)
+        return false;
+
+    if (!g_capcomBrassTex || !g_capcomShotgunTex) {
+        ReleaseCapcomShellAssets();
+        char texPath[MAX_PATH] = {};
+        _snprintf_s(texPath, sizeof(texPath), _TRUNCATE, "%snativePC_MT\\effect\\mod\\0064\\md0064_BM.tex", gameDir);
+        BYTE* texRaw = nullptr;
+        DWORD texLen = 0;
+        if (readBinaryFile(texPath, 524288, texRaw, texLen)) {
+            if (texLen >= 44 && std::memcmp(texRaw, "TEX\0", 4) == 0 && std::memcmp(texRaw + 20, "DXT1", 4) == 0) {
+                const DWORD w = rd16(texRaw + 12);
+                const DWORD h = rd16(texRaw + 14);
+                const DWORD mip0 = rd32(texRaw + 40);
+                const DWORD blocksX = w / 4u;
+                const DWORD blocksY = h / 4u;
+                if (w >= 4 && w <= 256 && h >= 4 && h <= 256 && (w % 4u) == 0 && (h % 4u) == 0
+                    && mip0 <= texLen && blocksX * blocksY * 8u <= texLen - mip0) {
+                    if (SUCCEEDED(dev->CreateTexture(w, h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_capcomBrassTex, nullptr))
+                        && SUCCEEDED(dev->CreateTexture(w, h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_capcomShotgunTex, nullptr))) {
+                        D3DLOCKED_RECT lrBrass = {}, lrShot = {};
+                        if (SUCCEEDED(g_capcomBrassTex->LockRect(0, &lrBrass, nullptr, 0))
+                            && SUCCEEDED(g_capcomShotgunTex->LockRect(0, &lrShot, nullptr, 0))) {
+                            const BYTE* src = texRaw + mip0;
+                            const DWORD hullSplitY = (h * 35u) / 100u;
+                            for (DWORD by = 0; by < blocksY; ++by) {
+                                for (DWORD bx = 0; bx < blocksX; ++bx) {
+                                    const BYTE* blk = src + (by * blocksX + bx) * 8u;
+                                    const WORD c0 = rd16(blk);
+                                    const WORD c1 = rd16(blk + 2);
+                                    const DWORD bits = rd32(blk + 4);
+                                    DWORD pal[4][3] = {};
+                                    pal[0][0] = ((c0 >> 11) & 31u) * 255u / 31u;
+                                    pal[0][1] = ((c0 >> 5) & 63u) * 255u / 63u;
+                                    pal[0][2] = (c0 & 31u) * 255u / 31u;
+                                    pal[1][0] = ((c1 >> 11) & 31u) * 255u / 31u;
+                                    pal[1][1] = ((c1 >> 5) & 63u) * 255u / 63u;
+                                    pal[1][2] = (c1 & 31u) * 255u / 31u;
+                                    if (c0 > c1) {
+                                        for (int c = 0; c < 3; ++c) {
+                                            pal[2][c] = (2u * pal[0][c] + pal[1][c]) / 3u;
+                                            pal[3][c] = (pal[0][c] + 2u * pal[1][c]) / 3u;
+                                        }
+                                    } else {
+                                        for (int c = 0; c < 3; ++c) {
+                                            pal[2][c] = (pal[0][c] + pal[1][c]) / 2u;
+                                            pal[3][c] = 0u;
+                                        }
+                                    }
+                                    for (DWORD py = 0; py < 4u; ++py) {
+                                        const DWORD yy = by * 4u + py;
+                                        if (yy >= h)
+                                            continue;
+                                        DWORD* rowB = reinterpret_cast<DWORD*>(static_cast<BYTE*>(lrBrass.pBits) + yy * lrBrass.Pitch);
+                                        DWORD* rowS = reinterpret_cast<DWORD*>(static_cast<BYTE*>(lrShot.pBits) + yy * lrShot.Pitch);
+                                        for (DWORD px = 0; px < 4u; ++px) {
+                                            const DWORD xx = bx * 4u + px;
+                                            if (xx >= w)
+                                                continue;
+                                            const DWORD code = (bits >> (2u * (py * 4u + px))) & 3u;
+                                            const DWORD r = pal[code][0], g = pal[code][1], b = pal[code][2];
+                                            rowB[xx] = D3DCOLOR_ARGB(255, r, g, b);
+                                            if (yy > hullSplitY) {
+                                                DWORD lum = (r * 77u + g * 150u + b * 29u) >> 8;
+                                                if (lum < 48u)
+                                                    lum = 48u;
+                                                DWORD sr = (lum * 255u) / 130u;
+                                                if (sr > 255u)
+                                                    sr = 255u;
+                                                const DWORD sg = (lum * 32u) / 130u;
+                                                const DWORD sb = (lum * 32u) / 130u;
+                                                rowS[xx] = D3DCOLOR_ARGB(255, sr, sg, sb);
+                                            } else {
+                                                rowS[xx] = D3DCOLOR_ARGB(255, r, g, b);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            g_capcomBrassTex->UnlockRect(0);
+                            g_capcomShotgunTex->UnlockRect(0);
+                            g_capcomTexDev = dev;
+                        } else {
+                            g_capcomBrassTex->UnlockRect(0);
+                            g_capcomShotgunTex->UnlockRect(0);
+                            ReleaseCapcomShellAssets();
+                        }
+                    } else {
+                        ReleaseCapcomShellAssets();
+                    }
+                }
+            }
+            std::free(texRaw);
+        }
+        Log_Printf("ShellTex: md0064_BM.tex %s", (g_capcomBrassTex && g_capcomShotgunTex) ? "loaded" : "unavailable");
+    }
+
+    return g_capcomMeshReady && g_capcomBrassTex && g_capcomTexDev == dev;
+}
+
 } // namespace
 
 void StereoTest_SpawnEjectedRound(const float pos[3], const float vel[3], const float axis[3],
@@ -4353,7 +4615,9 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     struct WorldTri {
         float p[3][3];
         float n[3];
+        float uv[3][2];
         DWORD color;
+        bool isShotgun;
     };
     struct SortTri {
         int idx;
@@ -4362,6 +4626,7 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     struct ShellVertex {
         float x, y, z, rhw;
         DWORD color;
+        float u, v;
     };
 
     static WorldTri tris[kMaxOverlayTris];
@@ -4369,6 +4634,8 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     static SortTri order[kMaxOverlayTris];
     static ShellVertex drawBuf[kMaxOverlayTris * 3];
     int triCount = 0;
+
+    const bool useCapcomShell = EnsureCapcomShellAssets(dev);
 
     float keyDir[3] = { 0.45f, 0.80f, 0.40f };
     float fillDir[3] = { -0.50f, 0.35f, -0.55f };
@@ -4437,7 +4704,8 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     };
 
     auto pushTri = [&](const float p0[3], const float p1[3], const float p2[3], const float n[3],
-        float r, float g, float b, bool isBrass) {
+        float r, float g, float b, bool isBrass, bool isShotgun,
+        float u0 = 0.0f, float v0 = 0.0f, float u1 = 0.0f, float v1 = 0.0f, float u2 = 0.0f, float v2 = 0.0f) {
         if (triCount >= kMaxOverlayTris)
             return;
         WorldTri& t = tris[triCount++];
@@ -4445,7 +4713,11 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         std::memcpy(t.p[1], p1, sizeof(float) * 3);
         std::memcpy(t.p[2], p2, sizeof(float) * 3);
         std::memcpy(t.n, n, sizeof(float) * 3);
+        t.uv[0][0] = u0; t.uv[0][1] = v0;
+        t.uv[1][0] = u1; t.uv[1][1] = v1;
+        t.uv[2][0] = u2; t.uv[2][1] = v2;
         t.color = shadeColor(p0, p1, p2, n, r, g, b, isBrass);
+        t.isShotgun = isShotgun;
     };
 
     for (int ri = 0; ri < roundCount; ++ri) {
@@ -4469,6 +4741,34 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
             up[0] = right[1] * axis[2] - right[2] * axis[1];
             up[1] = right[2] * axis[0] - right[0] * axis[2];
             up[2] = right[0] * axis[1] - right[1] * axis[0];
+        }
+
+        if (useCapcomShell) {
+            const float scaleAxis = rs.isShotgunShell ? 2.70f : 0.90f;
+            const float scaleRad = rs.isShotgunShell ? 1.45f : 0.78f;
+            for (int ti = 0; ti < g_capcomShellTriCount; ++ti) {
+                const CapcomTri& src = g_capcomShellTris[ti];
+                float wp[3][3] = {};
+                float wn[3] = {};
+                for (int k = 0; k < 3; ++k) {
+                    const float ax = src.p[k][0] * scaleAxis * s;
+                    const float rx = src.p[k][1] * scaleRad * s;
+                    const float ux = src.p[k][2] * scaleRad * s;
+                    for (int c = 0; c < 3; ++c) {
+                        wp[k][c] = center[c] + axis[c] * ax + right[c] * rx + up[c] * ux;
+                        wn[c] += axis[c] * src.n[k][0] + right[c] * src.n[k][1] + up[c] * src.n[k][2];
+                    }
+                }
+                const float wnl = Length3(wn);
+                if (wnl > 1e-5f) {
+                    wn[0] /= wnl; wn[1] /= wnl; wn[2] /= wnl;
+                } else {
+                    wn[0] = axis[0]; wn[1] = axis[1]; wn[2] = axis[2];
+                }
+                pushTri(wp[0], wp[1], wp[2], wn, 255.0f, 255.0f, 255.0f, true, rs.isShotgunShell,
+                    src.uv[0][0], src.uv[0][1], src.uv[1][0], src.uv[1][1], src.uv[2][0], src.uv[2][1]);
+            }
+            continue;
         }
 
         auto evalPt = [&](float zCm, float rCm, int seg, float out[3]) {
@@ -4508,8 +4808,8 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
 
                 const float shadeMul = (ribShade && (i & 1)) ? 0.90f : 1.0f;
                 const float rr = br * shadeMul, gg = bg * shadeMul, bl = bb * shadeMul;
-                pushTri(p00, p10, p11, n, rr, gg, bl, isBrass);
-                pushTri(p00, p11, p01, n, rr, gg, bl, isBrass);
+                pushTri(p00, p10, p11, n, rr, gg, bl, isBrass, false);
+                pushTri(p00, p11, p01, n, rr, gg, bl, isBrass, false);
             }
         };
 
@@ -4534,11 +4834,11 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
                 float f0[3], f1[3], b0[3], b1[3];
                 evalPt(3.40f, 0.66f, i, f0);
                 evalPt(3.40f, 0.66f, j, f1);
-                pushTri(f0, f1, frontCtr, posAxis, 124.0f, 16.0f, 16.0f, false);
+                pushTri(f0, f1, frontCtr, posAxis, 124.0f, 16.0f, 16.0f, false, false);
 
                 evalPt(-3.40f, 0.30f, i, b0);
                 evalPt(-3.40f, 0.30f, j, b1);
-                pushTri(b1, b0, backCtr, negAxis, 220.0f, 224.0f, 230.0f, true);
+                pushTri(b1, b0, backCtr, negAxis, 220.0f, 224.0f, 230.0f, true, false);
             }
         } else {
             // Brass cartridge case + optional copper-jacketed live bullet ogive tip.
@@ -4566,6 +4866,18 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     IDirect3DStateBlock9* saved = nullptr;
     if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &saved)))
         saved = nullptr;
+    IDirect3DBaseTexture9* oldTex0 = nullptr;
+    DWORD oldColorOp0 = D3DTOP_MODULATE, oldColorArg1 = D3DTA_TEXTURE, oldColorArg2 = D3DTA_CURRENT, oldAlphaOp0 = D3DTOP_SELECTARG1;
+    DWORD oldMinFilter0 = D3DTEXF_POINT, oldMagFilter0 = D3DTEXF_POINT, oldCullMode = D3DCULL_CCW;
+    dev->GetTexture(0, &oldTex0);
+    dev->GetTextureStageState(0, D3DTSS_COLOROP, &oldColorOp0);
+    dev->GetTextureStageState(0, D3DTSS_COLORARG1, &oldColorArg1);
+    dev->GetTextureStageState(0, D3DTSS_COLORARG2, &oldColorArg2);
+    dev->GetTextureStageState(0, D3DTSS_ALPHAOP, &oldAlphaOp0);
+    dev->GetSamplerState(0, D3DSAMP_MINFILTER, &oldMinFilter0);
+    dev->GetSamplerState(0, D3DSAMP_MAGFILTER, &oldMagFilter0);
+    dev->GetRenderState(D3DRS_CULLMODE, &oldCullMode);
+
     IDirect3DSurface9* oldRt = nullptr;
     IDirect3DSurface9* oldDs = nullptr;
     dev->GetRenderTarget(0, &oldRt);
@@ -4579,8 +4891,8 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
 
     dev->SetVertexShader(nullptr);
     dev->SetPixelShader(nullptr);
-    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
-    dev->SetTexture(0, nullptr);
+    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+    dev->SetTexture(0, useCapcomShell ? g_capcomBrassTex : nullptr);
     dev->SetRenderState(D3DRS_LIGHTING, FALSE);
     dev->SetRenderState(D3DRS_ZENABLE, FALSE);
     dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
@@ -4593,8 +4905,16 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     dev->SetRenderState(D3DRS_COLORWRITEENABLE,
         D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE
             | D3DCOLORWRITEENABLE_ALPHA);
-    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
-    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    if (useCapcomShell) {
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+        dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+        dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    } else {
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    }
     dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
     dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
     dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
@@ -4644,6 +4964,8 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
                 projVerts[ti][v].z = 0.5f;
                 projVerts[ti][v].rhw = 1.0f / cw;
                 projVerts[ti][v].color = t.color;
+                projVerts[ti][v].u = t.uv[v][0];
+                projVerts[ti][v].v = t.uv[v][1];
                 sumCw += cw;
             }
             if (behind)
@@ -4676,7 +4998,20 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         };
         dev->SetScissorRect(&halfRect);
         dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
-        dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(visCount), drawBuf, sizeof(ShellVertex));
+        int runStart = 0;
+        while (runStart < visCount) {
+            const bool runShotgun = tris[order[runStart].idx].isShotgun;
+            int runEnd = runStart + 1;
+            while (runEnd < visCount && tris[order[runEnd].idx].isShotgun == runShotgun)
+                ++runEnd;
+            if (useCapcomShell) {
+                IDirect3DTexture9* tex = (runShotgun && g_capcomShotgunTex) ? g_capcomShotgunTex : g_capcomBrassTex;
+                dev->SetTexture(0, tex);
+            }
+            dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(runEnd - runStart),
+                &drawBuf[runStart * 3], sizeof(ShellVertex));
+            runStart = runEnd;
+        }
     }
 
     dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
@@ -4684,6 +5019,17 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         dev->EndScene();
     StereoTest_SetSuppressed(false);
     g_overlayDrawing.store(false, std::memory_order_release);
+
+    dev->SetTexture(0, oldTex0);
+    if (oldTex0)
+        oldTex0->Release();
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, oldColorOp0);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, oldColorArg1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG2, oldColorArg2);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, oldAlphaOp0);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, oldMinFilter0);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, oldMagFilter0);
+    dev->SetRenderState(D3DRS_CULLMODE, oldCullMode);
 
     if (oldRt) {
         dev->SetRenderTarget(0, oldRt);

@@ -1953,6 +1953,15 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                                 }
                             }
                         }
+                    } else if (s_rackHitRear && rackFrac <= 0.18f
+                        && !g_slideLockedBack.load(std::memory_order_acquire)
+                        && !g_mp5BoltLocked.load(std::memory_order_acquire)) {
+                        s_rackHitRear = false;
+                        s_rackPeakFrac = 0.0f;
+                        if (settings.reloadSounds)
+                            Sound_PlayWeaponSlide(s_rackWid, true);
+                        XrInput_Pulse(gi, 0.70f, 0.04f);
+                        XrInput_Pulse(oi, 0.35f, 0.025f);
                     }
                 } else {
                     const float overFrac = 1.0f + std::clamp(pullM / 0.035f, 0.0f, 0.25f);
