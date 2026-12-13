@@ -1915,7 +1915,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                                         g_magOutAt != 0 ? 1 : 0, s_rackWid & 0xFF);
                                 }
                             } else if (mag.loaded > 0) {
-                                ArmIk_NotifyEjectedRound(s_rackWid, false, true);
+                                ArmIk_NotifyEjectedRound(s_rackWid, false, false);
                                 const int afterLoaded = mag.loaded - 1;
                                 Ammo_SetLoadedFor(mag.mag, afterLoaded);
                                 g_lastSlideEjectMs.store(GetTickCount64(), std::memory_order_release);

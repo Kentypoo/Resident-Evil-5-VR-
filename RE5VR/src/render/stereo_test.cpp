@@ -4183,6 +4183,8 @@ struct EjectedRoundState {
     float spinAxis[3] = {};
     float spinRate = 18.0f;
     float upm = 85.8f;
+    float floorY = -1e9f;
+    int bounces = 0;
     ULONGLONG spawnMs = 0;
     ULONGLONG lastUpdateMs = 0;
 };
@@ -4194,7 +4196,7 @@ int g_ejectedRoundNext = 0;
 } // namespace
 
 void StereoTest_SpawnEjectedRound(const float pos[3], const float vel[3], const float axis[3],
-    float upm, bool isShotgunShell, bool isLiveBullet)
+    float upm, bool isShotgunShell, bool isLiveBullet, float floorY)
 {
     if (!pos || !vel || !axis
         || !std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2]))
@@ -4228,6 +4230,8 @@ void StereoTest_SpawnEjectedRound(const float pos[3], const float vel[3], const 
     std::memcpy(slot.spinAxis, sAxis, sizeof(slot.spinAxis));
     slot.spinRate = isShotgunShell ? 14.0f : 22.0f;
     slot.upm = (upm > 1.0f) ? upm : 85.8f;
+    slot.floorY = (floorY > -1e8f && std::isfinite(floorY)) ? floorY : (pos[1] - 1.35f * slot.upm);
+    slot.bounces = 0;
     slot.spawnMs = now;
     slot.lastUpdateMs = now;
     ReleaseSRWLockExclusive(&g_ejectedRoundLock);
@@ -4262,14 +4266,15 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         EjectedRoundState& e = g_ejectedRounds[i];
         if (!e.active)
             continue;
-        if (nowMs - e.spawnMs > 1350ull) {
+        if (nowMs - e.spawnMs > 3600ull) {
             e.active = false;
             continue;
         }
         const float dt = std::clamp(static_cast<float>(nowMs - e.lastUpdateMs) * 0.001f, 0.0f, 0.05f);
         e.lastUpdateMs = nowMs;
         if (dt > 0.0f) {
-            const float g = -980.0f * (e.upm / 100.0f);
+            const float cmToU = e.upm / 100.0f;
+            const float g = -980.0f * cmToU;
             e.vel[1] += g * dt;
             for (int k = 0; k < 3; ++k)
                 e.pos[k] += e.vel[k] * dt;
@@ -4288,6 +4293,38 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
             if (rl > 1e-4f) {
                 for (int k = 0; k < 3; ++k)
                     e.axis[k] = rotAxis[k] / rl;
+            }
+            const float radiusU = (e.isShotgunShell ? 1.0f : 0.55f) * cmToU;
+            if (e.pos[1] <= e.floorY + radiusU) {
+                e.pos[1] = e.floorY + radiusU;
+                if (e.vel[1] < 0.0f) {
+                    e.vel[1] = -e.vel[1] * (e.isShotgunShell ? 0.44f : 0.50f);
+                    e.vel[0] *= 0.64f;
+                    e.vel[2] *= 0.64f;
+                    e.spinRate *= 0.65f;
+                    ++e.bounces;
+                    if (e.bounces >= 4 || e.vel[1] < 24.0f * cmToU) {
+                        e.vel[1] = 0.0f;
+                        e.vel[0] *= 0.3f;
+                        e.vel[2] *= 0.3f;
+                        e.spinRate = 0.0f;
+                        e.axis[1] = 0.0f;
+                        const float al = Length3(e.axis);
+                        if (al > 1e-4f) {
+                            for (int k = 0; k < 3; ++k)
+                                e.axis[k] /= al;
+                        } else {
+                            e.axis[0] = 1.0f;
+                            e.axis[1] = 0.0f;
+                            e.axis[2] = 0.0f;
+                        }
+                    }
+                }
+                if (e.vel[1] == 0.0f) {
+                    const float drag = (std::max)(0.0f, 1.0f - 6.0f * dt);
+                    e.vel[0] *= drag;
+                    e.vel[2] *= drag;
+                }
             }
         }
         if (roundCount < kMaxEjectedRounds + 1)
