@@ -1668,20 +1668,26 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 g_haveTpLean.store(false, std::memory_order_release);
             } else if (tpActionShift || inCutscene) {
                 g_haveTpLean.store(false, std::memory_order_release);
-                if (!g_pausedLeanAnchorSet) {
-                    g_pausedLeanRefDx = dx;
-                    g_pausedLeanRefDy = dy;
-                    g_pausedLeanRefDz = dz;
-                    g_pausedLeanAnchorSet = true;
-                }
-                const float relDx = dx - g_pausedLeanRefDx;
-                const float relDy = dy - g_pausedLeanRefDy;
-                const float relDz = dz - g_pausedLeanRefDz;
-                for (int i = 0; i < 3; ++i) {
-                    eyeShiftWorld[i] = baseBasis.right[i] * relDx
-                        + baseBasis.up[i] * relDy
-                        + baseBasis.forward[i] * relDz;
-                    basis.camPos[i] += eyeShiftWorld[i];
+                if (CameraRigHook_IsCurrentPlayerAttacked()) {
+                    // Preserve 6DOF freeze when grabbed, attacked, or knocked down so the
+                    // camera stays locked to Capcom's dramatic reaction animation cleanly.
+                    g_pausedLeanAnchorSet = false;
+                } else {
+                    if (!g_pausedLeanAnchorSet) {
+                        g_pausedLeanRefDx = dx;
+                        g_pausedLeanRefDy = dy;
+                        g_pausedLeanRefDz = dz;
+                        g_pausedLeanAnchorSet = true;
+                    }
+                    const float relDx = dx - g_pausedLeanRefDx;
+                    const float relDy = dy - g_pausedLeanRefDy;
+                    const float relDz = dz - g_pausedLeanRefDz;
+                    for (int i = 0; i < 3; ++i) {
+                        eyeShiftWorld[i] = baseBasis.right[i] * relDx
+                            + baseBasis.up[i] * relDy
+                            + baseBasis.forward[i] * relDz;
+                        basis.camPos[i] += eyeShiftWorld[i];
+                    }
                 }
             } else if (roomscaleCapsuleActive) {
                 g_pausedLeanAnchorSet = false;
@@ -1704,21 +1710,11 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                     basis.camPos[i] += eyeShiftWorld[i];
                 }
             } else {
-                // roomStep is enabled, but the capsule is temporarily paused (e.g. key door/chest
-                // interaction or transitional frame): preserve full 6DOF roomscale relative to anchor.
-                if (!g_pausedLeanAnchorSet) {
-                    g_pausedLeanRefDx = dx;
-                    g_pausedLeanRefDy = dy;
-                    g_pausedLeanRefDz = dz;
-                    g_pausedLeanAnchorSet = true;
-                }
-                const float relDx = dx - g_pausedLeanRefDx;
-                const float relDz = dz - g_pausedLeanRefDz;
-                for (int i = 0; i < 3; ++i)
-                    eyeShiftWorld[i] = baseBasis.right[i] * relDx + baseBasis.forward[i] * relDz;
-                eyeShiftWorld[1] += dy;
-                for (int i = 0; i < 3; ++i)
-                    basis.camPos[i] += eyeShiftWorld[i];
+                // Keep camera anchored with Chris's body during brief 1P capsule transitions (e.g. doors/chests)
+                // so Chris's headless body never detaches in front of the player.
+                g_pausedLeanAnchorSet = false;
+                eyeShiftWorld[1] = dy;
+                basis.camPos[1] += dy;
             }
             if (leftEye) {
                 AcquireSRWLockExclusive(&s_leanLock);
@@ -4175,16 +4171,131 @@ void DrawThirdPersonAimReticle(IDirect3DDevice9* dev)
     bb->Release();
 }
 
+namespace {
+
+struct EjectedRoundState {
+    bool active = false;
+    bool isShotgunShell = false;
+    bool isLiveBullet = false;
+    float pos[3] = {};
+    float vel[3] = {};
+    float axis[3] = {};
+    float spinAxis[3] = {};
+    float spinRate = 18.0f;
+    float upm = 85.8f;
+    ULONGLONG spawnMs = 0;
+    ULONGLONG lastUpdateMs = 0;
+};
+constexpr int kMaxEjectedRounds = 8;
+SRWLOCK g_ejectedRoundLock = SRWLOCK_INIT;
+EjectedRoundState g_ejectedRounds[kMaxEjectedRounds] = {};
+int g_ejectedRoundNext = 0;
+
+} // namespace
+
+void StereoTest_SpawnEjectedRound(const float pos[3], const float vel[3], const float axis[3],
+    float upm, bool isShotgunShell, bool isLiveBullet)
+{
+    if (!pos || !vel || !axis
+        || !std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2]))
+        return;
+    const float al = Length3(axis);
+    float normAxis[3] = { al > 1e-4f ? axis[0] / al : 1.0f, al > 1e-4f ? axis[1] / al : 0.0f,
+        al > 1e-4f ? axis[2] / al : 0.0f };
+    float ref[3] = { std::fabs(normAxis[1]) < 0.9f ? 0.0f : 1.0f,
+        std::fabs(normAxis[1]) < 0.9f ? 1.0f : 0.0f, 0.0f };
+    float sAxis[3] = {
+        normAxis[1] * ref[2] - normAxis[2] * ref[1],
+        normAxis[2] * ref[0] - normAxis[0] * ref[2],
+        normAxis[0] * ref[1] - normAxis[1] * ref[0]
+    };
+    const float sl = Length3(sAxis);
+    if (sl > 1e-4f) {
+        sAxis[0] /= sl; sAxis[1] /= sl; sAxis[2] /= sl;
+    } else {
+        sAxis[0] = 0.0f; sAxis[1] = 0.0f; sAxis[2] = 1.0f;
+    }
+    const ULONGLONG now = GetTickCount64();
+    AcquireSRWLockExclusive(&g_ejectedRoundLock);
+    EjectedRoundState& slot = g_ejectedRounds[g_ejectedRoundNext];
+    g_ejectedRoundNext = (g_ejectedRoundNext + 1) % kMaxEjectedRounds;
+    slot.active = true;
+    slot.isShotgunShell = isShotgunShell;
+    slot.isLiveBullet = isLiveBullet;
+    std::memcpy(slot.pos, pos, sizeof(slot.pos));
+    std::memcpy(slot.vel, vel, sizeof(slot.vel));
+    std::memcpy(slot.axis, normAxis, sizeof(slot.axis));
+    std::memcpy(slot.spinAxis, sAxis, sizeof(slot.spinAxis));
+    slot.spinRate = isShotgunShell ? 14.0f : 22.0f;
+    slot.upm = (upm > 1.0f) ? upm : 85.8f;
+    slot.spawnMs = now;
+    slot.lastUpdateMs = now;
+    ReleaseSRWLockExclusive(&g_ejectedRoundLock);
+}
+
 void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
 {
     if (!dev || !g_enabled || g_inTheatre || g_suppressed || !g_stereoCacheValid)
         return;
-    if (!XrInput_ShellInHand())
-        return;
 
-    float center[3] = {}, axis[3] = {}, up[3] = {}, right[3] = {};
-    float upm = 85.8f;
-    if (!ArmIk_GetOffHandShellPose(center, axis, up, right, &upm))
+    const bool hasHeldShell = XrInput_ShellInHand();
+    const ULONGLONG nowMs = GetTickCount64();
+    EjectedRoundState drawRounds[kMaxEjectedRounds + 1] = {};
+    int roundCount = 0;
+
+    if (hasHeldShell) {
+        float c[3] = {}, a[3] = {}, u[3] = {}, r[3] = {};
+        float upm = 85.8f;
+        if (ArmIk_GetOffHandShellPose(c, a, u, r, &upm)) {
+            EjectedRoundState& st = drawRounds[roundCount++];
+            st.active = true;
+            st.isShotgunShell = true;
+            st.isLiveBullet = false;
+            std::memcpy(st.pos, c, sizeof(c));
+            std::memcpy(st.axis, a, sizeof(a));
+            st.upm = upm;
+        }
+    }
+
+    AcquireSRWLockExclusive(&g_ejectedRoundLock);
+    for (int i = 0; i < kMaxEjectedRounds; ++i) {
+        EjectedRoundState& e = g_ejectedRounds[i];
+        if (!e.active)
+            continue;
+        if (nowMs - e.spawnMs > 1350ull) {
+            e.active = false;
+            continue;
+        }
+        const float dt = std::clamp(static_cast<float>(nowMs - e.lastUpdateMs) * 0.001f, 0.0f, 0.05f);
+        e.lastUpdateMs = nowMs;
+        if (dt > 0.0f) {
+            const float g = -980.0f * (e.upm / 100.0f);
+            e.vel[1] += g * dt;
+            for (int k = 0; k < 3; ++k)
+                e.pos[k] += e.vel[k] * dt;
+            const float ang = e.spinRate * dt;
+            const float cs = std::cos(ang), sn = std::sin(ang);
+            const float kda = Dot3(e.spinAxis, e.axis);
+            const float cr[3] = {
+                e.spinAxis[1] * e.axis[2] - e.spinAxis[2] * e.axis[1],
+                e.spinAxis[2] * e.axis[0] - e.spinAxis[0] * e.axis[2],
+                e.spinAxis[0] * e.axis[1] - e.spinAxis[1] * e.axis[0]
+            };
+            float rotAxis[3];
+            for (int k = 0; k < 3; ++k)
+                rotAxis[k] = e.axis[k] * cs + cr[k] * sn + e.spinAxis[k] * kda * (1.0f - cs);
+            const float rl = Length3(rotAxis);
+            if (rl > 1e-4f) {
+                for (int k = 0; k < 3; ++k)
+                    e.axis[k] = rotAxis[k] / rl;
+            }
+        }
+        if (roundCount < kMaxEjectedRounds + 1)
+            drawRounds[roundCount++] = e;
+    }
+    ReleaseSRWLockExclusive(&g_ejectedRoundLock);
+
+    if (roundCount == 0)
         return;
 
     if (!IsPlausibleCameraMatrix(g_stereoCacheBaseMatrix))
@@ -4192,11 +4303,8 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     CameraBasis baseCam = {};
     DecomposeCameraMatrix(g_stereoCacheBaseMatrix, baseCam);
 
-    // Build a procedural 12-gauge shotgun shell in world space (total length ~6.8 cm).
-    const float s = upm / 100.0f;
-    constexpr int kSegs = 16;
+    constexpr int kSegs = 12;
     constexpr float kTwoPi = 6.28318530718f;
-
     float cosA[kSegs], sinA[kSegs];
     for (int i = 0; i < kSegs; ++i) {
         const float a = kTwoPi * static_cast<float>(i) / static_cast<float>(kSegs);
@@ -4204,6 +4312,7 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         sinA[i] = std::sin(a);
     }
 
+    constexpr int kMaxOverlayTris = 1024;
     struct WorldTri {
         float p[3][3];
         float n[3];
@@ -4218,7 +4327,10 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         DWORD color;
     };
 
-    WorldTri tris[256];
+    static WorldTri tris[kMaxOverlayTris];
+    static ShellVertex projVerts[kMaxOverlayTris][3];
+    static SortTri order[kMaxOverlayTris];
+    static ShellVertex drawBuf[kMaxOverlayTris * 3];
     int triCount = 0;
 
     float keyDir[3] = { 0.45f, 0.80f, 0.40f };
@@ -4287,16 +4399,9 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         return D3DCOLOR_ARGB(255, R, G, B);
     };
 
-    auto evalPt = [&](float zCm, float rCm, int seg, float out[3]) {
-        const float ca = cosA[seg % kSegs];
-        const float sa = sinA[seg % kSegs];
-        for (int k = 0; k < 3; ++k)
-            out[k] = center[k] + axis[k] * (zCm * s) + (right[k] * ca + up[k] * sa) * (rCm * s);
-    };
-
     auto pushTri = [&](const float p0[3], const float p1[3], const float p2[3], const float n[3],
         float r, float g, float b, bool isBrass) {
-        if (triCount >= 256)
+        if (triCount >= kMaxOverlayTris)
             return;
         WorldTri& t = tris[triCount++];
         std::memcpy(t.p[0], p0, sizeof(float) * 3);
@@ -4306,69 +4411,110 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         t.color = shadeColor(p0, p1, p2, n, r, g, b, isBrass);
     };
 
-    auto pushBand = [&](float z0, float r0, float z1, float r1, float br, float bg, float bb,
-        bool isBrass, bool ribShade) {
-        const float dz = z1 - z0;
-        const float dr = r1 - r0;
-        for (int i = 0; i < kSegs; ++i) {
-            const int j = (i + 1) % kSegs;
-            float p00[3], p10[3], p01[3], p11[3];
-            evalPt(z0, r0, i, p00);
-            evalPt(z0, r0, j, p10);
-            evalPt(z1, r1, i, p01);
-            evalPt(z1, r1, j, p11);
-
-            const float aMid = kTwoPi * (static_cast<float>(i) + 0.5f) / static_cast<float>(kSegs);
-            const float cm = std::cos(aMid), sm = std::sin(aMid);
-            float n[3] = {};
-            if (std::fabs(dz) < 1e-4f) {
-                const float signZ = (dr < 0.0f) ? 1.0f : -1.0f;
-                for (int k = 0; k < 3; ++k)
-                    n[k] = axis[k] * signZ;
+    for (int ri = 0; ri < roundCount; ++ri) {
+        const EjectedRoundState& rs = drawRounds[ri];
+        const float s = rs.upm / 100.0f;
+        const float* center = rs.pos;
+        const float* axis = rs.axis;
+        float right[3], up[3];
+        {
+            const float hint[3] = { std::fabs(axis[1]) < 0.9f ? 0.0f : 1.0f,
+                std::fabs(axis[1]) < 0.9f ? 1.0f : 0.0f, 0.0f };
+            right[0] = axis[1] * hint[2] - axis[2] * hint[1];
+            right[1] = axis[2] * hint[0] - axis[0] * hint[2];
+            right[2] = axis[0] * hint[1] - axis[1] * hint[0];
+            const float rl = Length3(right);
+            if (rl > 1e-4f) {
+                right[0] /= rl; right[1] /= rl; right[2] /= rl;
             } else {
-                for (int k = 0; k < 3; ++k)
-                    n[k] = (right[k] * cm + up[k] * sm) * dz - axis[k] * dr;
-                const float nl = Length3(n);
-                if (nl > 1e-5f) {
-                    n[0] /= nl; n[1] /= nl; n[2] /= nl;
-                }
+                right[0] = 1.0f; right[1] = 0.0f; right[2] = 0.0f;
             }
-
-            const float shadeMul = (ribShade && (i & 1)) ? 0.90f : 1.0f;
-            const float rr = br * shadeMul, gg = bg * shadeMul, bl = bb * shadeMul;
-            pushTri(p00, p10, p11, n, rr, gg, bl, isBrass);
-            pushTri(p00, p11, p01, n, rr, gg, bl, isBrass);
+            up[0] = right[1] * axis[2] - right[2] * axis[1];
+            up[1] = right[2] * axis[0] - right[0] * axis[2];
+            up[2] = right[0] * axis[1] - right[1] * axis[0];
         }
-    };
 
-    // Cylindrical profile segments (brass rim, brass head cup, red ribbed plastic hull, front crimp bevel).
-    pushBand(-3.40f, 1.08f, -3.12f, 1.08f, 230.0f, 195.0f, 90.0f, true, false);
-    pushBand(-3.12f, 1.08f, -3.12f, 0.98f, 212.0f, 169.0f, 56.0f, true, false);
-    pushBand(-3.12f, 0.98f, -1.60f, 0.98f, 212.0f, 169.0f, 56.0f, true, false);
-    pushBand(-1.60f, 0.98f, -1.55f, 0.94f, 165.0f, 24.0f, 24.0f, false, false);
-    pushBand(-1.55f, 0.94f, +3.10f, 0.94f, 204.0f, 30.0f, 30.0f, false, true);
-    pushBand(+3.10f, 0.94f, +3.40f, 0.66f, 158.0f, 21.0f, 21.0f, false, true);
-    // Rear brass annulus and silver primer disc.
-    pushBand(-3.40f, 0.30f, -3.40f, 1.08f, 207.0f, 164.0f, 52.0f, true, false);
+        auto evalPt = [&](float zCm, float rCm, int seg, float out[3]) {
+            const float ca = cosA[seg % kSegs];
+            const float sa = sinA[seg % kSegs];
+            for (int k = 0; k < 3; ++k)
+                out[k] = center[k] + axis[k] * (zCm * s) + (right[k] * ca + up[k] * sa) * (rCm * s);
+        };
 
-    // Front star-crimp cap (+axis) and rear center primer fan (-axis).
-    float frontCtr[3], backCtr[3];
-    const float posAxis[3] = { axis[0], axis[1], axis[2] };
-    const float negAxis[3] = { -axis[0], -axis[1], -axis[2] };
-    for (int k = 0; k < 3; ++k) {
-        frontCtr[k] = center[k] + axis[k] * (3.28f * s);
-        backCtr[k] = center[k] + axis[k] * (-3.40f * s);
-    }
-    for (int i = 0; i < kSegs; ++i) {
-        const int j = (i + 1) % kSegs;
-        float f0[3], f1[3], b0[3], b1[3];
-        evalPt(3.40f, 0.66f, i, f0);
-        evalPt(3.40f, 0.66f, j, f1);
-        pushTri(f0, f1, frontCtr, posAxis, 124.0f, 16.0f, 16.0f, false);
+        auto pushBand = [&](float z0, float r0, float z1, float r1, float br, float bg, float bb,
+            bool isBrass, bool ribShade) {
+            const float dz = z1 - z0;
+            const float dr = r1 - r0;
+            for (int i = 0; i < kSegs; ++i) {
+                const int j = (i + 1) % kSegs;
+                float p00[3], p10[3], p01[3], p11[3];
+                evalPt(z0, r0, i, p00);
+                evalPt(z0, r0, j, p10);
+                evalPt(z1, r1, i, p01);
+                evalPt(z1, r1, j, p11);
 
-        evalPt(-3.40f, 0.30f, i, b0);
-        evalPt(-3.40f, 0.30f, j, b1);
-        pushTri(b1, b0, backCtr, negAxis, 220.0f, 224.0f, 230.0f, true);
+                const float aMid = kTwoPi * (static_cast<float>(i) + 0.5f) / static_cast<float>(kSegs);
+                const float cm = std::cos(aMid), sm = std::sin(aMid);
+                float n[3] = {};
+                if (std::fabs(dz) < 1e-4f) {
+                    const float signZ = (dr < 0.0f) ? 1.0f : -1.0f;
+                    for (int k = 0; k < 3; ++k)
+                        n[k] = axis[k] * signZ;
+                } else {
+                    for (int k = 0; k < 3; ++k)
+                        n[k] = (right[k] * cm + up[k] * sm) * dz - axis[k] * dr;
+                    const float nl = Length3(n);
+                    if (nl > 1e-5f) {
+                        n[0] /= nl; n[1] /= nl; n[2] /= nl;
+                    }
+                }
+
+                const float shadeMul = (ribShade && (i & 1)) ? 0.90f : 1.0f;
+                const float rr = br * shadeMul, gg = bg * shadeMul, bl = bb * shadeMul;
+                pushTri(p00, p10, p11, n, rr, gg, bl, isBrass);
+                pushTri(p00, p11, p01, n, rr, gg, bl, isBrass);
+            }
+        };
+
+        const float posAxis[3] = { axis[0], axis[1], axis[2] };
+        const float negAxis[3] = { -axis[0], -axis[1], -axis[2] };
+        if (rs.isShotgunShell) {
+            pushBand(-3.40f, 1.08f, -3.12f, 1.08f, 230.0f, 195.0f, 90.0f, true, false);
+            pushBand(-3.12f, 1.08f, -3.12f, 0.98f, 212.0f, 169.0f, 56.0f, true, false);
+            pushBand(-3.12f, 0.98f, -1.60f, 0.98f, 212.0f, 169.0f, 56.0f, true, false);
+            pushBand(-1.60f, 0.98f, -1.55f, 0.94f, 165.0f, 24.0f, 24.0f, false, false);
+            pushBand(-1.55f, 0.94f, +3.10f, 0.94f, 204.0f, 30.0f, 30.0f, false, true);
+            pushBand(+3.10f, 0.94f, +3.40f, 0.66f, 158.0f, 21.0f, 21.0f, false, true);
+            pushBand(-3.40f, 0.30f, -3.40f, 1.08f, 207.0f, 164.0f, 52.0f, true, false);
+
+            float frontCtr[3], backCtr[3];
+            for (int k = 0; k < 3; ++k) {
+                frontCtr[k] = center[k] + axis[k] * (3.28f * s);
+                backCtr[k] = center[k] + axis[k] * (-3.40f * s);
+            }
+            for (int i = 0; i < kSegs; ++i) {
+                const int j = (i + 1) % kSegs;
+                float f0[3], f1[3], b0[3], b1[3];
+                evalPt(3.40f, 0.66f, i, f0);
+                evalPt(3.40f, 0.66f, j, f1);
+                pushTri(f0, f1, frontCtr, posAxis, 124.0f, 16.0f, 16.0f, false);
+
+                evalPt(-3.40f, 0.30f, i, b0);
+                evalPt(-3.40f, 0.30f, j, b1);
+                pushTri(b1, b0, backCtr, negAxis, 220.0f, 224.0f, 230.0f, true);
+            }
+        } else {
+            // Brass cartridge case + optional copper-jacketed live bullet ogive tip.
+            pushBand(-1.80f, 0.56f, -1.62f, 0.56f, 228.0f, 192.0f, 82.0f, true, false);
+            pushBand(-1.62f, 0.50f, +0.45f, 0.50f, 218.0f, 174.0f, 58.0f, true, false);
+            pushBand(-1.80f, 0.18f, -1.80f, 0.56f, 210.0f, 168.0f, 54.0f, true, false);
+            if (rs.isLiveBullet) {
+                pushBand(+0.45f, 0.48f, +1.15f, 0.34f, 206.0f, 112.0f, 58.0f, true, false);
+                pushBand(+1.15f, 0.34f, +1.55f, 0.08f, 192.0f, 98.0f, 48.0f, true, false);
+            } else {
+                pushBand(+0.45f, 0.50f, +0.45f, 0.25f, 65.0f, 52.0f, 28.0f, false, false);
+            }
+        }
     }
 
     IDirect3DSurface9* bb = nullptr;
@@ -4428,8 +4574,6 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
 
     for (int eye = 0; eye < 2; ++eye) {
         const float* m = (eye == 0) ? g_stereoCacheLeftMatrix : g_stereoCacheRightMatrix;
-        ShellVertex projVerts[256][3];
-        SortTri order[256];
         int visCount = 0;
 
         for (int ti = 0; ti < triCount; ++ti) {
@@ -4479,7 +4623,6 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
             return a.depth > b.depth;
         });
 
-        ShellVertex drawBuf[256 * 3];
         for (int vi = 0; vi < visCount; ++vi) {
             const int ti = order[vi].idx;
             drawBuf[vi * 3 + 0] = projVerts[ti][0];

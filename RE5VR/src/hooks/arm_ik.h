@@ -364,6 +364,10 @@ bool ArmIk_IsOffHandTouchingWeaponLaser(float maxDistCm = 11.0f, float* outDistC
 // bolt, or charging handle so squeezing off-hand grip grabs and racks it.
 bool ArmIk_IsOffHandNearSlide(float* outDistCm = nullptr);
 
+// Spawns a physics-driven ejected round (brass bullet or red 12g shotgun shell) out of
+// the equipped weapon's ejection port.
+void ArmIk_NotifyEjectedRound(int wid, bool isShotgunShell, bool isLiveBullet);
+
 // Checks whether RE5 currently has an active contextual melee prompt (X) on a stunned
 // enemy for the local player AND whether the player's gun hand or weapon barrel is
 // physically colliding with that stunned enemy in 3D world space. Read-only.

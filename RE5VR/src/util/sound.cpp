@@ -243,19 +243,17 @@ BYTE* Synthesise(const char* name, DWORD& outBytes)
         h[nh++] = { 0.040f, 0.48f, 0.0038f };
         h[nh++] = { 0.052f, 0.22f, 0.0030f };
     } else if (_stricmp(name, "slideback") == 0) {
-        // Metallic slide/bolt pull rearward against recoil spring -> crisp rear-stop clack (~95 ms).
-        seconds = 0.095f;
-        direct = 0.34f;
-        taps = 4;
-        r[nr++] = { 480.0f, 3.6f, 0.52f, 0, 0 };
-        r[nr++] = { 1050.0f, 5.4f, 0.68f, 0, 0 };
-        r[nr++] = { 2150.0f, 7.6f, 0.74f, 0, 0 };
-        r[nr++] = { 3550.0f, 9.2f, 0.52f, 0, 0 };
-        r[nr++] = { 5200.0f, 10.5f, 0.24f, 0, 0 };
-        h[nh++] = { 0.000f, 0.26f, 0.0240f };
-        h[nh++] = { 0.022f, 0.96f, 0.0022f };
-        h[nh++] = { 0.027f, 0.68f, 0.0018f };
-        h[nh++] = { 0.036f, 0.24f, 0.0024f };
+        // Clean metallic slide/bolt pull rearward: soft rail whisper followed by a crisp, tight stop click (~75 ms).
+        seconds = 0.075f;
+        direct = 0.22f;
+        taps = 3;
+        r[nr++] = { 620.0f, 3.0f, 0.35f, 0, 0 };
+        r[nr++] = { 1350.0f, 4.5f, 0.55f, 0, 0 };
+        r[nr++] = { 2650.0f, 6.2f, 0.58f, 0, 0 };
+        r[nr++] = { 4100.0f, 7.0f, 0.30f, 0, 0 };
+        h[nh++] = { 0.000f, 0.14f, 0.0180f };
+        h[nh++] = { 0.018f, 0.92f, 0.0014f };
+        h[nh++] = { 0.022f, 0.42f, 0.0011f };
     } else if (_stricmp(name, "shotgunpump") == 0) {
         // Two-stroke pump-action rack: forend latch release -> rear rail glide
         // -> lifter clack -> forward stroke -> heavy lockup slam (~235 ms).
@@ -380,7 +378,7 @@ BYTE* Synthesise(const char* name, DWORD& outBytes)
         if (mag > peak)
             peak = mag;
     }
-    if ((_stricmp(name, "sliderelease") == 0 || _stricmp(name, "slideback") == 0) && peak > 1e-6f) {
+    if (_stricmp(name, "sliderelease") == 0 && peak > 1e-6f) {
         float satPeak = 0.0f;
         for (int i = 0; i < frames; ++i) {
             mix[i] = std::tanh((mix[i] / peak) * 2.4f);
@@ -390,7 +388,9 @@ BYTE* Synthesise(const char* name, DWORD& outBytes)
         }
         peak = satPeak;
     }
-    const float targetLevel = (_stricmp(name, "sliderelease") == 0 || _stricmp(name, "slideback") == 0) ? 31500.0f : 27000.0f;
+    const float targetLevel = (_stricmp(name, "sliderelease") == 0) ? 31500.0f
+        : (_stricmp(name, "slideback") == 0) ? 25500.0f
+        : 27000.0f;
     const float scale = peak > 1e-6f ? targetLevel / peak : 0.0f;
     BYTE* out = buf + 44;
     for (int i = 0; i < frames; ++i) {

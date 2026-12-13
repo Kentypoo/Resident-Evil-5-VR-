@@ -2054,7 +2054,7 @@ bool IsDoorOrChestActionName(const char* actName)
         return false;
     if (ContainsCaseInsensitive(actName, "coop"))
         return false;
-    return ContainsCaseInsensitive(actName, "door_")
+    return ContainsCaseInsensitive(actName, "door")
         || ContainsCaseInsensitive(actName, "open_")
         || ContainsCaseInsensitive(actName, "chest")
         || ContainsCaseInsensitive(actName, "itembox")
@@ -2063,6 +2063,8 @@ bool IsDoorOrChestActionName(const char* actName)
         || ContainsCaseInsensitive(actName, "key")
         || ContainsCaseInsensitive(actName, "unlock")
         || ContainsCaseInsensitive(actName, "lock_")
+        || ContainsCaseInsensitive(actName, "shutter")
+        || ContainsCaseInsensitive(actName, "gate_")
         || ContainsCaseInsensitive(actName, "treasure")
         || ContainsCaseInsensitive(actName, "tresure")
         || ContainsCaseInsensitive(actName, "locker")
@@ -5345,16 +5347,16 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     static unsigned long long s_postTraversalUntil = 0;
     const bool isLadder = IsLadderActionName(actName);
     const bool normalRecoverable = IsNormalRecoverableActionName(actName);
-    if (isLadder || isTraversal || isTp || isAttacked) {
+    const bool doorOrChest1p = IsDoorOrChestActionName(actName) && !g_tpDoorsAndChests.load(std::memory_order_relaxed);
+    if ((isLadder || isTraversal || isTp || isAttacked) && !doorOrChest1p) {
         const unsigned long long until = nowHook + 150ull;
         if (until > s_postTraversalUntil)
             s_postTraversalUntil = until;
-    } else if (normalRecoverable) {
-        // Resume 6DOF roomscale immediately once back in a normal stance after a ladder/door.
+    } else if (normalRecoverable || doorOrChest1p) {
+        // Resume 6DOF roomscale immediately once back in a normal stance or opening a 1P door/chest.
         s_postTraversalUntil = 0;
     }
 
-    const bool doorOrChest1p = IsDoorOrChestActionName(actName) && !g_tpDoorsAndChests.load(std::memory_order_relaxed);
     const bool inCutscene = (!doorOrChest1p && (nowHook - g_lastPlayerHeadMs >= kHookQuietMs))
         || !g_keepCameraOnHead.load(std::memory_order_relaxed)
         || isTraversal || isTp || isAttacked || (nowHook < s_postTraversalUntil)
@@ -5474,7 +5476,11 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         if (haveHeadYawNow) {
             if (s_prevHeadYawValid) {
                 const float dYawDeg = std::fabs(WrapDeg180(curHeadYawDeg - s_prevHeadYawDeg));
-                if (dYawDeg > 2.2f && stepSq > (2.2f * 2.2f))
+                const float stepCm = std::sqrt(stepSq);
+                // OVRAS Space Turn rotates head yaw in lockstep with translating the tracking
+                // origin around a virtual pivot; catch slow/medium smooth turns too so they
+                // never inject fake walking offsets that fight bodyFollowsHead.
+                if ((dYawDeg > 0.45f && stepCm > 0.35f) || (dYawDeg > 1.2f && stepCm > 0.15f))
                     spaceTurnArtifact = true;
             }
             s_prevHeadYawDeg = curHeadYawDeg;

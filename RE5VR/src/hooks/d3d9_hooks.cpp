@@ -51,7 +51,10 @@ namespace {
 // since Windows XP/Vista; 0 = QueryInterface). Verified against the
 // IDirect3D9 / IDirect3DDevice9 declaration order in d3d9.h.
 constexpr size_t kIDirect3D9_CreateDevice = 16;
+constexpr size_t kIDirect3DDevice9_CreateTexture = 23;
 constexpr size_t kIDirect3DDevice9_EndScene = 42;
+constexpr size_t kIDirect3DTexture9_LockRect = 19;
+constexpr size_t kIDirect3DTexture9_UnlockRect = 20;
 
 void* VTableEntry(void* pInterface, size_t index)
 {
@@ -202,6 +205,170 @@ typedef HRESULT(WINAPI* EndScene_t)(IDirect3DDevice9* This);
 
 EndScene_t oEndScene = nullptr;
 UINT64 g_frameCounter = 0;
+
+// ---- Inventory button prompt patch (LT -> RG in mes_tex) ----------------
+typedef HRESULT(WINAPI* CreateTexture_t)(IDirect3DDevice9* This, UINT Width, UINT Height, UINT Levels,
+    DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DTexture9** ppTexture, HANDLE* pSharedHandle);
+typedef HRESULT(WINAPI* TexLockRect_t)(IDirect3DTexture9* This, UINT Level, D3DLOCKED_RECT* pLockedRect,
+    const RECT* pRect, DWORD Flags);
+typedef HRESULT(WINAPI* TexUnlockRect_t)(IDirect3DTexture9* This, UINT Level);
+
+CreateTexture_t oCreateTexture = nullptr;
+TexLockRect_t oTexLockRect = nullptr;
+TexUnlockRect_t oTexUnlockRect = nullptr;
+bool g_texVtableHooked = false;
+SRWLOCK g_mesTexLock = SRWLOCK_INIT;
+struct TrackedMesTex {
+    IDirect3DTexture9* tex = nullptr;
+    void* pBits = nullptr;
+    int pitch = 0;
+    bool patched = false;
+};
+TrackedMesTex g_trackedMesTex[8] = {};
+
+TrackedMesTex* FindTrackedMesTex(IDirect3DTexture9* tex)
+{
+    for (TrackedMesTex& e : g_trackedMesTex) {
+        if (e.tex == tex)
+            return &e;
+    }
+    return nullptr;
+}
+
+void TryPatchMesTexLtToRg(TrackedMesTex& entry)
+{
+    if (entry.patched || !entry.pBits || entry.pitch < 1024 * 4)
+        return;
+    BYTE* base = static_cast<BYTE*>(entry.pBits);
+    const auto pxAt = [&](int x, int y) -> DWORD {
+        return *reinterpret_cast<const DWORD*>(base + y * entry.pitch + x * 4);
+    };
+    // Verify unique mes_tex signature pixels inside the "LT" glyph (1024x256 A8R8G8B8).
+    if (pxAt(17, 136) != 0xFF313131u || pxAt(17, 148) != 0xFF383838u
+        || pxAt(27, 135) != 0xFF2D2D2Du || pxAt(27, 144) != 0xFFB2B2B2u)
+        return;
+
+    // Erase original "LT" glyphs inside x=15..29, y=134..148 using column x=13's metallic gradient.
+    for (int y = 134; y <= 148; ++y) {
+        DWORD* row = reinterpret_cast<DWORD*>(base + y * entry.pitch);
+        const DWORD bg = row[13];
+        for (int x = 15; x <= 29; ++x)
+            row[x] = bg;
+    }
+
+    // Draw crisp 7x14 "R" (x=15..21) and "G" (x=23..29) matching Capcom's button font weight.
+    static const char* const kGlyphR[14] = {
+        "######.",
+        "#######",
+        "##...##",
+        "##...##",
+        "##...##",
+        "##..###",
+        "######.",
+        "#####..",
+        "##..##.",
+        "##...##",
+        "##...##",
+        "##...##",
+        "##...##",
+        "##...##"
+    };
+    static const char* const kGlyphG[14] = {
+        ".#####.",
+        "#######",
+        "##...##",
+        "##.....",
+        "##.....",
+        "##.....",
+        "##..###",
+        "##..###",
+        "##...##",
+        "##...##",
+        "##...##",
+        "##...##",
+        "#######",
+        ".#####."
+    };
+
+    constexpr DWORD kInk = 0xFF2E2E2Eu;
+    for (int r = 0; r < 14; ++r) {
+        DWORD* row = reinterpret_cast<DWORD*>(base + (135 + r) * entry.pitch);
+        for (int c = 0; c < 7; ++c) {
+            if (kGlyphR[r][c] == '#')
+                row[15 + c] = kInk;
+            if (kGlyphG[r][c] == '#')
+                row[23 + c] = kInk;
+        }
+    }
+    entry.patched = true;
+    Log_Printf("HUD: patched CoreResource mes_tex inventory icon LT -> RG");
+}
+
+HRESULT WINAPI hkTexLockRect(IDirect3DTexture9* This, UINT Level, D3DLOCKED_RECT* pLockedRect,
+    const RECT* pRect, DWORD Flags)
+{
+    const HRESULT hr = oTexLockRect(This, Level, pLockedRect, pRect, Flags);
+    if (SUCCEEDED(hr) && Level == 0 && pLockedRect && pLockedRect->pBits && !pRect) {
+        AcquireSRWLockExclusive(&g_mesTexLock);
+        if (TrackedMesTex* e = FindTrackedMesTex(This)) {
+            e->pBits = pLockedRect->pBits;
+            e->pitch = pLockedRect->Pitch;
+        }
+        ReleaseSRWLockExclusive(&g_mesTexLock);
+    }
+    return hr;
+}
+
+HRESULT WINAPI hkTexUnlockRect(IDirect3DTexture9* This, UINT Level)
+{
+    if (Level == 0) {
+        AcquireSRWLockExclusive(&g_mesTexLock);
+        if (TrackedMesTex* e = FindTrackedMesTex(This)) {
+            if (e->pBits)
+                TryPatchMesTexLtToRg(*e);
+            e->pBits = nullptr;
+            e->pitch = 0;
+        }
+        ReleaseSRWLockExclusive(&g_mesTexLock);
+    }
+    return oTexUnlockRect(This, Level);
+}
+
+HRESULT WINAPI hkCreateTexture(IDirect3DDevice9* This, UINT Width, UINT Height, UINT Levels,
+    DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DTexture9** ppTexture, HANDLE* pSharedHandle)
+{
+    const HRESULT hr = oCreateTexture(This, Width, Height, Levels, Usage, Format, Pool, ppTexture, pSharedHandle);
+    if (SUCCEEDED(hr) && Width == 1024 && Height == 256 && Format == D3DFMT_A8R8G8B8 && ppTexture && *ppTexture) {
+        AcquireSRWLockExclusive(&g_mesTexLock);
+        if (!g_texVtableHooked) {
+            void* pLock = VTableEntry(*ppTexture, kIDirect3DTexture9_LockRect);
+            void* pUnlock = VTableEntry(*ppTexture, kIDirect3DTexture9_UnlockRect);
+            if (MH_CreateHook(pLock, reinterpret_cast<void*>(&hkTexLockRect), reinterpret_cast<void**>(&oTexLockRect)) == MH_OK
+                && MH_CreateHook(pUnlock, reinterpret_cast<void*>(&hkTexUnlockRect), reinterpret_cast<void**>(&oTexUnlockRect)) == MH_OK) {
+                MH_EnableHook(pLock);
+                MH_EnableHook(pUnlock);
+                g_texVtableHooked = true;
+            }
+        }
+        TrackedMesTex* slot = FindTrackedMesTex(*ppTexture);
+        if (!slot) {
+            for (TrackedMesTex& e : g_trackedMesTex) {
+                if (!e.tex) {
+                    slot = &e;
+                    break;
+                }
+            }
+            if (!slot)
+                slot = &g_trackedMesTex[0];
+        }
+        slot->tex = *ppTexture;
+        slot->pBits = nullptr;
+        slot->pitch = 0;
+        slot->patched = false;
+        ReleaseSRWLockExclusive(&g_mesTexLock);
+    }
+    return hr;
+}
 
 #if RE5VR_DIAGNOSTICS
 struct DebugVertex {
@@ -698,6 +865,12 @@ void Hooks_OnDeviceCreated(IDirect3DDevice9* pDevice)
     if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
         st = MH_QueueEnableHook(pSetGammaRamp);
     Log_Printf("Hooks_OnDeviceCreated: SetGammaRamp hook queued -> %d", static_cast<int>(st));
+
+    void* pCreateTexture = VTableEntry(pDevice, kIDirect3DDevice9_CreateTexture);
+    st = MH_CreateHook(pCreateTexture, reinterpret_cast<void*>(&hkCreateTexture), reinterpret_cast<void**>(&oCreateTexture));
+    if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+        st = MH_QueueEnableHook(pCreateTexture);
+    Log_Printf("Hooks_OnDeviceCreated: CreateTexture hook queued -> %d", static_cast<int>(st));
 
     ConstantProbe_Install(pDevice);
 #if RE5VR_DIAGNOSTICS

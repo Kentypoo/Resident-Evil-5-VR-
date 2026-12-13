@@ -59,6 +59,8 @@ void StereoTest_SetSuppressed(bool suppressed);
 // Render VR-only 3D overlays (e.g. a shotgun shell held in the off-hand) directly
 // onto the backbuffer in both eye views right before Present / ComposeTheatre.
 void StereoTest_DrawOverlays(IDirect3DDevice9* pDevice);
+void StereoTest_SpawnEjectedRound(const float pos[3], const float vel[3], const float axis[3],
+    float upm, bool isShotgunShell, bool isLiveBullet);
 bool StereoTest_IsOverlayDrawing();
 
 // Directly forces dual-rendering on/off, bypassing the F8 hotkey. Used by

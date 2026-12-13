@@ -322,6 +322,8 @@ void SetWeaponShotgunNeedsPump(unsigned char* key, bool needs)
 std::atomic<bool> g_slideLockedBack{ false };
 std::atomic<bool> g_mp5BoltLocked{ false };
 std::atomic<bool> g_shotgunNeedsPump{ false };
+std::atomic<float> g_shotgunPumpFrac{ 0.0f };
+std::atomic<bool> g_shotgunPumping{ false };
 std::atomic<bool> g_aimTriggerHeld{ false };
 std::atomic<unsigned long long> g_shotgunPumpAnimStartMs{ 0 };
 std::atomic<float> g_slideRackFrac{ 0.0f };
@@ -1813,13 +1815,13 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             sideOffset = l[0] * offSideSign;
         }
 
-        const bool cupAutoIn = isCuppedPistol && tracked && dist > 0.01f && dist < 0.068f
-            && sideOffset > 0.005f && sideOffset < 0.055f
+        const bool cupAutoIn = isCuppedPistol && tracked && dist > 0.01f && dist < 0.092f
+            && sideOffset > 0.005f && sideOffset < 0.081f
             && l[1] > -0.060f && l[1] < 0.005f
             && l[2] > -0.040f && l[2] < 0.030f
             && fwdDot > 0.0f && upDot > -0.35f;
-        const bool cupAutoStay = isCuppedPistol && tracked && dist < 0.088f
-            && sideOffset > -0.015f && sideOffset < 0.075f
+        const bool cupAutoStay = isCuppedPistol && tracked && dist < 0.112f
+            && sideOffset > -0.015f && sideOffset < 0.102f
             && l[1] > -0.080f && l[1] < 0.020f
             && l[2] > -0.060f && l[2] < 0.048f
             && fwdDot > -0.15f;
@@ -1836,7 +1838,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         static float s_rackPeakFrac = 0.0f;
 
         if (!s_racking && gripNow && !s_wasGrip
-            && settings.manualReload && IsMagazineWeapon(gripInfo.weaponId)
+            && settings.realisticReload && IsMagazineWeapon(gripInfo.weaponId)
             && tracked && dist > 0.01f
             && !g_magInHand && !g_shellInHand && !g_reloadCarrying && !g_knifeLatched
             && !PartnerCollisionPatch_IsOffHandGrabbingProp()) {
@@ -1861,7 +1863,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         }
 
         if (s_racking) {
-            const bool abortRack = !settings.manualReload || !gripNow || !tracked
+            const bool abortRack = !settings.realisticReload || !gripNow || !tracked
                 || dist > 0.36f || gripInfo.weaponId != s_rackWid
                 || g_magInHand || g_shellInHand || g_reloadCarrying || g_knifeLatched;
             if (!abortRack) {
@@ -1883,6 +1885,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             && (!gripInfo.equippedOwner || !mag.owner || mag.owner == gripInfo.equippedOwner)) {
                             unsigned char* magKey = mag.owner ? mag.owner : mag.mag;
                             if (mag.loaded > 0) {
+                                ArmIk_NotifyEjectedRound(s_rackWid, false, true);
                                 const int afterLoaded = mag.loaded - 1;
                                 Ammo_SetLoadedFor(mag.mag, afterLoaded);
                                 g_lastSlideEjectMs.store(GetTickCount64(), std::memory_order_release);
@@ -1916,7 +1919,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 } else {
                     const float overFrac = 1.0f + std::clamp(pullM / 0.035f, 0.0f, 0.25f);
                     g_slideRackFrac.store(overFrac, std::memory_order_release);
-                    if (!s_rackHitRear && (pullM >= 0.018f || (s_rackWid == 0x13 && pullM <= -0.018f))) {
+                    if (!s_rackHitRear && (pullM >= 0.015f || (s_rackWid == 0x13 && pullM <= -0.015f))) {
                         s_rackHitRear = true;
                         XrInput_Pulse(oi, 0.55f, 0.025f);
                     }
@@ -1940,14 +1943,16 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         Log_Printf("SlideRack: slingshot/slap released slide/bolt (%d of %d chambered, wid=0x%02X)",
                             validMag ? mag.loaded : 0, validMag ? mag.capacity : 0, s_rackWid & 0xFF);
                     }
-                } else if (!s_rackStartedLocked && (s_rackHitRear || s_rackPeakFrac >= 0.30f)) {
+                } else if (!s_rackStartedLocked && (s_rackHitRear || s_rackPeakFrac >= 0.08f)) {
                     if (!g_slideLockedBack.load(std::memory_order_acquire)
                         && !g_mp5BoltLocked.load(std::memory_order_acquire)) {
                         g_slideSnapSerial.fetch_add(1, std::memory_order_release);
-                        if (settings.reloadSounds)
-                            Sound_Play("sliderelease");
-                        XrInput_Pulse(gi, 0.75f, 0.045f);
-                        XrInput_Pulse(oi, 0.35f, 0.025f);
+                        if (s_rackHitRear || s_rackPeakFrac >= 0.30f) {
+                            if (settings.reloadSounds)
+                                Sound_Play("sliderelease");
+                            XrInput_Pulse(gi, 0.75f, 0.045f);
+                            XrInput_Pulse(oi, 0.35f, 0.025f);
+                        }
                     }
                 }
                 s_racking = false;
@@ -1969,9 +1974,10 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             && ((gripInfo.kind == ArmIkWeaponGrip::Forward || gripInfo.kind == ArmIkWeaponGrip::TopHandle)
                 && g_twoHandCupped);
         const bool clickingLaser = touchingLaserForSwitch && (off.trigger > 0.5f);
+        const bool anyManualReload = settings.manualReload || settings.realisticReload;
         const bool twoHandBlocked = !settings.twoHanded || !tracked || s_racking || g_reloadCarrying
             || g_magInHand || g_shellInHand || g_knifeLatched
-            || (settings.manualReload && g_magOutAt != 0)
+            || (anyManualReload && g_magOutAt != 0)
             || gripInfo.kind == ArmIkWeaponGrip::None
             || PartnerCollisionPatch_IsOffHandGrabbingProp()
             || clickingLaser;
@@ -2047,32 +2053,92 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         if ((s_held || s_racking) && !g_knifeLatched && !(isFrameController && hand[kRight].bumper))
             pad.wButtons &= ~static_cast<WORD>(XINPUT_GAMEPAD_LEFT_SHOULDER);
 
-        if (settings.manualReload && IsPumpShotgun(gripInfo.weaponId)
+        static bool s_pumping = false;
+        static float s_pumpStartAlongM = 0.0f;
+        static bool s_pumpHitRear = false;
+        if (settings.manualPumpShotgun && IsPumpShotgun(gripInfo.weaponId)
             && g_shotgunNeedsPump.load(std::memory_order_acquire)
-            && gripNow && !s_wasGrip && tracked && !g_magInHand && !g_reloadCarrying
+            && tracked && gripNow && !g_magInHand && !g_shellInHand && !g_reloadCarrying && !g_knifeLatched
             && !PartnerCollisionPatch_IsOffHandGrabbingProp() && dist > 0.01f) {
-            float lPump[3];
-            for (int r = 0; r < 3; ++r)
-                lPump[r] = R[r * 3] * d[0] + R[r * 3 + 1] * d[1] + R[r * 3 + 2] * d[2];
             const bool onForend = s_held
-                || (lPump[2] >= 0.08f && lPump[2] <= 0.60f
-                    && std::sqrt(lPump[0] * lPump[0] + lPump[1] * lPump[1]) < 0.18f);
-            if (onForend) {
-                AmmoSlot curMag;
-                if (Ammo_Held(curMag) && curMag.loaded > 0
-                    && (!gripInfo.equippedOwner || !curMag.owner || curMag.owner == gripInfo.equippedOwner)) {
-                    unsigned char* magKey = curMag.owner ? curMag.owner : curMag.mag;
-                    g_shotgunNeedsPump.store(false, std::memory_order_release);
-                    SetWeaponShotgunNeedsPump(magKey, false);
-                    g_shotgunPumpAnimStartMs.store(GetTickCount64(), std::memory_order_release);
+                || (!s_wasGrip && along >= 0.08f && along <= 0.65f && lateral < 0.22f);
+            if (!s_pumping && onForend) {
+                s_pumping = true;
+                s_pumpStartAlongM = along;
+                s_pumpHitRear = false;
+                g_shotgunPumping.store(true, std::memory_order_release);
+                g_shotgunPumpFrac.store(0.0f, std::memory_order_release);
+                XrInput_Pulse(oi, 0.30f, 0.02f);
+            }
+            if (s_pumping) {
+                if (!s_pumpHitRear && along > s_pumpStartAlongM)
+                    s_pumpStartAlongM = along;
+                const float pumpPullM = s_pumpStartAlongM - along;
+                const float pumpFrac = std::clamp(pumpPullM / 0.095f, 0.0f, 1.0f);
+                g_shotgunPumpFrac.store(pumpFrac, std::memory_order_release);
+                if (!s_pumpHitRear && pumpFrac >= 0.72f) {
+                    s_pumpHitRear = true;
                     if (settings.reloadSounds)
-                        Sound_Play("shotgunpump");
-                    XrInput_Pulse(oi, 0.9f, 0.06f);
-                    XrInput_Pulse(gi, 0.8f, 0.06f);
-                    Log_Printf("Reload: shotgun pumped (%d of %d ready)", curMag.loaded, curMag.capacity);
-                } else {
-                    XrInput_Pulse(oi, 0.25f, 0.02f);
-                    Log_Printf("Reload: shotgun empty - load a shell before pumping");
+                        Sound_Play("slideback");
+                    XrInput_Pulse(oi, 0.72f, 0.04f);
+                    XrInput_Pulse(gi, 0.55f, 0.03f);
+                    ArmIk_NotifyEjectedRound(gripInfo.weaponId, true, false);
+                } else if (s_pumpHitRear && pumpFrac <= 0.25f) {
+                    AmmoSlot curMag;
+                    if (Ammo_Held(curMag) && curMag.loaded > 0
+                        && (!gripInfo.equippedOwner || !curMag.owner || curMag.owner == gripInfo.equippedOwner)) {
+                        unsigned char* magKey = curMag.owner ? curMag.owner : curMag.mag;
+                        g_shotgunNeedsPump.store(false, std::memory_order_release);
+                        SetWeaponShotgunNeedsPump(magKey, false);
+                        if (settings.reloadSounds)
+                            Sound_Play("sliderelease");
+                        XrInput_Pulse(oi, 0.90f, 0.055f);
+                        XrInput_Pulse(gi, 0.78f, 0.05f);
+                        Log_Printf("Reload: shotgun pumped manually (%d of %d ready)", curMag.loaded, curMag.capacity);
+                    } else {
+                        XrInput_Pulse(oi, 0.25f, 0.02f);
+                        Log_Printf("Reload: shotgun empty - load a shell before pumping");
+                    }
+                    s_pumping = false;
+                    s_pumpHitRear = false;
+                    g_shotgunPumping.store(false, std::memory_order_release);
+                    g_shotgunPumpFrac.store(0.0f, std::memory_order_release);
+                }
+            }
+        } else {
+            if (s_pumping) {
+                s_pumping = false;
+                s_pumpHitRear = false;
+                g_shotgunPumping.store(false, std::memory_order_release);
+                g_shotgunPumpFrac.store(0.0f, std::memory_order_release);
+            }
+            if (anyManualReload && !settings.manualPumpShotgun && IsPumpShotgun(gripInfo.weaponId)
+                && g_shotgunNeedsPump.load(std::memory_order_acquire)
+                && gripNow && !s_wasGrip && tracked && !g_magInHand && !g_reloadCarrying
+                && !PartnerCollisionPatch_IsOffHandGrabbingProp() && dist > 0.01f) {
+                float lPump[3];
+                for (int r = 0; r < 3; ++r)
+                    lPump[r] = R[r * 3] * d[0] + R[r * 3 + 1] * d[1] + R[r * 3 + 2] * d[2];
+                const bool onForend = s_held
+                    || (lPump[2] >= 0.08f && lPump[2] <= 0.60f
+                        && std::sqrt(lPump[0] * lPump[0] + lPump[1] * lPump[1]) < 0.18f);
+                if (onForend) {
+                    AmmoSlot curMag;
+                    if (Ammo_Held(curMag) && curMag.loaded > 0
+                        && (!gripInfo.equippedOwner || !curMag.owner || curMag.owner == gripInfo.equippedOwner)) {
+                        unsigned char* magKey = curMag.owner ? curMag.owner : curMag.mag;
+                        g_shotgunNeedsPump.store(false, std::memory_order_release);
+                        SetWeaponShotgunNeedsPump(magKey, false);
+                        g_shotgunPumpAnimStartMs.store(GetTickCount64(), std::memory_order_release);
+                        if (settings.reloadSounds)
+                            Sound_Play("shotgunpump");
+                        XrInput_Pulse(oi, 0.9f, 0.06f);
+                        XrInput_Pulse(gi, 0.8f, 0.06f);
+                        Log_Printf("Reload: shotgun pumped (%d of %d ready)", curMag.loaded, curMag.capacity);
+                    } else {
+                        XrInput_Pulse(oi, 0.25f, 0.02f);
+                        Log_Printf("Reload: shotgun empty - load a shell before pumping");
+                    }
                 }
             }
         }
@@ -2726,7 +2792,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         // as it was. An abandoned reload should cost you the time it wasted and
         // nothing else.
         static bool s_shellMode = false;
-        if (settings.manualReload && haveHead && handPose[gunIdx].tracked && handPose[offIdx].tracked) {
+        const bool anyBeltReload = settings.manualReload || settings.realisticReload;
+        if (anyBeltReload && haveHead && handPose[gunIdx].tracked && handPose[offIdx].tracked) {
             // The belt, measured against the head like every other zone here,
             // so leaning forward brings the pouch to meet your hand.
             constexpr float kPouchUp = -0.35f;
@@ -3386,10 +3453,11 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     //
     // Only while aiming. Away from the sights A is the action button - a door,
     // a ladder, a partner - and none of that changes because the mod reloads.
-    if (settings.manualReload) {
+    if (settings.manualReload || settings.realisticReload || settings.manualPumpShotgun) {
         static bool s_wasReloadPress = false;
         static ULONGLONG s_askUntil = 0;
         const ULONGLONG nowPad = GetTickCount64();
+        const bool beltReloadOn = settings.manualReload || settings.realisticReload;
         bool ejectedThisFrame = false;
         {
             const ArmIkWeaponGripInfo curGrip = ArmIk_GetWeaponGripInfo();
@@ -3414,12 +3482,12 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         st->slideLocked = false;
                         st->savedRounds = 0;
                     }
-                    if (st && st->magOut)
+                    if (beltReloadOn && st && st->magOut)
                         SetMagOut(nowPad, curMag.mag, curGrip.weaponId, false);
                     else
                         ClearMagOut();
 
-                    if (IsMagazineWeapon(curGrip.weaponId)) {
+                    if (beltReloadOn && IsMagazineWeapon(curGrip.weaponId)) {
                         const bool sl = (st && st->slideLocked);
                         if (curGrip.weaponId == 0x13) {
                             g_slideLockedBack.store(false, std::memory_order_release);
@@ -3436,7 +3504,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         g_mp5BoltLocked.store(false, std::memory_order_release);
                     }
                     if (IsPumpShotgun(curGrip.weaponId)) {
-                        const bool needPump = (st && st->shotgunNeedsPump) || curMag.loaded == 0;
+                        const bool needPump = (st && st->shotgunNeedsPump)
+                            || (beltReloadOn && curMag.loaded == 0);
                         if (needPump)
                             SetWeaponShotgunNeedsPump(curMagKey, true);
                         g_shotgunNeedsPump.store(needPump, std::memory_order_release);
@@ -3446,7 +3515,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 } else {
                     if (g_magOutAt != 0 && g_magOutMag && curMag.mag != g_magOutMag)
                         ClearMagOut();
-                    if (!g_slideLockedBack.load(std::memory_order_relaxed)
+                    if (beltReloadOn && !g_slideLockedBack.load(std::memory_order_relaxed)
                         && !g_mp5BoltLocked.load(std::memory_order_relaxed)
                         && g_prevTrackedMagLoaded > 0 && curMag.loaded == 0 && !g_gameReloading) {
                         if (!g_magOutAt) {
@@ -3468,13 +3537,16 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             }
                         }
                     }
+                    const bool shotPumpTriggered = settings.manualPumpShotgun
+                        ? (g_prevTrackedMagLoaded > curMag.loaded && curMag.loaded >= 0)
+                        : (beltReloadOn && g_prevTrackedMagLoaded > 0 && curMag.loaded == 0);
                     if (IsPumpShotgun(curGrip.weaponId)
                         && !g_shotgunNeedsPump.load(std::memory_order_relaxed)
-                        && g_prevTrackedMagLoaded > 0 && curMag.loaded == 0 && !g_gameReloading) {
+                        && shotPumpTriggered && !g_gameReloading) {
                         g_shotgunNeedsPump.store(true, std::memory_order_release);
                         SetWeaponShotgunNeedsPump(curMagKey, true);
-                        Log_Printf("Reload: shotgun empty (0 of %d, wid 0x%02X) - waiting for shell + left-grip pump",
-                            curMag.capacity, curGrip.weaponId);
+                        Log_Printf("Reload: shotgun needs manual pump (%d of %d, wid 0x%02X)",
+                            curMag.loaded, curMag.capacity, curGrip.weaponId);
                     }
                 }
                 if (st && !g_gameReloading)
@@ -3509,7 +3581,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         }
         const bool aiming = pad.bLeftTrigger > 128;
         const bool pressed = (pad.wButtons & XINPUT_GAMEPAD_A) != 0;
-        if (aiming && isGun) {
+        if (beltReloadOn && aiming && isGun) {
             pad.wButtons &= ~static_cast<WORD>(XINPUT_GAMEPAD_A);
             if (pressed && !s_wasReloadPress) {
                 AmmoSlot mag;
@@ -3659,7 +3731,10 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             const bool shotgunUnpumped = IsPumpShotgun(gripInfo.weaponId)
                 && g_shotgunNeedsPump.load(std::memory_order_acquire);
             const bool canFireChambered = IsMagazineWeapon(gripInfo.weaponId) && !empty && !slideHeld;
-            const bool blockTrigger = empty || slideHeld || shotgunUnpumped || (g_magOutAt != 0 && !canFireChambered);
+            const bool emptyBlock = beltReloadOn && empty;
+            const bool slideBlock = beltReloadOn && slideHeld;
+            const bool magOutBlock = beltReloadOn && (g_magOutAt != 0 && !canFireChambered);
+            const bool blockTrigger = emptyBlock || slideBlock || shotgunUnpumped || magOutBlock;
             static bool s_wasDryPull = false;
             static ULONGLONG s_clickAgain = 0;
             if (blockTrigger && aiming) {
@@ -3679,7 +3754,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 s_wasDryPull = false;
             }
             const bool onlyChambered = IsMagazineWeapon(gripInfo.weaponId) && mag.loaded <= 1;
-            if (haveMag && mag.loaded > 0 && !onlyChambered && g_magOutAt && !ejectedThisFrame) {
+            if (beltReloadOn && haveMag && mag.loaded > 0 && !onlyChambered && g_magOutAt && !ejectedThisFrame) {
                 unsigned char* magKey = mag.owner ? mag.owner : mag.mag;
                 SetWeaponMagOut(magKey, false, mag.loaded);
                 SetWeaponSlideLocked(magKey, false);
@@ -3710,6 +3785,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         }
         g_mp5BoltLocked.store(false, std::memory_order_release);
         g_shotgunNeedsPump.store(false, std::memory_order_release);
+        g_shotgunPumpFrac.store(0.0f, std::memory_order_release);
+        g_shotgunPumping.store(false, std::memory_order_release);
         g_shotgunPumpAnimStartMs.store(0, std::memory_order_release);
         g_slideRacking.store(false, std::memory_order_release);
         g_slideRackSlap.store(false, std::memory_order_release);
@@ -3847,6 +3924,16 @@ bool XrInput_ShotgunNeedsPump()
     return g_shotgunNeedsPump.load(std::memory_order_acquire);
 }
 
+float XrInput_ShotgunPumpFrac()
+{
+    return g_shotgunPumpFrac.load(std::memory_order_acquire);
+}
+
+bool XrInput_IsShotgunPumping()
+{
+    return g_shotgunPumping.load(std::memory_order_acquire);
+}
+
 bool XrInput_IsAimHeld()
 {
     return g_aimTriggerHeld.load(std::memory_order_acquire);
@@ -3895,6 +3982,7 @@ bool XrInput_IsOffHandWorldGrabHeld()
     if (!settings.enabled)
         return false;
     if (g_twoHandHeld || g_slideRacking.load(std::memory_order_relaxed)
+        || g_shotgunPumping.load(std::memory_order_relaxed)
         || g_reloadCarrying || g_knifeLatched || g_magInHand || g_shellInHand)
         return false;
     const int offIdx = XrInput_GunHandIsLeft() ? 1 : 0;

@@ -283,6 +283,8 @@ XrInputSettings MakeNoMotionXrSettings(const XrInputSettings& src, bool gamepadM
     xr.gunBashEnemies = false;
     xr.wristInventory = false;
     xr.manualReload = false;
+    xr.realisticReload = false;
+    xr.manualPumpShotgun = false;
     xr.stickPitch = true;
     return xr;
 }
@@ -543,6 +545,8 @@ void ApplySettings(const AllSettings& in)
     X("VR", "MenuLaser", xrInput.menuLaser)                          \
     X("VR", "WristInventory", xrInput.wristInventory)                \
     X("VR", "ManualReload", xrInput.manualReload)                    \
+    X("VR", "RealisticReload", xrInput.realisticReload)              \
+    X("VR", "ManualPumpShotgun", xrInput.manualPumpShotgun)          \
     X("VR", "ReloadKeepsRounds", xrInput.reloadKeepsRounds)          \
     X("VR", "MagazineBone", xrInput.magazineBone)                    \
     X("VR", "MagazineWithBone", xrInput.magazineWithBone)            \
@@ -2184,12 +2188,19 @@ void DrawVrTab(AllSettings& s, bool& changed)
                            "0.09 suits Arms.");
             }
         }
-        changed |= ImGui::Checkbox("Reload by hand", &s.xrInput.manualReload);
+        changed |= ImGui::Checkbox("Manual Reloading Without Charging", &s.xrInput.manualReload);
         HelpMarker("Reach to your belt on your support side and squeeze the grip: the magazine drops and a "
-                   "fresh one is in your hand. Bring that hand to the weapon and it goes in, with as much as "
-                   "you are carrying. Take your hand away and it is racked. The gun is empty in between, and "
-                   "letting go before the magazine arrives puts the old one back.");
-        ImGui::BeginDisabled(!s.xrInput.manualReload);
+                   "fresh one is in your hand. Bring that hand to the weapon and press reload (A) while aiming "
+                   "to release the slide/bolt without physically grabbing and pulling the slide or charging handle.");
+        changed |= ImGui::Checkbox("Realistic Reloading", &s.xrInput.realisticReload);
+        HelpMarker("Full physical reloading: belt magazine swaps plus physically grabbing and racking slides, "
+                   "bolts, and charging handles with your support hand (ejecting live rounds and slingshotting "
+                   "or MP5-slapping locked bolts forward).");
+        changed |= ImGui::Checkbox("Manual Pump Shotgun", &s.xrInput.manualPumpShotgun);
+        HelpMarker("Require physically pumping the forend back and forward with your support hand after every "
+                   "shot on pump shotguns (Ithaca M37 / M3), ejecting a spent shell on the rear stroke.");
+        const bool anyReloadMode = s.xrInput.manualReload || s.xrInput.realisticReload || s.xrInput.manualPumpShotgun;
+        ImGui::BeginDisabled(!anyReloadMode);
         {
             static const char* const kMagModes[] = {
                 "Arcade style - save current ammo",

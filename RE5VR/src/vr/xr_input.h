@@ -386,6 +386,12 @@ struct XrInputSettings {
     // things people install a VR mod FOR, and leaving it off meant it was
     // only found by people who read every checkbox.
     bool manualReload = true;
+    // Realistic physical slide, bolt & charging-handle racking (with live round
+    // ejection and slingshot/slap chambering) in addition to belt magazine reloads.
+    bool realisticReload = true;
+    // Physical 1:1 left-hand pump-action racking after every pump-shotgun shot,
+    // ejecting the spent 12-gauge shell and chambering the next round.
+    bool manualPumpShotgun = true;
     // What was still in the magazine when it left. RE5 keeps spare
     // ammunition as one pool rather than as separate magazines, so putting
     // those rounds back is the honest sum and reloading early costs nothing.
@@ -606,6 +612,8 @@ unsigned long long XrInput_LastShotMs();
 bool XrInput_IsSlideLockedBack();
 bool XrInput_Mp5BoltLocked();
 bool XrInput_ShotgunNeedsPump();
+float XrInput_ShotgunPumpFrac();
+bool XrInput_IsShotgunPumping();
 bool XrInput_IsAimHeld();
 unsigned long long XrInput_ShotgunPumpAnimStartMs();
 // Monotonic counter incremented only when a magazine is freshly ejected/dropped,
