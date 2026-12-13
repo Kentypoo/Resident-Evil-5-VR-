@@ -153,6 +153,14 @@ XrSpace g_trackerSpace[kTrackerRoleCount] = {};
 XrHandPose g_trackerPoseState[kTrackerRoleCount] = {};
 
 SRWLOCK g_lock = SRWLOCK_INIT;
+struct PendingHaptic {
+    bool pending = false;
+    float amp = 0.0f;
+    float sec = 0.0f;
+};
+SRWLOCK g_hapticLock = SRWLOCK_INIT;
+PendingHaptic g_pendingHaptic[2] = {};
+ULONGLONG g_hapticStopAtMs[2] = {};
 XrInputSettings g_settings;
 XINPUT_GAMEPAD g_pad = {};
 ULONGLONG g_padMs = 0; // when the pad below was last filled in
@@ -1003,18 +1011,19 @@ void XrInput_Pulse(int hand, float amplitude, float seconds)
         return;
     if (amplitude <= 0.0f)
         return;
-    if (amplitude > 1.0f)
-        amplitude = 1.0f;
-    if (seconds < 0.01f)
-        seconds = 0.01f;
-    XrHapticVibration v = { XR_TYPE_HAPTIC_VIBRATION };
-    v.amplitude = amplitude;
-    v.duration = static_cast<XrDuration>(seconds * 1e9);
-    v.frequency = XR_FREQUENCY_UNSPECIFIED;
-    XrHapticActionInfo info = { XR_TYPE_HAPTIC_ACTION_INFO };
-    info.action = g_haptic;
-    info.subactionPath = g_handPath[hand];
-    xrApplyHapticFeedback(g_session, &info, reinterpret_cast<const XrHapticBaseHeader*>(&v));
+    amplitude = std::clamp(amplitude, 0.0f, 1.0f);
+    seconds = std::clamp(seconds, 0.01f, 0.12f);
+
+    AcquireSRWLockExclusive(&g_hapticLock);
+    PendingHaptic& p = g_pendingHaptic[hand];
+    if (!p.pending || amplitude >= p.amp) {
+        p.amp = amplitude;
+        p.sec = seconds;
+    } else if (seconds > p.sec) {
+        p.sec = seconds;
+    }
+    p.pending = true;
+    ReleaseSRWLockExclusive(&g_hapticLock);
 }
 
 bool XrInput_GetHandPose(int hand, XrHandPose& out)
@@ -1203,6 +1212,37 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         }
         return;
     }
+    {
+        const ULONGLONG nowHap = GetTickCount64();
+        PendingHaptic todo[2] = {};
+        AcquireSRWLockExclusive(&g_hapticLock);
+        for (int i = 0; i < 2; ++i) {
+            todo[i] = g_pendingHaptic[i];
+            g_pendingHaptic[i].pending = false;
+            g_pendingHaptic[i].amp = 0.0f;
+            g_pendingHaptic[i].sec = 0.0f;
+        }
+        ReleaseSRWLockExclusive(&g_hapticLock);
+
+        for (int i = 0; i < 2; ++i) {
+            if (g_haptic == XR_NULL_HANDLE || g_handPath[i] == XR_NULL_PATH)
+                continue;
+            XrHapticActionInfo info = { XR_TYPE_HAPTIC_ACTION_INFO };
+            info.action = g_haptic;
+            info.subactionPath = g_handPath[i];
+            if (todo[i].pending) {
+                XrHapticVibration v = { XR_TYPE_HAPTIC_VIBRATION };
+                v.amplitude = todo[i].amp;
+                v.duration = static_cast<XrDuration>(todo[i].sec * 1e9);
+                v.frequency = XR_FREQUENCY_UNSPECIFIED;
+                xrApplyHapticFeedback(session, &info, reinterpret_cast<const XrHapticBaseHeader*>(&v));
+                g_hapticStopAtMs[i] = nowHap + static_cast<ULONGLONG>(todo[i].sec * 1000.0f) + 15ull;
+            } else if (g_hapticStopAtMs[i] != 0 && nowHap >= g_hapticStopAtMs[i]) {
+                xrStopHapticFeedback(session, &info);
+                g_hapticStopAtMs[i] = 0;
+            }
+        }
+    }
     // XR_SESSION_NOT_FOCUSED is a success code: the runtime's own menu is up,
     // every action reads inactive, and the pad below goes quiet by itself.
 
@@ -1281,13 +1321,21 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // weapon up, since a trigger pull with the gun down does not fire.
     {
         static bool s_wasFiring = false;
+        static ULONGLONG s_lastFirePulseMs = 0;
         const bool aiming = settings.gamepadMode ? (pad.bLeftTrigger > 128) : (gun.squeeze > 0.5f);
-        const bool firing = aiming && (settings.gamepadMode ? (pad.bRightTrigger > 153) : (gun.trigger > 0.6f));
-        if (firing && !s_wasFiring)
-            XrInput_Pulse(gunIsLeft ? kLeft : kRight, 1.0f, 0.06f);
+        const float trigVal = settings.gamepadMode ? (static_cast<float>(pad.bRightTrigger) / 255.0f) : gun.trigger;
+        const bool trigNow = s_wasFiring ? (trigVal > 0.38f) : (trigVal > 0.62f);
+        const bool slideHeldNow = g_slideLockedBack.load(std::memory_order_relaxed)
+            || g_mp5BoltLocked.load(std::memory_order_relaxed);
+        const bool firing = aiming && trigNow && !slideHeldNow;
+        const ULONGLONG nowFireMs = GetTickCount64();
+        if (firing && !s_wasFiring && (nowFireMs - s_lastFirePulseMs) >= 75ull) {
+            s_lastFirePulseMs = nowFireMs;
+            XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.95f, 0.040f);
+        }
         s_wasFiring = firing;
         if (firing)
-            g_lastShotMs = GetTickCount64();
+            g_lastShotMs = nowFireMs;
     }
 
     if (isFrameController) {
@@ -3474,6 +3522,12 @@ void XrInput_OnSessionEnding()
     }
     g_session = XR_NULL_HANDLE;
     g_attached = false;
+    AcquireSRWLockExclusive(&g_hapticLock);
+    for (int i = 0; i < 2; ++i) {
+        g_pendingHaptic[i] = PendingHaptic{};
+        g_hapticStopAtMs[i] = 0;
+    }
+    ReleaseSRWLockExclusive(&g_hapticLock);
     AcquireSRWLockExclusive(&g_lock);
     g_padMs = 0;
     g_gunAimMs = 0;

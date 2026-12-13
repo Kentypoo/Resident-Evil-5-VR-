@@ -61,6 +61,7 @@ bool CameraRigHook_IsDeathSequenceActive();
 // True while the player is executing an item pickup / drop / hand-to-partner animation.
 bool CameraRigHook_IsPlayerInPickupAction(const unsigned char* character);
 bool CameraRigHook_IsCurrentPlayerInPickupAction();
+bool CameraRigHook_IsRoomscaleCapsuleActive();
 // True while the player is in an action that should temporarily yield to 3rd-person camera & animation.
 bool CameraRigHook_IsThirdPersonAction(const unsigned char* character);
 bool CameraRigHook_IsCurrentPlayerInThirdPersonAction();

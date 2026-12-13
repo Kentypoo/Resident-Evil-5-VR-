@@ -226,19 +226,22 @@ BYTE* Synthesise(const char* name, DWORD& outBytes)
         // The magazine leaving the well afterwards, dragging as it goes.
         h[nh++] = { 0.0180f, 0.16f, 0.0260f };
     } else if (_stricmp(name, "sliderelease") == 0) {
-        seconds = 0.145f;
-        direct = 0.28f;
+        // Meatier metallic slide-snap-forward: thumb-lever release click -> brisk rail glide
+        // -> heavy steel slide slamming home into battery -> barrel/locking-lug engagement.
+        seconds = 0.165f;
+        direct = 0.42f;
         taps = 4;
-        r[nr++] = { 480.0f, 3.8f, 0.55f, 0, 0 };
-        r[nr++] = { 980.0f, 5.5f, 0.65f, 0, 0 };
-        r[nr++] = { 1850.0f, 7.5f, 0.72f, 0, 0 };
-        r[nr++] = { 3200.0f, 9.5f, 0.55f, 0, 0 };
-        r[nr++] = { 4900.0f, 11.0f, 0.28f, 0, 0 };
-        h[nh++] = { 0.000f, 0.35f, 0.0014f };
-        h[nh++] = { 0.005f, 0.16f, 0.0180f };
-        h[nh++] = { 0.026f, 1.00f, 0.0020f };
-        h[nh++] = { 0.031f, 0.52f, 0.0014f };
-        h[nh++] = { 0.038f, 0.24f, 0.0012f };
+        r[nr++] = { 340.0f, 3.2f, 0.65f, 0, 0 };
+        r[nr++] = { 780.0f, 4.8f, 0.78f, 0, 0 };
+        r[nr++] = { 1550.0f, 6.8f, 0.82f, 0, 0 };
+        r[nr++] = { 2850.0f, 8.5f, 0.65f, 0, 0 };
+        r[nr++] = { 4400.0f, 9.5f, 0.35f, 0, 0 };
+        h[nh++] = { 0.000f, 0.45f, 0.0018f };
+        h[nh++] = { 0.004f, 0.55f, 0.0220f };
+        h[nh++] = { 0.027f, 1.00f, 0.0055f };
+        h[nh++] = { 0.032f, 0.85f, 0.0045f };
+        h[nh++] = { 0.040f, 0.48f, 0.0038f };
+        h[nh++] = { 0.052f, 0.22f, 0.0030f };
     } else if (_stricmp(name, "shotgunpump") == 0) {
         // Two-stroke pump-action rack: forend latch release -> rear rail glide
         // -> lifter clack -> forward stroke -> heavy lockup slam (~235 ms).
@@ -363,7 +366,18 @@ BYTE* Synthesise(const char* name, DWORD& outBytes)
         if (mag > peak)
             peak = mag;
     }
-    const float scale = peak > 1e-6f ? 27000.0f / peak : 0.0f;
+    if (_stricmp(name, "sliderelease") == 0 && peak > 1e-6f) {
+        float satPeak = 0.0f;
+        for (int i = 0; i < frames; ++i) {
+            mix[i] = std::tanh((mix[i] / peak) * 2.4f);
+            const float mag = mix[i] < 0.0f ? -mix[i] : mix[i];
+            if (mag > satPeak)
+                satPeak = mag;
+        }
+        peak = satPeak;
+    }
+    const float targetLevel = (_stricmp(name, "sliderelease") == 0) ? 31500.0f : 27000.0f;
+    const float scale = peak > 1e-6f ? targetLevel / peak : 0.0f;
     BYTE* out = buf + 44;
     for (int i = 0; i < frames; ++i) {
         int s = static_cast<int>(mix[i] * scale);

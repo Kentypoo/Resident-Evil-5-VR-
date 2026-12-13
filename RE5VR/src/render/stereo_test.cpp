@@ -117,6 +117,10 @@ constexpr float kHalfSeparationStep = 0.25f;
 // during an experiment and left there, the leaks came back in the dev and
 // tester builds, and hours went into hunting a bug that was this line.
 std::atomic<bool> g_monoSmallTargets{ true };
+bool g_pausedLeanAnchorSet = false;
+float g_pausedLeanRefDx = 0.0f;
+float g_pausedLeanRefDz = 0.0f;
+float g_pausedLeanRefDy = 0.0f;
 
 // Don't rotate the eye bases by the head delta while F9 is already steering
 // the game camera with it - see buildEyeBasis. '\' toggles.
@@ -1469,7 +1473,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         // your head's movement is measured in the room, so lean left and you
         // go left relative to the character, whichever way you happen to be
         // looking at the time. OpenXR is +X right, +Y up, -Z forward.
-        if (g_headPositionTracking && !inCutscene) {
+        if (g_headPositionTracking) {
             // The reference has to come from a pose that means something
             // (2026-09-17, user: "lean and peek has my camera way high in the
             // air"). It was taken on the very first call, which can land before
@@ -1613,10 +1617,12 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const float neckDx = dx - neckOffX;
             const float neckDz = dz - neckOffZ;
 
+            const bool capsuleLive = CameraRigHook_IsRoomscaleCapsuleActive();
             const bool tpActionShift = CameraRigHook_IsCurrentPlayerInThirdPersonAction() || tpMode;
-            const bool roomscaleCapsuleActive = !tpActionShift && haveBodyEye && XrInput_GetSettings().roomStep;
+            const bool roomscaleCapsuleActive = !tpActionShift && !inCutscene && haveBodyEye && XrInput_GetSettings().roomStep && capsuleLive;
             float eyeShiftWorld[3] = { 0.0f, 0.0f, 0.0f };
             if (tpMode) {
+                g_pausedLeanAnchorSet = false;
                 // VR Third-Person: natural over-the-shoulder camera when walking, and
                 // smoothly glide forward & slightly right over Chris's shoulder when aiming
                 // (compensating for VR's wide ~100 deg FOV vs Capcom's zoomed 33 deg aim FOV),
@@ -1660,10 +1666,25 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                     basis.camPos[i] += eyeShiftWorld[i];
                 }
                 g_haveTpLean.store(false, std::memory_order_release);
-            } else if (tpActionShift) {
+            } else if (tpActionShift || inCutscene) {
                 g_haveTpLean.store(false, std::memory_order_release);
-                // During 1st-person 3rd-person actions, leave baseBasis.camPos at Capcom's 3rd-person camera.
+                if (!g_pausedLeanAnchorSet) {
+                    g_pausedLeanRefDx = dx;
+                    g_pausedLeanRefDy = dy;
+                    g_pausedLeanRefDz = dz;
+                    g_pausedLeanAnchorSet = true;
+                }
+                const float relDx = dx - g_pausedLeanRefDx;
+                const float relDy = dy - g_pausedLeanRefDy;
+                const float relDz = dz - g_pausedLeanRefDz;
+                for (int i = 0; i < 3; ++i) {
+                    eyeShiftWorld[i] = baseBasis.right[i] * relDx
+                        + baseBasis.up[i] * relDy
+                        + baseBasis.forward[i] * relDz;
+                    basis.camPos[i] += eyeShiftWorld[i];
+                }
             } else if (roomscaleCapsuleActive) {
+                g_pausedLeanAnchorSet = false;
                 g_haveTpLean.store(false, std::memory_order_release);
                 // Capsule position incorporates the neck roomscale offset (neckDx, neckDz).
                 // Add the eye-to-neck delta (dx - neckDx, dz - neckDz) directly to basis.camPos
@@ -1676,16 +1697,28 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 for (int i = 0; i < 3; ++i)
                     basis.camPos[i] += eyeShiftWorld[i];
             } else if (!XrInput_GetSettings().roomStep) {
+                g_pausedLeanAnchorSet = false;
                 // Legacy lean-and-peek (roomscale capsule disabled):
                 for (int i = 0; i < 3; ++i) {
                     eyeShiftWorld[i] = baseBasis.right[i] * dx + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
                     basis.camPos[i] += eyeShiftWorld[i];
                 }
             } else {
-                // roomStep is enabled: Chris is already physically moved in room tracking space.
-                // Never add raw dx/dz room displacement to basis.camPos!
-                eyeShiftWorld[1] = dy;
-                basis.camPos[1] += dy;
+                // roomStep is enabled, but the capsule is temporarily paused (e.g. key door/chest
+                // interaction or transitional frame): preserve full 6DOF roomscale relative to anchor.
+                if (!g_pausedLeanAnchorSet) {
+                    g_pausedLeanRefDx = dx;
+                    g_pausedLeanRefDy = dy;
+                    g_pausedLeanRefDz = dz;
+                    g_pausedLeanAnchorSet = true;
+                }
+                const float relDx = dx - g_pausedLeanRefDx;
+                const float relDz = dz - g_pausedLeanRefDz;
+                for (int i = 0; i < 3; ++i)
+                    eyeShiftWorld[i] = baseBasis.right[i] * relDx + baseBasis.forward[i] * relDz;
+                eyeShiftWorld[1] += dy;
+                for (int i = 0; i < 3; ++i)
+                    basis.camPos[i] += eyeShiftWorld[i];
             }
             if (leftEye) {
                 AcquireSRWLockExclusive(&s_leanLock);
@@ -3289,7 +3322,10 @@ void StereoTest_ComposeTheatre(IDirect3DDevice9* pDevice)
     UpdateHudGoneClock();
     if (g_inTheatre)
         ComposeTheatreNow(pDevice);
-    g_inTheatre = TheatreNow();
+    const bool nextTheatre = TheatreNow();
+    if (nextTheatre != g_inTheatre)
+        g_pausedLeanAnchorSet = false;
+    g_inTheatre = nextTheatre;
 }
 
 void StereoTest_ToggleTheatre()
@@ -3948,6 +3984,7 @@ void StereoTest_RecentreLean()
     AcquireSRWLockExclusive(&s_leanLock);
     g_leanReferenceSet = false;
     g_haveLeanWorld = false;
+    g_pausedLeanAnchorSet = false;
     std::memset(g_eyeShiftWorld, 0, sizeof(g_eyeShiftWorld));
     ReleaseSRWLockExclusive(&s_leanLock);
 }

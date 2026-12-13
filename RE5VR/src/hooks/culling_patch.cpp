@@ -41,7 +41,7 @@
 // different routine (a box test?) - being checked separately.
 
 extern "C" volatile unsigned char g_shadowLodOverrideActive = 0;
-extern "C" float g_shadowCascadeLodScale = 1.0f / (0.5f * 1.483f);
+extern "C" float g_shadowCascadeLodScale = 1.0f / (0.5f * 1.235f);
 extern "C" void* g_shadowMode1LodTrampoline = nullptr;
 extern "C" void* g_shadowMode1LodResume = nullptr;
 extern "C" void* g_shadowMode0LodTrampoline = nullptr;
@@ -95,9 +95,9 @@ constexpr uintptr_t kOffCameraGetProjectionMatrix = 0x435C50;
 constexpr uintptr_t kRetOffShadowBuildCascadeProj = 0x2398C6;
 
 constexpr float kVrMainEffectiveProj22 = 3.2f;
-constexpr float kShadowCascadeEffectiveProj22 = 1.483f; // cot(68 deg / 2), matches shadow FOV
-constexpr float kShadowCascadeMaxFovDeg = 68.0f;        // tighter crisp cascades while covering feet/ledges
-constexpr float kShadowCascadeMaxAspect = 1.45f;        // replaces bogus 2.000 SBS double-wide backbuffer aspect
+constexpr float kShadowCascadeEffectiveProj22 = 1.235f; // cot(78 deg / 2), matches shadow FOV
+constexpr float kShadowCascadeMaxFovDeg = 78.0f;        // wide cascade vertical coverage so looking down at legs stays shadowed
+constexpr float kShadowCascadeMaxAspect = 1.55f;        // replaces bogus 2.000 SBS double-wide backbuffer aspect
 
 bool g_shadowLodDivHooksOk = false;
 

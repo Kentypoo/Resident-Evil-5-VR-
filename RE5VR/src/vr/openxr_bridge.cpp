@@ -470,6 +470,7 @@ float g_dashFocusPosOrigin[3] = {};
 Mat3 g_lastCompYawRef = Mat3Identity();
 float g_lastCompPos[3] = {};
 ULONGLONG g_dashReturnFocusedMs = 0;
+int g_unfocusedFrames = 0;
 
 // Pending OpenXR LOCAL reference space recenter (Steam menu button hold).
 bool g_pendingSystemRecenter = false;
@@ -538,6 +539,7 @@ void ResetDashboardCompensation()
     g_lastCompYawRef = Mat3Identity();
     std::memset(g_lastCompPos, 0, sizeof(g_lastCompPos));
     g_dashReturnFocusedMs = 0;
+    g_unfocusedFrames = 0;
 
     AcquireSRWLockExclusive(&g_dashCompLock);
     g_dashCompPublished = {};
@@ -2262,7 +2264,11 @@ void XrSubmitOneFrame()
                         }
                     } else {
                         g_dashReturnFocusedMs = 0;
-                        if (g_havePrevRaw && curState != XR_SESSION_STATE_FOCUSED) {
+                        if (curState == XR_SESSION_STATE_FOCUSED)
+                            g_unfocusedFrames = 0;
+                        else
+                            ++g_unfocusedFrames;
+                        if (g_havePrevRaw && g_unfocusedFrames >= 3) {
                             const float dYaw = YawAngleDiffDeg(curYawRef, g_prevRawYawRef);
                             const float dPos = (positionValid && g_havePrevRawPos)
                                 ? Dist3D(curMidPos, g_prevRawPos)

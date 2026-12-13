@@ -203,7 +203,7 @@ struct MenuPrefs {
     bool autoStartVr = true;
     int playMode = 0;            // 0 = VR First-Person, 1 = VR Third-Person, 2 = Flat Vanilla
     bool desktopRightEye = true; // VR: which eye the game window shows (never both side by side)
-    bool checkForUpdates = true; // ask Nexus for the latest version at startup
+    bool checkForUpdates = true; // ask GitHub Releases for the latest version at startup
 };
 
 struct AllSettings {
@@ -2663,19 +2663,19 @@ void DrawUpdateRow()
         ImGui::TextDisabled("not checked (turned off in the Menu tab)");
         break;
     case UpdateState::Checking:
-        ImGui::TextUnformatted("checking Nexus...");
+        ImGui::TextUnformatted("checking GitHub...");
         break;
     case UpdateState::UpToDate:
         ImGui::TextColored(kGood, "up to date");
         break;
     case UpdateState::Available:
-        ImGui::TextColored(kNotice, "v%s is on Nexus", u.latest.c_str());
+        ImGui::TextColored(kNotice, "v%s is on GitHub", u.latest.c_str());
         ImGui::SameLine();
-        if (ImGui::SmallButton("Open Nexus page##status"))
-            UpdateCheck_OpenNexusPage();
+        if (ImGui::SmallButton("Open GitHub Releases##status"))
+            UpdateCheck_OpenReleasesPage();
         break;
     case UpdateState::Failed:
-        ImGui::TextDisabled("couldn't reach Nexus");
+        ImGui::TextDisabled("couldn't reach GitHub");
         break;
     }
 }
@@ -2688,8 +2688,8 @@ void DrawUpdateBanner()
         return;
     ImGui::TextColored(kNotice, "Update available: v%s (you have v%s)", u.latest.c_str(), RE5VR_VERSION);
     ImGui::SameLine();
-    if (ImGui::SmallButton("Open Nexus page##banner"))
-        UpdateCheck_OpenNexusPage();
+    if (ImGui::SmallButton("Open GitHub Releases##banner"))
+        UpdateCheck_OpenReleasesPage();
 }
 
 void DrawStatusTab()
@@ -2844,15 +2844,15 @@ void DrawMenuTab(AllSettings& s, bool& changed, bool& resetAll)
     changed |= ImGui::SliderFloat("Text size", &s.menu.uiScale, 0.50f, 2.0f, "%.2fx");
     changed |= ImGui::Checkbox("Open with a click of both sticks", &s.menu.padChord);
     changed |= ImGui::Checkbox("Show the menu hint at startup", &s.menu.startupHint);
-    if (ImGui::Checkbox("Check Nexus for updates at startup", &s.menu.checkForUpdates)) {
+    if (ImGui::Checkbox("Check GitHub for updates at startup", &s.menu.checkForUpdates)) {
         changed = true;
         if (s.menu.checkForUpdates)
             UpdateCheck_Start();
         else
             UpdateCheck_SetOff();
     }
-    HelpMarker("Asks nexusmods.com for this mod's latest version number once per launch. Nothing about you or your "
-               "game is sent. The answer shows at the top of this menu and in the Status tab.");
+    HelpMarker("Asks GitHub Releases (github.com/Kentypoo/Resident-Evil-5-VR-) for the latest release tag once per "
+               "launch. Nothing about you or your game is sent. The answer shows at the top of this menu and in the Status tab.");
     if (s.menu.checkForUpdates) {
         ImGui::SameLine();
         if (ImGui::SmallButton("Check now"))
@@ -3542,9 +3542,9 @@ void DrawUpdateNotice(const Layout& L, float alpha, const std::string& latest)
     ImGui::Begin("##update", nullptr,
         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
             ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
-    ImGui::TextColored(kNotice, "TrueFP/VR update available: v%s (you have v%s)", latest.c_str(), RE5VR_VERSION);
-    ImGui::TextDisabled(g_prefs.padChord ? "Open the menu (Insert or click both sticks) for the Nexus link"
-                                         : "Open the menu (Insert) for the Nexus link");
+    ImGui::TextColored(kNotice, "RE5 VR update available: v%s (you have v%s)", latest.c_str(), RE5VR_VERSION);
+    ImGui::TextDisabled(g_prefs.padChord ? "Open the menu (Insert or click both sticks) for the GitHub link"
+                                         : "Open the menu (Insert) for the GitHub link");
     ImGui::End();
     ImGui::PopStyleVar();
 }
@@ -3829,7 +3829,7 @@ void Menu_OnPresent(IDirect3DDevice9* device)
     constexpr float kHintSec = 10.0f;
     const bool showHint = g_prefs.startupHint && hintAgeSec < kHintSec && !g_open;
 
-    // Update notice: once per launch, when the Nexus check finds a newer
+    // Update notice: once per launch, when the GitHub check finds a newer
     // version. Same rule as the hint for when its clock starts. Opening the
     // menu ends it; the menu shows the same news with the link.
     const UpdateStatus update = UpdateCheck_GetStatus();
@@ -3839,7 +3839,7 @@ void Menu_OnPresent(IDirect3DDevice9* device)
     if (!s_noticeStartMs && !s_noticeDone && update.state == UpdateState::Available && deltaSec < 0.1f &&
         GameIsForeground()) {
         s_noticeStartMs = nowMs;
-        Log_Printf("Menu: showing the update notice (Nexus has v%s)", update.latest.c_str());
+        Log_Printf("Menu: showing the update notice (GitHub has v%s)", update.latest.c_str());
     }
     const float noticeAgeSec = s_noticeStartMs ? (nowMs - s_noticeStartMs) / 1000.0f : 0.0f;
     if (s_noticeStartMs && !s_noticeDone && (g_open || noticeAgeSec >= kNoticeSec))

@@ -2845,6 +2845,13 @@ static void TryGunWorldImpact(const ArmIkPushGeometry& geom, bool swapHands)
         return;
     }
 
+    float playerPos[3] = {};
+    const bool havePlayer = CameraRigHook_GetPlayerWorldPos(playerPos);
+    if (hitNormal[1] > 0.60f || (hitNormal[1] > 0.35f && havePlayer && hitPos[1] <= playerPos[1] + 25.0f)) {
+        s_wasEmbedded = false;
+        return;
+    }
+
     const float vDotN = hitVel[0] * hitNormal[0] + hitVel[1] * hitNormal[1] + hitVel[2] * hitNormal[2];
     if (vDotN >= -35.0f && peakSpeed < 165.0f)
         return;

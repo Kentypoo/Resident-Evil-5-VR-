@@ -8,7 +8,7 @@
 ## Install
 1. Download **`RE5VR-Kentypoo-Full-VR.zip`** from **[Releases](../../releases)** and extract all 6 files into `...\Steam\steamapps\common\Resident Evil 5\` next to `re5dx9.exe`.
 2. Recommended: apply the [4GB Patch](https://ntcore.com/4gb-patch/) to `re5dx9.exe` to prevent 32-bit memory stutters.
-3. Launch via Steam using SteamVR or Virtual Desktop (VDXR) in **windowed mode**.
+3. Launch via Steam using SteamVR or Virtual Desktop (VDXR) in **windowed or fullscreen mode** (fullscreen is automatically converted to borderless windowed for VR resolution compatibility).
 4. **VR Menu:** **Insert**, **Ctrl+M**, or **click both sticks (`L3 + R3`)**. *(Uninstall: delete the 6 extracted files.)*
 
 > **Antivirus note:** `d3d9_dgvoodoo.dll` (dgVoodoo2) can trigger false positives in some AV scanners.
@@ -22,7 +22,6 @@
 ## Known Limitations (WIP)
 - Tested primarily on **Chris (single-player)** — Sheva (left-handed) and online co-op are untested.
 - **VR Third-Person** is early alpha; untested weapons and recent tweaks may have rough edges.
-- In-menu Nexus update check points to SpreadTheBirb's upstream page, not this fork.
 
 ## Build & Credits
 Build `RE5VR/RE5VR.sln` and `RE5VR/addon/RE5VR_DgVoodooAddon.vcxproj` in Visual Studio as **Release | Win32** (`RE5VR_DIAGNOSTICS 0`).

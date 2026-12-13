@@ -6161,13 +6161,21 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         if (!remote && !XrInput_GetTwoHand(nullptr)) {
             float depth = 0.0f;
             if (status.handTracked[hand] && PushOutOfBodies(target, body, parents, count, arm, &depth)) {
-                // Firmer the deeper you press, so brushing past somebody and
-                // leaning on them do not feel the same.
-                const float amp = depth / 12.0f;
-                // The same question, so the same answer: buzz the controller
-                // that drives this hand, not the one holding the gun.
-                XrInput_Pulse(XrInput_GetSettings().swapHands ? (hand == 0 ? 1 : 0) : hand,
-                    amp > 0.45f ? 0.45f : amp, 0.03f);
+                static ULONGLONG s_lastBodyPushBuzzMs[2] = {};
+                const ULONGLONG nowPushMs = GetTickCount64();
+                const ULONGLONG lastShotMs = XrInput_LastShotMs();
+                const int ctrlHand = XrInput_GetSettings().swapHands ? (hand == 0 ? 1 : 0) : hand;
+                if (depth > 1.5f
+                    && (!lastShotMs || (nowPushMs - lastShotMs) >= 250ull)
+                    && (nowPushMs - s_lastBodyPushBuzzMs[hand]) >= 120ull) {
+                    s_lastBodyPushBuzzMs[hand] = nowPushMs;
+                    // Firmer the deeper you press, so brushing past somebody and
+                    // leaning on them do not feel the same.
+                    const float amp = depth / 12.0f;
+                    // The same question, so the same answer: buzz the controller
+                    // that drives this hand, not the one holding the gun.
+                    XrInput_Pulse(ctrlHand, amp > 0.45f ? 0.45f : amp, 0.03f);
+                }
             }
         }
 
@@ -12050,47 +12058,40 @@ bool CallWeaponSetMotion(unsigned char* weapon, unsigned int motionId, float ble
 void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
     const float rootPos[3], const float rootRot[9], const float rootT[9], float upm)
 {
+    (void)rootT;
     const int slideWid = ReadEquippedWeaponId(g_body.character);
     static unsigned char* s_slideObj = nullptr;
     static int s_slideBone = -1;
-    static bool s_haveSlideLockPose = false;
-    static float s_bestSlideDeltaCm = 0.0f;
+    static float s_targetLockShiftCm = 0.0f;
     static bool s_slideLoggedHold = false;
     static bool s_wasLockedBack = false;
     static bool s_wasSlideSuspended = false;
     static ULONGLONG s_slideSnapStartMs = 0;
     static ULONGLONG s_lastSlideReleaseMs = 0;
-    static float s_slideLockRootRot[9] = {};
-    static float s_slideLockRootPos[3] = {};
-    static float s_slideLockLen[3] = { 1.0f, 1.0f, 1.0f };
     static float s_slideRestPos[kMaxGunJoints][3] = {};
-    static float s_slideRestRot[kMaxGunJoints][9] = {};
-    static float s_slideRestLen[kMaxGunJoints][3] = {};
     static bool s_haveSlideRest[kMaxGunJoints] = {};
 
-    struct CachedSlideRest {
+    struct CachedSlideMeta {
         int wid = -1;
         int jointCount = 0;
         int slideBone = -1;
-        float restPosLocal[3] = {};
-        float restRot[9] = {};
-        float restRelLen[3] = { 1.0f, 1.0f, 1.0f };
+        float lockShiftCm = 0.0f;
         bool valid = false;
     };
-    static CachedSlideRest s_cachedRest[8] = {};
+    static CachedSlideMeta s_cachedMeta[8] = {};
+
+    const float minShiftCm = (slideWid == 0x02) ? 3.5f : 2.8f;
+    const float maxShiftCm = (slideWid == 0x02) ? 4.8f : 4.2f;
+    const float defaultShiftCm = (slideWid == 0x02) ? 4.5f : 3.6f;
 
     auto resetSlideState = [&]() {
         s_slideBone = -1;
-        s_haveSlideLockPose = false;
-        s_bestSlideDeltaCm = 0.0f;
+        s_targetLockShiftCm = defaultShiftCm;
         s_slideLoggedHold = false;
         s_wasLockedBack = false;
         s_slideSnapStartMs = 0;
         s_lastSlideReleaseMs = 0;
-        s_slideLockLen[0] = s_slideLockLen[1] = s_slideLockLen[2] = 1.0f;
         std::memset(s_haveSlideRest, 0, sizeof(s_haveSlideRest));
-        for (int j = 0; j < kMaxGunJoints; ++j)
-            s_slideRestLen[j][0] = s_slideRestLen[j][1] = s_slideRestLen[j][2] = 1.0f;
     };
 
     if (!IsSlideHandgunId(slideWid)) {
@@ -12135,31 +12136,14 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
         for (int r = 0; r < 3; ++r)
             outLocal[r] = (rootRot[r * 3] * d[0] + rootRot[r * 3 + 1] * d[1] + rootRot[r * 3 + 2] * d[2]) / rootLen[r];
     };
-    auto fromLocalUnscaled = [&](const float localPos[3], float outWorld[3]) {
-        const float s0 = localPos[0] * rootLen[0];
-        const float s1 = localPos[1] * rootLen[1];
-        const float s2 = localPos[2] * rootLen[2];
-        for (int k = 0; k < 3; ++k)
-            outWorld[k] = rootPos[k] + s0 * rootRot[k] + s1 * rootRot[3 + k] + s2 * rootRot[6 + k];
-    };
-    auto toWriteScale = [&](const float relLen[3], float outLen[3]) {
-        for (int r = 0; r < 3; ++r) {
-            const float rl = (std::isfinite(relLen[r]) && relLen[r] >= 0.5f && relLen[r] <= 1.5f) ? relLen[r] : 1.0f;
-            outLen[r] = rl * rootLen[r];
-        }
-    };
 
     const int limit = sk.count < kMaxGunJoints ? sk.count : kMaxGunJoints;
     if (needSeedCache) {
-        for (const auto& c : s_cachedRest) {
+        for (const auto& c : s_cachedMeta) {
             if (c.valid && c.wid == slideWid && c.jointCount == sk.count
                 && c.slideBone > 0 && c.slideBone < limit) {
-                const int b = c.slideBone;
-                s_slideBone = b;
-                std::memcpy(s_slideRestPos[b], c.restPosLocal, sizeof(s_slideRestPos[b]));
-                std::memcpy(s_slideRestRot[b], c.restRot, sizeof(s_slideRestRot[b]));
-                std::memcpy(s_slideRestLen[b], c.restRelLen, sizeof(s_slideRestLen[b]));
-                s_haveSlideRest[b] = true;
+                s_slideBone = c.slideBone;
+                s_targetLockShiftCm = std::clamp(c.lockShiftCm, minShiftCm, maxShiftCm);
                 break;
             }
         }
@@ -12179,7 +12163,8 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
         s_lastSlideReleaseMs = nowMs;
     }
     s_wasLockedBack = lockedBack;
-    const bool inSlideSnap = !lockedBack && s_slideSnapStartMs != 0 && (nowMs - s_slideSnapStartMs) < 75ull;
+    constexpr float kSnapDurationMs = 65.0f;
+    const bool inSlideSnap = !lockedBack && s_slideSnapStartMs != 0 && (nowMs - s_slideSnapStartMs) < static_cast<ULONGLONG>(kSnapDurationMs);
     if (!lockedBack && !inSlideSnap)
         s_slideSnapStartMs = 0;
     const int magState = XrInput_MagazineHeld();
@@ -12219,6 +12204,25 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
         break;
     }
 
+    auto cacheSlideMeta = [&](int bone, float shiftCm) {
+        int slot = -1;
+        for (int ci = 0; ci < 8; ++ci) {
+            if (s_cachedMeta[ci].wid == slideWid && s_cachedMeta[ci].jointCount == sk.count) {
+                slot = ci;
+                break;
+            }
+            if (slot < 0 && !s_cachedMeta[ci].valid)
+                slot = ci;
+        }
+        if (slot < 0)
+            slot = 0;
+        s_cachedMeta[slot].wid = slideWid;
+        s_cachedMeta[slot].jointCount = sk.count;
+        s_cachedMeta[slot].slideBone = bone;
+        s_cachedMeta[slot].lockShiftCm = shiftCm;
+        s_cachedMeta[slot].valid = true;
+    };
+
     auto sampleRearwardMover = [&]() {
         for (int j = 1; j < limit; ++j) {
             if (isSkipBone(j, nullptr) || !s_haveSlideRest[j])
@@ -12242,69 +12246,27 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
                 rel[1] - s_slideRestPos[j][1],
                 rel[2] - s_slideRestPos[j][2]
             };
-            const float diffW[3] = {
-                diffLocal[0] * rootLen[0],
-                diffLocal[1] * rootLen[1],
-                diffLocal[2] * rootLen[2]
-            };
-            const float deltaCm = Length3(diffW) * 100.0f / upm;
-            const float alongRailCm = Dot3(diffW, railRear) * 100.0f / upm;
-            if (deltaCm >= 1.5f && deltaCm <= 9.0f && alongRailCm >= deltaCm * 0.75f && deltaCm > s_bestSlideDeltaCm) {
-                const float alongRailLocal = Dot3(diffLocal, railRear);
-                for (int k = 0; k < 3; ++k)
-                    s_slideLockRootPos[k] = s_slideRestPos[j][k] + railRear[k] * alongRailLocal;
-                std::memcpy(s_slideLockRootRot, s_slideRestRot[j], sizeof(s_slideLockRootRot));
-                std::memcpy(s_slideLockLen, s_slideRestLen[j], sizeof(s_slideLockLen));
+            const float deltaCm = Length3(diffLocal) * 100.0f / upm;
+            const float alongRailCm = Dot3(diffLocal, railRear) * 100.0f / upm;
+            if (deltaCm >= 1.5f && deltaCm <= 9.0f && alongRailCm >= deltaCm * 0.75f) {
+                const float clampedShift = std::clamp(alongRailCm, minShiftCm, maxShiftCm);
+                if (s_slideBone <= 0 || clampedShift > s_targetLockShiftCm)
+                    s_targetLockShiftCm = clampedShift;
                 s_slideBone = j;
-                s_bestSlideDeltaCm = deltaCm;
-                s_haveSlideLockPose = true;
+                cacheSlideMeta(s_slideBone, s_targetLockShiftCm);
             }
         }
     };
 
-    if (!lockedBack) {
+    unsigned short curMotId = 0;
+    TryRead(&curMotId, sk.object + 0x384, sizeof(curMotId));
+
+    if (!lockedBack && !inSlideSnap) {
         s_slideLoggedHold = false;
-        unsigned short curMotId = 0;
-        TryRead(&curMotId, sk.object + 0x384, sizeof(curMotId));
-        if (inSlideSnap && s_haveSlideLockPose && s_slideBone > 0 && s_slideBone < limit
-            && s_haveSlideRest[s_slideBone]) {
-            const float t = std::clamp(static_cast<float>(nowMs - s_slideSnapStartMs) / 75.0f, 0.0f, 1.0f);
-            float snapRelPos[3] = {};
-            for (int k = 0; k < 3; ++k) {
-                snapRelPos[k] = s_slideLockRootPos[k]
-                    + (s_slideRestPos[s_slideBone][k] - s_slideLockRootPos[k]) * t;
-            }
-            float snapRelRot[9] = {};
-            BlendRot(s_slideLockRootRot, s_slideRestRot[s_slideBone], t, snapRelRot);
-            float rows[9], pos[3], safeLen[3];
-            Mul3(snapRelRot, rootRot, rows);
-            fromLocalUnscaled(snapRelPos, pos);
-            toWriteScale(s_slideLockLen, safeLen);
-            WriteBoneWorld(sk.joints, s_slideBone, rows, pos, safeLen);
-            return;
-        }
-        if (s_slideBone > 0 && s_slideBone < limit && s_haveSlideRest[s_slideBone]
+        if (s_slideBone > 0 && s_slideBone < limit && curMotId == 1
             && (!lastShot || nowMs - lastShot > 250ull)) {
-            float curPos[3];
-            if (JointWorldPos(sk.joints, s_slideBone, curPos)) {
-                float curRel[3];
-                toLocalUnscaled(curPos, curRel);
-                const float diffW[3] = {
-                    (curRel[0] - s_slideRestPos[s_slideBone][0]) * rootLen[0],
-                    (curRel[1] - s_slideRestPos[s_slideBone][1]) * rootLen[1],
-                    (curRel[2] - s_slideRestPos[s_slideBone][2]) * rootLen[2]
-                };
-                const float curAlongRailCm = Dot3(diffW, railRear) * 100.0f / upm;
-                if (curAlongRailCm > 0.35f && curAlongRailCm < 12.0f) {
-                    CallWeaponSetMotion(sk.object, 0u, 0.0f, 0.0f, 1.0f, 4u);
-                    float rows[9], pos[3], safeRestLen[3];
-                    Mul3(s_slideRestRot[s_slideBone], rootRot, rows);
-                    fromLocalUnscaled(s_slideRestPos[s_slideBone], pos);
-                    toWriteScale(s_slideRestLen[s_slideBone], safeRestLen);
-                    WriteBoneWorld(sk.joints, s_slideBone, rows, pos, safeRestLen);
-                    return;
-                }
-            }
+            CallWeaponSetMotion(sk.object, 0u, 0.0f, 0.0f, 1.0f, 4u);
+            return;
         }
         if (curMotId == 0 && (!lastShot || nowMs - lastShot > 450ull) && magState == 0
             && (s_lastSlideReleaseMs == 0 || nowMs - s_lastSlideReleaseMs > 200ull)) {
@@ -12318,50 +12280,26 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
                 const float distFromRootCm = Length3(d) * 100.0f / upm;
                 if (!(distFromRootCm < 30.0f))
                     continue;
-                float len[3], rows[9];
-                for (int r = 0; r < 3; ++r) {
+                float len[3];
+                for (int r = 0; r < 3; ++r)
                     len[r] = std::sqrt(m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2]);
-                    for (int k = 0; k < 3; ++k)
-                        rows[r * 3 + k] = len[r] > 0.001f ? (m[r * 4 + k] / len[r]) : (r == k ? 1.0f : 0.0f);
-                }
                 if (!validBoneScale(len))
                     continue;
                 float relPos[3];
                 toLocalUnscaled(&m[12], relPos);
                 if (j == s_slideBone && s_haveSlideRest[j]) {
-                    const float diffW[3] = {
-                        (relPos[0] - s_slideRestPos[j][0]) * rootLen[0],
-                        (relPos[1] - s_slideRestPos[j][1]) * rootLen[1],
-                        (relPos[2] - s_slideRestPos[j][2]) * rootLen[2]
+                    const float diffLocal[3] = {
+                        relPos[0] - s_slideRestPos[j][0],
+                        relPos[1] - s_slideRestPos[j][1],
+                        relPos[2] - s_slideRestPos[j][2]
                     };
-                    if (Dot3(diffW, railRear) * 100.0f / upm > 0.5f)
+                    if (Dot3(diffLocal, railRear) * 100.0f / upm > 0.5f)
                         continue;
                 }
-                float relLen[3] = { len[0] / rootLen[0], len[1] / rootLen[1], len[2] / rootLen[2] };
                 std::memcpy(s_slideRestPos[j], relPos, sizeof(relPos));
-                Mul3(rows, rootT, s_slideRestRot[j]);
-                std::memcpy(s_slideRestLen[j], relLen, sizeof(relLen));
                 s_haveSlideRest[j] = true;
-                if (j == s_slideBone) {
-                    int slot = -1;
-                    for (int ci = 0; ci < 8; ++ci) {
-                        if (s_cachedRest[ci].wid == slideWid && s_cachedRest[ci].jointCount == sk.count) {
-                            slot = ci;
-                            break;
-                        }
-                        if (slot < 0 && !s_cachedRest[ci].valid)
-                            slot = ci;
-                    }
-                    if (slot < 0)
-                        slot = 0;
-                    s_cachedRest[slot].wid = slideWid;
-                    s_cachedRest[slot].jointCount = sk.count;
-                    s_cachedRest[slot].slideBone = j;
-                    std::memcpy(s_cachedRest[slot].restPosLocal, relPos, sizeof(relPos));
-                    std::memcpy(s_cachedRest[slot].restRot, s_slideRestRot[j], sizeof(s_slideRestRot[j]));
-                    std::memcpy(s_cachedRest[slot].restRelLen, relLen, sizeof(relLen));
-                    s_cachedRest[slot].valid = true;
-                }
+                if (j == s_slideBone)
+                    cacheSlideMeta(s_slideBone, s_targetLockShiftCm);
             }
         } else if (lastShot && nowMs - lastShot <= 400ull) {
             sampleRearwardMover();
@@ -12372,7 +12310,7 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
     if (magState != 3)
         sampleRearwardMover();
 
-    if (!s_haveSlideLockPose && limit > 1) {
+    if ((s_slideBone <= 0 || s_slideBone >= limit) && limit > 1) {
         int fallbackJ = -1;
         for (int j = 1; j < limit; ++j) {
             unsigned char id = 0;
@@ -12383,82 +12321,57 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
         }
         if (fallbackJ < 0 && limit > 2 && !isSkipBone(2, nullptr))
             fallbackJ = 2;
-        if (fallbackJ < 0) {
-            float bestZ = -1e9f;
-            for (int j = 1; j < limit; ++j) {
-                if (isSkipBone(j, nullptr) || !s_haveSlideRest[j])
-                    continue;
-                if (fallbackJ < 0 || s_slideRestPos[j][2] > bestZ) {
-                    fallbackJ = j;
-                    bestZ = s_slideRestPos[j][2];
-                }
-            }
-        }
         if (fallbackJ < 0)
             fallbackJ = (magBone == 1 && limit > 2) ? 2 : 1;
-        float m[16];
-        if (fallbackJ > 0 && fallbackJ < limit
-            && TryRead(m, sk.joints + fallbackJ * kJointStride + kOffJointWorldMatrix, sizeof(m))) {
-            float len[3], rows[9];
-            for (int r = 0; r < 3; ++r) {
-                len[r] = std::sqrt(m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2]);
-                if (!(len[r] > 0.001f))
-                    len[r] = 1.0f;
-                for (int k = 0; k < 3; ++k)
-                    rows[r * 3 + k] = m[r * 4 + k] / len[r];
-            }
-            if (s_haveSlideRest[fallbackJ]) {
-                std::memcpy(s_slideLockRootRot, s_slideRestRot[fallbackJ], sizeof(s_slideLockRootRot));
-                std::memcpy(s_slideLockRootPos, s_slideRestPos[fallbackJ], sizeof(s_slideLockRootPos));
-                std::memcpy(s_slideLockLen, s_slideRestLen[fallbackJ], sizeof(s_slideLockLen));
-            } else {
-                Mul3(rows, rootT, s_slideLockRootRot);
-                toLocalUnscaled(&m[12], s_slideLockRootPos);
-                s_slideLockLen[0] = len[0] / rootLen[0];
-                s_slideLockLen[1] = len[1] / rootLen[1];
-                s_slideLockLen[2] = len[2] / rootLen[2];
-            }
-            const float lockShiftCm = (slideWid == 0x02) ? 4.8f : 3.5f;
-            const float lockShift = lockShiftCm * upm / 100.0f;
-            unsigned short lockMotId = 0;
-            TryRead(&lockMotId, sk.object + 0x384, sizeof(lockMotId));
-            if (s_haveSlideRest[fallbackJ] || lockMotId != 1) {
-                for (int k = 0; k < 3; ++k)
-                    s_slideLockRootPos[k] += railRear[k] * lockShift;
-            }
-            s_bestSlideDeltaCm = lockShiftCm;
+        if (fallbackJ > 0 && fallbackJ < limit) {
             s_slideBone = fallbackJ;
-            s_haveSlideLockPose = true;
+            s_targetLockShiftCm = defaultShiftCm;
+            cacheSlideMeta(s_slideBone, s_targetLockShiftCm);
         }
     }
 
-    if (s_haveSlideLockPose && s_slideBone > 0 && s_slideBone < sk.count && s_slideBone < kMaxGunJoints) {
-        bool needHold = true;
-        if (magState != 3 && s_haveSlideRest[s_slideBone]) {
-            float curPos[3];
-            if (JointWorldPos(sk.joints, s_slideBone, curPos)) {
-                float curRel[3];
-                toLocalUnscaled(curPos, curRel);
-                const float diffW[3] = {
-                    (curRel[0] - s_slideRestPos[s_slideBone][0]) * rootLen[0],
-                    (curRel[1] - s_slideRestPos[s_slideBone][1]) * rootLen[1],
-                    (curRel[2] - s_slideRestPos[s_slideBone][2]) * rootLen[2]
-                };
-                const float curAlongRailCm = Dot3(diffW, railRear) * 100.0f / upm;
-                if (curAlongRailCm >= s_bestSlideDeltaCm * 0.8f)
-                    needHold = false;
-            }
+    if (s_slideBone > 0 && s_slideBone < limit) {
+        float curM[16];
+        if (!TryRead(curM, sk.joints + s_slideBone * kJointStride + kOffJointWorldMatrix, sizeof(curM)))
+            return;
+
+        float curAlongCm = 0.0f;
+        if (curMotId != 0 && s_haveSlideRest[s_slideBone]) {
+            float curRel[3];
+            toLocalUnscaled(&curM[12], curRel);
+            const float diffLocal[3] = {
+                curRel[0] - s_slideRestPos[s_slideBone][0],
+                curRel[1] - s_slideRestPos[s_slideBone][1],
+                curRel[2] - s_slideRestPos[s_slideBone][2]
+            };
+            curAlongCm = std::clamp(Dot3(diffLocal, railRear) * 100.0f / upm, 0.0f, s_targetLockShiftCm);
         }
-        if (needHold) {
-            float rows[9], pos[3], safeLen[3];
-            Mul3(s_slideLockRootRot, rootRot, rows);
-            fromLocalUnscaled(s_slideLockRootPos, pos);
-            toWriteScale(s_slideLockLen, safeLen);
-            WriteBoneWorld(sk.joints, s_slideBone, rows, pos, safeLen);
-            if (!s_slideLoggedHold) {
+
+        float wantShiftCm = s_targetLockShiftCm;
+        if (inSlideSnap) {
+            const float t = std::clamp(static_cast<float>(nowMs - s_slideSnapStartMs) / kSnapDurationMs, 0.0f, 1.0f);
+            wantShiftCm = s_targetLockShiftCm * (1.0f - t);
+        }
+
+        const float addCm = wantShiftCm - curAlongCm;
+        if (addCm > 0.10f) {
+            const float rootScaleAlongRail = std::clamp(
+                std::fabs(railRear[0]) * rootLen[0] + std::fabs(railRear[1]) * rootLen[1] + std::fabs(railRear[2]) * rootLen[2],
+                0.5f, 1.5f);
+            const float addUnits = addCm * (upm / 100.0f) * rootScaleAlongRail;
+            float worldRailRear[3] = {};
+            for (int k = 0; k < 3; ++k)
+                worldRailRear[k] = railRear[0] * rootRot[k] + railRear[1] * rootRot[3 + k] + railRear[2] * rootRot[6 + k];
+
+            curM[12] += worldRailRear[0] * addUnits;
+            curM[13] += worldRailRear[1] * addUnits;
+            curM[14] += worldRailRear[2] * addUnits;
+            TryWrite(sk.joints + s_slideBone * kJointStride + kOffJointWorldMatrix, curM, sizeof(curM));
+            TryWrite(sk.joints + s_slideBone * kJointStride + kOffJointWorldPos, &curM[12], sizeof(float) * 3);
+            if (!s_slideLoggedHold && lockedBack) {
                 s_slideLoggedHold = true;
                 Log_Printf("SlideLock: holding bone %d back by %.1f cm along rail (%.1f, %.1f, %.1f)",
-                    s_slideBone, s_bestSlideDeltaCm, railRear[0], railRear[1], railRear[2]);
+                    s_slideBone, s_targetLockShiftCm, railRear[0], railRear[1], railRear[2]);
             }
         }
     }

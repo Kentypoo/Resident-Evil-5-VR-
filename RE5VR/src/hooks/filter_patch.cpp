@@ -338,6 +338,8 @@ bool ShouldAutoSuppressFilter(const char* name)
         "uFeedbackBlurFilter",
         "uMultiRadialBlurFilter",
         "uTVNoiseFilter",
+        "uLightScatteringFilter",
+        "uDirectionalGlowFilter",
     };
     for (const char* target : kSuppressExact) {
         if (EqualsCI(name, target))

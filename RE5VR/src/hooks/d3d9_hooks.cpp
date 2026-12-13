@@ -127,18 +127,40 @@ typedef HRESULT(WINAPI* CreateDevice_t)(
 
 CreateDevice_t oCreateDevice = nullptr;
 
-UINT SafeFullscreenRefreshHz(UINT requestedHz)
+HWND g_lastFocusWindow = nullptr;
+
+void ConvertExclusiveFullscreenToBorderless(HWND hwnd, D3DPRESENT_PARAMETERS* pp)
 {
-    if (requestedHz > 0 && requestedHz < 50) {
-        DEVMODEA dm = {};
-        dm.dmSize = sizeof(dm);
-        if (EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &dm)
-            && dm.dmDisplayFrequency >= 50 && dm.dmDisplayFrequency <= 500) {
-            return static_cast<UINT>(dm.dmDisplayFrequency);
+    if (!pp || pp->Windowed)
+        return;
+
+    const UINT w = pp->BackBufferWidth;
+    const UINT h = pp->BackBufferHeight;
+    pp->Windowed = TRUE;
+    pp->FullScreen_RefreshRateInHz = 0;
+
+    HWND target = pp->hDeviceWindow ? pp->hDeviceWindow : hwnd;
+    if (target && IsWindow(target)) {
+        MONITORINFO mi = {};
+        mi.cbSize = sizeof(mi);
+        HMONITOR mon = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+        if (mon && GetMonitorInfoA(mon, &mi)) {
+            LONG style = GetWindowLongA(target, GWL_STYLE);
+            const LONG newStyle = (style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU))
+                | WS_POPUP | WS_VISIBLE;
+            if (newStyle != style)
+                SetWindowLongA(target, GWL_STYLE, newStyle);
+            const RECT& rc = mi.rcMonitor;
+            SetWindowPos(target, HWND_TOP, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
         }
-        return 60u;
     }
-    return requestedHz;
+
+    static bool s_logged = false;
+    if (!s_logged) {
+        s_logged = true;
+        Log_Printf("Fullscreen: converted exclusive fullscreen to borderless windowed (%ux%u) so VR SBS resolutions never crash Reset", w, h);
+    }
 }
 
 HRESULT WINAPI hkCreateDevice(
@@ -156,14 +178,9 @@ HRESULT WINAPI hkCreateDevice(
         pPresentationParameters ? pPresentationParameters->BackBufferWidth : 0,
         pPresentationParameters ? pPresentationParameters->BackBufferHeight : 0);
 
-    if (pPresentationParameters && !pPresentationParameters->Windowed
-        && pPresentationParameters->FullScreen_RefreshRateInHz > 0
-        && pPresentationParameters->FullScreen_RefreshRateInHz < 50) {
-        const UINT safeHz = SafeFullscreenRefreshHz(pPresentationParameters->FullScreen_RefreshRateInHz);
-        Log_Printf("hkCreateDevice: upgrading low fullscreen RefreshRate %uHz -> %uHz",
-            pPresentationParameters->FullScreen_RefreshRateInHz, safeHz);
-        pPresentationParameters->FullScreen_RefreshRateInHz = safeHz;
-    }
+    if (hFocusWindow)
+        g_lastFocusWindow = hFocusWindow;
+    ConvertExclusiveFullscreenToBorderless(hFocusWindow, pPresentationParameters);
 
     HRESULT hr = oCreateDevice(This, Adapter, DeviceType, hFocusWindow, BehaviorFlags,
         pPresentationParameters, ppReturnedDeviceInterface);
@@ -237,15 +254,8 @@ HRESULT WINAPI hkReset(IDirect3DDevice9* This, D3DPRESENT_PARAMETERS* pPresentat
         pPresentationParameters ? pPresentationParameters->BackBufferWidth : 0,
         pPresentationParameters ? pPresentationParameters->BackBufferHeight : 0,
         pPresentationParameters ? pPresentationParameters->Windowed : -1);
+    ConvertExclusiveFullscreenToBorderless(g_lastFocusWindow, pPresentationParameters);
     RenderSize_OnBeforeReset(pPresentationParameters);
-    if (pPresentationParameters && !pPresentationParameters->Windowed
-        && pPresentationParameters->FullScreen_RefreshRateInHz > 0
-        && pPresentationParameters->FullScreen_RefreshRateInHz < 50) {
-        const UINT safeHz = SafeFullscreenRefreshHz(pPresentationParameters->FullScreen_RefreshRateInHz);
-        Log_Printf("hkReset: upgrading low fullscreen RefreshRate %uHz -> %uHz",
-            pPresentationParameters->FullScreen_RefreshRateInHz, safeHz);
-        pPresentationParameters->FullScreen_RefreshRateInHz = safeHz;
-    }
     Menu_OnBeforeReset(); // the menu's D3DPOOL_DEFAULT textures and buffers must go first
     StereoTest_OnBeforeDeviceReset(); // and so must the theatre's copy of the frame
     D3D12AddonBridge_NotifyReset(true);
