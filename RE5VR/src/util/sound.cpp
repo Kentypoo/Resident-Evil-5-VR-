@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr int kMaxSounds = 16;
+constexpr int kMaxSounds = 64;
 constexpr DWORD kMaxBytes = 4u * 1024u * 1024u; // a reload noise, not a soundtrack
 // Only the synthesised fallbacks use this. A file brings its own rate, which
 // is read from its header and passed through untouched - 48 kHz, 44.1, or
@@ -167,6 +167,8 @@ struct Hit {
     float at, level, sharp; // when, how hard, and how long the excitation lasts
 };
 
+void WriteMonoPcm16WavHeader(BYTE* buf, DWORD rate, DWORD frames);
+
 BYTE* Synthesise(const char* name, DWORD& outBytes)
 {
     float seconds = 0.0f;
@@ -294,28 +296,11 @@ BYTE* Synthesise(const char* name, DWORD& outBytes)
     if (!buf)
         return nullptr;
 
-    const auto put32 = [](BYTE* at, unsigned v) {
-        at[0] = static_cast<BYTE>(v);
-        at[1] = static_cast<BYTE>(v >> 8);
-        at[2] = static_cast<BYTE>(v >> 16);
-        at[3] = static_cast<BYTE>(v >> 24);
-    };
-    const auto put16 = [](BYTE* at, unsigned v) {
+    auto put16 = [](BYTE* at, unsigned v) {
         at[0] = static_cast<BYTE>(v);
         at[1] = static_cast<BYTE>(v >> 8);
     };
-    std::memcpy(buf, "RIFF", 4);
-    put32(buf + 4, total - 8);
-    std::memcpy(buf + 8, "WAVEfmt ", 8);
-    put32(buf + 16, 16);           // PCM header size
-    put16(buf + 20, 1);            // PCM
-    put16(buf + 22, 1);            // mono
-    put32(buf + 24, kRate);
-    put32(buf + 28, kRate * 2);    // bytes per second
-    put16(buf + 32, 2);            // block align
-    put16(buf + 34, 16);           // bits
-    std::memcpy(buf + 36, "data", 4);
-    put32(buf + 40, dataBytes);
+    WriteMonoPcm16WavHeader(buf, kRate, static_cast<DWORD>(frames));
 
     constexpr float kPi = 3.14159265358979f;
     // Rendered to floats first so the result can be normalised. Filtered noise
@@ -406,9 +391,273 @@ BYTE* Synthesise(const char* name, DWORD& outBytes)
     return buf;
 }
 
+// Decodes Capcom's MT Framework SPAC/FWSE (MTF_IMA) weapon slide/bolt
+// sound effects directly from nativePC_MT\sound\se\wp\se_wpXX.spc at runtime.
+void WriteMonoPcm16WavHeader(BYTE* buf, DWORD rate, DWORD frames)
+{
+    auto put32 = [](BYTE* at, unsigned v) {
+        at[0] = static_cast<BYTE>(v);
+        at[1] = static_cast<BYTE>(v >> 8);
+        at[2] = static_cast<BYTE>(v >> 16);
+        at[3] = static_cast<BYTE>(v >> 24);
+    };
+    auto put16 = [](BYTE* at, unsigned v) {
+        at[0] = static_cast<BYTE>(v);
+        at[1] = static_cast<BYTE>(v >> 8);
+    };
+    const DWORD dataBytes = frames * 2u;
+    const DWORD total = 44u + dataBytes;
+    std::memcpy(buf, "RIFF", 4);
+    put32(buf + 4, total - 8);
+    std::memcpy(buf + 8, "WAVEfmt ", 8);
+    put32(buf + 16, 16);
+    put16(buf + 20, 1);
+    put16(buf + 22, 1);
+    put32(buf + 24, rate);
+    put32(buf + 28, rate * 2u);
+    put16(buf + 32, 2);
+    put16(buf + 34, 16);
+    std::memcpy(buf + 36, "data", 4);
+    put32(buf + 40, dataBytes);
+}
+
+BYTE* LoadCapcomSlide(const char* name, DWORD& outBytes, char* usedSource, size_t usedSourceSize)
+{
+    outBytes = 0;
+    if (usedSource && usedSourceSize > 0)
+        usedSource[0] = 0;
+    if (!name || !*name)
+        return nullptr;
+
+    bool isRelease = false;
+    int wid = 0x10;
+    if (_stricmp(name, "slideback") == 0) {
+        isRelease = false;
+    } else if (_stricmp(name, "sliderelease") == 0) {
+        isRelease = true;
+    } else if (_strnicmp(name, "slideback_", 10) == 0 && name[10]) {
+        isRelease = false;
+        wid = static_cast<int>(std::strtol(name + 10, nullptr, 16)) & 0xFF;
+    } else if (_strnicmp(name, "sliderelease_", 13) == 0 && name[13]) {
+        isRelease = true;
+        wid = static_cast<int>(std::strtol(name + 13, nullptr, 16)) & 0xFF;
+    } else {
+        return nullptr;
+    }
+
+    struct CapcomSlideSpec {
+        int wid;
+        const char* file;
+        DWORD pullFwse;
+        DWORD pullStartMs;
+        DWORD pullEndMs;
+        DWORD relFwse;
+        DWORD relStartMs;
+        DWORD relEndMs;
+    };
+    static constexpr CapcomSlideSpec kSpecs[] = {
+        { 0x02, "se_wp02.spc", 7,  0, 125, 7,  40, 260 }, // M92F
+        { 0x11, "se_wp11.spc", 7,  0, 140, 7, 115, 331 }, // M93R
+        { 0x13, "se_wp13.spc", 7,  0, 160, 9,   0, 141 }, // MP5
+        { 0x03, "se_wp03.spc", 8,  0, 160, 9,   0, 173 }, // VZ61
+        { 0x09, "se_wp09.spc", 7,  0, 150, 7, 110, 353 }, // AK-74
+        { 0x1D, "se_wp1d.spc", 8,  0, 120, 8, 100, 254 }, // SIG 556
+        { 0x10, "se_wp10.spc", 7, 40, 145, 7, 135, 356 }, // P226 (and fallback)
+    };
+    const CapcomSlideSpec* spec = &kSpecs[sizeof(kSpecs) / sizeof(kSpecs[0]) - 1];
+    for (const auto& entry : kSpecs) {
+        if (entry.wid == wid) {
+            spec = &entry;
+            break;
+        }
+    }
+
+    char gameDir[MAX_PATH];
+    GameFolder(gameDir, sizeof(gameDir));
+    if (!gameDir[0])
+        return nullptr;
+
+    auto readFileBuf = [](const char* fullPath, DWORD& bytesOut) -> BYTE* {
+        bytesOut = 0;
+        HANDLE hf = CreateFileA(fullPath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE)
+            return nullptr;
+        LARGE_INTEGER fsz = {};
+        if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 32 || fsz.QuadPart > 8 * 1024 * 1024) {
+            CloseHandle(hf);
+            return nullptr;
+        }
+        BYTE* raw = static_cast<BYTE*>(std::malloc(static_cast<size_t>(fsz.QuadPart)));
+        DWORD readGot = 0;
+        if (!raw || !ReadFile(hf, raw, static_cast<DWORD>(fsz.QuadPart), &readGot, nullptr)
+            || readGot != static_cast<DWORD>(fsz.QuadPart)) {
+            std::free(raw);
+            CloseHandle(hf);
+            return nullptr;
+        }
+        CloseHandle(hf);
+        bytesOut = readGot;
+        return raw;
+    };
+
+    char spcPath[MAX_PATH];
+    _snprintf_s(spcPath, sizeof(spcPath), _TRUNCATE, "%snativePC_MT\\sound\\se\\wp\\%s", gameDir, spec->file);
+    DWORD fileSize = 0;
+    BYTE* spc = readFileBuf(spcPath, fileSize);
+    DWORD fwseIdx = isRelease ? spec->relFwse : spec->pullFwse;
+    DWORD startMs = isRelease ? spec->relStartMs : spec->pullStartMs;
+    DWORD endMs = isRelease ? spec->relEndMs : spec->pullEndMs;
+    if (!spc && spec->wid != 0x10) {
+        const CapcomSlideSpec& def = kSpecs[sizeof(kSpecs) / sizeof(kSpecs[0]) - 1];
+        _snprintf_s(spcPath, sizeof(spcPath), _TRUNCATE, "%snativePC_MT\\sound\\se\\wp\\%s", gameDir, def.file);
+        spc = readFileBuf(spcPath, fileSize);
+        fwseIdx = isRelease ? def.relFwse : def.pullFwse;
+        startMs = isRelease ? def.relStartMs : def.pullStartMs;
+        endMs = isRelease ? def.relEndMs : def.pullEndMs;
+    }
+    if (!spc)
+        return nullptr;
+
+    auto rd32 = [](const BYTE* p) -> DWORD {
+        return static_cast<DWORD>(p[0])
+            | (static_cast<DWORD>(p[1]) << 8)
+            | (static_cast<DWORD>(p[2]) << 16)
+            | (static_cast<DWORD>(p[3]) << 24);
+    };
+
+    if (fileSize < 32 || std::memcmp(spc, "SPAC", 4) != 0) {
+        std::free(spc);
+        return nullptr;
+    }
+    const DWORD nFwse = rd32(spc + 8);
+    const DWORD dataOff = rd32(spc + 28);
+    if (fwseIdx >= nFwse || dataOff > fileSize || nFwse > (fileSize - 32u) / 1024u) {
+        std::free(spc);
+        return nullptr;
+    }
+
+    DWORD curOff = dataOff;
+    DWORD targetPayloadOff = 0;
+    DWORD targetPayloadSz = 0;
+    DWORD targetSamples = 0;
+    DWORD targetRate = 0;
+    bool found = false;
+    for (DWORD i = 0; i <= fwseIdx; ++i) {
+        const DWORD base = 32u + i * 1024u;
+        if (std::memcmp(spc + base, "FWSE", 4) != 0)
+            break;
+        const DWORD sz = rd32(spc + base + 8);
+        const DWORD hdrSz = rd32(spc + base + 12);
+        const DWORD ch = rd32(spc + base + 16);
+        const DWORD samples = rd32(spc + base + 20);
+        const DWORD rate = rd32(spc + base + 24);
+        if (sz < hdrSz)
+            break;
+        const DWORD payloadSz = sz - hdrSz;
+        if (curOff > fileSize || payloadSz > fileSize - curOff)
+            break;
+        if (i == fwseIdx) {
+            if (ch == 1 && rate >= 8000 && rate <= 96000 && samples > 0 && samples <= rate * 30u) {
+                targetPayloadOff = curOff;
+                targetPayloadSz = payloadSz;
+                targetSamples = samples;
+                targetRate = rate;
+                found = true;
+            }
+            break;
+        }
+        curOff += payloadSz;
+    }
+    if (!found) {
+        std::free(spc);
+        return nullptr;
+    }
+
+    short* pcm = static_cast<short*>(std::malloc(sizeof(short) * static_cast<size_t>(targetSamples)));
+    if (!pcm) {
+        std::free(spc);
+        return nullptr;
+    }
+
+    static constexpr int kStepTable[89] = {
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+        50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230,
+        253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+        1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
+        3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487,
+        12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+    };
+    static constexpr int kMtfIndexTable[16] = {
+        8, 6, 4, 2, -1, -1, -1, -1, -1, -1, -1, -1, 2, 4, 6, 8
+    };
+
+    int pred = 0;
+    int idx = 0;
+    DWORD decoded = 0;
+    const BYTE* payload = spc + targetPayloadOff;
+    for (DWORD p = 0; p < targetPayloadSz && decoded < targetSamples; ++p) {
+        const BYTE b = payload[p];
+        for (int shift = 4; shift >= 0 && decoded < targetSamples; shift -= 4) {
+            const int nib = (b >> shift) & 0xF;
+            pred += kStepTable[idx] * (2 * nib - 15);
+            int s = pred >> 3;
+            if (s > 32767)
+                s = 32767;
+            if (s < -32768)
+                s = -32768;
+            pcm[decoded++] = static_cast<short>(s);
+            idx += kMtfIndexTable[nib];
+            if (idx < 0)
+                idx = 0;
+            if (idx > 88)
+                idx = 88;
+        }
+    }
+    std::free(spc);
+
+    DWORD startSample = static_cast<DWORD>((static_cast<unsigned long long>(startMs) * targetRate) / 1000ull);
+    DWORD endSample = static_cast<DWORD>((static_cast<unsigned long long>(endMs) * targetRate) / 1000ull);
+    if (endSample > decoded)
+        endSample = decoded;
+    if (startSample >= endSample) {
+        std::free(pcm);
+        return nullptr;
+    }
+
+    const DWORD sliceFrames = endSample - startSample;
+    const DWORD wavBytes = 44u + sliceFrames * 2u;
+    BYTE* wav = static_cast<BYTE*>(std::malloc(wavBytes));
+    if (!wav) {
+        std::free(pcm);
+        return nullptr;
+    }
+    WriteMonoPcm16WavHeader(wav, targetRate, sliceFrames);
+
+    const DWORD fadeIn = (startSample > 0) ? (targetRate * 5u) / 1000u : 0u;
+    const DWORD fadeOut = (endSample < decoded) ? (targetRate * 10u) / 1000u : 0u;
+    BYTE* dst = wav + 44;
+    for (DWORD i = 0; i < sliceFrames; ++i) {
+        float gain = 1.0f;
+        if (fadeIn > 0 && i < fadeIn)
+            gain *= static_cast<float>(i) / static_cast<float>(fadeIn);
+        if (fadeOut > 0 && (sliceFrames - 1u - i) < fadeOut)
+            gain *= static_cast<float>(sliceFrames - 1u - i) / static_cast<float>(fadeOut);
+        const int s = static_cast<int>(pcm[startSample + i] * gain);
+        dst[i * 2] = static_cast<BYTE>(s & 0xFF);
+        dst[i * 2 + 1] = static_cast<BYTE>((s >> 8) & 0xFF);
+    }
+    std::free(pcm);
+
+    outBytes = wavBytes;
+    if (usedSource && usedSourceSize > 0)
+        _snprintf_s(usedSource, usedSourceSize, _TRUNCATE, "%s[%lu] (%lu..%lu ms)", spec->file,
+            static_cast<unsigned long>(fwseIdx), static_cast<unsigned long>(startMs), static_cast<unsigned long>(endMs));
+    return wav;
+}
+
 // Reads the whole file. Small, once, and only the first time a name is asked
 // for - after that the answer is remembered either way. A missing file is not
-// a failure: the mod makes the noise itself.
+// a failure: the mod makes the noise itself (or decodes Capcom's SPC audio).
 void LoadIt(Clip& c)
 {
     c.looked = true;
@@ -419,7 +668,24 @@ void LoadIt(Clip& c)
 
     HANDLE f = CreateFileA(full, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
+        if (_strnicmp(c.name, "slideback_", 10) == 0 || _strnicmp(c.name, "sliderelease_", 13) == 0) {
+            const char* baseName = (_strnicmp(c.name, "slideback_", 10) == 0) ? "slideback" : "sliderelease";
+            char fallbackFull[MAX_PATH];
+            _snprintf_s(fallbackFull, sizeof(fallbackFull), _TRUNCATE, "%sre5vr_%s.wav", path, baseName);
+            f = CreateFileA(fallbackFull, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE)
+                strcpy_s(full, fallbackFull);
+        }
+    }
+    if (f == INVALID_HANDLE_VALUE) {
         DWORD made = 0;
+        char capcomSrc[128] = {};
+        c.data = LoadCapcomSlide(c.name, made, capcomSrc, sizeof(capcomSrc));
+        if (c.data) {
+            c.bytes = made;
+            Log_Printf("Sound: %s decoded from Capcom %s, %lu bytes", c.name, capcomSrc, made);
+            return;
+        }
         c.data = Synthesise(c.name, made);
         c.bytes = made;
         if (c.data)
@@ -628,6 +894,13 @@ void Sound_Play(const char* name)
     // with the buffer. The memory stays alive for the life of the process,
     // which is what SND_MEMORY|SND_ASYNC requires.
     PlaySoundA(reinterpret_cast<LPCSTR>(data), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+}
+
+void Sound_PlayWeaponSlide(int weaponId, bool release)
+{
+    char key[32];
+    _snprintf_s(key, sizeof(key), _TRUNCATE, "%s_%02x", release ? "sliderelease" : "slideback", weaponId & 0xFF);
+    Sound_Play(key);
 }
 
 void Sound_Forget()

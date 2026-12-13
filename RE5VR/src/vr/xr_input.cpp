@@ -1887,7 +1887,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     if (!s_rackHitRear && rackFrac >= 0.78f) {
                         s_rackHitRear = true;
                         if (settings.reloadSounds)
-                            Sound_Play("slideback");
+                            Sound_PlayWeaponSlide(s_rackWid, false);
                         XrInput_Pulse(oi, 0.65f, 0.035f);
                         XrInput_Pulse(gi, 0.55f, 0.035f);
                         AmmoSlot mag;
@@ -1979,7 +1979,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             SetWeaponChamberEmpty(magKey, !chambered);
                         }
                         if (settings.reloadSounds)
-                            Sound_Play("sliderelease");
+                            Sound_PlayWeaponSlide(s_rackWid, true);
                         XrInput_Pulse(gi, 0.78f, 0.045f);
                         XrInput_Pulse(oi, 0.45f, 0.03f);
                         g_slideSnapSerial.fetch_add(1, std::memory_order_release);
@@ -1992,7 +1992,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         g_slideSnapSerial.fetch_add(1, std::memory_order_release);
                         if (s_rackHitRear || s_rackPeakFrac >= 0.30f) {
                             if (settings.reloadSounds)
-                                Sound_Play("sliderelease");
+                                Sound_PlayWeaponSlide(s_rackWid, true);
                             XrInput_Pulse(gi, 0.75f, 0.045f);
                             XrInput_Pulse(oi, 0.35f, 0.025f);
                         }
@@ -3661,7 +3661,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     SetWeaponSlideLocked(magKey, false);
                     SetWeaponChamberEmpty(magKey, !chambered);
                     if (settings.reloadSounds)
-                        Sound_Play("sliderelease");
+                        Sound_PlayWeaponSlide(gripInfo.weaponId, true);
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.04f);
                     Log_Printf("Reload: slide released, %d of %d (%s)", mag.loaded, mag.capacity,
                         chambered ? "ready" : "empty chamber");
@@ -3676,7 +3676,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     SetWeaponSlideLocked(magKey, false);
                     SetWeaponChamberEmpty(magKey, !chambered);
                     if (settings.reloadSounds)
-                        Sound_Play("sliderelease");
+                        Sound_PlayWeaponSlide(gripInfo.weaponId, true);
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.04f);
                     Log_Printf("Reload: MP5 bolt released (%d of %d, %s)", mag.loaded, mag.capacity,
                         chambered ? "ready" : "empty chamber");
