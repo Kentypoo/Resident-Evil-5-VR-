@@ -11840,18 +11840,44 @@ bool g_adjustFootHooked = false;
 
 bool __fastcall AdjustFootJointHook(void* self, void* edxUnused, void* joint, const float* rayOrigin)
 {
-    if (self && (self == g_lastPlayerChar || self == g_rsLastChar)) {
-        if (ArmIk_ShouldSuppressFootAdjust())
-            return false;
+    const bool isPlayerSelf = self && (self == g_lastPlayerChar || self == g_rsLastChar);
+    bool isPlayerJoint = false;
+    int jointIdx = -1;
+    if (joint && g_lastPlayerJoints && g_lastPlayerJointCount > 0) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(g_lastPlayerJoints);
+        const uintptr_t jAddr = reinterpret_cast<uintptr_t>(joint);
+        const uintptr_t span = static_cast<uintptr_t>(g_lastPlayerJointCount) * static_cast<uintptr_t>(kJointStride);
+        if (jAddr >= base && jAddr < base + span) {
+            isPlayerJoint = true;
+            jointIdx = static_cast<int>((jAddr - base) / static_cast<uintptr_t>(kJointStride));
+        }
+    }
+    if (isPlayerSelf || isPlayerJoint) {
+        const bool vrRoomscale = StereoTest_IsEnabled() && CameraRigHook_IsEnabled()
+            && XrInput_GetSettings().roomStep
+            && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+            && !CameraRigHook_InScriptedCamera();
+        bool rsShifted = false;
         float rsX = 0.0f, rsZ = 0.0f;
         if (HasLiveRoomscaleWorldXZ(rsX, rsZ)) {
             float pos[4] = {};
-            if (TryRead(pos, static_cast<unsigned char*>(self) + kOffCharacterPos, sizeof(pos))) {
+            const unsigned char* charPtr = isPlayerSelf
+                ? static_cast<const unsigned char*>(self)
+                : g_lastPlayerChar;
+            if (charPtr && TryRead(pos, charPtr + kOffCharacterPos, sizeof(pos))) {
                 const float dx = rsX - pos[0];
                 const float dz = rsZ - pos[2];
-                if (dx * dx + dz * dz > 0.5f * 0.5f)
-                    return false;
+                rsShifted = (dx * dx + dz * dz > 0.5f * 0.5f);
             }
+        }
+        if (ArmIk_ShouldSuppressFootAdjust() || vrRoomscale || rsShifted) {
+            static bool s_loggedSuppress = false;
+            if (!s_loggedSuppress) {
+                s_loggedSuppress = true;
+                Log_Printf("FootAdjust: suppressing player foot adjust (self=%p rsLast=%p lastChar=%p isSelf=%d isJoint=%d j=%d)",
+                    self, g_rsLastChar, g_lastPlayerChar, isPlayerSelf ? 1 : 0, isPlayerJoint ? 1 : 0, jointIdx);
+            }
+            return false;
         }
     }
     return g_origAdjustFootJoint ? g_origAdjustFootJoint(self, edxUnused, joint, rayOrigin) : false;

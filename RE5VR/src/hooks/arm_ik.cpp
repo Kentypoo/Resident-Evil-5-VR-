@@ -4543,6 +4543,24 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                         sc[r] = 1.0f;
                 }
             }
+            const bool isAnkleChild = (p == g_lowerBody.left.ankle || p == g_lowerBody.right.ankle
+                || i == g_lowerBody.left.toe || i == g_lowerBody.right.toe);
+            if (isAnkleChild) {
+                float bindOff[4] = {};
+                if (TryRead(bindOff, body.joints + i * kJointStride + kOffJointBindOffset, sizeof(bindOff))
+                    && std::isfinite(bindOff[0]) && std::isfinite(bindOff[1]) && std::isfinite(bindOff[2])) {
+                    const float bd[3] = {
+                        locPos[0] - bindOff[0],
+                        locPos[1] - bindOff[1],
+                        locPos[2] - bindOff[2]
+                    };
+                    if (Length3(bd) > 2.5f) {
+                        locPos[0] = bindOff[0];
+                        locPos[1] = bindOff[1];
+                        locPos[2] = bindOff[2];
+                    }
+                }
+            }
             float locR[9] = {};
             QuatToMat3(q, g_quatConvention == 1, locR);
             const float locM[16] = {
@@ -16091,7 +16109,7 @@ void ArmIk_UntwistTorso()
         }
         const float detachLen = std::sqrt(detachWorldX * detachWorldX + detachWorldZ * detachWorldZ);
         const bool prevDetached = g_roomscaleDetached;
-        const bool roomscaleDetached = prevDetached ? (detachLen > 5.0f) : (detachLen > 12.0f);
+        const bool roomscaleDetached = prevDetached ? (detachLen > 1.5f) : (detachLen > 3.0f);
         g_roomscaleDetached = roomscaleDetached;
         const float detachLocalX = detachWorldX * charRight[0] + detachWorldZ * charRight[2];
         const float detachLocalZ = detachWorldX * charForward[0] + detachWorldZ * charForward[2];

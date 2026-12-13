@@ -1806,18 +1806,16 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             sideOffset = l[0] * offSideSign;
         }
 
-        const bool cupAutoIn = isCuppedPistol && tracked && dist > 0.01f && dist < 0.14f
-            && sideOffset > -0.04f && sideOffset < 0.14f
-            && l[1] > -0.10f && l[1] < 0.08f
-            && l[2] > -0.08f && l[2] < 0.10f
-            && along > -0.09f && along < 0.11f
-            && fwdDot > 0.15f && upDot > -0.25f;
-        const bool cupAutoStay = isCuppedPistol && tracked && dist < 0.18f
-            && sideOffset > -0.08f && sideOffset < 0.18f
-            && l[1] > -0.14f && l[1] < 0.12f
-            && l[2] > -0.12f && l[2] < 0.14f
-            && along > -0.13f && along < 0.15f
-            && fwdDot > -0.10f;
+        const bool cupAutoIn = isCuppedPistol && tracked && dist > 0.01f && dist < 0.105f
+            && sideOffset > 0.010f && sideOffset < 0.095f
+            && l[1] > -0.085f && l[1] < 0.005f
+            && l[2] > -0.055f && l[2] < 0.045f
+            && fwdDot > 0.0f && upDot > -0.35f;
+        const bool cupAutoStay = isCuppedPistol && tracked && dist < 0.125f
+            && sideOffset > -0.015f && sideOffset < 0.115f
+            && l[1] > -0.105f && l[1] < 0.025f
+            && l[2] > -0.075f && l[2] < 0.065f
+            && fwdDot > -0.15f;
 
         // A hand bringing a magazine up to the weapon ends in exactly the
         // place a supporting hand does, holding exactly the same button, so
@@ -1826,46 +1824,44 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         const bool mismatchLong = s_held
             && ((gripInfo.kind == ArmIkWeaponGrip::Forward || gripInfo.kind == ArmIkWeaponGrip::TopHandle)
                 && g_twoHandCupped);
+        const bool clickingLaser = touchingLaserForSwitch && (off.trigger > 0.5f);
         const bool twoHandBlocked = !settings.twoHanded || !tracked || g_reloadCarrying
             || g_magInHand || g_shellInHand || g_knifeLatched
             || (settings.manualReload && g_magOutAt != 0)
             || gripInfo.kind == ArmIkWeaponGrip::None
             || PartnerCollisionPatch_IsOffHandGrabbingProp()
-            || touchingLaserForSwitch;
+            || clickingLaser;
 
-        if (s_held && !gripNow && g_twoHandCupped && cupAutoStay)
-            s_autoCupped = true;
-
-        if (twoHandBlocked || mismatchCupped || mismatchLong || (!gripNow && !(s_autoCupped && cupAutoStay))) {
+        if (isCuppedPistol) {
+            if (twoHandBlocked || mismatchCupped || !cupAutoStay) {
+                if (s_held)
+                    Log_Printf("TwoHand: let go");
+                s_held = false;
+                s_autoCupped = false;
+            } else if (!s_held && cupAutoIn) {
+                s_held = true;
+                s_autoCupped = true;
+                g_twoHandCupped = true;
+                s_holdLen = dist;
+                for (int rIdx = 0; rIdx < 3; ++rIdx)
+                    s_holdDir[rIdx] = l[rIdx] / dist;
+                XrInput_Pulse(oi, 0.22f, 0.02f);
+                Log_Printf("TwoHand: auto-cupped pistol (wid=0x%02X), off hand %.2f m right %.2f up %.2f along the gun",
+                    gripInfo.weaponId & 0xFF, l[0], l[1], l[2]);
+            }
+        } else if (twoHandBlocked || mismatchLong || !gripNow) {
             if (s_held)
                 Log_Printf("TwoHand: let go");
             s_held = false;
             s_autoCupped = false;
-        } else if (!s_held && cupAutoIn) {
-            s_held = true;
-            s_autoCupped = true;
-            g_twoHandCupped = true;
-            s_holdLen = dist;
-            for (int rIdx = 0; rIdx < 3; ++rIdx)
-                s_holdDir[rIdx] = l[rIdx] / dist;
-            XrInput_Pulse(oi, 0.22f, 0.02f);
-            Log_Printf("TwoHand: auto-cupped pistol (wid=0x%02X), off hand %.2f m right %.2f up %.2f along the gun",
-                gripInfo.weaponId & 0xFF, l[0], l[1], l[2]);
         } else if (!s_held && gripNow && !s_wasGrip && dist > 0.01f) {
             constexpr float kCupReach = 0.14f;     // a pistol's cupping hand
-            constexpr float kCupOnlyReach = 0.14f; // pistol/magnum-only cup allowance
             constexpr float kPistolLength = 0.22f; // closer than this is on a pistol
             constexpr float kSleeveRadius = 0.28f; // around the barrel: the grip does nothing else now
             constexpr float kSleeveFar = 0.85f;    // past the longest hold, the Ithaca's 52 cm
             bool accept = false;
             bool nextCupped = false;
-            if (gripInfo.kind == ArmIkWeaponGrip::Cupped) {
-                accept = dist < kCupOnlyReach
-                    && l[2] > -0.06f && l[2] < 0.10f
-                    && along > -0.08f && along < 0.11f
-                    && fwdDot > 0.25f && upDot > -0.15f;
-                nextCupped = true;
-            } else if (gripInfo.kind == ArmIkWeaponGrip::Forward) {
+            if (gripInfo.kind == ArmIkWeaponGrip::Forward) {
                 const bool isShotgun = IsShotgunWeaponId(gripInfo.weaponId);
                 const float minAlong = isShotgun ? 0.18f : 0.08f;
                 const float sleeveRadius = isShotgun ? 0.12f : kSleeveRadius;
