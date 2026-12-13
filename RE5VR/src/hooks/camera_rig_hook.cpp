@@ -2019,7 +2019,6 @@ bool IsPickupActionName(const char* actName)
     return std::strstr(actName, "item_get") != nullptr
         || std::strstr(actName, "item_put") != nullptr
         || std::strstr(actName, "item_dump") != nullptr
-        || std::strstr(actName, "item_use") != nullptr
         || std::strstr(actName, "item_load") != nullptr
         || std::strstr(actName, "item_hand_partner") != nullptr
         || std::strstr(actName, "coop_item_") != nullptr;
@@ -2086,12 +2085,28 @@ bool IsPartnerHealOrSprayActionName(const char* actName)
         || ContainsCaseInsensitive(actName, "herb")
         || ContainsCaseInsensitive(actName, "first_aid")
         || ContainsCaseInsensitive(actName, "firstaid")
+        || ContainsCaseInsensitive(actName, "item_use")
+        || ContainsCaseInsensitive(actName, "use_item")
+        || ContainsCaseInsensitive(actName, "use_herb")
+        || ContainsCaseInsensitive(actName, "use_spray")
+        || ContainsCaseInsensitive(actName, "recovery")
+        || ContainsCaseInsensitive(actName, "revive_")
+        || ContainsCaseInsensitive(actName, "rescue_")
+        || ContainsCaseInsensitive(actName, "help_partner")
+        || ContainsCaseInsensitive(actName, "partner_help")
+        || ContainsCaseInsensitive(actName, "partner_aid")
+        || ContainsCaseInsensitive(actName, "partner_heal")
+        || ContainsCaseInsensitive(actName, "partner_rescue")
+        || ContainsCaseInsensitive(actName, "partner_revive")
         || ContainsCaseInsensitive(actName, "coop_treat")
         || ContainsCaseInsensitive(actName, "coop_heal")
         || ContainsCaseInsensitive(actName, "coop_cure")
         || ContainsCaseInsensitive(actName, "coop_aid")
         || ContainsCaseInsensitive(actName, "coop_spray")
         || ContainsCaseInsensitive(actName, "coop_herb")
+        || ContainsCaseInsensitive(actName, "coop_rescue")
+        || ContainsCaseInsensitive(actName, "coop_revive")
+        || ContainsCaseInsensitive(actName, "coop_help")
         || ContainsCaseInsensitive(actName, "heal_")
         || ContainsCaseInsensitive(actName, "cure_")
         || ContainsCaseInsensitive(actName, "treat_");
@@ -5509,31 +5524,6 @@ void UpdateRoomscaleCapsule(unsigned char* character)
             const float backDist = 0.0f;
             pos[0] += (row0[2] / flat) * backDist;
             pos[2] += (-row0[0] / flat) * backDist;
-
-            // Hips / Waist IK root translation when hardware waist/hips tracking is active:
-            XRBridgeUpperBodyPose ub = {};
-            float frame[9] = {};
-            if (VRBridge_GetUpperBodyPose(ub) && ub.hardwareTracked && ub.haveHips && ub.haveNeck
-                && VRBridge_GetTrackingFrame(frame)) {
-                const float hipRaw[3] = {
-                    ub.hipsMeters[0] - ub.neckMeters[0],
-                    ub.hipsMeters[1] - ub.neckMeters[1],
-                    ub.hipsMeters[2] - ub.neckMeters[2]
-                };
-                const float hipRefX = hipRaw[0] * frame[0] + hipRaw[1] * frame[1] + hipRaw[2] * frame[2];
-                const float hipRefZ = hipRaw[0] * frame[6] + hipRaw[1] * frame[7] + hipRaw[2] * frame[8];
-                const float tRad = ub.torsoYawDeg * (3.1415926535f / 180.0f);
-                const float cosY = std::cos(tRad);
-                const float sinY = std::sin(tRad);
-                const float hipRightM = std::clamp(hipRefX * cosY - hipRefZ * sinY, -0.25f, 0.25f);
-                const float hipFwdM = std::clamp(hipRefX * sinY + hipRefZ * cosY, -0.25f, 0.25f);
-                const float charRightX = -row0[0] / flat;
-                const float charRightZ = -row0[2] / flat;
-                const float charFwdX = -row0[2] / flat;
-                const float charFwdZ = row0[0] / flat;
-                pos[0] += (charRightX * hipRightM + charFwdX * hipFwdM) * 85.8f;
-                pos[2] += (charRightZ * hipRightM + charFwdZ * hipFwdM) * 85.8f;
-            }
             if (false) pos[0] += (row0[2] / flat) * 7.62f;
             // (pos[2] updated above with backDist and hip offset)
         }

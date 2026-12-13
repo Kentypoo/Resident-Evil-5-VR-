@@ -2659,28 +2659,10 @@ void XrSubmitOneFrame()
                             }
                         }
                     }
-                    XrHandPose chestTp = {}, waistTp = {};
-                    const bool haveChestTracker = XrInput_GetTrackerPose(kTrackerChest, chestTp);
-                    const bool haveWaistTracker = XrInput_GetTrackerPose(kTrackerWaist, waistTp);
-                    if (haveChestTracker) {
-                        float tx = chestTp.rot[6], tz = chestTp.rot[8];
-                        const float tLen = std::sqrt(tx * tx + tz * tz);
-                        if (tLen > 0.1f) {
-                            tx /= tLen; tz /= tLen;
-                            if (tx * s_torsoFwd[0] + tz * s_torsoFwd[1] < 0.0f) { tx = -tx; tz = -tz; }
-                            wantFwdX += tx * 3.0f;
-                            wantFwdZ += tz * 3.0f;
-                            haveTorsoCue = true;
-                        }
-                    }
-
                     // 2) Upper-body torso alignment:
-                    // When dedicated hardware chest trackers are present, use their authoritative orientation.
-                    // Without hardware trackers, maintain torso orientation independently from head turns (+/- 50 deg neck deadzone).
-                    // Turning your head left/right within 50 deg does NOT rotate the torso, shoulders, or hands!
-                    // If the head turns past 50 deg, the torso smoothly follows the excess turn.
-                    // And hands never drag the torso, eliminating lateral deadzones completely.
-                    if (!haveChestTracker) {
+                    // Maintain torso orientation independently from head turns (+/- 20 deg neck deadzone)
+                    // without assuming raw Vive tracker axes point forward (calibrated FBT handles tracker mount offsets).
+                    {
                         // Neck deadzone (20 deg): Head glances do NOT immediately rotate the chest,
                         // but deliberate head turns past 20 deg smoothly pull the chest along without sluggish delay.
                         // Controllers NEVER steer the chest, ensuring hands move 100% independently from the torso.
@@ -2698,18 +2680,9 @@ void XrSubmitOneFrame()
                         }
                     }
 
-                    // 4) Waist / Hips forward:
-                    if (haveWaistTracker) {
-                        float wx = waistTp.rot[6], wz = waistTp.rot[8];
-                        const float wLen = std::sqrt(wx * wx + wz * wz);
-                        if (wLen > 0.1f) {
-                            wx /= wLen; wz /= wLen;
-                            if (wx * s_torsoFwd[0] + wz * s_torsoFwd[1] < 0.0f) { wx = -wx; wz = -wz; }
-                            s_waistFwd[0] = wx;
-                            s_waistFwd[1] = wz;
-                        }
-                    } else {
-                        // Smoothly follow chest with a natural 15-deg waist-to-chest twist allowance:
+                    // 4) Waist / Hips forward (calibrated FBT overrides this cleanly per-bone in SolveLowerBody):
+                    {
+                        // Smoothly follow chest with a natural 18-deg waist-to-chest twist allowance:
                         s_waistFwd[0] += (s_torsoFwd[0] - s_waistFwd[0]) * 0.15f;
                         s_waistFwd[1] += (s_torsoFwd[1] - s_waistFwd[1]) * 0.15f;
                         const float wLen = std::sqrt(s_waistFwd[0] * s_waistFwd[0] + s_waistFwd[1] * s_waistFwd[1]);

@@ -777,6 +777,28 @@ bool IsActiveProfileSteamFrame()
     return false;
 }
 
+bool IsActiveProfileIndex()
+{
+    if (g_session == XR_NULL_HANDLE || g_instance == XR_NULL_HANDLE)
+        return false;
+    const XrPath hands[2] = { g_handPath[kRight], g_handPath[kLeft] };
+    for (XrPath hp : hands) {
+        if (hp == XR_NULL_PATH)
+            continue;
+        XrInteractionProfileState state = { XR_TYPE_INTERACTION_PROFILE_STATE };
+        if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(g_session, hp, &state))
+            && state.interactionProfile != XR_NULL_PATH) {
+            char profile[XR_MAX_PATH_LENGTH] = {};
+            uint32_t len = 0;
+            if (XR_SUCCEEDED(xrPathToString(g_instance, state.interactionProfile, XR_MAX_PATH_LENGTH, &len, profile))
+                && len > 0 && strcmp(profile, "/interaction_profiles/valve/index_controller") == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void DescribeProfile(char* out, size_t size, const HandState& left, const HandState& right)
 {
     char profile[XR_MAX_PATH_LENGTH] = "unknown controllers";
@@ -1273,6 +1295,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     }
 
     const bool isFrameController = g_frameControllerExt && IsActiveProfileSteamFrame();
+    const bool isIndexController = IsActiveProfileIndex();
+    const bool inActiveGameplay = CameraRigHook_IsRoomscaleCapsuleActive();
     static int s_lastControllerKind = -1;
     const int curKind = isFrameController ? 1 : 0;
     if (curKind != s_lastControllerKind && (hand[kLeft].anyActive || hand[kRight].anyActive)) {
@@ -1312,7 +1336,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         pad.bLeftTrigger = static_cast<BYTE>((lt > 1.0f ? 1.0f : (lt < 0.0f ? 0.0f : lt)) * 255.0f);
         pad.bRightTrigger = static_cast<BYTE>((rt > 1.0f ? 1.0f : (rt < 0.0f ? 0.0f : rt)) * 255.0f);
     } else {
-        pad.bLeftTrigger = gun.squeeze > 0.5f ? 255 : 0;
+        pad.bLeftTrigger = (inActiveGameplay && gun.squeeze > 0.5f) ? 255 : 0;
         pad.bRightTrigger = static_cast<BYTE>((gun.trigger > 1.0f ? 1.0f : gun.trigger) * 255.0f);
     }
 
@@ -1383,7 +1407,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         // A and B live on the right controller and X and Y on the left, on every
         // headset that has them, and that does not change because Sheva is left
         // handed.
-        if (padRight.primary)
+        if (padRight.primary || (isIndexController && !inActiveGameplay && padLeft.primary))
             pad.wButtons |= XINPUT_GAMEPAD_A;
         if (padRight.secondary)
             pad.wButtons |= XINPUT_GAMEPAD_B;
@@ -1668,6 +1692,28 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 trackerPose[i].rot[k] = m.m[k];
         }
         VRBridge_ApplyDashboardStageComp(trackerPose[i].posMeters, haveRot ? trackerPose[i].rot : nullptr);
+        if (haveCurEyes) {
+            const float dx = trackerPose[i].posMeters[0] - curHeadMid[0];
+            const float dy = trackerPose[i].posMeters[1] - curHeadMid[1];
+            const float dz = trackerPose[i].posMeters[2] - curHeadMid[2];
+            const float distSq = dx * dx + dy * dy + dz * dz;
+            const float horizSq = dx * dx + dz * dz;
+            const bool isUpperArmRole = (i == kTrackerLeftShoulder || i == kTrackerRightShoulder
+                || i == kTrackerLeftElbow || i == kTrackerRightElbow);
+            const float rejectRadius = isUpperArmRole ? 0.24f : 0.28f;
+            const bool onHeadset = (distSq < rejectRadius * rejectRadius)
+                || (!isUpperArmRole && dy > -0.06f && horizSq < 0.30f * 0.30f);
+            if (onHeadset) {
+                static unsigned s_loggedHmdIgnoreMask = 0;
+                if (!(s_loggedHmdIgnoreMask & (1u << i))) {
+                    s_loggedHmdIgnoreMask |= (1u << i);
+                    Log_Printf("FBT: ignoring tracker role %d mounted near HMD (dist=%.2f m, dy=%.2f m - space calibrator)",
+                        i, std::sqrt(distSq), dy);
+                }
+                trackerPose[i].tracked = false;
+                continue;
+            }
+        }
         trackerPose[i].ms = GetTickCount64();
     }
 
@@ -1688,6 +1734,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // so short holds only count as held.
     {
         static bool s_held = false;
+        static bool s_autoCupped = false;
         static bool s_wasGrip = false;
         static float s_holdDir[3] = {}; // the off hand's direction, in the gun hand's axes
         static float s_holdLen = 0.0f;
@@ -1701,6 +1748,45 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             d[k] = handPose[oi].posMeters[k] - handPose[gi].posMeters[k];
         const float dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
 
+        float l[3] = {};
+        float along = 0.0f;
+        float lateral = 999.0f;
+        float fwdDot = 0.0f;
+        float upDot = 0.0f;
+        float sideOffset = -999.0f;
+        const bool isCuppedPistol = (gripInfo.kind == ArmIkWeaponGrip::Cupped);
+        if (tracked && dist > 0.01f) {
+            for (int rIdx = 0; rIdx < 3; ++rIdx)
+                l[rIdx] = R[rIdx * 3] * d[0] + R[rIdx * 3 + 1] * d[1] + R[rIdx * 3 + 2] * d[2];
+            float b[3] = { 0.0f, 0.39f, 0.92f };
+            float fromIk[3];
+            if (ArmIk_GetBarrelInController(fromIk))
+                std::memcpy(b, fromIk, sizeof(b));
+            along = l[0] * b[0] + l[1] * b[1] + l[2] * b[2];
+            float perp[3];
+            for (int rIdx = 0; rIdx < 3; ++rIdx)
+                perp[rIdx] = l[rIdx] - b[rIdx] * along;
+            lateral = std::sqrt(perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2]);
+            const float* Ro = handPose[oi].rot;
+            fwdDot = R[6] * Ro[6] + R[7] * Ro[7] + R[8] * Ro[8];
+            upDot = R[3] * Ro[3] + R[4] * Ro[4] + R[5] * Ro[5];
+            const float offSideSign = gunIsLeft ? 1.0f : -1.0f;
+            sideOffset = l[0] * offSideSign;
+        }
+
+        const bool cupAutoIn = isCuppedPistol && tracked && dist > 0.01f && dist < 0.14f
+            && sideOffset > -0.04f && sideOffset < 0.14f
+            && l[1] > -0.10f && l[1] < 0.08f
+            && l[2] > -0.08f && l[2] < 0.10f
+            && along > -0.09f && along < 0.11f
+            && fwdDot > 0.15f && upDot > -0.25f;
+        const bool cupAutoStay = isCuppedPistol && tracked && dist < 0.18f
+            && sideOffset > -0.08f && sideOffset < 0.18f
+            && l[1] > -0.14f && l[1] < 0.12f
+            && l[2] > -0.12f && l[2] < 0.14f
+            && along > -0.13f && along < 0.15f
+            && fwdDot > -0.10f;
+
         // A hand bringing a magazine up to the weapon ends in exactly the
         // place a supporting hand does, holding exactly the same button, so
         // the reload has to be able to say so.
@@ -1708,31 +1794,32 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         const bool mismatchLong = s_held
             && ((gripInfo.kind == ArmIkWeaponGrip::Forward || gripInfo.kind == ArmIkWeaponGrip::TopHandle)
                 && g_twoHandCupped);
-        if (!settings.twoHanded || !gripNow || !tracked || g_reloadCarrying || g_knifeLatched
+        const bool twoHandBlocked = !settings.twoHanded || !tracked || g_reloadCarrying
+            || g_magInHand || g_shellInHand || g_knifeLatched
             || (settings.manualReload && g_magOutAt != 0)
-            || gripInfo.kind == ArmIkWeaponGrip::None || mismatchCupped || mismatchLong) {
+            || gripInfo.kind == ArmIkWeaponGrip::None
+            || PartnerCollisionPatch_IsOffHandGrabbingProp()
+            || touchingLaserForSwitch;
+
+        if (s_held && !gripNow && g_twoHandCupped && cupAutoStay)
+            s_autoCupped = true;
+
+        if (twoHandBlocked || mismatchCupped || mismatchLong || (!gripNow && !(s_autoCupped && cupAutoStay))) {
             if (s_held)
                 Log_Printf("TwoHand: let go");
             s_held = false;
-        } else if (!s_wasGrip && dist > 0.01f && !PartnerCollisionPatch_IsOffHandGrabbingProp()) {
-            float l[3];
-            for (int r = 0; r < 3; ++r)
-                l[r] = R[r * 3] * d[0] + R[r * 3 + 1] * d[1] + R[r * 3 + 2] * d[2];
-            // Along the gun's REAL barrel, not the controller's forward
-            // (2026-09-22). The first pass used the controller's, and every
-            // reach for a pump landed 20-25 cm above it and was refused -
-            // the gun on the arm points about 23 degrees higher than the
-            // controller does. The arm solve knows the real line; without it,
-            // the measured tilt stands in.
-            float b[3] = { 0.0f, 0.39f, 0.92f };
-            float fromIk[3];
-            if (ArmIk_GetBarrelInController(fromIk))
-                std::memcpy(b, fromIk, sizeof(b));
-            const float along = l[0] * b[0] + l[1] * b[1] + l[2] * b[2];
-            float perp[3];
-            for (int r = 0; r < 3; ++r)
-                perp[r] = l[r] - b[r] * along;
-            const float lateral = std::sqrt(perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2]);
+            s_autoCupped = false;
+        } else if (!s_held && cupAutoIn) {
+            s_held = true;
+            s_autoCupped = true;
+            g_twoHandCupped = true;
+            s_holdLen = dist;
+            for (int rIdx = 0; rIdx < 3; ++rIdx)
+                s_holdDir[rIdx] = l[rIdx] / dist;
+            XrInput_Pulse(oi, 0.22f, 0.02f);
+            Log_Printf("TwoHand: auto-cupped pistol (wid=0x%02X), off hand %.2f m right %.2f up %.2f along the gun",
+                gripInfo.weaponId & 0xFF, l[0], l[1], l[2]);
+        } else if (!s_held && gripNow && !s_wasGrip && dist > 0.01f) {
             constexpr float kCupReach = 0.14f;     // a pistol's cupping hand
             constexpr float kCupOnlyReach = 0.14f; // pistol/magnum-only cup allowance
             constexpr float kPistolLength = 0.22f; // closer than this is on a pistol
@@ -1741,11 +1828,6 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             bool accept = false;
             bool nextCupped = false;
             if (gripInfo.kind == ArmIkWeaponGrip::Cupped) {
-                // Single tight grab zone right at the pistol grip: reject grabs far
-                // behind the slide, out in front of the muzzle, or at unnatural wrist angles.
-                const float* Ro = handPose[oi].rot;
-                const float fwdDot = R[6] * Ro[6] + R[7] * Ro[7] + R[8] * Ro[8];
-                const float upDot  = R[3] * Ro[3] + R[4] * Ro[4] + R[5] * Ro[5];
                 accept = dist < kCupOnlyReach
                     && l[2] > -0.06f && l[2] < 0.10f
                     && along > -0.08f && along < 0.11f
@@ -1775,10 +1857,11 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             }
             if (accept) {
                 s_held = true;
+                s_autoCupped = false;
                 g_twoHandCupped = nextCupped;
                 s_holdLen = dist;
-                for (int r = 0; r < 3; ++r)
-                    s_holdDir[r] = l[r] / dist;
+                for (int rIdx = 0; rIdx < 3; ++rIdx)
+                    s_holdDir[rIdx] = l[rIdx] / dist;
                 XrInput_Pulse(gi, 0.4f, 0.04f);
                 XrInput_Pulse(oi, 0.4f, 0.04f);
                 Log_Printf("TwoHand: holding (wid=0x%02X), off hand %.2f m right %.2f up %.2f along the gun - %s",
@@ -3228,7 +3311,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         }
         const bool aiming = pad.bLeftTrigger > 128;
         const bool pressed = (pad.wButtons & XINPUT_GAMEPAD_A) != 0;
-        if (aiming) {
+        if (aiming && isGun) {
             pad.wButtons &= ~static_cast<WORD>(XINPUT_GAMEPAD_A);
             if (pressed && !s_wasReloadPress) {
                 AmmoSlot mag;
