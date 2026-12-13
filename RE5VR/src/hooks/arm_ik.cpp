@@ -6446,8 +6446,8 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                         s_hold[1] = haveRef ? std::clamp(barrelYCm - 5.465f, -10.325f, -5.325f) : -7.865f;
                         s_baseHoldZ = haveRef ? std::clamp(underZCm - 6.3f, -4.0f, 2.0f) : -1.0f;
                     } else if (isMp5) {
-                        // Snap left hand cleanly onto MP5's predefined forend grip (centered laterally, 1.5 in up).
-                        s_hold[0] = -28.0f;
+                        // Snap left hand cleanly onto MP5's predefined forend grip (+1 in forward, centered laterally, 1.5 in up).
+                        s_hold[0] = -30.5f;
                         s_hold[1] = haveRef ? std::clamp(barrelYCm - 2.925f, -7.325f, -3.325f) : -5.325f;
                         s_baseHoldZ = haveRef ? std::clamp(underZCm - 1.69f, 0.5f, 7.0f) : 4.31f;
                     } else {
@@ -6475,7 +6475,8 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     // G_row1=+gunRight, G_row2=+gunUp) so the fingers wrap cleanly under the forend
                     // without the 30-degree over-twist.
                     constexpr float kDeg2Rad = 3.1415926535f / 180.0f;
-                    const float cy = std::cos(33.0f * kDeg2Rad), sy = std::sin(33.0f * kDeg2Rad);
+                    const float gripYawDeg = isMp5 ? 43.0f : 33.0f;
+                    const float cy = std::cos(gripYawDeg * kDeg2Rad), sy = std::sin(gripYawDeg * kDeg2Rad);
                     const float cp = std::cos(6.0f * kDeg2Rad),  sp = std::sin(6.0f * kDeg2Rad);
                     const float cr = std::cos(80.0f * kDeg2Rad), sr = std::sin(80.0f * kDeg2Rad);
 
