@@ -16,7 +16,7 @@
 namespace {
 
 constexpr int kSlots = 4;  // debug registers, and there are only four
-constexpr int kHeld = 48;  // joints whose pose we put back, which can be more
+constexpr int kHeld = 80;  // joints whose pose we put back, which can be more
 constexpr int kHeldPos = 8; // joints whose local translation we hold (e.g. J0 root height)
 
 struct Slot {

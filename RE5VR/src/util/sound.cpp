@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr int kMaxSounds = 8;
+constexpr int kMaxSounds = 16;
 constexpr DWORD kMaxBytes = 4u * 1024u * 1024u; // a reload noise, not a soundtrack
 // Only the synthesised fallbacks use this. A file brings its own rate, which
 // is read from its header and passed through untouched - 48 kHz, 44.1, or
@@ -242,6 +242,20 @@ BYTE* Synthesise(const char* name, DWORD& outBytes)
         h[nh++] = { 0.032f, 0.85f, 0.0045f };
         h[nh++] = { 0.040f, 0.48f, 0.0038f };
         h[nh++] = { 0.052f, 0.22f, 0.0030f };
+    } else if (_stricmp(name, "slideback") == 0) {
+        // Metallic slide/bolt pull rearward against recoil spring -> crisp rear-stop clack (~95 ms).
+        seconds = 0.095f;
+        direct = 0.34f;
+        taps = 4;
+        r[nr++] = { 480.0f, 3.6f, 0.52f, 0, 0 };
+        r[nr++] = { 1050.0f, 5.4f, 0.68f, 0, 0 };
+        r[nr++] = { 2150.0f, 7.6f, 0.74f, 0, 0 };
+        r[nr++] = { 3550.0f, 9.2f, 0.52f, 0, 0 };
+        r[nr++] = { 5200.0f, 10.5f, 0.24f, 0, 0 };
+        h[nh++] = { 0.000f, 0.26f, 0.0240f };
+        h[nh++] = { 0.022f, 0.96f, 0.0022f };
+        h[nh++] = { 0.027f, 0.68f, 0.0018f };
+        h[nh++] = { 0.036f, 0.24f, 0.0024f };
     } else if (_stricmp(name, "shotgunpump") == 0) {
         // Two-stroke pump-action rack: forend latch release -> rear rail glide
         // -> lifter clack -> forward stroke -> heavy lockup slam (~235 ms).
@@ -366,7 +380,7 @@ BYTE* Synthesise(const char* name, DWORD& outBytes)
         if (mag > peak)
             peak = mag;
     }
-    if (_stricmp(name, "sliderelease") == 0 && peak > 1e-6f) {
+    if ((_stricmp(name, "sliderelease") == 0 || _stricmp(name, "slideback") == 0) && peak > 1e-6f) {
         float satPeak = 0.0f;
         for (int i = 0; i < frames; ++i) {
             mix[i] = std::tanh((mix[i] / peak) * 2.4f);
@@ -376,7 +390,7 @@ BYTE* Synthesise(const char* name, DWORD& outBytes)
         }
         peak = satPeak;
     }
-    const float targetLevel = (_stricmp(name, "sliderelease") == 0) ? 31500.0f : 27000.0f;
+    const float targetLevel = (_stricmp(name, "sliderelease") == 0 || _stricmp(name, "slideback") == 0) ? 31500.0f : 27000.0f;
     const float scale = peak > 1e-6f ? targetLevel / peak : 0.0f;
     BYTE* out = buf + 44;
     for (int i = 0; i < frames; ++i) {

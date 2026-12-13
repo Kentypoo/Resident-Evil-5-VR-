@@ -611,6 +611,12 @@ unsigned long long XrInput_ShotgunPumpAnimStartMs();
 // Monotonic counter incremented only when a magazine is freshly ejected/dropped,
 // so switching back to an already-magless weapon hides the mag without re-dropping it.
 uint32_t XrInput_MagDropSerial();
+// Physical slide / charging-handle grab & rack state (0.0 .. 1.25 while pulling).
+float XrInput_SlideRackFrac();
+bool XrInput_IsSlideRacking();
+bool XrInput_IsSlideRackSlap();
+uint32_t XrInput_SlideSnapSerial();
+unsigned long long XrInput_LastSlideEjectMs();
 
 // The pad built from the last sync. False when motion controllers are off, a
 // controller hasn't answered recently, or VR isn't running.

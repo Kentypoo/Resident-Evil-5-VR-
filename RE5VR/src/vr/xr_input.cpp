@@ -324,6 +324,13 @@ std::atomic<bool> g_mp5BoltLocked{ false };
 std::atomic<bool> g_shotgunNeedsPump{ false };
 std::atomic<bool> g_aimTriggerHeld{ false };
 std::atomic<unsigned long long> g_shotgunPumpAnimStartMs{ 0 };
+std::atomic<float> g_slideRackFrac{ 0.0f };
+std::atomic<bool> g_slideRacking{ false };
+std::atomic<bool> g_slideRackSlap{ false };
+std::atomic<uint32_t> g_slideSnapSerial{ 0 };
+std::atomic<unsigned long long> g_lastSlideEjectMs{ 0 };
+unsigned char* g_prevTrackedMagKey = nullptr;
+int g_prevTrackedMagLoaded = -1;
 int g_slideLockedWeaponId = -1;
 // Set when the magazine reaches the weapon, read a few hundred lines later
 // where the pad is assembled. See the reload block for why the game is asked
@@ -1806,16 +1813,153 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             sideOffset = l[0] * offSideSign;
         }
 
-        const bool cupAutoIn = isCuppedPistol && tracked && dist > 0.01f && dist < 0.105f
-            && sideOffset > 0.010f && sideOffset < 0.095f
-            && l[1] > -0.085f && l[1] < 0.005f
-            && l[2] > -0.055f && l[2] < 0.045f
+        const bool cupAutoIn = isCuppedPistol && tracked && dist > 0.01f && dist < 0.068f
+            && sideOffset > 0.005f && sideOffset < 0.055f
+            && l[1] > -0.060f && l[1] < 0.005f
+            && l[2] > -0.040f && l[2] < 0.030f
             && fwdDot > 0.0f && upDot > -0.35f;
-        const bool cupAutoStay = isCuppedPistol && tracked && dist < 0.125f
-            && sideOffset > -0.015f && sideOffset < 0.115f
-            && l[1] > -0.105f && l[1] < 0.025f
-            && l[2] > -0.075f && l[2] < 0.065f
+        const bool cupAutoStay = isCuppedPistol && tracked && dist < 0.088f
+            && sideOffset > -0.015f && sideOffset < 0.075f
+            && l[1] > -0.080f && l[1] < 0.020f
+            && l[2] > -0.060f && l[2] < 0.048f
             && fwdDot > -0.15f;
+
+        // ---- Physical slide / charging-handle grab & rack -------------------
+        // Gripping near the slide, bolt, or charging handle with the off hand
+        // lets you physically pull it back to eject a live round, lock back
+        // on an empty mag, or slingshot/slap a locked slide/bolt forward.
+        static bool s_racking = false;
+        static bool s_rackStartedLocked = false;
+        static bool s_rackHitRear = false;
+        static int s_rackWid = -1;
+        static float s_rackStartAlongM = 0.0f;
+        static float s_rackPeakFrac = 0.0f;
+
+        if (!s_racking && gripNow && !s_wasGrip
+            && settings.manualReload && IsMagazineWeapon(gripInfo.weaponId)
+            && tracked && dist > 0.01f
+            && !g_magInHand && !g_shellInHand && !g_reloadCarrying && !g_knifeLatched
+            && !PartnerCollisionPatch_IsOffHandGrabbingProp()) {
+            float slideDistCm = 999.0f;
+            if (ArmIk_IsOffHandNearSlide(&slideDistCm)) {
+                s_held = false;
+                s_autoCupped = false;
+                s_racking = true;
+                s_rackWid = gripInfo.weaponId;
+                s_rackStartAlongM = along;
+                s_rackStartedLocked = g_slideLockedBack.load(std::memory_order_acquire)
+                    || g_mp5BoltLocked.load(std::memory_order_acquire);
+                s_rackHitRear = false;
+                s_rackPeakFrac = s_rackStartedLocked ? 1.0f : 0.0f;
+                g_slideRacking.store(true, std::memory_order_release);
+                g_slideRackSlap.store(s_rackStartedLocked, std::memory_order_release);
+                g_slideRackFrac.store(s_rackStartedLocked ? 1.0f : 0.0f, std::memory_order_release);
+                XrInput_Pulse(oi, 0.30f, 0.02f);
+                Log_Printf("SlideRack: grabbed slide/charging handle (wid=0x%02X, dist=%.1f cm, locked=%d)",
+                    s_rackWid & 0xFF, slideDistCm, s_rackStartedLocked ? 1 : 0);
+            }
+        }
+
+        if (s_racking) {
+            const bool abortRack = !settings.manualReload || !gripNow || !tracked
+                || dist > 0.36f || gripInfo.weaponId != s_rackWid
+                || g_magInHand || g_shellInHand || g_reloadCarrying || g_knifeLatched;
+            if (!abortRack) {
+                const float pullM = s_rackStartAlongM - along;
+                const float maxTravelM = IsSlideHandgun(s_rackWid) ? 0.055f : 0.085f;
+                if (!s_rackStartedLocked) {
+                    const float rackFrac = std::clamp(pullM / maxTravelM, 0.0f, 1.0f);
+                    if (rackFrac > s_rackPeakFrac)
+                        s_rackPeakFrac = rackFrac;
+                    g_slideRackFrac.store(rackFrac, std::memory_order_release);
+                    if (!s_rackHitRear && rackFrac >= 0.78f) {
+                        s_rackHitRear = true;
+                        if (settings.reloadSounds)
+                            Sound_Play("slideback");
+                        XrInput_Pulse(oi, 0.65f, 0.035f);
+                        XrInput_Pulse(gi, 0.55f, 0.035f);
+                        AmmoSlot mag;
+                        if (Ammo_Held(mag) && mag.capacity > 0
+                            && (!gripInfo.equippedOwner || !mag.owner || mag.owner == gripInfo.equippedOwner)) {
+                            unsigned char* magKey = mag.owner ? mag.owner : mag.mag;
+                            if (mag.loaded > 0) {
+                                const int afterLoaded = mag.loaded - 1;
+                                Ammo_SetLoadedFor(mag.mag, afterLoaded);
+                                g_lastSlideEjectMs.store(GetTickCount64(), std::memory_order_release);
+                                if (WeaponMagState* st = FindWeaponMagState(magKey))
+                                    st->lastLoaded = afterLoaded;
+                                g_prevTrackedMagKey = magKey;
+                                g_prevTrackedMagLoaded = afterLoaded;
+                                if (afterLoaded == 0 && g_magOutAt == 0) {
+                                    if (s_rackWid == 0x13) {
+                                        g_mp5BoltLocked.store(true, std::memory_order_release);
+                                    } else {
+                                        g_slideLockedBack.store(true, std::memory_order_release);
+                                        g_slideLockedWeaponId = s_rackWid;
+                                    }
+                                    SetWeaponSlideLocked(magKey, true);
+                                }
+                                Log_Printf("SlideRack: ejected live chambered round (%d -> %d of %d, wid=0x%02X, magOut=%d)",
+                                    mag.loaded, afterLoaded, mag.capacity, s_rackWid & 0xFF, g_magOutAt != 0 ? 1 : 0);
+                            } else if (g_magOutAt == 0) {
+                                if (s_rackWid == 0x13) {
+                                    g_mp5BoltLocked.store(true, std::memory_order_release);
+                                } else {
+                                    g_slideLockedBack.store(true, std::memory_order_release);
+                                    g_slideLockedWeaponId = s_rackWid;
+                                }
+                                SetWeaponSlideLocked(magKey, true);
+                                Log_Printf("SlideRack: empty mag locked slide/bolt back (wid=0x%02X)", s_rackWid & 0xFF);
+                            }
+                        }
+                    }
+                } else {
+                    const float overFrac = 1.0f + std::clamp(pullM / 0.035f, 0.0f, 0.25f);
+                    g_slideRackFrac.store(overFrac, std::memory_order_release);
+                    if (!s_rackHitRear && (pullM >= 0.018f || (s_rackWid == 0x13 && pullM <= -0.018f))) {
+                        s_rackHitRear = true;
+                        XrInput_Pulse(oi, 0.55f, 0.025f);
+                    }
+                }
+            } else {
+                AmmoSlot mag;
+                const bool validMag = Ammo_Held(mag) && mag.capacity > 0
+                    && (!gripInfo.equippedOwner || !mag.owner || mag.owner == gripInfo.equippedOwner);
+                if (s_rackStartedLocked && s_rackHitRear) {
+                    if (g_magOutAt != 0 || (validMag && mag.loaded > 0)) {
+                        g_slideLockedBack.store(false, std::memory_order_release);
+                        g_slideLockedWeaponId = -1;
+                        g_mp5BoltLocked.store(false, std::memory_order_release);
+                        if (validMag)
+                            SetWeaponSlideLocked(mag.owner ? mag.owner : mag.mag, false);
+                        if (settings.reloadSounds)
+                            Sound_Play("sliderelease");
+                        XrInput_Pulse(gi, 0.78f, 0.045f);
+                        XrInput_Pulse(oi, 0.45f, 0.03f);
+                        g_slideSnapSerial.fetch_add(1, std::memory_order_release);
+                        Log_Printf("SlideRack: slingshot/slap released slide/bolt (%d of %d chambered, wid=0x%02X)",
+                            validMag ? mag.loaded : 0, validMag ? mag.capacity : 0, s_rackWid & 0xFF);
+                    }
+                } else if (!s_rackStartedLocked && (s_rackHitRear || s_rackPeakFrac >= 0.30f)) {
+                    if (!g_slideLockedBack.load(std::memory_order_acquire)
+                        && !g_mp5BoltLocked.load(std::memory_order_acquire)) {
+                        g_slideSnapSerial.fetch_add(1, std::memory_order_release);
+                        if (settings.reloadSounds)
+                            Sound_Play("sliderelease");
+                        XrInput_Pulse(gi, 0.75f, 0.045f);
+                        XrInput_Pulse(oi, 0.35f, 0.025f);
+                    }
+                }
+                s_racking = false;
+                s_rackStartedLocked = false;
+                s_rackHitRear = false;
+                s_rackWid = -1;
+                s_rackPeakFrac = 0.0f;
+                g_slideRacking.store(false, std::memory_order_release);
+                g_slideRackSlap.store(false, std::memory_order_release);
+                g_slideRackFrac.store(0.0f, std::memory_order_release);
+            }
+        }
 
         // A hand bringing a magazine up to the weapon ends in exactly the
         // place a supporting hand does, holding exactly the same button, so
@@ -1825,7 +1969,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             && ((gripInfo.kind == ArmIkWeaponGrip::Forward || gripInfo.kind == ArmIkWeaponGrip::TopHandle)
                 && g_twoHandCupped);
         const bool clickingLaser = touchingLaserForSwitch && (off.trigger > 0.5f);
-        const bool twoHandBlocked = !settings.twoHanded || !tracked || g_reloadCarrying
+        const bool twoHandBlocked = !settings.twoHanded || !tracked || s_racking || g_reloadCarrying
             || g_magInHand || g_shellInHand || g_knifeLatched
             || (settings.manualReload && g_magOutAt != 0)
             || gripInfo.kind == ArmIkWeaponGrip::None
@@ -1900,7 +2044,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     gripInfo.weaponId & 0xFF, l[0], l[1], l[2]);
             }
         }
-        if (s_held && !g_knifeLatched && !(isFrameController && hand[kRight].bumper))
+        if ((s_held || s_racking) && !g_knifeLatched && !(isFrameController && hand[kRight].bumper))
             pad.wButtons &= ~static_cast<WORD>(XINPUT_GAMEPAD_LEFT_SHOULDER);
 
         if (settings.manualReload && IsPumpShotgun(gripInfo.weaponId)
@@ -2366,8 +2510,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 float maxFwd;
             };
             static constexpr HolsterZoneSpec kZones[] = {
-                { kKnife,     -0.24f, -0.10f, -0.08f, 0.14f, 0.14f, 0.15f, 0.08f }, // left shoulder
-                { kSlotUp,    +0.24f, -0.10f, -0.10f, 0.14f, 0.14f, 0.14f, 0.05f }, // right shoulder (d-pad up)
+                { kKnife,     -0.24f, -0.10f, -0.07f, 0.16f, 0.16f, 0.17f, 0.10f }, // left shoulder (~3-4 in from neck to outer shoulder)
+                { kSlotUp,    +0.24f, -0.10f, -0.08f, 0.16f, 0.16f, 0.16f, 0.08f }, // right shoulder (d-pad up, ~3-4 in from neck to outer shoulder)
                 { kSlotRight, +0.26f, -0.68f, +0.02f, 0.13f, 0.14f, 0.14f, 0.16f }, // right hip (d-pad right)
                 { kSlotLeft,  -0.26f, -0.68f, +0.04f, 0.13f, 0.14f, 0.14f, 0.18f }, // left hip (d-pad left)
                 { kSlotDown,   0.00f, -0.34f, +0.10f, 0.12f, 0.11f, 0.11f, 0.21f }, // chest (d-pad down)
@@ -3245,8 +3389,6 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     if (settings.manualReload) {
         static bool s_wasReloadPress = false;
         static ULONGLONG s_askUntil = 0;
-        static unsigned char* s_prevMagKey = nullptr;
-        static int s_prevMagLoaded = -1;
         const ULONGLONG nowPad = GetTickCount64();
         bool ejectedThisFrame = false;
         {
@@ -3266,7 +3408,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 && (!curGrip.equippedOwner || !curMag.owner || curMag.owner == curGrip.equippedOwner)) {
                 unsigned char* curMagKey = curMag.owner ? curMag.owner : curMag.mag;
                 WeaponMagState* st = FindWeaponMagState(curMagKey);
-                if (curMagKey != s_prevMagKey) {
+                if (curMagKey != g_prevTrackedMagKey) {
                     if (st && st->magOut && st->lastLoaded >= 0 && curMag.loaded > st->lastLoaded && !g_gameReloading) {
                         st->magOut = false;
                         st->slideLocked = false;
@@ -3306,7 +3448,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         ClearMagOut();
                     if (!g_slideLockedBack.load(std::memory_order_relaxed)
                         && !g_mp5BoltLocked.load(std::memory_order_relaxed)
-                        && s_prevMagLoaded > 0 && curMag.loaded == 0 && !g_gameReloading) {
+                        && g_prevTrackedMagLoaded > 0 && curMag.loaded == 0 && !g_gameReloading) {
                         if (!g_magOutAt) {
                             ClearSavedEjectedRounds(curMagKey);
                             g_ejectedRounds = 0;
@@ -3328,7 +3470,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     }
                     if (IsPumpShotgun(curGrip.weaponId)
                         && !g_shotgunNeedsPump.load(std::memory_order_relaxed)
-                        && s_prevMagLoaded > 0 && curMag.loaded == 0 && !g_gameReloading) {
+                        && g_prevTrackedMagLoaded > 0 && curMag.loaded == 0 && !g_gameReloading) {
                         g_shotgunNeedsPump.store(true, std::memory_order_release);
                         SetWeaponShotgunNeedsPump(curMagKey, true);
                         Log_Printf("Reload: shotgun empty (0 of %d, wid 0x%02X) - waiting for shell + left-grip pump",
@@ -3337,8 +3479,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 }
                 if (st && !g_gameReloading)
                     st->lastLoaded = curMag.loaded;
-                s_prevMagKey = curMagKey;
-                s_prevMagLoaded = curMag.loaded;
+                g_prevTrackedMagKey = curMagKey;
+                g_prevTrackedMagLoaded = curMag.loaded;
             } else {
                 if (g_magOutAt != 0) {
                     const int outWid = g_magOutWeaponId.load(std::memory_order_relaxed);
@@ -3361,8 +3503,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     && (!curIsFirearm || (curGrip.weaponId >= 0 && !IsPumpShotgun(curGrip.weaponId)))) {
                     g_shotgunNeedsPump.store(false, std::memory_order_release);
                 }
-                s_prevMagKey = nullptr;
-                s_prevMagLoaded = -1;
+                g_prevTrackedMagKey = nullptr;
+                g_prevTrackedMagLoaded = -1;
             }
         }
         const bool aiming = pad.bLeftTrigger > 128;
@@ -3415,8 +3557,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     SetMagOut(nowPad, mag.mag, gripInfo.weaponId, true);
                     SetWeaponMagOut(magKey, true, 0);
                     ejectedThisFrame = true;
-                    s_prevMagKey = magKey;
-                    s_prevMagLoaded = 0;
+                    g_prevTrackedMagKey = magKey;
+                    g_prevTrackedMagLoaded = 0;
                     if (gripInfo.weaponId == 0x13) {
                         g_mp5BoltLocked.store(true, std::memory_order_release);
                         SetWeaponSlideLocked(magKey, true);
@@ -3443,8 +3585,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     SetMagOut(nowPad, mag.mag, gripInfo.weaponId, true);
                     SetWeaponMagOut(magKey, true, 1);
                     ejectedThisFrame = true;
-                    s_prevMagKey = magKey;
-                    s_prevMagLoaded = 1;
+                    g_prevTrackedMagKey = magKey;
+                    g_prevTrackedMagLoaded = 1;
                     if (settings.reloadSounds)
                         Sound_Play("magout");
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.05f);
@@ -3462,8 +3604,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     SetMagOut(nowPad, mag.mag, gripInfo.weaponId, true);
                     SetWeaponMagOut(magKey, true, 0);
                     ejectedThisFrame = true;
-                    s_prevMagKey = magKey;
-                    s_prevMagLoaded = 0;
+                    g_prevTrackedMagKey = magKey;
+                    g_prevTrackedMagLoaded = 0;
                     if (settings.reloadSounds)
                         Sound_Play("magout");
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.05f);
@@ -3569,6 +3711,11 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         g_mp5BoltLocked.store(false, std::memory_order_release);
         g_shotgunNeedsPump.store(false, std::memory_order_release);
         g_shotgunPumpAnimStartMs.store(0, std::memory_order_release);
+        g_slideRacking.store(false, std::memory_order_release);
+        g_slideRackSlap.store(false, std::memory_order_release);
+        g_slideRackFrac.store(0.0f, std::memory_order_release);
+        g_prevTrackedMagKey = nullptr;
+        g_prevTrackedMagLoaded = -1;
     }
 
     g_aimTriggerHeld.store(anyHand && !ArmIk_IsFbtCalibrating() && pad.bLeftTrigger > 128, std::memory_order_release);
@@ -3715,6 +3862,31 @@ uint32_t XrInput_MagDropSerial()
     return g_magDropSerial.load(std::memory_order_acquire);
 }
 
+float XrInput_SlideRackFrac()
+{
+    return g_slideRackFrac.load(std::memory_order_acquire);
+}
+
+bool XrInput_IsSlideRacking()
+{
+    return g_slideRacking.load(std::memory_order_acquire);
+}
+
+bool XrInput_IsSlideRackSlap()
+{
+    return g_slideRackSlap.load(std::memory_order_acquire);
+}
+
+uint32_t XrInput_SlideSnapSerial()
+{
+    return g_slideSnapSerial.load(std::memory_order_acquire);
+}
+
+unsigned long long XrInput_LastSlideEjectMs()
+{
+    return g_lastSlideEjectMs.load(std::memory_order_acquire);
+}
+
 bool XrInput_IsOffHandWorldGrabHeld()
 {
     if (!CameraRigHook_IsVrActive() || InputBlock_IsBlocking())
@@ -3722,7 +3894,8 @@ bool XrInput_IsOffHandWorldGrabHeld()
     const XrInputSettings settings = XrInput_GetSettings();
     if (!settings.enabled)
         return false;
-    if (g_twoHandHeld || g_reloadCarrying || g_knifeLatched || g_magInHand || g_shellInHand)
+    if (g_twoHandHeld || g_slideRacking.load(std::memory_order_relaxed)
+        || g_reloadCarrying || g_knifeLatched || g_magInHand || g_shellInHand)
         return false;
     const int offIdx = XrInput_GunHandIsLeft() ? 1 : 0;
     return g_gripNow[offIdx].load(std::memory_order_acquire) > 0.45f;

@@ -165,6 +165,7 @@
     <ClInclude Include="src\hooks\aim_finder.h" />
     <ClInclude Include="src\hooks\ammo.h" />
     <ClInclude Include="src\hooks\arm_ik.h" />
+    <ClInclude Include="src\hooks\cocking_hand_poses.h" />
     <ClInclude Include="src\hooks\pose_guard.h" />
     <ClInclude Include="src\hooks\frame_times.h" />
     <ClInclude Include="src\hooks\boom_finder.h" />
