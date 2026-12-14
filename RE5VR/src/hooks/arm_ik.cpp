@@ -6527,7 +6527,9 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 if (!s_wasRackPose) {
                     const float toHand[3] = { target[0] - baseGrabPos[0], target[1] - baseGrabPos[1], target[2] - baseGrabPos[2] };
                     const float sideDot = toHand[0] * gunWristRot[3] + toHand[1] * gunWristRot[4] + toHand[2] * gunWristRot[5];
-                    s_rackRightSide = isHandgun && (signLeft * sideDot > 1.5f * cmToU);
+                    // Strongly prefer right-side / overhand pistol slide grip (recorded pistol_R wrist sits at +3.5 cm,
+                    // pistol_L at -11.8 cm); only pick left-side grip when the wrist is clearly >6.5 cm left of the slide.
+                    s_rackRightSide = isHandgun && (signLeft * sideDot > -6.5f * cmToU);
                     if (g_slideGripRecordArmed.load(std::memory_order_acquire)) {
                         RecordSlideGripPose(rackGrip.weaponId, isHandgun, s_rackRightSide, target, slidePos,
                             g_ctrlWorld[slot], gunWristRot, upm);
