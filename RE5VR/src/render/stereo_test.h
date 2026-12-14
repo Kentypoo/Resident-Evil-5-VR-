@@ -233,3 +233,7 @@ void StereoTest_ComposeTheatre(IDirect3DDevice9* pDevice);
 void StereoTest_ToggleTheatre();
 bool StereoTest_TheatreHeld();
 bool StereoTest_IsInTheatre();
+
+bool StereoTest_IsInPauseScreen();
+void StereoTest_SetPauseMenuHidden(bool hidden);
+bool StereoTest_IsPauseMenuHidden();

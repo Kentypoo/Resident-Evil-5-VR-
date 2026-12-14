@@ -1513,6 +1513,33 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         }
     }
 
+    // Pause screen menu-hide toggle (Y button): hides the 2D pause menu and its
+    // darkening gray rectangle so the player can inspect Chris clearly in 6DOF.
+    // Pressing Y again brings it back; unpausing (Start/B) automatically restores
+    // it so the next pause opens with the regular menu visible.
+    {
+        static bool s_wasPauseHideY = false;
+        const bool yNow = (pad.wButtons & XINPUT_GAMEPAD_Y) != 0;
+        const bool inPauseScreen = StereoTest_IsInPauseScreen();
+        if (!inPauseScreen) {
+            if (StereoTest_IsPauseMenuHidden())
+                StereoTest_SetPauseMenuHidden(false);
+        } else if (!InputBlock_IsBlocking()) {
+            if (yNow && !s_wasPauseHideY) {
+                const bool nextHidden = !StereoTest_IsPauseMenuHidden();
+                StereoTest_SetPauseMenuHidden(nextHidden);
+                Log_Printf("PauseMenu: %s via Y button", nextHidden ? "hidden" : "restored");
+            }
+            // Swallow Y on the pause screen so it never triggers an unintended submenu action.
+            pad.wButtons &= ~XINPUT_GAMEPAD_Y;
+            // While the pause menu is hidden, also suppress blind A/X menu clicks so the player
+            // cannot accidentally hit Quit/Restart while inspecting Chris (Start and B still unpause).
+            if (StereoTest_IsPauseMenuHidden())
+                pad.wButtons &= ~(XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_X);
+        }
+        s_wasPauseHideY = yNow;
+    }
+
     // Left stick moves, right stick looks, whoever is holding the gun.
     float moveX = padLeft.stickX, moveY = padLeft.stickY;
     float lookX = padRight.stickX, lookY = padRight.stickY;

@@ -13944,10 +13944,11 @@ void MoveTheMagazine(const XrInputSettings& settings)
             for (int k = 0; k < 3; ++k)
                 wr[r * 3 + k] = -wr[r * 3 + k];
         // A few centimetres out of the wrist, into where fingers close.
-        // Use the Beretta left-hand position (+6 cm up, +4 in / 10.16 cm forward, +1 in / 2.54 cm right) for all magazines.
+        // Use the Beretta left-hand position (+6 cm up, +4 in / 10.16 cm forward, +1 in / 2.54 cm right) for all magazines,
+        // except the VZ61 Scorpion which sits 1 in (2.54 cm) further back (+7.62 cm) to avoid finger clipping.
         const int magWid = ReadEquippedWeaponId(g_body.character);
         const float outUpCm = 6.0f * upm / 100.0f;
-        const float outFwdCm = 10.16f * upm / 100.0f;
+        const float outFwdCm = ((magWid == 0x03) ? 7.62f : 10.16f) * upm / 100.0f;
         const float outRightCm = 2.54f * upm / 100.0f;
         const float fwdSign = settings.characterLeftHanded ? 1.0f : -1.0f;
         const float rightSign = settings.characterLeftHanded ? -1.0f : 1.0f;
@@ -13960,6 +13961,18 @@ void MoveTheMagazine(const XrInputSettings& settings)
             for (int r = 1; r < 3; ++r)
                 for (int k = 0; k < 3; ++k)
                     wr[r * 3 + k] = -wr[r * 3 + k];
+        } else if (magWid == 0x03) {
+            // VZ61 Scorpion magazine: rotate 25 deg clockwise about the palm normal (row 1)
+            // when looking down at the flat palm (row 0 = 6 o'clock/wrist, row 2 = 3 o'clock/thumb on left hand).
+            const float rad = rightSign * (25.0f * 3.1415926535f / 180.0f);
+            const float c = std::cos(rad);
+            const float s = std::sin(rad);
+            for (int k = 0; k < 3; ++k) {
+                const float r0 = wr[k];
+                const float r2 = wr[6 + k];
+                wr[k]     = c * r0 - s * r2;
+                wr[6 + k] = s * r0 + c * r2;
+            }
         }
 
         float isRows[9];

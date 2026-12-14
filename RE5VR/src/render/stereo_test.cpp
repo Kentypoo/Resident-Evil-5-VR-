@@ -117,6 +117,7 @@ constexpr float kHalfSeparationStep = 0.25f;
 // during an experiment and left there, the leaks came back in the dev and
 // tester builds, and hours went into hunting a bug that was this line.
 std::atomic<bool> g_monoSmallTargets{ true };
+std::atomic<bool> g_hidePauseMenu{ false };
 bool g_pausedLeanAnchorSet = false;
 float g_pausedLeanRefDx = 0.0f;
 float g_pausedLeanRefDz = 0.0f;
@@ -2649,6 +2650,8 @@ HudDrawClass ClassifyHudDraw(IDirect3DDevice9* pDevice, UINT prims)
     if (isHud) {
         if (!RenderTargetIsScreenShaped(pDevice))
             return kNotHud;
+        if (g_hidePauseMenu.load(std::memory_order_relaxed) && StereoTest_IsInPauseScreen())
+            return kHudDrop;
         if (IsLaserGlowSprite(pDevice, prims)) {
             static bool logged = false;
             if (!logged) {
@@ -3303,6 +3306,7 @@ void StereoTest_ComposeTheatre(IDirect3DDevice9* pDevice)
     // rather than from a draw, so nothing upstream has already decided that VR
     // is running.
     if (!g_enabled || g_suppressed) {
+        g_hidePauseMenu.store(false, std::memory_order_release);
         if (g_inTheatre) {
             g_inTheatre = false;
             g_haveScreenAnchor = false;
@@ -3322,6 +3326,10 @@ void StereoTest_ComposeTheatre(IDirect3DDevice9* pDevice)
     if (nextTheatre != g_inTheatre)
         g_pausedLeanAnchorSet = false;
     g_inTheatre = nextTheatre;
+    if (g_hidePauseMenu.load(std::memory_order_relaxed) && !StereoTest_IsInPauseScreen()) {
+        g_hidePauseMenu.store(false, std::memory_order_release);
+        Log_Printf("PauseMenu: auto-restored on exit from pause screen");
+    }
 }
 
 void StereoTest_ToggleTheatre()
@@ -3349,6 +3357,24 @@ bool StereoTest_TheatreHeld()
 bool StereoTest_IsInTheatre()
 {
     return g_inTheatre;
+}
+
+bool StereoTest_IsInPauseScreen()
+{
+    return g_enabled && !g_inTheatre
+        && CameraRigHook_InScriptedCamera()
+        && !CameraRigHook_IsRoomscaleCapsuleActive()
+        && !CameraRigHook_IsCurrentPlayerAttacked();
+}
+
+void StereoTest_SetPauseMenuHidden(bool hidden)
+{
+    g_hidePauseMenu.store(hidden, std::memory_order_release);
+}
+
+bool StereoTest_IsPauseMenuHidden()
+{
+    return g_hidePauseMenu.load(std::memory_order_acquire);
 }
 
 unsigned StereoTest_GetPresentCount()
