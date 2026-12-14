@@ -235,11 +235,24 @@ void CutsceneInputProbe()
         g_probeStartSent.exchange(0, std::memory_order_relaxed));
 }
 
+bool IsBackgroundVrMode()
+{
+    if (!CameraRigHook_IsVrActive())
+        return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid != GetCurrentProcessId();
+}
+
 HRESULT FilterDeviceState(IDirectInputDevice8A* dev, DWORD cb, LPVOID data, HRESULT hr)
 {
     if (FAILED(hr) || !data || dev == g_diPad)
         return hr;
     const BYTE kind = KindOf(dev);
+    if (IsBackgroundVrMode() && (kind == DI8DEVTYPE_KEYBOARD || kind == DI8DEVTYPE_MOUSE)) {
+        std::memset(data, 0, cb);
+        return hr;
+    }
     (kind == DI8DEVTYPE_KEYBOARD  ? g_probeDiKeyboard
             : kind == DI8DEVTYPE_MOUSE ? g_probeDiOther
                                        : g_probeDiPadRead)
@@ -381,6 +394,10 @@ HRESULT FilterDeviceData(IDirectInputDevice8A* dev, LPDIDEVICEOBJECTDATA items, 
     if (FAILED(hr) || !count || !items || (flags & DIGDD_PEEK))
         return hr;
     const BYTE kind = KindOf(dev);
+    if (IsBackgroundVrMode() && (kind == DI8DEVTYPE_KEYBOARD || kind == DI8DEVTYPE_MOUSE)) {
+        *count = 0;
+        return hr;
+    }
     if (!g_blocking.load(std::memory_order_relaxed)) {
         if (kind == DI8DEVTYPE_MOUSE && g_disableGameMouse.load(std::memory_order_relaxed)) {
             *count = 0;
@@ -1027,6 +1044,8 @@ std::atomic<HCURSOR> g_gameCursor{ nullptr };
 HCURSOR WINAPI hkSetCursor(HCURSOR cursor)
 {
     if (CalledFromGame(_ReturnAddress())) {
+        if (IsBackgroundVrMode())
+            return GetCursor();
         if (cursor)
             g_gameCursor.store(cursor, std::memory_order_relaxed);
         if (g_blocking.load(std::memory_order_relaxed))
@@ -1163,6 +1182,8 @@ bool g_parkedSinceRead = false;
 
 BOOL WINAPI hkSetCursorPos(int x, int y)
 {
+    if (IsBackgroundVrMode() && CalledFromGame(_ReturnAddress()))
+        return TRUE;
     g_parkedAt.x = x;
     g_parkedAt.y = y;
     g_haveParked = true;
@@ -1199,6 +1220,10 @@ void CaptureWinKeyMaskIfPending()
 
 BOOL WINAPI hkGetCursorPos(LPPOINT p)
 {
+    if (p && IsBackgroundVrMode() && CalledFromGame(_ReturnAddress())) {
+        *p = g_haveParked ? g_parkedAt : g_frozenCursor;
+        return TRUE;
+    }
     if (p && g_blocking.load(std::memory_order_relaxed) && CalledFromSomebodyElse(_ReturnAddress())) {
         g_counts.cursor.fetch_add(1, std::memory_order_relaxed);
         *p = g_frozenCursor;
@@ -1257,6 +1282,8 @@ BOOL WINAPI hkGetCursorPos(LPPOINT p)
 SHORT WINAPI hkGetKeyState(int vk)
 {
     if (CalledFromGame(_ReturnAddress())) {
+        if (IsBackgroundVrMode())
+            return 0;
         if (g_blocking.load(std::memory_order_relaxed)) {
             g_counts.keyState.fetch_add(1, std::memory_order_relaxed);
             return 0;
@@ -1278,6 +1305,8 @@ SHORT WINAPI hkGetKeyState(int vk)
 SHORT WINAPI hkGetAsyncKeyState(int vk)
 {
     if (CalledFromGame(_ReturnAddress())) {
+        if (IsBackgroundVrMode())
+            return 0;
         if (g_blocking.load(std::memory_order_relaxed)) {
             g_counts.asyncKey.fetch_add(1, std::memory_order_relaxed);
             return 0;
@@ -1301,6 +1330,10 @@ BOOL WINAPI hkGetKeyboardState(PBYTE keys)
     const BOOL r = oGetKeyboardState(keys);
     if (!r || !keys || !CalledFromGame(_ReturnAddress()))
         return r;
+    if (IsBackgroundVrMode()) {
+        std::memset(keys, 0, 256);
+        return r;
+    }
     if (g_blocking.load(std::memory_order_relaxed)) {
         g_counts.keyboardState.fetch_add(1, std::memory_order_relaxed);
         std::memset(keys, 0, 256);
@@ -1417,6 +1450,25 @@ void HookExport(HMODULE module, const char* name, void* detour, void** original)
     Log_Printf("InputBlock: %s hook -> %d", name, static_cast<int>(st));
 }
 
+typedef bool(__fastcall* IsWindowFocused_t)(void* thisPtr);
+IsWindowFocused_t oIsWindowFocused = nullptr;
+
+bool __fastcall hkIsWindowFocused(void* thisPtr)
+{
+    if (CameraRigHook_IsVrActive())
+        return true;
+    return oIsWindowFocused(thisPtr);
+}
+
+bool MatchBytesSafe(uintptr_t addr, const BYTE* expected, size_t len)
+{
+    __try {
+        return std::memcmp(reinterpret_cast<const void*>(addr), expected, len) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 void InstallWin32()
 {
     const HMODULE exe = GetModuleHandleA(nullptr);
@@ -1459,6 +1511,25 @@ void InstallWin32()
         reinterpret_cast<void**>(&oGetRawInputData));
     HookExport(user32, "GetRawInputBuffer", reinterpret_cast<void*>(&hkGetRawInputBuffer),
         reinterpret_cast<void**>(&oGetRawInputBuffer));
+
+    constexpr uintptr_t kIsWindowFocusedRva = 0x37F4B0;
+    static const BYTE kExpectedFocusPrologue[12] = {
+        0x80, 0xB9, 0x48, 0x05, 0x01, 0x00, 0x00, 0x74, 0x03, 0x32, 0xC0, 0xC3
+    };
+    const uintptr_t focusAddr = g_gameBegin + kIsWindowFocusedRva;
+    if (g_gameBegin && focusAddr + sizeof(kExpectedFocusPrologue) <= g_gameEnd
+        && MatchBytesSafe(focusAddr, kExpectedFocusPrologue, sizeof(kExpectedFocusPrologue))) {
+        MH_STATUS st = MH_CreateHook(reinterpret_cast<void*>(focusAddr),
+            reinterpret_cast<void*>(&hkIsWindowFocused),
+            reinterpret_cast<void**>(&oIsWindowFocused));
+        if (st == MH_OK)
+            st = Hooks_IsBatchHookInstall()
+                ? MH_QueueEnableHook(reinterpret_cast<void*>(focusAddr))
+                : MH_EnableHook(reinterpret_cast<void*>(focusAddr));
+        Log_Printf("InputBlock: game IsWindowFocused hook at exe+37F4B0 -> %d", static_cast<int>(st));
+    } else {
+        Log_Printf("InputBlock: exe+37F4B0 focus gate signature did not match - skipping hook");
+    }
 }
 
 // ---- The mod's own DirectInput pad (2026-09-15) ------------------------
