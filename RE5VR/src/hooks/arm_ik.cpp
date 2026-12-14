@@ -18744,15 +18744,16 @@ void ArmIk_NotifyEjectedRound(int wid, bool isShotgunShell, bool isLiveBullet)
         if (!havePos) {
             if (!haveGun)
                 return;
+            const float fwdCm = (wid == 0x13) ? 20.89f : 12.0f;
             for (int k = 0; k < 3; ++k)
-                portPos[k] = g_solvedGunPos[k] + gunFwd[k] * (12.0f * cmToU) + gunUp[k] * (6.0f * cmToU);
+                portPos[k] = g_solvedGunPos[k] + gunFwd[k] * (fwdCm * cmToU) + gunUp[k] * (6.0f * cmToU);
         } else {
             float backCm = 2.0f;
             float downCm = 0.0f;
             if (IsSlideHandgunId(wid)) {
                 backCm = (wid == 0x1A) ? 4.0f : 9.0f;
             } else if (wid == 0x13) {
-                backCm = 18.0f;
+                backCm = 9.11f;
                 downCm = 3.0f;
             } else if (wid == 0x03) {
                 backCm = 4.0f;

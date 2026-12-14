@@ -2313,6 +2313,37 @@ bool ReadPlayerActionVtable(const unsigned char* character, uintptr_t* outVt)
     }
 }
 
+void SuppressFirstPersonIdleRelax(unsigned char* character)
+{
+    if (!g_enabled || !g_vrActive.load(std::memory_order_relaxed) || !character)
+        return;
+    unsigned char* curAct = nullptr;
+    if (!TryRead(&curAct, character + 0x10f8, sizeof(curAct))
+        || reinterpret_cast<uintptr_t>(curAct) < 0x10000)
+        return;
+    uintptr_t vt = 0;
+    if (!TryRead(&vt, curAct, sizeof(vt)) || !vt)
+        return;
+
+    static std::atomic<uintptr_t> s_waitActionVt{ 0 };
+    thread_local uintptr_t tl_checkedVt = 0;
+    if (s_waitActionVt.load(std::memory_order_relaxed) == 0 && vt != tl_checkedVt) {
+        tl_checkedVt = vt;
+        char actName[96] = {};
+        if (ReadPlayerActionName(character, actName, sizeof(actName))
+            && std::strcmp(actName, "cPlAction_pl_act_wait") == 0) {
+            s_waitActionVt.store(vt, std::memory_order_relaxed);
+        }
+    }
+    const uintptr_t waitVt = s_waitActionVt.load(std::memory_order_relaxed);
+    if (waitVt != 0 && vt == waitVt) {
+        const uint8_t zeroAllow = 0;
+        const float zeroTimer = 0.0f;
+        TryWrite(curAct + 0x24, &zeroAllow, sizeof(zeroAllow));
+        TryWrite(curAct + 0x1c, &zeroTimer, sizeof(zeroTimer));
+    }
+}
+
 ActionClassFlags GetPlayerActionFlags(const unsigned char* character)
 {
     uintptr_t vt = 0;
@@ -2384,7 +2415,7 @@ bool IsPlayerAttackedImpl(const unsigned char* character)
     const bool pickup1p = af.valid && af.pickup && !g_tpPickups.load(std::memory_order_relaxed);
     const bool doorOrChest1p = af.valid && af.doorOrChest && !g_tpDoorsAndChests.load(std::memory_order_relaxed);
     const bool scriptedAction = !gunMelee1p && !partnerHeal1p && !partnerItem1p && !pickup1p && !doorOrChest1p
-        && (actionCamFlag != 0 && CameraRigHook_InScriptedCamera());
+        && !normalAction && (actionCamFlag != 0 && CameraRigHook_InScriptedCamera());
     const bool attackedNow = actionAttacked || hpCritical || scriptedAction;
 
     AcquireSRWLockExclusive(&s_attackLock);
@@ -5254,6 +5285,10 @@ static float g_rsLastWrittenZ = 0.0f;
 static unsigned char* g_rsLastChar = nullptr;
 static bool g_rsAnchorSet = false;
 static std::atomic<unsigned long long> g_rsHookTickMs{ 0 };
+static SRWLOCK g_armIkPumpLock = SRWLOCK_INIT;
+static ArmIkBody g_lastPlayerIkBody = {};
+static bool g_haveLastPlayerIkBody = false;
+static std::atomic<unsigned long long> g_lastArmIkTickMs{ 0 };
 
 void RoomscaleCapsule_AddIntentionalStep(unsigned char* character, float stepX, float stepZ)
 {
@@ -7524,6 +7559,9 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                 s_reported = nullptr;
                 s_reportedJoints = nullptr;
                 s_arms.valid = false;
+                AcquireSRWLockExclusive(&g_armIkPumpLock);
+                g_haveLastPlayerIkBody = false;
+                ReleaseSRWLockExclusive(&g_armIkPumpLock);
                 ArmIk_ForgetSkeleton();
             }
             unsigned char* character = nullptr;
@@ -7605,6 +7643,9 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                             ids[k], s_armLinks[k], now);
                         s_reported = nullptr;
                         s_arms.valid = false;
+                        AcquireSRWLockExclusive(&g_armIkPumpLock);
+                        g_haveLastPlayerIkBody = false;
+                        ReleaseSRWLockExclusive(&g_armIkPumpLock);
                         ArmIk_ForgetSkeleton();
                         break;
                     }
@@ -7634,6 +7675,7 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                 if (TryRead(&capChar, controller + kOffControllerCharacter, sizeof(capChar)) && capChar) {
                     g_rsHookTickMs.store(GetTickCount64(), std::memory_order_relaxed);
                     UpdateRoomscaleCapsule(capChar);
+                    SuppressFirstPersonIdleRelax(capChar);
                 }
                 unsigned char aimEarly = 0;
                 const bool aimingEarly = TryRead(&aimEarly, controller + kOffControllerAimFlag, sizeof(aimEarly))
@@ -7659,11 +7701,16 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                 unsigned char aimNow = 0;
                 ikBody.aiming = TryRead(&aimNow, controller + kOffControllerAimFlag, sizeof(aimNow))
                     && aimNow == 1;
+                AcquireSRWLockExclusive(&g_armIkPumpLock);
+                g_lastPlayerIkBody = ikBody;
+                g_haveLastPlayerIkBody = true;
+                g_lastArmIkTickMs.store(GetTickCount64(), std::memory_order_relaxed);
                 ArmIk_SetBody(ikBody);
                 if (g_enabled) {
                     ArmIk_LeanSpine(); // does nothing unless the body is set to lean with you
                     ArmIk_SteadyGun(); // does nothing unless 'Steady the gun when firing' is ticked
                 }
+                ReleaseSRWLockExclusive(&g_armIkPumpLock);
             }
         }
     }
@@ -13409,18 +13456,50 @@ void CameraRigHook_OnEndScene()
 #if RE5VR_DIAGNOSTICS
     LogViewCallers();
 #endif
-    // Before anything else: keep physical roomscale following even when the
-    // gameplay camera hook pauses briefly (e.g., scripted enemy reveals), while
-    // leaving Pause Screen inspection free; then tick the head watchdog.
-    if (g_enabled && g_vrActive.load(std::memory_order_relaxed) && XrInput_GetSettings().roomStep
-        && !ArmIk_IsFbtCalibrating() && !StereoTest_IsInPauseScreen()
+    // Before anything else: keep physical roomscale following, idle relax suppression,
+    // and 6DOF upper-body/arm IK pumping even when the gameplay camera hook pauses briefly
+    // (e.g., scripted enemy reveals), while leaving Pause Screen inspection free; then tick
+    // the head watchdog.
+    if (g_enabled && g_vrActive.load(std::memory_order_relaxed)
+        && !StereoTest_IsInPauseScreen()
         && !StereoTest_IsInTheatre() && !FilterPatch_IsCinemaScopeActive() && !FilterPatch_IsMoviePlaying()
         && !CameraRigHook_IsDeathSequenceActive()) {
-        const unsigned long long nowRs = GetTickCount64();
-        if (nowRs - g_rsHookTickMs.load(std::memory_order_relaxed) >= 20ull) {
-            unsigned char* rsChar = ReadSUnitPlayerSlot(0);
-            if (rsChar)
+        unsigned char* rsChar = ReadSUnitPlayerSlot(0);
+        if (rsChar) {
+            SuppressFirstPersonIdleRelax(rsChar);
+            const unsigned long long nowEnd = GetTickCount64();
+            const bool fbtCal = ArmIk_IsFbtCalibrating();
+            if (XrInput_GetSettings().roomStep && !fbtCal
+                && (nowEnd - g_rsHookTickMs.load(std::memory_order_relaxed) >= 20ull)) {
                 UpdateRoomscaleCapsule(rsChar);
+            }
+            if (!fbtCal && (nowEnd - g_lastArmIkTickMs.load(std::memory_order_relaxed) >= 20ull)
+                && TryAcquireSRWLockExclusive(&g_armIkPumpLock)) {
+                unsigned char* curJoints = nullptr;
+                if (g_haveLastPlayerIkBody && g_lastPlayerIkBody.character == rsChar
+                    && TryRead(&curJoints, rsChar + kOffCharacterJoints, sizeof(curJoints))
+                    && curJoints == g_lastPlayerIkBody.joints
+                    && g_lastPlayerIkBody.left.valid && g_lastPlayerIkBody.right.valid
+                    && g_lastPlayerIkBody.head >= 0 && g_lastPlayerIkBody.jointCount > 8
+                    && HeadJointStillValid(curJoints, curJoints + g_lastPlayerIkBody.head * kJointStride)) {
+                    unsigned char* ctrl = const_cast<unsigned char*>(g_playerController);
+                    unsigned char* ctrlChar = nullptr;
+                    const bool validCtrl = ctrl
+                        && TryRead(&ctrlChar, ctrl + kOffControllerCharacter, sizeof(ctrlChar))
+                        && ctrlChar == rsChar;
+                    if (validCtrl) {
+                        unsigned char aimFlag = 0;
+                        g_lastPlayerIkBody.aiming = TryRead(&aimFlag, ctrl + kOffControllerAimFlag, sizeof(aimFlag))
+                            && aimFlag == 1;
+                        if (!CameraRigHook_IsThirdPersonAction(rsChar))
+                            UpdateBodyFollowsHead(ctrl, g_lastPlayerIkBody.aiming);
+                    }
+                    ArmIk_SetBody(g_lastPlayerIkBody);
+                    ArmIk_LeanSpine();
+                    ArmIk_SteadyGun();
+                }
+                ReleaseSRWLockExclusive(&g_armIkPumpLock);
+            }
         }
     }
     HeadWatchdog_Tick();
@@ -14157,6 +14236,9 @@ void CameraRigHook_ForgetArms()
 {
     g_forgetArms.store(true, std::memory_order_relaxed);
     g_boneTableTold = nullptr;
+    AcquireSRWLockExclusive(&g_armIkPumpLock);
+    g_haveLastPlayerIkBody = false;
+    ReleaseSRWLockExclusive(&g_armIkPumpLock);
 }
 
 // A DROPPED FRAME IS NOT A SCRIPTED CAMERA (2026-09-26, user: "my camera is
