@@ -5289,6 +5289,7 @@ static SRWLOCK g_armIkPumpLock = SRWLOCK_INIT;
 static ArmIkBody g_lastPlayerIkBody = {};
 static bool g_haveLastPlayerIkBody = false;
 static std::atomic<unsigned long long> g_lastArmIkTickMs{ 0 };
+static std::atomic<unsigned long long> g_lastPumpedBuildGen{ 0 };
 
 void RoomscaleCapsule_AddIntentionalStep(unsigned char* character, float stepX, float stepZ)
 {
@@ -7705,6 +7706,7 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                 g_lastPlayerIkBody = ikBody;
                 g_haveLastPlayerIkBody = true;
                 g_lastArmIkTickMs.store(GetTickCount64(), std::memory_order_relaxed);
+                g_lastPumpedBuildGen.store(ArmIk_GetPlayerSkeletonBuildGen(), std::memory_order_relaxed);
                 ArmIk_SetBody(ikBody);
                 if (g_enabled) {
                     ArmIk_LeanSpine(); // does nothing unless the body is set to lean with you
@@ -13469,14 +13471,20 @@ void CameraRigHook_OnEndScene()
             SuppressFirstPersonIdleRelax(rsChar);
             const unsigned long long nowEnd = GetTickCount64();
             const bool fbtCal = ArmIk_IsFbtCalibrating();
-            if (XrInput_GetSettings().roomStep && !fbtCal
+            const bool skelActive = ArmIk_IsPlayerSkeletonActive(60ull);
+            const unsigned long long curBuildGen = ArmIk_GetPlayerSkeletonBuildGen();
+            if (skelActive && XrInput_GetSettings().roomStep && !fbtCal
                 && (nowEnd - g_rsHookTickMs.load(std::memory_order_relaxed) >= 20ull)) {
                 UpdateRoomscaleCapsule(rsChar);
             }
-            if (!fbtCal && (nowEnd - g_lastArmIkTickMs.load(std::memory_order_relaxed) >= 20ull)
+            if (skelActive && !fbtCal && curBuildGen != 0
+                && curBuildGen != g_lastPumpedBuildGen.load(std::memory_order_relaxed)
+                && (nowEnd - g_lastArmIkTickMs.load(std::memory_order_relaxed) >= 20ull)
                 && TryAcquireSRWLockExclusive(&g_armIkPumpLock)) {
                 unsigned char* curJoints = nullptr;
-                if (g_haveLastPlayerIkBody && g_lastPlayerIkBody.character == rsChar
+                const unsigned long long genNow = ArmIk_GetPlayerSkeletonBuildGen();
+                if (genNow != g_lastPumpedBuildGen.load(std::memory_order_relaxed)
+                    && g_haveLastPlayerIkBody && g_lastPlayerIkBody.character == rsChar
                     && TryRead(&curJoints, rsChar + kOffCharacterJoints, sizeof(curJoints))
                     && curJoints == g_lastPlayerIkBody.joints
                     && g_lastPlayerIkBody.left.valid && g_lastPlayerIkBody.right.valid
@@ -13497,6 +13505,8 @@ void CameraRigHook_OnEndScene()
                     ArmIk_SetBody(g_lastPlayerIkBody);
                     ArmIk_LeanSpine();
                     ArmIk_SteadyGun();
+                    g_lastPumpedBuildGen.store(genNow, std::memory_order_relaxed);
+                    g_lastArmIkTickMs.store(nowEnd, std::memory_order_relaxed);
                 }
                 ReleaseSRWLockExclusive(&g_armIkPumpLock);
             }

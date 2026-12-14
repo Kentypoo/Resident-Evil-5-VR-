@@ -707,6 +707,8 @@ unsigned long g_wlrErr = 0;         // a rotation was refused, it would not rebu
 unsigned long g_cached = 0;         // rotations actually cached by the solve
 unsigned long g_cacheCleared = 0;   // times the player cache was thrown away
 int g_lastClearSite = 0;            // and which line did it
+std::atomic<unsigned long long> g_lastPlayerJointBuildMs{ 0 };
+std::atomic<unsigned long long> g_playerSkeletonBuildGen{ 0 };
 
 // The exact joint array each cached pose was worked out FOR (2026-09-24,
 // user: "what is causing the other skeleton to drive one that isn't theirs?
@@ -2533,9 +2535,19 @@ void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, in
                 || std::fabs(m[15] - 1.0f) >= 1e-3f)
                 return;
             for (int r = 0; r < 3; ++r) {
-                const float along = m[r * 4] * axis[0] + m[r * 4 + 1] * axis[1] + m[r * 4 + 2] * axis[2];
+                const float rLen = std::sqrt(m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2]);
+                if (!(rLen > 0.1f && rLen < 10.0f) || !std::isfinite(rLen))
+                    return;
+            }
+            for (int r = 0; r < 3; ++r) {
+                const float rLen = std::sqrt(m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2]);
+                const float nx = m[r * 4] / rLen;
+                const float ny = m[r * 4 + 1] / rLen;
+                const float nz = m[r * 4 + 2] / rLen;
+                const float nVec[3] = { nx, ny, nz };
+                const float along = nx * axis[0] + ny * axis[1] + nz * axis[2];
                 for (int k = 0; k < 3; ++k) {
-                    const float perp = m[r * 4 + k] - axis[k] * along;
+                    const float perp = nVec[k] - axis[k] * along;
                     m[r * 4 + k] = axis[k] * along + perp * girthScale;
                 }
             }
@@ -10434,6 +10446,10 @@ void ArmIk_OnJointBuilt(unsigned char* joint)
     if (index < 0 || index >= kMaxJoints)
         return;
 
+    g_lastPlayerJointBuildMs.store(GetTickCount64(), std::memory_order_relaxed);
+    if (g_seen[index] || g_seenCount == 0)
+        g_playerSkeletonBuildGen.fetch_add(1, std::memory_order_release);
+
     if (g_seen[index]) {
         // Seen twice: the frame turned over, so the animation has finished
         // setting the locals and the build has only just started reading them.
@@ -10562,6 +10578,17 @@ bool ArmIk_LateWriteActive()
     // the first joint of a build. So that mode needs the skeleton hook too.
     const XrInputSettings s = XrInput_GetSettings();
     return (s.armIkLateWrite || s.armIkWriteLocal) && g_skeletonHooked;
+}
+
+bool ArmIk_IsPlayerSkeletonActive(unsigned long long maxAgeMs)
+{
+    const unsigned long long ms = g_lastPlayerJointBuildMs.load(std::memory_order_relaxed);
+    return ms != 0 && (GetTickCount64() - ms) <= maxAgeMs;
+}
+
+unsigned long long ArmIk_GetPlayerSkeletonBuildGen()
+{
+    return g_playerSkeletonBuildGen.load(std::memory_order_acquire);
 }
 
 void ArmIk_OnPoseComplete(unsigned char* joint)
@@ -13117,6 +13144,7 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
     static float s_lastWrittenShiftCm = 0.0f;
     static float s_slideRestPos[kMaxGunJoints][3] = {};
     static bool s_haveSlideRest[kMaxGunJoints] = {};
+    static int s_slideRestStableCount = 0;
 
     struct CachedSlideMeta {
         int wid = -1;
@@ -13145,6 +13173,7 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
         s_slideCloseHoldUntilMs = 0;
         s_lastWrittenShiftCm = 0.0f;
         s_rackReleaseStartShiftCm = 0.0f;
+        s_slideRestStableCount = 0;
         std::memset(s_haveSlideRest, 0, sizeof(s_haveSlideRest));
     };
 
@@ -13199,10 +13228,6 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
                 && c.slideBone > 0 && c.slideBone < limit) {
                 s_slideBone = c.slideBone;
                 s_targetLockShiftCm = std::clamp(c.lockShiftCm, minShiftCm, maxShiftCm);
-                if (c.haveRestPos) {
-                    std::memcpy(s_slideRestPos[s_slideBone], c.restPos, sizeof(c.restPos));
-                    s_haveSlideRest[s_slideBone] = true;
-                }
                 break;
             }
         }
@@ -13295,21 +13320,7 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
         s_cachedMeta[slot].jointCount = sk.count;
         s_cachedMeta[slot].slideBone = bone;
         s_cachedMeta[slot].lockShiftCm = shiftCm;
-        if (bone > 0 && bone < kMaxGunJoints && s_haveSlideRest[bone]) {
-            if (!s_cachedMeta[slot].haveRestPos) {
-                std::memcpy(s_cachedMeta[slot].restPos, s_slideRestPos[bone], sizeof(s_cachedMeta[slot].restPos));
-                s_cachedMeta[slot].haveRestPos = true;
-            } else {
-                const float diffOldNew[3] = {
-                    s_slideRestPos[bone][0] - s_cachedMeta[slot].restPos[0],
-                    s_slideRestPos[bone][1] - s_cachedMeta[slot].restPos[1],
-                    s_slideRestPos[bone][2] - s_cachedMeta[slot].restPos[2]
-                };
-                if (Dot3(diffOldNew, railRear) < -0.05f) {
-                    std::memcpy(s_cachedMeta[slot].restPos, s_slideRestPos[bone], sizeof(s_cachedMeta[slot].restPos));
-                }
-            }
-        }
+        s_cachedMeta[slot].haveRestPos = false;
         s_cachedMeta[slot].valid = true;
     };
 
@@ -13381,7 +13392,8 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
             && !(slideWid == 0x02 && curMotId == 5) && calmAfterShot) {
             CallWeaponSetMotion(sk.object, 0u, 0.0f, 0.0f, 1.0f, 4u);
         }
-        const bool holdFlushNow = (calmAfterShot && s_slideBone > 0 && s_slideBone < limit && s_haveSlideRest[s_slideBone]);
+        const bool skelActive = ArmIk_IsPlayerSkeletonActive(60ull);
+        const bool holdFlushNow = (skelActive && calmAfterShot && s_slideBone > 0 && s_slideBone < limit && s_haveSlideRest[s_slideBone]);
         if (holdFlushNow) {
             float curM[16];
             if (TryRead(curM, sk.joints + s_slideBone * kJointStride + kOffJointWorldMatrix, sizeof(curM))) {
@@ -13393,7 +13405,7 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
                     curRel[2] - s_slideRestPos[s_slideBone][2]
                 };
                 const float curAlongCm = Dot3(diffLocal, railRear) * 100.0f / upm;
-                if (curAlongCm > 0.15f && curAlongCm < 12.0f) {
+                if (curAlongCm > 0.15f && curAlongCm <= (maxShiftCm + 1.0f)) {
                     const float rootScaleAlongRail = std::clamp(
                         std::fabs(railRear[0]) * rootLen[0] + std::fabs(railRear[1]) * rootLen[1] + std::fabs(railRear[2]) * rootLen[2],
                         0.5f, 1.5f);
@@ -13411,8 +13423,12 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
                 }
             }
         }
-        if (curMotId == 0 && (!lastShot || nowMs - lastShot > 450ull) && magState == 0
+        const bool validRootScale = rootLen[0] >= 0.5f && rootLen[0] <= 1.5f
+            && rootLen[1] >= 0.5f && rootLen[1] <= 1.5f
+            && rootLen[2] >= 0.5f && rootLen[2] <= 1.5f;
+        if (skelActive && validRootScale && curMotId == 0 && (!lastShot || nowMs - lastShot > 450ull) && magState == 0
             && (s_lastSlideReleaseMs == 0 || nowMs - s_lastSlideReleaseMs > 350ull)) {
+            static float s_candidateSlideRest[3] = {};
             for (int j = 1; j < limit; ++j) {
                 if (isSkipBone(j, nullptr))
                     continue;
@@ -13430,14 +13446,37 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
                     continue;
                 float relPos[3];
                 toLocalUnscaled(&m[12], relPos);
-                if (j == s_slideBone && s_haveSlideRest[j]) {
-                    const float diffLocal[3] = {
-                        relPos[0] - s_slideRestPos[j][0],
-                        relPos[1] - s_slideRestPos[j][1],
-                        relPos[2] - s_slideRestPos[j][2]
-                    };
-                    if (Dot3(diffLocal, railRear) * 100.0f / upm > 0.15f)
-                        continue;
+                if (j == s_slideBone) {
+                    if (s_haveSlideRest[j]) {
+                        const float diffLocal[3] = {
+                            relPos[0] - s_slideRestPos[j][0],
+                            relPos[1] - s_slideRestPos[j][1],
+                            relPos[2] - s_slideRestPos[j][2]
+                        };
+                        if (Dot3(diffLocal, railRear) * 100.0f / upm > 0.15f
+                            || Length3(diffLocal) * 100.0f / upm > 1.0f)
+                            continue;
+                    } else {
+                        if (s_slideRestStableCount == 0) {
+                            std::memcpy(s_candidateSlideRest, relPos, sizeof(relPos));
+                            s_slideRestStableCount = 1;
+                            continue;
+                        }
+                        const float candDiff[3] = {
+                            relPos[0] - s_candidateSlideRest[0],
+                            relPos[1] - s_candidateSlideRest[1],
+                            relPos[2] - s_candidateSlideRest[2]
+                        };
+                        if (Length3(candDiff) * 100.0f / upm <= 0.15f) {
+                            std::memcpy(s_candidateSlideRest, relPos, sizeof(relPos));
+                            ++s_slideRestStableCount;
+                        } else {
+                            std::memcpy(s_candidateSlideRest, relPos, sizeof(relPos));
+                            s_slideRestStableCount = 1;
+                        }
+                        if (s_slideRestStableCount < 4)
+                            continue;
+                    }
                 }
                 std::memcpy(s_slideRestPos[j], relPos, sizeof(relPos));
                 s_haveSlideRest[j] = true;

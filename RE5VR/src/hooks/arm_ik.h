@@ -194,6 +194,8 @@ ArmIkWeaponGripInfo ArmIk_GetWeaponGripInfo();
 // solve posed it, which tells a recoil layer overriding us apart from the
 // weapon model's own firing animation.
 void ArmIk_OnEndScene();
+bool ArmIk_IsPlayerSkeletonActive(unsigned long long maxAgeMs);
+unsigned long long ArmIk_GetPlayerSkeletonBuildGen();
 
 // Current downward vertical drop (RE5 units >= 0) applied to the character's hips/spine by
 // lower-body duck/crouch IK. Added back to the neck pivot before stereo_test applies dy so
