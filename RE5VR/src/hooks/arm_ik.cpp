@@ -6687,8 +6687,8 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                         s_hold[1] = haveRef ? std::clamp(barrelYCm - 5.465f, -10.325f, -5.325f) : -7.865f;
                         s_baseHoldZ = haveRef ? std::clamp(underZCm - 6.3f, -4.0f, 2.0f) : -1.0f;
                     } else if (isMp5) {
-                        // Snap left hand cleanly onto MP5's predefined forend grip (+1 in forward, centered laterally, 1.5 in up).
-                        s_hold[0] = -30.5f;
+                        // Snap left hand cleanly onto MP5's predefined forend grip (+2 in forward, centered laterally, 1.5 in up).
+                        s_hold[0] = -33.04f;
                         s_hold[1] = haveRef ? std::clamp(barrelYCm - 2.925f, -7.325f, -3.325f) : -5.325f;
                         s_baseHoldZ = haveRef ? std::clamp(underZCm - 1.69f, 0.5f, 7.0f) : 4.31f;
                     } else {
