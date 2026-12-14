@@ -18074,33 +18074,48 @@ void ArmIk_NotifyEjectedRound(int wid, bool isShotgunShell, bool isLiveBullet)
         gunRight[0] = 1.0f; gunRight[1] = 0.0f; gunRight[2] = 0.0f;
         gunUp[0] = 0.0f; gunUp[1] = 1.0f; gunUp[2] = 0.0f;
     }
-    if (!havePos) {
-        if (!haveGun)
+    float vel[3] = {};
+    if (isShotgunShell) {
+        if (haveGun) {
+            // Bottom shotgun loading port matches xr_input.cpp's shell-loading port along the receiver underside.
+            for (int k = 0; k < 3; ++k)
+                portPos[k] = g_solvedGunPos[k] + gunFwd[k] * (17.1f * cmToU) - gunRight[k] * (2.4f * cmToU) - gunUp[k] * (2.0f * cmToU);
+        } else if (havePos) {
+            for (int k = 0; k < 3; ++k)
+                portPos[k] -= gunUp[k] * (5.0f * cmToU);
+        } else {
             return;
-        for (int k = 0; k < 3; ++k)
-            portPos[k] = g_solvedGunPos[k] + gunFwd[k] * (12.0f * cmToU) + gunUp[k] * (6.0f * cmToU);
+        }
+        vel[0] = (-gunUp[0] * 135.0f - gunFwd[0] * 35.0f + gunRight[0] * 25.0f) * cmToU;
+        vel[1] = (-gunUp[1] * 135.0f - gunFwd[1] * 35.0f + gunRight[1] * 25.0f) * cmToU;
+        vel[2] = (-gunUp[2] * 135.0f - gunFwd[2] * 35.0f + gunRight[2] * 25.0f) * cmToU;
     } else {
-        float backCm = 2.0f;
-        float downCm = 0.0f;
-        if (IsSlideHandgunId(wid)) {
-            backCm = (wid == 0x1A) ? 4.0f : 9.0f;
-        } else if (wid == 0x13) {
-            backCm = 18.0f;
-            downCm = 3.0f;
-        } else if (wid == 0x03) {
-            backCm = 4.0f;
+        if (!havePos) {
+            if (!haveGun)
+                return;
+            for (int k = 0; k < 3; ++k)
+                portPos[k] = g_solvedGunPos[k] + gunFwd[k] * (12.0f * cmToU) + gunUp[k] * (6.0f * cmToU);
+        } else {
+            float backCm = 2.0f;
+            float downCm = 0.0f;
+            if (IsSlideHandgunId(wid)) {
+                backCm = (wid == 0x1A) ? 4.0f : 9.0f;
+            } else if (wid == 0x13) {
+                backCm = 18.0f;
+                downCm = 3.0f;
+            } else if (wid == 0x03) {
+                backCm = 4.0f;
+            }
+            for (int k = 0; k < 3; ++k)
+                portPos[k] -= gunFwd[k] * (backCm * cmToU) + gunUp[k] * (downCm * cmToU);
         }
         for (int k = 0; k < 3; ++k)
-            portPos[k] -= gunFwd[k] * (backCm * cmToU) + gunUp[k] * (downCm * cmToU);
-    }
-    for (int k = 0; k < 3; ++k)
-        portPos[k] += gunRight[k] * (2.5f * cmToU) + gunUp[k] * (1.5f * cmToU);
+            portPos[k] += gunRight[k] * (2.5f * cmToU) + gunUp[k] * (1.5f * cmToU);
 
-    const float vel[3] = {
-        (gunRight[0] * 145.0f + gunUp[0] * 115.0f - gunFwd[0] * 25.0f) * cmToU,
-        (gunRight[1] * 145.0f + gunUp[1] * 115.0f - gunFwd[1] * 25.0f) * cmToU,
-        (gunRight[2] * 145.0f + gunUp[2] * 115.0f - gunFwd[2] * 25.0f) * cmToU
-    };
+        vel[0] = (gunRight[0] * 145.0f + gunUp[0] * 115.0f - gunFwd[0] * 25.0f) * cmToU;
+        vel[1] = (gunRight[1] * 145.0f + gunUp[1] * 115.0f - gunFwd[1] * 25.0f) * cmToU;
+        vel[2] = (gunRight[2] * 145.0f + gunUp[2] * 115.0f - gunFwd[2] * 25.0f) * cmToU;
+    }
     float floorY = portPos[1] - 1.35f * upm;
     if (g_haveBody && g_body.character) {
         float charPos[3] = {};
