@@ -356,6 +356,10 @@ void* ArmIk_GetLocalPlayerWeaponOrChar();
 // and weapon ID when the local player has an active weapon in hand and is not attacked/3rd-person.
 bool ArmIk_GetLocalPlayerAndWeapon(void** outPlayer, void** outWeapon, int* outWeaponId = nullptr);
 
+// True when the local player's currently equipped item is a usable healing spray/herb
+// (item class 0x03xx, e.g. First Aid Spray 0x0304 or Green/Mixed Herb sprays, excluding Red Herb 0x0302).
+bool ArmIk_IsHoldingHealingItem();
+
 // True when the off-hand palm or fingertip is within maxDistCm of the active weapon's
 // laser emitter (bone 0x64). Used to toggle the tactical laser with the off-hand trigger.
 bool ArmIk_IsOffHandTouchingWeaponLaser(float maxDistCm = 11.0f, float* outDistCm = nullptr);

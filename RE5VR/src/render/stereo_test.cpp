@@ -311,6 +311,8 @@ SetViewport_t oSetViewport = nullptr;
 
 bool g_stereoCacheValid = false;
 unsigned g_stereoCachePresentCount = 0;
+IDirect3DSurface9* g_sceneDepthSurface = nullptr;
+unsigned g_sceneDepthPresentCount = 0;
 float g_stereoCacheBaseMatrix[16] = {};
 float g_stereoCacheLeftMatrix[16] = {};
 float g_stereoCacheRightMatrix[16] = {};
@@ -1983,6 +1985,26 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     g_stereoCacheResult = true;
     g_stereoCachePath = kStereoPathCamera;
     g_stereoCacheValid = true;
+    if (g_backBufferWidth > 0 && g_backBufferHeight > 0
+        && (!g_sceneDepthSurface || g_sceneDepthPresentCount != g_presentCount)) {
+        IDirect3DSurface9* ds = nullptr;
+        if (SUCCEEDED(pDevice->GetDepthStencilSurface(&ds)) && ds) {
+            D3DSURFACE_DESC dsDesc = {};
+            if (SUCCEEDED(ds->GetDesc(&dsDesc))
+                && dsDesc.Width == g_backBufferWidth && dsDesc.Height == g_backBufferHeight) {
+                if (ds != g_sceneDepthSurface) {
+                    if (g_sceneDepthSurface)
+                        g_sceneDepthSurface->Release();
+                    g_sceneDepthSurface = ds; // transfer ref
+                } else {
+                    ds->Release();
+                }
+                g_sceneDepthPresentCount = g_presentCount;
+            } else {
+                ds->Release();
+            }
+        }
+    }
     return true;
 }
 
@@ -4208,9 +4230,12 @@ struct EjectedRoundState {
     bool active = false;
     bool isShotgunShell = false;
     bool isLiveBullet = false;
+    bool hasFrame = false;
     float pos[3] = {};
     float vel[3] = {};
     float axis[3] = {};
+    float right[3] = {};
+    float up[3] = {};
     float spinAxis[3] = {};
     float spinRate = 18.0f;
     float upm = 85.8f;
@@ -4257,6 +4282,11 @@ void ReleaseCapcomShellAssets()
         g_capcomBulletTex->Release();
         g_capcomBulletTex = nullptr;
     }
+    if (g_sceneDepthSurface) {
+        g_sceneDepthSurface->Release();
+        g_sceneDepthSurface = nullptr;
+    }
+    g_sceneDepthPresentCount = 0;
     g_capcomTexDev = nullptr;
 }
 
@@ -4710,6 +4740,7 @@ void StereoTest_SpawnEjectedRound(const float pos[3], const float vel[3], const 
     slot.active = true;
     slot.isShotgunShell = isShotgunShell;
     slot.isLiveBullet = isLiveBullet;
+    slot.hasFrame = false;
     std::memcpy(slot.pos, pos, sizeof(slot.pos));
     std::memcpy(slot.vel, vel, sizeof(slot.vel));
     std::memcpy(slot.axis, normAxis, sizeof(slot.axis));
@@ -4741,8 +4772,11 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
             st.active = true;
             st.isShotgunShell = true;
             st.isLiveBullet = false;
+            st.hasFrame = true;
             std::memcpy(st.pos, c, sizeof(c));
             std::memcpy(st.axis, a, sizeof(a));
+            std::memcpy(st.right, r, sizeof(r));
+            std::memcpy(st.up, u, sizeof(u));
             st.upm = upm;
         }
     }
@@ -4950,7 +4984,10 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         const float* center = rs.pos;
         const float* axis = rs.axis;
         float right[3], up[3];
-        {
+        if (rs.hasFrame) {
+            std::memcpy(right, rs.right, sizeof(right));
+            std::memcpy(up, rs.up, sizeof(up));
+        } else {
             const float hint[3] = { std::fabs(axis[1]) < 0.9f ? 0.0f : 1.0f,
                 std::fabs(axis[1]) < 0.9f ? 1.0f : 0.0f, 0.0f };
             right[0] = axis[1] * hint[2] - axis[2] * hint[1];
@@ -5119,6 +5156,7 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     IDirect3DBaseTexture9* oldTex0 = nullptr;
     DWORD oldColorOp0 = D3DTOP_MODULATE, oldColorArg1 = D3DTA_TEXTURE, oldColorArg2 = D3DTA_CURRENT, oldAlphaOp0 = D3DTOP_SELECTARG1;
     DWORD oldMinFilter0 = D3DTEXF_POINT, oldMagFilter0 = D3DTEXF_POINT, oldCullMode = D3DCULL_CCW;
+    DWORD oldZEnable = D3DZB_TRUE, oldZWrite = TRUE, oldZFunc = D3DCMP_LESSEQUAL;
     dev->GetTexture(0, &oldTex0);
     dev->GetTextureStageState(0, D3DTSS_COLOROP, &oldColorOp0);
     dev->GetTextureStageState(0, D3DTSS_COLORARG1, &oldColorArg1);
@@ -5127,13 +5165,34 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     dev->GetSamplerState(0, D3DSAMP_MINFILTER, &oldMinFilter0);
     dev->GetSamplerState(0, D3DSAMP_MAGFILTER, &oldMagFilter0);
     dev->GetRenderState(D3DRS_CULLMODE, &oldCullMode);
+    dev->GetRenderState(D3DRS_ZENABLE, &oldZEnable);
+    dev->GetRenderState(D3DRS_ZWRITEENABLE, &oldZWrite);
+    dev->GetRenderState(D3DRS_ZFUNC, &oldZFunc);
 
     IDirect3DSurface9* oldRt = nullptr;
     IDirect3DSurface9* oldDs = nullptr;
     dev->GetRenderTarget(0, &oldRt);
     dev->GetDepthStencilSurface(&oldDs);
     dev->SetRenderTarget(0, bb);
-    dev->SetDepthStencilSurface(nullptr);
+    IDirect3DSurface9* zSurf = (g_sceneDepthSurface && g_sceneDepthPresentCount == g_presentCount) ? g_sceneDepthSurface : oldDs;
+    bool useSceneDepth = false;
+    if (zSurf) {
+        D3DSURFACE_DESC zDesc = {};
+        if (SUCCEEDED(zSurf->GetDesc(&zDesc))
+            && zDesc.Width == desc.Width && zDesc.Height == desc.Height
+            && zDesc.MultiSampleType == desc.MultiSampleType) {
+            if (SUCCEEDED(dev->SetDepthStencilSurface(zSurf)))
+                useSceneDepth = true;
+        }
+    }
+    if (!useSceneDepth)
+        dev->SetDepthStencilSurface(nullptr);
+    static bool s_loggedOverlayDepth = false;
+    if (useSceneDepth && !s_loggedOverlayDepth) {
+        s_loggedOverlayDepth = true;
+        Log_Printf("OverlayDepth: bound scene depth surface %ux%u for hardware shell/bullet occlusion",
+            desc.Width, desc.Height);
+    }
 
     g_overlayDrawing.store(true, std::memory_order_release);
     StereoTest_SetSuppressed(true);
@@ -5144,8 +5203,10 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
     dev->SetTexture(0, useCapcomShell ? g_capcomBrassTex : nullptr);
     dev->SetRenderState(D3DRS_LIGHTING, FALSE);
-    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
-    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZENABLE, useSceneDepth ? D3DZB_TRUE : D3DZB_FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, useSceneDepth ? TRUE : FALSE);
+    if (useSceneDepth)
+        dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
     dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
     dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
     dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
@@ -5209,9 +5270,10 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
                 }
                 const float cx = m[0] * x + m[1] * y + m[2] * z + m[3];
                 const float cy = m[4] * x + m[5] * y + m[6] * z + m[7];
+                const float cz = m[8] * x + m[9] * y + m[10] * z + m[11];
                 projVerts[ti][v].x = (cx / cw + 1.0f) * 0.5f * fullW - 0.5f;
                 projVerts[ti][v].y = (1.0f - cy / cw) * 0.5f * fullH - 0.5f;
-                projVerts[ti][v].z = 0.5f;
+                projVerts[ti][v].z = useSceneDepth ? std::clamp(cz / cw, 0.0f, 1.0f) : 0.5f;
                 projVerts[ti][v].rhw = 1.0f / cw;
                 projVerts[ti][v].color = t.color;
                 projVerts[ti][v].u = t.uv[v][0];
@@ -5284,6 +5346,9 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     dev->SetSamplerState(0, D3DSAMP_MINFILTER, oldMinFilter0);
     dev->SetSamplerState(0, D3DSAMP_MAGFILTER, oldMagFilter0);
     dev->SetRenderState(D3DRS_CULLMODE, oldCullMode);
+    dev->SetRenderState(D3DRS_ZENABLE, oldZEnable);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, oldZWrite);
+    dev->SetRenderState(D3DRS_ZFUNC, oldZFunc);
 
     if (oldRt) {
         dev->SetRenderTarget(0, oldRt);

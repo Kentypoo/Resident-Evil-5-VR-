@@ -1405,6 +1405,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         pad.bRightTrigger = static_cast<BYTE>((gun.trigger > 1.0f ? 1.0f : gun.trigger) * 255.0f);
     }
 
+    const bool holdingHealItem = inActiveGameplay && !settings.gamepadMode && ArmIk_IsHoldingHealingItem();
+
     // Recoil (2026-09-19). Fired on the trigger CROSSING, not on it being held,
     // so it is one kick per pull rather than a rattle - and only with the
     // weapon up, since a trigger pull with the gun down does not fire.
@@ -1416,7 +1418,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         const bool trigNow = s_wasFiring ? (trigVal > 0.38f) : (trigVal > 0.62f);
         const bool slideHeldNow = g_slideLockedBack.load(std::memory_order_relaxed)
             || g_mp5BoltLocked.load(std::memory_order_relaxed);
-        const bool firing = aiming && trigNow && !slideHeldNow;
+        const bool firing = !holdingHealItem && aiming && trigNow && !slideHeldNow;
         const ULONGLONG nowFireMs = GetTickCount64();
         if (firing && !s_wasFiring && (nowFireMs - s_lastFirePulseMs) >= 75ull) {
             s_lastFirePulseMs = nowFireMs;
@@ -3948,7 +3950,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             const bool emptyBlock = beltReloadOn && empty;
             const bool slideBlock = beltReloadOn && slideHeld;
             const bool magOutBlock = beltReloadOn && (g_magOutAt != 0 && !canFireChambered);
-            const bool blockTrigger = emptyBlock || slideBlock || chamberBlock || shotgunUnpumped || magOutBlock;
+            const bool blockTrigger = !holdingHealItem && (emptyBlock || slideBlock || chamberBlock || shotgunUnpumped || magOutBlock);
             static bool s_wasDryPull = false;
             static ULONGLONG s_clickAgain = 0;
             if (blockTrigger && aiming) {
@@ -4009,6 +4011,35 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         g_slideRackFrac.store(0.0f, std::memory_order_release);
         g_prevTrackedMagKey = nullptr;
         g_prevTrackedMagLoaded = -1;
+    }
+
+    // Holding a First Aid Spray / Herb spray in hand: pulling the gun-hand trigger
+    // automatically readies (LT) and activates (RT) the spray without needing to squeeze grip.
+    // Cancels immediately when RE5 consumes the spray and switches back to a firearm so it
+    // can never fire a stray round.
+    {
+        static bool s_wasHealTrig = false;
+        static ULONGLONG s_healStartMs = 0;
+        static ULONGLONG s_healUntilMs = 0;
+        const ULONGLONG nowHeal = GetTickCount64();
+        const bool trigDown = (gun.trigger > 0.5f);
+        if (!holdingHealItem || InputBlock_IsBlocking()) {
+            s_healUntilMs = 0;
+            s_healStartMs = 0;
+        } else {
+            if (trigDown && !s_wasHealTrig) {
+                s_healStartMs = nowHeal;
+                s_healUntilMs = nowHeal + 500ull;
+                Log_Printf("HealSpray: right trigger pulled while holding healing item -> LT+RT");
+            }
+            if (trigDown || nowHeal < s_healUntilMs) {
+                if (s_healStartMs == 0)
+                    s_healStartMs = nowHeal;
+                pad.bLeftTrigger = 255;
+                pad.bRightTrigger = (nowHeal - s_healStartMs >= 120ull) ? 255 : 0;
+            }
+        }
+        s_wasHealTrig = trigDown;
     }
 
     g_aimTriggerHeld.store(anyHand && !ArmIk_IsFbtCalibrating() && pad.bLeftTrigger > 128, std::memory_order_release);

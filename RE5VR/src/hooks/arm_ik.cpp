@@ -18503,6 +18503,28 @@ bool ArmIk_GetLocalPlayerAndWeapon(void** outPlayer, void** outWeapon, int* outW
     return true;
 }
 
+bool ArmIk_IsHoldingHealingItem()
+{
+    if (!g_haveBody || !g_body.character || reinterpret_cast<uintptr_t>(g_body.character) < 0x10000)
+        return false;
+    for (int i = 0; i < 24; ++i) {
+        const unsigned char* slotAddr = g_body.character + 0x21A0 + 4 + i * 0x30;
+        unsigned char slot[0x30] = {};
+        if (!TryRead(slot, slotAddr, sizeof(slot)))
+            break;
+        unsigned int eq = 0;
+        std::memcpy(&eq, slot + 0x1C, sizeof(eq));
+        if (slot[0x29] != 1 || eq != 1)
+            continue;
+        unsigned int itemId = 0;
+        std::memcpy(&itemId, slot + 0x04, sizeof(itemId));
+        // 0x0304 = First Aid Spray; 0x0301/0x0305/0x0306/0x0307/0x0309 = Green/Mixed Herb sprays (exclude 0x0302 Red Herb).
+        if ((itemId & 0xFF00u) == 0x0300u && itemId != 0x0302u)
+            return true;
+    }
+    return false;
+}
+
 bool ArmIk_CheckGunMeleeHit(bool gunIsLeft, float* outDistCm, int* outMesId)
 {
     if (outDistCm)
