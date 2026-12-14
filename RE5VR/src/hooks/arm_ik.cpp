@@ -2745,6 +2745,30 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     const float h = std::sqrt(hSq);
     const float along = Dot3(poleDir, dir);
     float perp[3] = { poleDir[0] - dir[0] * along, poleDir[1] - dir[1] * along, poleDir[2] - dir[2] * along };
+    static float s_prevPerp[kArmSlots][3] = {};
+    static bool s_havePrevPerp[kArmSlots] = {};
+    const float perpLen = Length3(perp);
+    if (perpLen < 0.25f && hand >= 0 && hand < kArmSlots && s_havePrevPerp[hand]) {
+        const float* prev = s_prevPerp[hand];
+        const float pAlong = Dot3(prev, dir);
+        float prevProj[3] = { prev[0] - dir[0] * pAlong, prev[1] - dir[1] * pAlong, prev[2] - dir[2] * pAlong };
+        if (Normalise3(prevProj)) {
+            if (perpLen > 1e-4f) {
+                Normalise3(perp);
+                if (perpLen < 0.12f && Dot3(perp, prevProj) < 0.0f) {
+                    perp[0] = -perp[0];
+                    perp[1] = -perp[1];
+                    perp[2] = -perp[2];
+                }
+                const float w = std::clamp((perpLen - 0.05f) / 0.20f, 0.0f, 1.0f);
+                for (int i = 0; i < 3; ++i)
+                    perp[i] = perp[i] * w + prevProj[i] * (1.0f - w);
+                Normalise3(perp);
+            } else {
+                std::memcpy(perp, prevProj, sizeof(perp));
+            }
+        }
+    }
     if (!Normalise3(perp)) {
         // The pole lies along the arm: take any perpendicular rather than
         // giving up, since the elbow only has to end up somewhere sensible.
@@ -2756,6 +2780,10 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
         if (!Normalise3(perp)) {
             perp[0] = 1.0f; perp[1] = 0.0f; perp[2] = 0.0f;
         }
+    }
+    if (hand >= 0 && hand < kArmSlots) {
+        std::memcpy(s_prevPerp[hand], perp, sizeof(perp));
+        s_havePrevPerp[hand] = true;
     }
     float newElbow[3] = { liveShoulder[0] + dir[0] * a + perp[0] * h, liveShoulder[1] + dir[1] * a + perp[1] * h,
         liveShoulder[2] + dir[2] * a + perp[2] * h };
@@ -7079,6 +7107,8 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         // (perpendicular to a hanging arm) as the arm points downward.
         const float downDot = haveArmVec ? -Dot3(armVec, up) : 0.0f;
         const float armDown = std::clamp((downDot - 0.35f) / 0.50f, 0.0f, 1.0f);
+        const float outDot = haveArmVec ? (Dot3(armVec, right) * outward) : 0.0f;
+        const float armOut = std::clamp((outDot - 0.45f) / 0.40f, 0.0f, 1.0f);
 
         // Elbows naturally hang down, a little out and behind the hand; when the
         // player rolls their palms face-down at chest height, flare the elbow
@@ -7096,6 +7126,13 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         poleDown *= (1.0f - armDown);
         poleOut = poleOut * (1.0f - armDown) + 0.50f * armDown;
         poleBack = poleBack * (1.0f - armDown) + 0.85f * armDown;
+
+        // When the arm extends straight out to the side (T-pose), a large outward pole
+        // becomes collinear with armVec and flips 180 deg when looking away or rotating
+        // the torso. Smoothly move the pole to down-and-back (perpendicular to the arm).
+        poleOut *= (1.0f - armOut);
+        poleDown = poleDown * (1.0f - armOut) + 0.50f * armOut;
+        poleBack = poleBack * (1.0f - armOut) + 0.85f * armOut;
         float pole[3];
         if (!remote && g_fbtCalibrating.load(std::memory_order_relaxed)) {
             for (int i = 0; i < 3; ++i)
