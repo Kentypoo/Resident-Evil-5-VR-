@@ -17087,7 +17087,7 @@ void ArmIk_UntwistTorso()
     const bool inAim = g_body.aiming || inWeaponAct || inPickupAct
         || (s_lastWeaponOrAimUntwistMs != 0 && (nowMs - s_lastWeaponOrAimUntwistMs <= 900ull));
 
-    constexpr float kMaxDuckCm = 55.0f;
+    constexpr float kMaxDuckCm = 95.0f;
     constexpr float kDuckEngageCm = 7.0f;
     constexpr float kDuckReleaseCm = 5.5f;
     float targetDuck = 0.0f;
@@ -17119,11 +17119,15 @@ void ArmIk_UntwistTorso()
     g_smoothDuckDrop += (targetDuck - g_smoothDuckDrop) * 0.25f;
     if (!g_duckEngaged && g_smoothDuckDrop < 0.05f)
         g_smoothDuckDrop = 0.0f;
-    float duckDrop = fbtCalib ? 0.0f : g_smoothDuckDrop;
-    float hipBack = fbtCalib ? 0.0f : (std::min)(duckDrop * 0.22f, 12.0f);
-    float torsoPitchRad = fbtCalib ? 0.0f : std::asin(std::clamp(hipBack / 42.0f, 0.0f, 0.37f));
+    const float rawDuckDrop = fbtCalib ? 0.0f : g_smoothDuckDrop;
+    float hipBack = fbtCalib ? 0.0f : (std::min)(rawDuckDrop * 0.25f, 22.0f);
+    float torsoPitchRad = fbtCalib ? 0.0f : std::asin(std::clamp(hipBack / 42.0f, 0.0f, 0.55f));
     const float spineDrop = 41.0f * (1.0f - std::cos(torsoPitchRad));
-    float hipDrop = fbtCalib ? 0.0f : (std::max)(0.0f, duckDrop - spineDrop);
+    const float maxHipDrop = g_lowerBody.haveStandingRoot
+        ? (std::max)(55.0f, g_lowerBody.standingRootY - 18.0f)
+        : 85.0f;
+    float hipDrop = fbtCalib ? 0.0f : std::clamp(rawDuckDrop - spineDrop, 0.0f, maxHipDrop);
+    float duckDrop = fbtCalib ? 0.0f : (hipDrop + spineDrop);
     g_currentDuckDrop.store(duckDrop, std::memory_order_relaxed);
     g_currentHipDrop = hipDrop;
     g_currentHipBack = hipBack;
