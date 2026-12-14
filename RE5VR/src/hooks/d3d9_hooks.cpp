@@ -566,9 +566,11 @@ void __fastcall hkSMainUpdateTimer(void* sMain, void* edx)
             s_origFixedTime = *reinterpret_cast<const uint8_t*>(base + 0x40);
             s_savedOrig = true;
         }
-        // Unlock above 120 Hz and enforce variable timestep so RE5's internal
-        // sleep loop never fights our phase-locked OpenXR xrWaitFrame cadence.
-        *reinterpret_cast<float*>(base + 0x3C) = 240.0f;
+        // Cap RE5 slightly above the headset refresh rate so RE5's sleep loop never
+        // fights OpenXR xrWaitFrame while preventing 240fps GPU flooding if pacing pauses.
+        const float nominalHz = 1000.0f / periodMs;
+        const float safeCapHz = (std::min)(144.0f, (std::max)(60.0f, nominalHz * 1.08f));
+        *reinterpret_cast<float*>(base + 0x3C) = safeCapHz;
         *reinterpret_cast<uint8_t*>(base + 0x40) = 0;
     } else if (base && s_savedOrig) {
         *reinterpret_cast<float*>(base + 0x3C) = s_origMaxFps;

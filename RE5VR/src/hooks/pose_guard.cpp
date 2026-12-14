@@ -153,6 +153,56 @@ bool AlreadyArmed(DWORD id)
 // Arms (or clears, when every address is null) the four watchpoints. onlyNew
 // skips threads that already have them, which is every thread on a sweep where
 // the game has not made any. Nothing between Suspend and Resume may take a lock.
+using NtQueryInformationThreadFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+bool ShouldSkipThreadForPoseGuard(HANDLE t)
+{
+    static NtQueryInformationThreadFn s_ntQuery = reinterpret_cast<NtQueryInformationThreadFn>(
+        GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread"));
+    if (!s_ntQuery)
+        return false;
+
+    PVOID startAddr = nullptr;
+    // ThreadQuerySetWin32StartAddress = 9
+    if (s_ntQuery(t, 9, &startAddr, sizeof(startAddr), nullptr) < 0 || !startAddr)
+        return false;
+
+    HMODULE hMod = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(startAddr), &hMod) || !hMod) {
+        return false;
+    }
+
+    char path[MAX_PATH] = {};
+    if (!GetModuleFileNameA(hMod, path, MAX_PATH))
+        return false;
+    const char* slash = std::strrchr(path, '\\');
+    const char* base = slash ? (slash + 1) : path;
+
+    static const char* const kSkipModules[] = {
+        "D3D12Core.dll",
+        "d3d12.dll",
+        "d3d9_dgvoodoo.dll",
+        "d3d11.dll",
+        "dxgi.dll",
+        "nvwgf2um.dll",
+        "nvldumd.dll",
+        "vrclient.dll",
+        "openxr_loader.dll",
+        "SampleAddon.dll",
+        "d3d9.dll",
+        "gameoverlayrenderer.dll",
+    };
+    for (const char* name : kSkipModules) {
+        if (_stricmp(base, name) == 0)
+            return true;
+    }
+    return false;
+}
+
+// Note: ApplyToAllThreads is strictly for RE5's game/animation threads. D3D12,
+// dgVoodoo, NVIDIA driver, and OpenXR/SteamVR threads are skipped so SuspendThread
+// can never stall the GPU/compositor pipeline or trigger D3D12 races.
 void ApplyToAllThreads(int* outArmed, int* outFailed, bool onlyNew, unsigned long expectedGen)
 {
     if (!onlyNew)
@@ -184,11 +234,19 @@ void ApplyToAllThreads(int* outArmed, int* outFailed, bool onlyNew, unsigned lon
             continue;
         if (onlyNew && AlreadyArmed(te.th32ThreadID))
             continue;
-        HANDLE t = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE,
-            te.th32ThreadID);
+        HANDLE t = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+            FALSE, te.th32ThreadID);
         if (!t) {
             if (outFailed)
                 ++*outFailed;
+            continue;
+        }
+        if (ShouldSkipThreadForPoseGuard(t)) {
+            if (!clearing && g_configGen.load(std::memory_order_acquire) == expectedGen
+                && !AlreadyArmed(te.th32ThreadID) && g_knownCount < kKnownThreads) {
+                g_knownThreads[g_knownCount++] = te.th32ThreadID;
+            }
+            CloseHandle(t);
             continue;
         }
         bool armed = false;
