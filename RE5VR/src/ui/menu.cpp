@@ -161,9 +161,17 @@ void DrawFbtCalibrationOverlay()
             | ImGuiWindowFlags_NoFocusOnAppearing);
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
-    const char* title = "FULL BODY CALIBRATION";
-    const char* line1 = "Step inside Chris's T-pose to align with his body";
-    const char* line2 = "Pull BOTH triggers to snap  (open menu to cancel)";
+    const bool hasTrackers = ArmIk_HasAnyFbtTracker();
+    const bool retryHint = ArmIk_GetArmSpanCalibRetryHint();
+    const char* title = hasTrackers ? "FULL BODY & ARM SPAN CALIBRATION" : "ARM SPAN CALIBRATION";
+    const char* line1 = hasTrackers
+        ? "Step inside Chris's T-pose & hold both arms straight out to your sides"
+        : (retryHint
+            ? "Arms were too close! Hold BOTH arms wide out to your sides in a T-pose"
+            : "Hold both arms straight out to your sides in a T-pose");
+    const char* line2 = hasTrackers
+        ? "Pull BOTH triggers to snap  (open menu to cancel)"
+        : "Pull BOTH triggers to match Chris's arm length to yours  (open menu to cancel)";
     const ImVec2 tt = ImGui::CalcTextSize(title);
     const ImVec2 t1 = ImGui::CalcTextSize(line1);
     const ImVec2 t2 = ImGui::CalcTextSize(line2);
@@ -899,6 +907,10 @@ LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             w = MAKEWPARAM(WA_ACTIVE, HIWORD(w));
             return CallWindowProcA(g_gameWndProc, hwnd, msg, w, l);
         }
+        if (msg == WM_ACTIVATEAPP && w == FALSE)
+            return 0;
+        if (msg == WM_KILLFOCUS)
+            return 0;
     }
     return CallWindowProcA(g_gameWndProc, hwnd, msg, w, l);
 }
@@ -1859,36 +1871,57 @@ void DrawVrTab(AllSettings& s, bool& changed)
     VRBridgeStatus vr;
     VRBridge_GetStatus(vr);
 
-    ImGui::SeparatorText("Full Body Tracking (FBT)");
+    ImGui::SeparatorText("Full Body & Arm Span Calibration");
     if (!vr.available) {
-        ImGui::TextDisabled("Full body calibration requires VR mode.");
+        ImGui::TextDisabled("Full body & arm span calibration requires VR mode.");
     } else {
+        const bool hasTrackers = ArmIk_HasAnyFbtTracker();
+        const float spanScale = ArmIk_GetArmSpanScale();
+        const float spanUserM = ArmIk_GetArmSpanUserMeters();
+        const bool hasCustomSpan = std::fabs(spanScale - 1.0f) > 0.005f;
         if (!ArmIk_IsFbtCalibrating()) {
             ImGui::BeginDisabled(!vr.sessionRunning);
-            if (ImGui::Button("Calibrate Full Body (T-Pose)")) {
+            const char* btnLabel = hasTrackers
+                ? "Calibrate Full Body & Arm Span (T-Pose)"
+                : "Calibrate Full Body / Arm Span (T-Pose)";
+            if (ImGui::Button(btnLabel)) {
                 ArmIk_StartFbtCalibration();
                 OpenMenu(false);
             }
             ImGui::EndDisabled();
         } else {
-            if (ImGui::Button("Cancel FBT Calibration"))
+            if (ImGui::Button("Cancel Calibration"))
                 ArmIk_CancelFbtCalibration();
+        }
+        if (hasCustomSpan) {
+            ImGui::SameLine();
+            if (ImGui::Button("Reset Arm Span"))
+                ArmIk_ResetArmSpanScale();
         }
         if (ArmIk_IsFbtActive()) {
             ImGui::SameLine();
             if (ImGui::Button("Exit FBT Mode"))
                 ArmIk_DisableFbt();
         }
-        HelpMarker("Puts Chris into a T-pose. Step inside his body to align with him, then pull both triggers "
-                   "to snap his body to yours. While in FBT mode, 1st-person upper and lower body animations "
-                   "are stopped during normal gameplay.");
+        HelpMarker("Puts Chris into a T-pose. When FBT trackers are connected, step inside Chris's body with arms "
+                   "spread wide and pull both triggers to align full-body tracking and arm span. When no trackers "
+                   "are connected, hold both arms straight out in a T-pose and pull both triggers to calibrate "
+                   "Chris's VR first-person arm length to yours (third-person always stays vanilla).");
         char fbtSummary[160] = "";
         ArmIk_GetFbtSummary(fbtSummary, sizeof(fbtSummary));
         ImGui::SameLine();
         if (ArmIk_IsFbtActive())
-            ImGui::TextColored(kGood, "%s", fbtSummary);
+            ImGui::TextColored(kGood, "FBT: %s", fbtSummary);
         else
-            ImGui::TextDisabled("%s", fbtSummary);
+            ImGui::TextDisabled("FBT: %s", fbtSummary);
+        if (hasCustomSpan) {
+            if (spanUserM > 0.1f)
+                ImGui::TextColored(kGood, "Arm span: %.2fx (%.2f m) [1P VR only]", spanScale, spanUserM);
+            else
+                ImGui::TextColored(kGood, "Arm span: %.2fx [1P VR only]", spanScale);
+        } else {
+            ImGui::TextDisabled("Arm span: 1.00x (vanilla)");
+        }
     }
 
     ImGui::SeparatorText("Headset");

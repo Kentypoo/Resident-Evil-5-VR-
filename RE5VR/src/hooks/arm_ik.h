@@ -115,6 +115,11 @@ bool ArmIk_IsFbtActive();
 void ArmIk_DisableFbt();
 void ArmIk_NotifyFbtTriggers(float leftTrig, float rightTrig);
 void ArmIk_GetFbtSummary(char* buf, int bufSize);
+bool ArmIk_HasAnyFbtTracker();
+float ArmIk_GetArmSpanScale();
+float ArmIk_GetArmSpanUserMeters();
+void ArmIk_ResetArmSpanScale();
+bool ArmIk_GetArmSpanCalibRetryHint();
 
 // True when lower-body IK, roomscale detach, ducking, or FBT owns the player's feet,
 // so RE5's built-in collision raycast foot adjustment (uModel::adjustFootJoint) must be suppressed.
