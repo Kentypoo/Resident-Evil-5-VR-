@@ -222,7 +222,7 @@ void ApplyToAllThreads(int* outArmed, int* outFailed, bool onlyNew, unsigned lon
             continue;
         if (onlyNew && AlreadyArmed(te.th32ThreadID))
             continue;
-        HANDLE t = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+        HANDLE t = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION,
             FALSE, te.th32ThreadID);
         if (!t) {
             if (outFailed)

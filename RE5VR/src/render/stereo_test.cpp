@@ -1531,9 +1531,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             }
             s_wasTpMode = tpMode;
 
-            if (!g_leanReferenceSet)
-                return basis;
-            float ref[3];
+            if (g_leanReferenceSet) {
+                float ref[3];
             std::memcpy(ref, g_leanReference, sizeof(ref));
             // RE5 world scale: 1 game unit = 1 cm, so 1 physical metre = 100.0 units.
             // Using true 100.0f units per physical metre keeps roomscale 1:1 locked with Guardian floor.
@@ -1781,6 +1780,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                         headMeters[0], headMeters[1], headMeters[2], ref[0], ref[1],
                         ref[2], dx, dy, dz, unitsPerMetre);
                 }
+            }
             }
         }
 
