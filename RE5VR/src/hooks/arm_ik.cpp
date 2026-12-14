@@ -2515,6 +2515,77 @@ void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, in
             }
         }
     }
+
+    // 6. Scale upper-arm and forearm cross-sections proportionally when lengthening arms in 1P VR
+    // so Chris keeps his thick muscular build without enlarging hands or weapons.
+    if (IsVrFirstPersonArmSpanAllowed() && std::fabs(g_armSpanScale.load(std::memory_order_relaxed) - 1.0f) > 0.002f) {
+        auto scaleJointPerp = [&](int j, const float axis[3], float girthScale) {
+            if (j < 0 || j >= count || std::fabs(girthScale - 1.0f) <= 0.005f)
+                return;
+            float m[16] = {};
+            if (!TryRead(m, joints + j * kJointStride + kOffJointWorldMatrix, sizeof(m))
+                || std::fabs(m[15] - 1.0f) >= 1e-3f)
+                return;
+            for (int r = 0; r < 3; ++r) {
+                const float along = m[r * 4] * axis[0] + m[r * 4 + 1] * axis[1] + m[r * 4 + 2] * axis[2];
+                for (int k = 0; k < 3; ++k) {
+                    const float perp = m[r * 4 + k] - axis[k] * along;
+                    m[r * 4 + k] = axis[k] * along + perp * girthScale;
+                }
+            }
+            TryWrite(joints + j * kJointStride + kOffJointWorldMatrix, m, sizeof(m));
+        };
+
+        float upperDir[3] = {};
+        Sub3(newElbow, liveShoulder, upperDir);
+        const float curUpperLen = Length3(upperDir);
+        if (restL1 > 1.0f && curUpperLen > 1.0f && Normalise3(upperDir)) {
+            const float uRatio = std::clamp(curUpperLen / restL1, 0.85f, 1.35f);
+            if (std::fabs(uRatio - 1.0f) > 0.01f) {
+                scaleJointPerp(arm.shoulder, upperDir, 1.0f + (uRatio - 1.0f) * 0.65f);
+                for (int c = 0; c < count; ++c) {
+                    if (parents[c] != arm.shoulder || c == arm.elbow)
+                        continue;
+                    bool isElbowAncestor = false;
+                    for (int j = arm.elbow, g = 0; g < 8 && j >= 0 && j < count; ++g) {
+                        if (j == c) {
+                            isElbowAncestor = true;
+                            break;
+                        }
+                        const int p = parents[j];
+                        if (p >= count || p == j)
+                            break;
+                        j = p;
+                    }
+                    if (isElbowAncestor)
+                        continue;
+                    const int nHelp = Subtree(parents, count, c, subtree);
+                    for (int i = 0; i < nHelp; ++i)
+                        scaleJointPerp(subtree[i], upperDir, uRatio);
+                }
+            }
+        }
+
+        float foreDir[3] = {};
+        Sub3(newWrist, newElbow, foreDir);
+        const float curForeLen = Length3(foreDir);
+        if (restL2 > 1.0f && curForeLen > 1.0f && Normalise3(foreDir)) {
+            const float fRatio = std::clamp(curForeLen / restL2, 0.85f, 1.35f);
+            if (std::fabs(fRatio - 1.0f) > 0.01f) {
+                int foreChild = arm.wrist;
+                for (int guard = 0; guard < 8 && foreChild >= 0 && foreChild < count && parents[foreChild] != arm.elbow; ++guard)
+                    foreChild = parents[foreChild];
+                scaleJointPerp(arm.elbow, foreDir, fRatio);
+                for (int c = 0; c < count; ++c) {
+                    if (parents[c] != arm.elbow || c == foreChild)
+                        continue;
+                    const int nHelp = Subtree(parents, count, c, subtree);
+                    for (int i = 0; i < nHelp; ++i)
+                        scaleJointPerp(subtree[i], foreDir, fRatio);
+                }
+            }
+        }
+    }
 }
 
 // One arm, solved and written. The shoulder stays where the animation put it;
@@ -2577,8 +2648,16 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     if (IsVrFirstPersonArmSpanAllowed()) {
         const float spanScale = std::clamp(g_armSpanScale.load(std::memory_order_relaxed), 0.75f, 1.45f);
         if (std::fabs(spanScale - 1.0f) > 0.002f) {
-            restL1 = l1 * spanScale;
-            restL2 = l2 * spanScale;
+            const float targetTotal = (l1 + l2) * spanScale;
+            const float humanL1 = targetTotal * 0.55f;
+            const float humanL2 = targetTotal * 0.45f;
+            const float propBlend = std::clamp(std::fabs(spanScale - 1.0f) / 0.12f, 0.0f, 1.0f);
+            restL1 = (l1 * spanScale) * (1.0f - propBlend) + humanL1 * propBlend;
+            restL2 = (l2 * spanScale) * (1.0f - propBlend) + humanL2 * propBlend;
+            if (spanScale > 1.0f && restL2 < l2) {
+                restL2 = l2;
+                restL1 = (std::max)(l1, targetTotal - restL2);
+            }
         }
     }
     const float baseSpan = restL1 + restL2;
@@ -7204,17 +7283,19 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     }
                     const float charArmLen = (armUnits > 10.0f) ? std::clamp(armUnits, 30.0f, 80.0f) : 53.2f;
                     const float calUpm = 100.0f / (settings.armIkScale > 0.05f ? settings.armIkScale : 1.0f);
-                    const float userSpanUnits = userSpanM * calUpm;
+                    constexpr float kBothHandsGripToWristM = 0.14f; // ~7 cm from wrist joint to VR controller grip center per hand
+                    const float wristSpanM = (std::max)(0.50f, userSpanM - kBothHandsGripToWristM);
+                    const float userSpanUnits = wristSpanM * calUpm;
                     const float desiredArmLen = (userSpanUnits - charShoulderWidth) * 0.5f;
-                    const float newScale = std::clamp(desiredArmLen / charArmLen, 0.75f, 1.45f);
+                    const float newScale = std::clamp(desiredArmLen / charArmLen, 0.75f, 1.35f);
 
                     g_armSpanScale.store(newScale, std::memory_order_release);
                     g_armSpanUserMeters.store(userSpanM, std::memory_order_release);
                     g_armSpanLoaded.store(true, std::memory_order_release);
                     g_armSpanRetryHint.store(false, std::memory_order_release);
                     SaveArmSpanCalibration(newScale, userSpanM);
-                    Log_Printf("ArmIk: Arm span calibrated! userSpan=%.2fm (%.1fcm), charShoulders=%.1fcm, charArm=%.1fcm -> targetArm=%.1fcm (scale=%.3fx)",
-                        userSpanM, userSpanUnits, charShoulderWidth, charArmLen, charArmLen * newScale, newScale);
+                    Log_Printf("ArmIk: Arm span calibrated! ctrlSpan=%.2fm -> wristSpan=%.2fm (%.1fcm), charShoulders=%.1fcm, charArm=%.1fcm -> targetArm=%.1fcm (scale=%.3fx)",
+                        userSpanM, wristSpanM, userSpanUnits, charShoulderWidth, charArmLen, charArmLen * newScale, newScale);
                     return true;
                 };
 

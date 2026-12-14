@@ -1619,9 +1619,10 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const float neckDx = dx - neckOffX;
             const float neckDz = dz - neckOffZ;
 
+            const bool fbtCalibNow = ArmIk_IsFbtCalibrating();
             const bool capsuleLive = CameraRigHook_IsRoomscaleCapsuleActive();
             const bool tpActionShift = CameraRigHook_IsCurrentPlayerInThirdPersonAction() || tpMode;
-            const bool roomscaleCapsuleActive = !tpActionShift && !inCutscene && haveBodyEye && XrInput_GetSettings().roomStep && capsuleLive;
+            const bool roomscaleCapsuleActive = !tpActionShift && !inCutscene && !fbtCalibNow && haveBodyEye && XrInput_GetSettings().roomStep && capsuleLive;
             float eyeShiftWorld[3] = { 0.0f, 0.0f, 0.0f };
             if (tpMode) {
                 g_pausedLeanAnchorSet = false;
@@ -1668,7 +1669,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                     basis.camPos[i] += eyeShiftWorld[i];
                 }
                 g_haveTpLean.store(false, std::memory_order_release);
-            } else if (tpActionShift || inCutscene || (!capsuleLive && CameraRigHook_InScriptedCamera())) {
+            } else if (tpActionShift || inCutscene || fbtCalibNow || (!capsuleLive && CameraRigHook_InScriptedCamera())) {
                 g_haveTpLean.store(false, std::memory_order_release);
                 if (CameraRigHook_IsCurrentPlayerAttacked()) {
                     // Preserve 6DOF freeze when grabbed, attacked, or knocked down so the

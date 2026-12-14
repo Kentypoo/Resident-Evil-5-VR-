@@ -4032,9 +4032,11 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
             track->histMs = now;
             track->headNearSinceMs = 0;
         } else if (ArmIk_IsFbtCalibrating()) {
-            // During FBT T-pose calibration, show Chris's head from outside so you can see where to step,
+            // During FBT / Arm Span T-pose calibration, show Chris's head from outside so you can see where to step,
             // and hide it once your eyes enter his head!
-            track->headShown = (track->distance > 30.0f);
+            float calShift[3] = {};
+            const float calShiftDist = StereoTest_GetEyeShiftWorld(calShift) ? Length3(calShift) : 0.0f;
+            track->headShown = (track->distance > 30.0f) || (calShiftDist > 18.0f);
             track->headNearSinceMs = 0;
         } else if (IsVrFirstPersonLocked()) {
             track->headShown = false;
@@ -5275,12 +5277,17 @@ void RoomscaleCapsule_AddIntentionalStep(unsigned char* character, float stepX, 
 
 void UpdateRoomscaleCapsule(unsigned char* character)
 {
-    if (!character || !XrInput_GetSettings().roomStep || ArmIk_IsFbtCalibrating())
+    if (!character || !XrInput_GetSettings().roomStep)
         return;
 
     static float s_prevRoomDx = 0.0f;
     static float s_prevRoomDz = 0.0f;
     static bool s_prevLeanValid = false;
+    if (ArmIk_IsFbtCalibrating()) {
+        g_playerWorldActive.store(false, std::memory_order_release);
+        s_prevLeanValid = false;
+        return;
+    }
     static unsigned long long s_prevWalkMs = 0;
     static float s_prevHeadYawDeg = 0.0f;
     static bool s_prevHeadYawValid = false;
