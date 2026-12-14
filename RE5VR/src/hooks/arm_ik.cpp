@@ -6303,13 +6303,15 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 const bool isHandgun = IsSlideHandgunId(rackGrip.weaponId);
                 const float signLeft = settings.characterLeftHanded ? -1.0f : 1.0f;
                 const float cmToU = upm / 100.0f;
+                const bool isMp5Rack = (rackGrip.weaponId == 0x13);
                 const float rearShiftCm = isHandgun
                     ? ((rackGrip.weaponId == 0x1A) ? 6.5f : 14.0f)
-                    : ((rackGrip.weaponId == 0x03) ? 8.0f : ((rackGrip.weaponId == 0x13) ? -2.5f : 0.0f));
+                    : ((rackGrip.weaponId == 0x03) ? 8.0f : (isMp5Rack ? -2.5f : 0.0f));
+                const float leftShiftCm = isMp5Rack ? 3.81f : 0.0f;
                 const float grabPos[3] = {
-                    slidePos[0] + (signLeft * gunWristRot[0]) * (rearShiftCm * cmToU),
-                    slidePos[1] + (signLeft * gunWristRot[1]) * (rearShiftCm * cmToU),
-                    slidePos[2] + (signLeft * gunWristRot[2]) * (rearShiftCm * cmToU)
+                    slidePos[0] + (signLeft * gunWristRot[0]) * (rearShiftCm * cmToU) - (signLeft * gunWristRot[3]) * (leftShiftCm * cmToU),
+                    slidePos[1] + (signLeft * gunWristRot[1]) * (rearShiftCm * cmToU) - (signLeft * gunWristRot[4]) * (leftShiftCm * cmToU),
+                    slidePos[2] + (signLeft * gunWristRot[2]) * (rearShiftCm * cmToU) - (signLeft * gunWristRot[5]) * (leftShiftCm * cmToU)
                 };
                 if (!s_wasRackPose) {
                     const float toHand[3] = { target[0] - grabPos[0], target[1] - grabPos[1], target[2] - grabPos[2] };
@@ -6318,13 +6320,12 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     s_wasRackPose = true;
                 }
                 constexpr float kDeg2Rad = 3.1415926535f / 180.0f;
-                const bool isMp5Rack = (rackGrip.weaponId == 0x13);
                 const float yawDeg = isHandgun
-                    ? (s_rackRightSide ? -135.0f : 10.0f)
+                    ? (s_rackRightSide ? -225.0f : 100.0f)
                     : (isMp5Rack ? 10.0f : 70.0f);
                 const float pitchDeg = isHandgun
                     ? -10.0f
-                    : (isMp5Rack ? -30.0f : 0.0f);
+                    : (isMp5Rack ? -75.0f : 0.0f);
                 const float rollDeg = isHandgun
                     ? -80.0f
                     : (isMp5Rack ? -85.0f : -45.0f);
