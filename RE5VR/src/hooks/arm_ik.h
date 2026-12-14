@@ -364,6 +364,13 @@ bool ArmIk_IsOffHandTouchingWeaponLaser(float maxDistCm = 11.0f, float* outDistC
 // bolt, or charging handle so squeezing off-hand grip grabs and racks it.
 bool ArmIk_IsOffHandNearSlide(float* outDistCm = nullptr);
 
+// Arms/disarms live recording of the off-hand slide/charging-handle grip pose
+// relative to the slide, persisted to re5vr_slidegrips.ini.
+void ArmIk_SetSlideGripRecordArmed(bool armed);
+bool ArmIk_IsSlideGripRecordArmed();
+void ArmIk_ClearRecordedSlideGrips();
+int ArmIk_GetRecordedSlideGripCount();
+
 // Spawns a physics-driven ejected round (brass bullet or red 12g shotgun shell) out of
 // the equipped weapon's ejection port.
 void ArmIk_NotifyEjectedRound(int wid, bool isShotgunShell, bool isLiveBullet);

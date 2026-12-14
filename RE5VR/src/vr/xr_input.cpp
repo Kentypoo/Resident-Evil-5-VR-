@@ -1841,12 +1841,13 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             sideOffset = l[0] * offSideSign;
         }
 
-        const bool cupAutoIn = isCuppedPistol && tracked && dist > 0.01f && dist < 0.092f
+        const bool recordSlideGrip = ArmIk_IsSlideGripRecordArmed();
+        const bool cupAutoIn = !recordSlideGrip && isCuppedPistol && tracked && dist > 0.01f && dist < 0.092f
             && sideOffset > 0.005f && sideOffset < 0.081f
             && l[1] > -0.060f && l[1] < 0.005f
             && l[2] > -0.040f && l[2] < 0.030f
             && fwdDot > 0.0f && upDot > -0.35f;
-        const bool cupAutoStay = isCuppedPistol && tracked && dist < 0.112f
+        const bool cupAutoStay = !recordSlideGrip && isCuppedPistol && tracked && dist < 0.112f
             && sideOffset > -0.015f && sideOffset < 0.102f
             && l[1] > -0.080f && l[1] < 0.020f
             && l[2] > -0.060f && l[2] < 0.048f
@@ -1915,7 +1916,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             }
         }
 
-        const bool pistolHandTooLow = isCuppedPistol && (s_autoCupped || l[1] < 0.032f);
+        const bool pistolHandTooLow = !recordSlideGrip && isCuppedPistol && (s_autoCupped || l[1] < 0.032f);
         if (!s_racking && gripNow && !s_wasGrip
             && settings.realisticReload && IsMagazineWeapon(gripInfo.weaponId)
             && tracked && dist > 0.01f && !pistolHandTooLow

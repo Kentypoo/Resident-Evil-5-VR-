@@ -9,6 +9,7 @@
 #include "pose_guard.h"
 #include "../util/build_config.h"
 #include "../util/log.h"
+#include "../util/sound.h"
 #include "../vr/openxr_bridge.h"
 #include "../net/ik_sync.h"
 #include "../vr/xr_input.h"
@@ -4854,6 +4855,187 @@ void ApplyCockingHandFingerPose(const ArmIkBody& body, const unsigned char* pare
 
 bool IsSlideHandgunId(int wid);
 
+std::atomic<bool> g_slideGripRecordArmed{ false };
+SRWLOCK g_slideGripRecLock = SRWLOCK_INIT;
+struct RecordedSlideGrip {
+    bool used = false;
+    char key[24] = {};
+    float relPosCm[3] = {};
+    float relRot[9] = {};
+};
+constexpr int kMaxRecordedSlideGrips = 32;
+RecordedSlideGrip g_recordedSlideGrips[kMaxRecordedSlideGrips] = {};
+bool g_recordedSlideGripsLoaded = false;
+
+void SlideGripsIniPath(char* out, size_t size)
+{
+    out[0] = 0;
+    if (!GetModuleFileNameA(nullptr, out, static_cast<DWORD>(size)))
+        return;
+    char* slash = std::strrchr(out, '\\');
+    if (slash)
+        slash[1] = 0;
+    strcat_s(out, size, "re5vr_slidegrips.ini");
+}
+
+void UpsertSlideGripLocked(const char* key, const float relPosCm[3], const float relRot[9])
+{
+    RecordedSlideGrip* dst = nullptr;
+    for (RecordedSlideGrip& e : g_recordedSlideGrips) {
+        if (e.used && std::strcmp(e.key, key) == 0) {
+            dst = &e;
+            break;
+        }
+        if (!dst && !e.used)
+            dst = &e;
+    }
+    if (!dst)
+        dst = &g_recordedSlideGrips[0];
+    dst->used = true;
+    strcpy_s(dst->key, sizeof(dst->key), key);
+    std::memcpy(dst->relPosCm, relPosCm, sizeof(dst->relPosCm));
+    std::memcpy(dst->relRot, relRot, sizeof(dst->relRot));
+}
+
+void EnsureSlideGripsLoadedLocked()
+{
+    if (g_recordedSlideGripsLoaded)
+        return;
+    g_recordedSlideGripsLoaded = true;
+    char path[MAX_PATH];
+    SlideGripsIniPath(path, sizeof(path));
+    FILE* f = nullptr;
+    if (fopen_s(&f, path, "r") != 0 || !f)
+        return;
+    char line[384];
+    int count = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == ';' || line[0] == '#' || line[0] == '\r' || line[0] == '\n')
+            continue;
+        char key[24] = {};
+        float p[3] = {};
+        float r[9] = {};
+        const int got = sscanf_s(line, "%23[^=]=%f %f %f %f %f %f %f %f %f %f %f %f",
+            key, static_cast<unsigned>(sizeof(key)),
+            &p[0], &p[1], &p[2],
+            &r[0], &r[1], &r[2], &r[3], &r[4], &r[5], &r[6], &r[7], &r[8]);
+        if (got == 13) {
+            bool ok = std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
+            for (int k = 0; k < 9 && ok; ++k)
+                ok = std::isfinite(r[k]);
+            if (ok) {
+                UpsertSlideGripLocked(key, p, r);
+                ++count;
+            }
+        }
+    }
+    fclose(f);
+    if (count > 0)
+        Log_Printf("SlideGripRec: loaded %d saved slide grip pose(s) from %s", count, path);
+}
+
+void SaveSlideGripsLocked()
+{
+    char path[MAX_PATH];
+    SlideGripsIniPath(path, sizeof(path));
+    FILE* f = nullptr;
+    if (fopen_s(&f, path, "w") != 0 || !f)
+        return;
+    fprintf(f, "; Recorded VR slide / charging-handle grip poses relative to the slide.\n");
+    fprintf(f, "; Format: key=px py pz r0 r1 r2 r3 r4 r5 r6 r7 r8\n");
+    for (const RecordedSlideGrip& e : g_recordedSlideGrips) {
+        if (!e.used)
+            continue;
+        fprintf(f, "%s=%.4f %.4f %.4f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n",
+            e.key,
+            e.relPosCm[0], e.relPosCm[1], e.relPosCm[2],
+            e.relRot[0], e.relRot[1], e.relRot[2],
+            e.relRot[3], e.relRot[4], e.relRot[5],
+            e.relRot[6], e.relRot[7], e.relRot[8]);
+    }
+    fclose(f);
+}
+
+void FormatSlideGripKey(char* out, size_t size, int wid, bool isHandgun, bool rightSide)
+{
+    if (isHandgun)
+        _snprintf_s(out, size, _TRUNCATE, "wid_%02X_%c", wid & 0xFF, rightSide ? 'R' : 'L');
+    else
+        _snprintf_s(out, size, _TRUNCATE, "wid_%02X", wid & 0xFF);
+}
+
+bool LookupRecordedSlideGrip(int wid, bool isHandgun, bool rightSide, RecordedSlideGrip& out)
+{
+    char key[24] = {};
+    FormatSlideGripKey(key, sizeof(key), wid, isHandgun, rightSide);
+    char fallbackKey[24] = {};
+    if (isHandgun && wid != 0x1A)
+        _snprintf_s(fallbackKey, sizeof(fallbackKey), _TRUNCATE, "pistol_%c", rightSide ? 'R' : 'L');
+
+    AcquireSRWLockExclusive(&g_slideGripRecLock);
+    EnsureSlideGripsLoadedLocked();
+    bool found = false;
+    for (const RecordedSlideGrip& e : g_recordedSlideGrips) {
+        if (e.used && std::strcmp(e.key, key) == 0) {
+            out = e;
+            found = true;
+            break;
+        }
+    }
+    if (!found && fallbackKey[0]) {
+        for (const RecordedSlideGrip& e : g_recordedSlideGrips) {
+            if (e.used && std::strcmp(e.key, fallbackKey) == 0) {
+                out = e;
+                found = true;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_slideGripRecLock);
+    return found;
+}
+
+void RecordSlideGripPose(int wid, bool isHandgun, bool rightSide, const float target[3],
+    const float slidePos[3], const float ctrlWorld[9], const float gunWristRot[9], float upm)
+{
+    const float safeUpm = (upm > 1.0f) ? upm : 85.8f;
+    const float toCm = 100.0f / safeUpm;
+    const float diff[3] = { target[0] - slidePos[0], target[1] - slidePos[1], target[2] - slidePos[2] };
+    float relPosCm[3] = {};
+    for (int r = 0; r < 3; ++r)
+        relPosCm[r] = Dot3(gunWristRot + r * 3, diff) * toCm;
+
+    float gunWristRotT[9] = {};
+    Transpose3(gunWristRot, gunWristRotT);
+    float relRot[9] = {};
+    Mul3(ctrlWorld, gunWristRotT, relRot);
+
+    char key[24] = {};
+    FormatSlideGripKey(key, sizeof(key), wid, isHandgun, rightSide);
+
+    AcquireSRWLockExclusive(&g_slideGripRecLock);
+    EnsureSlideGripsLoadedLocked();
+    UpsertSlideGripLocked(key, relPosCm, relRot);
+    if (isHandgun && wid != 0x1A) {
+        char alias[24] = {};
+        _snprintf_s(alias, sizeof(alias), _TRUNCATE, "pistol_%c", rightSide ? 'R' : 'L');
+        UpsertSlideGripLocked(alias, relPosCm, relRot);
+    }
+    SaveSlideGripsLocked();
+    ReleaseSRWLockExclusive(&g_slideGripRecLock);
+
+    Log_Printf("SlideGripRec: saved %s pos=(%.2f, %.2f, %.2f) cm rot=(%.3f %.3f %.3f | %.3f %.3f %.3f | %.3f %.3f %.3f)",
+        key, relPosCm[0], relPosCm[1], relPosCm[2],
+        relRot[0], relRot[1], relRot[2],
+        relRot[3], relRot[4], relRot[5],
+        relRot[6], relRot[7], relRot[8]);
+
+    const int offIdx = XrInput_GunHandIsLeft() ? 1 : 0;
+    XrInput_Pulse(offIdx, 0.9f, 0.08f);
+    if (XrInput_GetSettings().reloadSounds)
+        Sound_Play("magin");
+}
+
 void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
 {
     ++g_solveRuns;
@@ -6316,8 +6498,22 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     const float toHand[3] = { target[0] - baseGrabPos[0], target[1] - baseGrabPos[1], target[2] - baseGrabPos[2] };
                     const float sideDot = toHand[0] * gunWristRot[3] + toHand[1] * gunWristRot[4] + toHand[2] * gunWristRot[5];
                     s_rackRightSide = isHandgun && (signLeft * sideDot > 1.5f * cmToU);
+                    if (g_slideGripRecordArmed.load(std::memory_order_acquire)) {
+                        RecordSlideGripPose(rackGrip.weaponId, isHandgun, s_rackRightSide, target, slidePos,
+                            g_ctrlWorld[slot], gunWristRot, upm);
+                    }
                     s_wasRackPose = true;
                 }
+                RecordedSlideGrip recGrip;
+                if (LookupRecordedSlideGrip(rackGrip.weaponId, isHandgun, s_rackRightSide, recGrip)) {
+                    Mul3(recGrip.relRot, gunWristRot, g_ctrlWorld[slot]);
+                    for (int k = 0; k < 3; ++k) {
+                        target[k] = slidePos[k]
+                            + gunWristRot[0 + k] * (recGrip.relPosCm[0] * cmToU)
+                            + gunWristRot[3 + k] * (recGrip.relPosCm[1] * cmToU)
+                            + gunWristRot[6 + k] * (recGrip.relPosCm[2] * cmToU);
+                    }
+                } else {
                 // Left-side pistol grip: 2.25 in (5.715 cm) left & 1 in (2.54 cm) up; right-side pistol grip: 0.25 in (-0.635 cm) right, 2.5 in (6.35 cm) back & 1 in (2.54 cm) up; MP5: 1.5 in (3.81 cm) left.
                 const float leftShiftCm = isHandgun
                     ? (s_rackRightSide ? -0.635f : 5.715f)
@@ -6366,6 +6562,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                         - g_ctrlWorld[slot][6 + k] * fwdOff
                         - (palmSign * g_ctrlWorld[slot][0 + k]) * palmOff
                         - g_ctrlWorld[slot][3 + k] * upOff;
+                }
                 }
             }
         }
@@ -17958,10 +18155,11 @@ bool ArmIk_IsOffHandNearSlide(float* outDistCm)
         }
     }
 
+    const bool recordArmed = g_slideGripRecordArmed.load(std::memory_order_acquire);
     const float toCm = 100.0f / upm;
     const float cmToU = upm / 100.0f;
     const bool isHandgun = IsSlideHandgunId(wid);
-    const float maxDistCm = (wid == 0x13) ? 18.0f : (isHandgun ? 10.5f : 9.5f);
+    const float maxDistCm = recordArmed ? 22.0f : ((wid == 0x13) ? 18.0f : (isHandgun ? 10.5f : 9.5f));
 
     float slidePos[3] = {};
     bool haveLiveSlide = false;
@@ -18003,14 +18201,16 @@ bool ArmIk_IsOffHandNearSlide(float* outDistCm)
                 slidePos[2] + gunFwd[2] * bOff
             };
             for (int pi = 0; pi < numPts; ++pi) {
-                const float upFromSlideCm = ((pts[pi][0] - segA[0]) * gunUp[0]
-                    + (pts[pi][1] - segA[1]) * gunUp[1]
-                    + (pts[pi][2] - segA[2]) * gunUp[2]) * toCm;
-                const float upFromGripCm = ((pts[pi][0] - g_solvedGunPos[0]) * gunUp[0]
-                    + (pts[pi][1] - g_solvedGunPos[1]) * gunUp[1]
-                    + (pts[pi][2] - g_solvedGunPos[2]) * gunUp[2]) * toCm;
-                if (upFromSlideCm < -1.5f || upFromGripCm < 3.5f)
-                    continue;
+                if (!recordArmed) {
+                    const float upFromSlideCm = ((pts[pi][0] - segA[0]) * gunUp[0]
+                        + (pts[pi][1] - segA[1]) * gunUp[1]
+                        + (pts[pi][2] - segA[2]) * gunUp[2]) * toCm;
+                    const float upFromGripCm = ((pts[pi][0] - g_solvedGunPos[0]) * gunUp[0]
+                        + (pts[pi][1] - g_solvedGunPos[1]) * gunUp[1]
+                        + (pts[pi][2] - g_solvedGunPos[2]) * gunUp[2]) * toCm;
+                    if (upFromSlideCm < -1.5f || upFromGripCm < 3.5f)
+                        continue;
+                }
                 const float dCm = distToSegmentCm(segA, segB, pts[pi]);
                 if (dCm < minDistCm)
                     minDistCm = dCm;
@@ -18048,7 +18248,7 @@ bool ArmIk_IsOffHandNearSlide(float* outDistCm)
             g_solvedGunPos[2] + gunFwd[2] * (f1 * cmToU) + gunUp[2] * (u0 * cmToU)
         };
         for (int pi = 0; pi < numPts; ++pi) {
-            if (isHandgun) {
+            if (isHandgun && !recordArmed) {
                 const float upFromSlideCm = ((pts[pi][0] - segA[0]) * gunUp[0]
                     + (pts[pi][1] - segA[1]) * gunUp[1]
                     + (pts[pi][2] - segA[2]) * gunUp[2]) * toCm;
@@ -18067,6 +18267,41 @@ bool ArmIk_IsOffHandNearSlide(float* outDistCm)
     if (outDistCm)
         *outDistCm = minDistCm;
     return minDistCm <= maxDistCm;
+}
+
+void ArmIk_SetSlideGripRecordArmed(bool armed)
+{
+    g_slideGripRecordArmed.store(armed, std::memory_order_release);
+}
+
+bool ArmIk_IsSlideGripRecordArmed()
+{
+    return g_slideGripRecordArmed.load(std::memory_order_acquire);
+}
+
+void ArmIk_ClearRecordedSlideGrips()
+{
+    AcquireSRWLockExclusive(&g_slideGripRecLock);
+    std::memset(g_recordedSlideGrips, 0, sizeof(g_recordedSlideGrips));
+    g_recordedSlideGripsLoaded = true;
+    char path[MAX_PATH];
+    SlideGripsIniPath(path, sizeof(path));
+    DeleteFileA(path);
+    ReleaseSRWLockExclusive(&g_slideGripRecLock);
+    Log_Printf("SlideGripRec: cleared all saved slide grip poses");
+}
+
+int ArmIk_GetRecordedSlideGripCount()
+{
+    AcquireSRWLockExclusive(&g_slideGripRecLock);
+    EnsureSlideGripsLoadedLocked();
+    int count = 0;
+    for (const RecordedSlideGrip& e : g_recordedSlideGrips) {
+        if (e.used)
+            ++count;
+    }
+    ReleaseSRWLockExclusive(&g_slideGripRecLock);
+    return count;
 }
 
 void ArmIk_NotifyEjectedRound(int wid, bool isShotgunShell, bool isLiveBullet)

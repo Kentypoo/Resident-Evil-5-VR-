@@ -2196,6 +2196,30 @@ void DrawVrTab(AllSettings& s, bool& changed)
         HelpMarker("Full physical reloading: belt magazine swaps plus physically grabbing and racking slides, "
                    "bolts, and charging handles with your support hand (ejecting live rounds and slingshotting "
                    "or MP5-slapping locked bolts forward).");
+        if (!s.xrInput.realisticReload && ArmIk_IsSlideGripRecordArmed())
+            ArmIk_SetSlideGripRecordArmed(false);
+        if (s.xrInput.realisticReload) {
+            ImGui::Indent(16.0f);
+            bool recArmed = ArmIk_IsSlideGripRecordArmed();
+            if (ImGui::Checkbox("Record Slide Grip Pose", &recArmed))
+                ArmIk_SetSlideGripRecordArmed(recArmed);
+            HelpMarker("Check this, close the menu, hold your left hand at the exact spot and angle you want on "
+                       "the left or right side of a pistol slide (or MP5 handle), then squeeze Left Grip to lock "
+                       "that pose permanently into re5vr_slidegrips.ini. Uncheck when done.");
+            const int savedCount = ArmIk_GetRecordedSlideGripCount();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(savedCount == 0);
+            char clearLbl[48];
+            _snprintf_s(clearLbl, sizeof(clearLbl), _TRUNCATE, "Clear Saved (%d)", savedCount);
+            if (ImGui::Button(clearLbl))
+                ArmIk_ClearRecordedSlideGrips();
+            ImGui::EndDisabled();
+            if (recArmed) {
+                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.2f, 1.0f),
+                    "RECORDING: place left hand on slide/handle & squeeze Left Grip to save");
+            }
+            ImGui::Unindent(16.0f);
+        }
         changed |= ImGui::Checkbox("Manual Pump Shotgun", &s.xrInput.manualPumpShotgun);
         HelpMarker("Require physically pumping the forend back and forward with your support hand after every "
                    "shot on pump shotguns (Ithaca M37 / M3), ejecting a spent shell on the rear stroke.");
