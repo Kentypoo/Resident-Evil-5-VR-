@@ -1915,9 +1915,10 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             }
         }
 
+        const bool pistolHandTooLow = isCuppedPistol && (s_autoCupped || l[1] < 0.032f);
         if (!s_racking && gripNow && !s_wasGrip
             && settings.realisticReload && IsMagazineWeapon(gripInfo.weaponId)
-            && tracked && dist > 0.01f
+            && tracked && dist > 0.01f && !pistolHandTooLow
             && !g_magInHand && !g_shellInHand && !g_reloadCarrying && !g_knifeLatched
             && !PartnerCollisionPatch_IsOffHandGrabbingProp()) {
             float slideDistCm = 999.0f;
