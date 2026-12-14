@@ -6306,7 +6306,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 const bool isMp5Rack = (rackGrip.weaponId == 0x13);
                 const float rearShiftCm = isHandgun
                     ? ((rackGrip.weaponId == 0x1A) ? 6.5f : 14.0f)
-                    : ((rackGrip.weaponId == 0x03) ? 8.0f : (isMp5Rack ? -2.5f : 0.0f));
+                    : ((rackGrip.weaponId == 0x03) ? 8.0f : (isMp5Rack ? -3.77f : 0.0f));
                 const float baseGrabPos[3] = {
                     slidePos[0] + (signLeft * gunWristRot[0]) * (rearShiftCm * cmToU),
                     slidePos[1] + (signLeft * gunWristRot[1]) * (rearShiftCm * cmToU),
@@ -6323,7 +6323,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     ? (s_rackRightSide ? -0.635f : 5.715f)
                     : (isMp5Rack ? 3.81f : 0.0f);
                 const float extraRearCm = (isHandgun && s_rackRightSide) ? 6.35f : 0.0f;
-                const float upShiftCm = isHandgun ? 2.54f : 0.0f;
+                const float upShiftCm = (isHandgun || isMp5Rack) ? 2.54f : 0.0f;
                 const float grabPos[3] = {
                     baseGrabPos[0] + (signLeft * gunWristRot[0]) * (extraRearCm * cmToU) - (signLeft * gunWristRot[3]) * (leftShiftCm * cmToU) + gunWristRot[6] * (upShiftCm * cmToU),
                     baseGrabPos[1] + (signLeft * gunWristRot[1]) * (extraRearCm * cmToU) - (signLeft * gunWristRot[4]) * (leftShiftCm * cmToU) + gunWristRot[7] * (upShiftCm * cmToU),
