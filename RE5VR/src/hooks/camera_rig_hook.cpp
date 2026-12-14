@@ -2477,12 +2477,6 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         return;
     }
 
-    const float bodyHScale = ArmIk_GetCurrentBodyHeightScale();
-    if (bodyHScale > 0.70f && bodyHScale < 1.25f && std::fabs(bodyHScale - 1.0f) > 0.002f) {
-        float cPosH[3] = {};
-        if (character && TryRead(cPosH, character + kOffCharacterPos, sizeof(cPosH)))
-            pivotWorld[1] = cPosH[1] + (pivotWorld[1] - cPosH[1]) / bodyHScale;
-    }
     const float duckDropNow = ArmIk_GetCurrentDuckDrop();
     if (duckDropNow > 0.05f)
         s_lastDuckMs = now;

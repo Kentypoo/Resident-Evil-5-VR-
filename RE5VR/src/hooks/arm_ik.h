@@ -199,7 +199,6 @@ void ArmIk_OnEndScene();
 // lower-body duck/crouch IK. Added back to the neck pivot before stereo_test applies dy so
 // ducking moves the rendered VR eye 1:1 instead of double-dropping.
 float ArmIk_GetCurrentDuckDrop();
-float ArmIk_GetCurrentBodyHeightScale();
 
 // After the arm is posed each frame: puts the weapon's attach transforms back
 // toward where they sit on the hand between shots, letting only the chosen

@@ -172,10 +172,6 @@ bool StereoTest_GetLeanWorld(float out[3]);
 // when roomStep is disabled). Keeps arm IK anchored to the exact rendered eyes.
 bool StereoTest_GetEyeShiftWorld(float out[3]);
 
-// Ratio scaling the 1P character's standing height to match the player's physical
-// eye height in OpenXR STAGE space (1.0 when unscaled or in LOCAL/3P/seated mode).
-float StereoTest_GetBodyHeightScale();
-
 // Advances the room reference by the player's physical capsule movement in game units,
 // so that moving the character capsule in the world does not double-translate the camera.
 void StereoTest_AdvanceRoomReference(float worldDx, float worldDz);

@@ -734,7 +734,6 @@ SRWLOCK g_weaponGripLock = SRWLOCK_INIT;
 ArmIkWeaponGripInfo g_weaponGripInfo = {};
 
 std::atomic<float> g_currentDuckDrop{ 0.0f };
-std::atomic<float> g_currentBodyHeightScale{ 1.0f };
 bool g_duckEngaged = false;
 float g_smoothDuckDrop = 0.0f;
 std::atomic<bool> g_playerAttacked{ false };
@@ -4804,25 +4803,6 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             };
             float worldM[16] = {};
             Mul4x4RowMajor(locM, parW, worldM);
-            if (TryWrite(body.joints + i * kJointStride + kOffJointWorldMatrix, worldM, sizeof(worldM))) {
-                TryWrite(body.joints + i * kJointStride + kOffJointWorldPos, &worldM[12], sizeof(float) * 3);
-            }
-        }
-    }
-
-    const float bodyHScale = g_currentBodyHeightScale.load(std::memory_order_acquire);
-    if (std::fabs(bodyHScale - 1.0f) > 0.003f) {
-        for (int i = 0; i < count; ++i) {
-            if (i != 0 && !isCoreLegJoint(i) && !isLegSubtreeChild(i))
-                continue;
-            float worldM[16] = {};
-            if (!TryRead(worldM, body.joints + i * kJointStride + kOffJointWorldMatrix, sizeof(worldM))
-                || std::fabs(worldM[15] - 1.0f) > 1e-2f)
-                continue;
-            worldM[1] *= bodyHScale;
-            worldM[5] *= bodyHScale;
-            worldM[9] *= bodyHScale;
-            worldM[13] = charPos[1] + (worldM[13] - charPos[1]) * bodyHScale;
             if (TryWrite(body.joints + i * kJointStride + kOffJointWorldMatrix, worldM, sizeof(worldM))) {
                 TryWrite(body.joints + i * kJointStride + kOffJointWorldPos, &worldM[12], sizeof(float) * 3);
             }
@@ -10015,7 +9995,6 @@ void ArmIk_SetBody(const ArmIkBody& body)
         std::memset(g_posePosValid[kPlayerBody], 0, sizeof(g_posePosValid[kPlayerBody]));
         g_poseQuatMs[kPlayerBody] = 0;
         g_currentDuckDrop.store(0.0f, std::memory_order_relaxed);
-        g_currentBodyHeightScale.store(1.0f, std::memory_order_release);
         g_duckEngaged = false;
         g_smoothDuckDrop = 0.0f;
         g_currentHipDrop = 0.0f;
@@ -17109,8 +17088,8 @@ void ArmIk_UntwistTorso()
         || (s_lastWeaponOrAimUntwistMs != 0 && (nowMs - s_lastWeaponOrAimUntwistMs <= 900ull));
 
     constexpr float kMaxDuckCm = 55.0f;
-    constexpr float kDuckEngageCm = 3.5f;
-    constexpr float kDuckReleaseCm = 2.5f;
+    constexpr float kDuckEngageCm = 7.0f;
+    constexpr float kDuckReleaseCm = 5.5f;
     float targetDuck = 0.0f;
     float leanW[3] = {};
     if (StereoTest_GetLeanWorld(leanW)) {
@@ -17132,10 +17111,8 @@ void ArmIk_UntwistTorso()
         } else if (rawDy > -kDuckReleaseCm) {
             g_duckEngaged = false;
         }
-        if (g_duckEngaged && rawDy < -kDuckReleaseCm) {
-            const float ramp = std::clamp((-rawDy - kDuckReleaseCm) / 3.0f, 0.0f, 1.0f);
-            targetDuck = (std::min)(kMaxDuckCm, (std::max)(0.0f, -rawDy - 2.0f) * ramp);
-        }
+        if (g_duckEngaged && rawDy < -kDuckEngageCm)
+            targetDuck = (std::min)(kMaxDuckCm, -rawDy - kDuckEngageCm);
     } else {
         g_duckEngaged = false;
     }
@@ -17660,54 +17637,6 @@ void ArmIk_UntwistTorso()
             WriteLocalRotation(g_body.joints, neckPar, charBasis, charBasis);
         WriteLocalRotation(g_body.joints, g_body.head, charBasis, charBasis);
     }
-
-    // Scale 1P character height to match the player's physical height in OpenXR STAGE space
-    // so Chris's shoulders/biceps sit at the player's actual shoulder height.
-    const bool allowHeightScale = !fbtMode && !fbtCalib && !inPickupAct
-        && CameraRigHook_IsEnabled()
-        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
-        && !IsTrueCutsceneYield()
-        && !CameraRigHook_IsDeathSequenceActive()
-        && settings.armIk;
-    const float bodyHScale = allowHeightScale ? std::clamp(StereoTest_GetBodyHeightScale(), 0.85f, 1.08f) : 1.0f;
-    g_currentBodyHeightScale.store(bodyHScale, std::memory_order_release);
-    float bodyHeightCharPos[4] = {};
-    if (std::fabs(bodyHScale - 1.0f) > 0.003f
-        && TryRead(bodyHeightCharPos, g_body.character + kOffBodyTransform + 0x30, sizeof(bodyHeightCharPos))) {
-        bool isArmOrClav[kMaxJoints] = {};
-        if (leftClav >= 0 && leftClav < count)
-            isArmOrClav[leftClav] = true;
-        if (rightClav >= 0 && rightClav < count)
-            isArmOrClav[rightClav] = true;
-        for (int i = 0; i < count; ++i) {
-            int cur = i;
-            for (int guard = 0; guard < count && cur >= 0 && cur < count; ++guard) {
-                if (cur == g_body.left.shoulder || cur == g_body.right.shoulder) {
-                    isArmOrClav[i] = true;
-                    break;
-                }
-                const int up = s_parent[cur];
-                if (up == 0xFF || up == cur || up >= count)
-                    break;
-                cur = up;
-            }
-        }
-        for (int i = 0; i < count; ++i) {
-            float worldM[16] = {};
-            if (!TryRead(worldM, g_body.joints + i * kJointStride + kOffJointWorldMatrix, sizeof(worldM))
-                || std::fabs(worldM[15] - 1.0f) >= 1e-2f)
-                continue;
-            worldM[13] = bodyHeightCharPos[1] + (worldM[13] - bodyHeightCharPos[1]) * bodyHScale;
-            if (!isArmOrClav[i]) {
-                worldM[1] *= bodyHScale;
-                worldM[5] *= bodyHScale;
-                worldM[9] *= bodyHScale;
-            }
-            if (TryWrite(g_body.joints + i * kJointStride + kOffJointWorldMatrix, worldM, sizeof(worldM))) {
-                TryWrite(g_body.joints + i * kJointStride + kOffJointWorldPos, &worldM[12], sizeof(float) * 3);
-            }
-        }
-    }
 }
 
 void ArmIk_LeanSpine()
@@ -18017,7 +17946,6 @@ void ArmIk_ForgetSkeleton()
     g_neededFor = nullptr; // the next body rebuilds the needed set and clears the index-keyed caches
     g_lowerBody = {};
     g_currentDuckDrop.store(0.0f, std::memory_order_relaxed);
-    g_currentBodyHeightScale.store(1.0f, std::memory_order_release);
     g_duckEngaged = false;
     g_smoothDuckDrop = 0.0f;
     g_currentHipDrop = 0.0f;
@@ -18049,11 +17977,6 @@ void ArmIk_ForgetSkeleton()
 float ArmIk_GetCurrentDuckDrop()
 {
     return g_currentDuckDrop.load(std::memory_order_relaxed);
-}
-
-float ArmIk_GetCurrentBodyHeightScale()
-{
-    return g_currentBodyHeightScale.load(std::memory_order_acquire);
 }
 
 bool ArmIk_ShouldSuppressFootAdjust()

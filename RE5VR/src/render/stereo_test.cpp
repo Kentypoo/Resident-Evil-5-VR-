@@ -195,7 +195,6 @@ float g_leanRefHeadFwd[2] = { 0.0f, 1.0f };
 float g_leanWorld[3] = {};
 bool g_haveLeanWorld = false;
 float g_eyeShiftWorld[3] = {};
-std::atomic<float> g_bodyHeightScale{ 1.0f };
 // What is left for his legs to do, in metres along the view's right and
 // forward.
 float g_roomStep[2] = {};
@@ -1627,21 +1626,13 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                         }
                         if (s_haveCharStandingEye) {
                             s_cachedFloorAlignCm = std::clamp(ref[1] * scale - s_charStandingEyeCm, -35.0f, 25.0f);
-                            if (s_charStandingEyeCm > 130.0f) {
-                                const float hScale = std::clamp((s_charStandingEyeCm + s_cachedFloorAlignCm) / s_charStandingEyeCm, 0.85f, 1.08f);
-                                g_bodyHeightScale.store(hScale, std::memory_order_release);
-                            } else {
-                                g_bodyHeightScale.store(1.0f, std::memory_order_release);
-                            }
                         } else {
                             s_cachedFloorAlignCm = 0.0f;
-                            g_bodyHeightScale.store(1.0f, std::memory_order_release);
                         }
                     } else {
                         s_everStoodInStage = false;
                         s_haveCharStandingEye = false;
                         s_cachedFloorAlignCm = 0.0f;
-                        g_bodyHeightScale.store(1.0f, std::memory_order_release);
                     }
                 }
                 floorAlignCm = s_cachedFloorAlignCm;
@@ -4070,11 +4061,6 @@ bool StereoTest_GetEyeShiftWorld(float out[3])
     std::memcpy(out, g_eyeShiftWorld, sizeof(g_eyeShiftWorld));
     ReleaseSRWLockShared(&s_leanLock);
     return true;
-}
-
-float StereoTest_GetBodyHeightScale()
-{
-    return g_bodyHeightScale.load(std::memory_order_acquire);
 }
 
 
