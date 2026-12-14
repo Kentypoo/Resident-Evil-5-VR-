@@ -59,6 +59,7 @@ XrInstance g_xrInstance = XR_NULL_HANDLE;
 XrSystemId g_xrSystemId = XR_NULL_SYSTEM_ID;
 XrSession g_xrSession = XR_NULL_HANDLE;
 XrSpace g_xrLocalSpace = XR_NULL_HANDLE;
+std::atomic<bool> g_isStageSpace{ false };
 
 // XR_FB_display_refresh_rate: without this, the runtime silently picks
 // whatever default rate it wants for an app that never asks - suspected
@@ -1718,6 +1719,7 @@ bool CreateXrSessionAndSwapchains(UINT eyeWidth, UINT eyeHeight, D3DFORMAT d3d9F
             return false;
         }
     }
+    g_isStageSpace.store(spaceInfo.referenceSpaceType == XR_REFERENCE_SPACE_TYPE_STAGE, std::memory_order_release);
     Log_Printf("XRBridge: successfully created reference space: %s",
                spaceInfo.referenceSpaceType == XR_REFERENCE_SPACE_TYPE_STAGE
                    ? "XR_REFERENCE_SPACE_TYPE_STAGE (true physical roomscale, Guardian locked)"
@@ -3438,6 +3440,7 @@ void DestroySession()
         xrDestroySpace(g_xrLocalSpace);
         g_xrLocalSpace = XR_NULL_HANDLE;
     }
+    g_isStageSpace.store(false, std::memory_order_release);
     XrInput_OnSessionEnding();
     if (g_xrSession != XR_NULL_HANDLE) {
         const XrResult r = xrDestroySession(g_xrSession);
@@ -4109,4 +4112,9 @@ void VRBridge_ApplyDashboardStageComp(float posMeters[3], float rotMat3[9])
     snap = g_dashCompPublished;
     ReleaseSRWLockShared(&g_dashCompLock);
     ApplyDashCompTransform(snap, posMeters, rotMat3);
+}
+
+bool VRBridge_IsStageSpace()
+{
+    return g_isStageSpace.load(std::memory_order_acquire);
 }

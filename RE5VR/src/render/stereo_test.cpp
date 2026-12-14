@@ -1595,6 +1595,50 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const float dy = relY * scale;
             const float dz = relZ * scale;
 
+            // Align VR 1P eye height 1:1 with the OpenXR STAGE floor so reaching down
+            // to touch the real-world floor puts virtual hands on RE5's ground, while
+            // keeping g_leanWorld[1] = dy relative to standing height for ducking IK.
+            float floorAlignCm = 0.0f;
+            {
+                static bool s_everStoodInStage = false;
+                static float s_charStandingEyeCm = 0.0f;
+                static bool s_haveCharStandingEye = false;
+                static float s_cachedFloorAlignCm = 0.0f;
+                if (leftEye) {
+                    if (VRBridge_IsStageSpace()) {
+                        if (headMeters[1] >= 1.35f && headMeters[1] <= 2.25f)
+                            s_everStoodInStage = true;
+                        float pPos[3] = {};
+                        const bool tpModeNow = !CameraRigHook_IsEnabled();
+                        const bool fbtCalibNowCheck = ArmIk_IsFbtCalibrating();
+                        const bool tpActCheck = CameraRigHook_IsCurrentPlayerInThirdPersonAction() || tpModeNow;
+                        if (s_everStoodInStage && haveBodyEye && !tpModeNow && !tpActCheck && !inCutscene
+                            && CameraRigHook_GetPlayerWorldPos(pPos)) {
+                            const float eyeAboveFloor = bodyEye[1] - pPos[1];
+                            if (eyeAboveFloor >= 130.0f && eyeAboveFloor <= 210.0f) {
+                                if (!s_haveCharStandingEye) {
+                                    s_charStandingEyeCm = eyeAboveFloor;
+                                    s_haveCharStandingEye = true;
+                                } else if (std::fabs(dy) < 5.0f && !fbtCalibNowCheck) {
+                                    s_charStandingEyeCm += (eyeAboveFloor - s_charStandingEyeCm) * 0.05f;
+                                }
+                            }
+                        }
+                        if (s_haveCharStandingEye) {
+                            s_cachedFloorAlignCm = std::clamp(ref[1] * scale - s_charStandingEyeCm, -35.0f, 25.0f);
+                        } else {
+                            s_cachedFloorAlignCm = 0.0f;
+                        }
+                    } else {
+                        s_everStoodInStage = false;
+                        s_haveCharStandingEye = false;
+                        s_cachedFloorAlignCm = 0.0f;
+                    }
+                }
+                floorAlignCm = s_cachedFloorAlignCm;
+            }
+            const float eyeDy = dy + floorAlignCm;
+
             // Physical neck pivot offset in room tracking space.
             // The headset sits ~0.09m (9cm) forward along (hx, hz) from the cervical neck axis.
             // Subtracting this forward component isolates pure physical translation of the neck,
@@ -1683,7 +1727,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                         g_pausedLeanAnchorSet = true;
                     }
                     const float relDx = dx - g_pausedLeanRefDx;
-                    const float relDy = dy - g_pausedLeanRefDy;
+                    const float relDy = (dy - g_pausedLeanRefDy)
+                        + ((fbtCalibNow && !tpActionShift && !inCutscene) ? floorAlignCm : 0.0f);
                     const float relDz = dz - g_pausedLeanRefDz;
                     for (int i = 0; i < 3; ++i) {
                         eyeShiftWorld[i] = baseBasis.right[i] * relDx
@@ -1702,22 +1747,22 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 const float eyeDiffZ = dz - neckDz;
                 for (int i = 0; i < 3; ++i)
                     eyeShiftWorld[i] = baseBasis.right[i] * eyeDiffX + baseBasis.forward[i] * eyeDiffZ;
-                eyeShiftWorld[1] += dy;
+                eyeShiftWorld[1] += eyeDy;
                 for (int i = 0; i < 3; ++i)
                     basis.camPos[i] += eyeShiftWorld[i];
             } else if (!XrInput_GetSettings().roomStep) {
                 g_pausedLeanAnchorSet = false;
                 // Legacy lean-and-peek (roomscale capsule disabled):
                 for (int i = 0; i < 3; ++i) {
-                    eyeShiftWorld[i] = baseBasis.right[i] * dx + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
+                    eyeShiftWorld[i] = baseBasis.right[i] * dx + baseBasis.up[i] * eyeDy + baseBasis.forward[i] * dz;
                     basis.camPos[i] += eyeShiftWorld[i];
                 }
             } else {
                 // Keep camera anchored with Chris's body during brief 1P capsule transitions (e.g. doors/chests)
                 // so Chris's headless body never detaches in front of the player.
                 g_pausedLeanAnchorSet = false;
-                eyeShiftWorld[1] = dy;
-                basis.camPos[1] += dy;
+                eyeShiftWorld[1] = eyeDy;
+                basis.camPos[1] += eyeDy;
             }
             if (leftEye) {
                 AcquireSRWLockExclusive(&s_leanLock);
@@ -1780,9 +1825,9 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 if (now - s_ms > 1000) {
                     s_ms = now;
                     Log_Printf("Lean: head at (%.3f, %.3f, %.3f) m, reference (%.3f, %.3f, %.3f), so the view moves "
-                               "(%.1f, %.1f, %.1f) units at %.1f units per metre",
+                               "(%.1f, %.1f, %.1f) units at %.1f units per metre (floorAlign=%.1f)",
                         headMeters[0], headMeters[1], headMeters[2], ref[0], ref[1],
-                        ref[2], dx, dy, dz, unitsPerMetre);
+                        ref[2], dx, eyeDy, dz, unitsPerMetre, floorAlignCm);
                 }
             }
             }

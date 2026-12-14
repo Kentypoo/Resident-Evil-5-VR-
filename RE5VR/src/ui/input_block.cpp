@@ -1041,6 +1041,49 @@ std::atomic<HCURSOR> g_gameCursor{ nullptr };
 // is open that re-showed the Windows cursor between our "no cursor" answers,
 // which flickered (user, 2026-09-13). Game requests are now remembered - that
 // handle is the graphic the menu draws - and turned into "no cursor".
+typedef BOOL(WINAPI* ClipCursor_t)(const RECT*);
+typedef HWND(WINAPI* SetCapture_t)(HWND);
+typedef int(WINAPI* ShowCursor_t)(BOOL);
+ClipCursor_t oClipCursor = nullptr;
+SetCapture_t oSetCapture = nullptr;
+ShowCursor_t oShowCursor = nullptr;
+
+BOOL WINAPI hkClipCursor(const RECT* lpRect)
+{
+    static std::atomic<bool> s_wasBgVr{ false };
+    const bool bgVr = IsBackgroundVrMode();
+    if (bgVr && !s_wasBgVr.exchange(true, std::memory_order_relaxed)) {
+        if (oClipCursor)
+            oClipCursor(nullptr);
+    } else if (!bgVr) {
+        s_wasBgVr.store(false, std::memory_order_relaxed);
+    }
+    if (lpRect && CalledFromSomebodyElse(_ReturnAddress())
+        && (bgVr || CameraRigHook_IsVrActive() || g_blocking.load(std::memory_order_relaxed)
+            || g_disableGameMouse.load(std::memory_order_relaxed))) {
+        return TRUE;
+    }
+    return oClipCursor(lpRect);
+}
+
+HWND WINAPI hkSetCapture(HWND hWnd)
+{
+    if (CalledFromSomebodyElse(_ReturnAddress())
+        && (IsBackgroundVrMode() || g_blocking.load(std::memory_order_relaxed))) {
+        return nullptr;
+    }
+    return oSetCapture(hWnd);
+}
+
+int WINAPI hkShowCursor(BOOL bShow)
+{
+    if (!bShow && CalledFromSomebodyElse(_ReturnAddress())
+        && (IsBackgroundVrMode() || g_blocking.load(std::memory_order_relaxed))) {
+        return 0;
+    }
+    return oShowCursor(bShow);
+}
+
 HCURSOR WINAPI hkSetCursor(HCURSOR cursor)
 {
     if (CalledFromGame(_ReturnAddress())) {
@@ -1113,7 +1156,8 @@ UINT WINAPI hkGetRawInputData(HRAWINPUT h, UINT command, LPVOID data, PUINT size
         && CalledFromSomebodyElse(_ReturnAddress())) {
         const bool blocking = g_blocking.load(std::memory_order_relaxed);
         const bool disableMouse = g_disableGameMouse.load(std::memory_order_relaxed);
-        if (blocking || disableMouse) {
+        const bool bgVr = IsBackgroundVrMode();
+        if (blocking || disableMouse || bgVr) {
             g_counts.raw.fetch_add(1, std::memory_order_relaxed);
             RAWINPUT* ri = static_cast<RAWINPUT*>(data);
             if (ri->header.dwType == RIM_TYPEMOUSE) {
@@ -1123,7 +1167,7 @@ UINT WINAPI hkGetRawInputData(HRAWINPUT h, UINT command, LPVOID data, PUINT size
                 ri->data.mouse.lLastY = 0;
                 ri->data.mouse.usButtonFlags = 0;
                 ri->data.mouse.usButtonData = 0;
-            } else if (blocking && ri->header.dwType == RIM_TYPEKEYBOARD) {
+            } else if ((blocking || bgVr) && ri->header.dwType == RIM_TYPEKEYBOARD) {
                 ri->data.keyboard.VKey = 0;
                 ri->data.keyboard.Message = WM_NULL;
             }
@@ -1139,7 +1183,8 @@ UINT WINAPI hkGetRawInputBuffer(PRAWINPUT data, PUINT size, UINT headerSize)
         && CalledFromSomebodyElse(_ReturnAddress())) {
         const bool blocking = g_blocking.load(std::memory_order_relaxed);
         const bool disableMouse = g_disableGameMouse.load(std::memory_order_relaxed);
-        if (blocking || disableMouse) {
+        const bool bgVr = IsBackgroundVrMode();
+        if (blocking || disableMouse || bgVr) {
             g_counts.raw.fetch_add(r, std::memory_order_relaxed);
             RAWINPUT* ri = data;
             for (UINT i = 0; i < r && ri; ++i) {
@@ -1150,7 +1195,7 @@ UINT WINAPI hkGetRawInputBuffer(PRAWINPUT data, PUINT size, UINT headerSize)
                     ri->data.mouse.lLastY = 0;
                     ri->data.mouse.usButtonFlags = 0;
                     ri->data.mouse.usButtonData = 0;
-                } else if (blocking && ri->header.dwType == RIM_TYPEKEYBOARD) {
+                } else if ((blocking || bgVr) && ri->header.dwType == RIM_TYPEKEYBOARD) {
                     ri->data.keyboard.VKey = 0;
                     ri->data.keyboard.Message = WM_NULL;
                 }
@@ -1182,7 +1227,8 @@ bool g_parkedSinceRead = false;
 
 BOOL WINAPI hkSetCursorPos(int x, int y)
 {
-    if (IsBackgroundVrMode() && CalledFromGame(_ReturnAddress()))
+    if (CalledFromSomebodyElse(_ReturnAddress())
+        && (IsBackgroundVrMode() || g_blocking.load(std::memory_order_relaxed)))
         return TRUE;
     g_parkedAt.x = x;
     g_parkedAt.y = y;
@@ -1507,6 +1553,9 @@ void InstallWin32()
     HookExport(user32, "GetMessageA", reinterpret_cast<void*>(&hkGetMessageA), reinterpret_cast<void**>(&oGetMessageA));
     HookExport(user32, "GetMessageW", reinterpret_cast<void*>(&hkGetMessageW), reinterpret_cast<void**>(&oGetMessageW));
     HookExport(user32, "SetCursor", reinterpret_cast<void*>(&hkSetCursor), reinterpret_cast<void**>(&oSetCursor));
+    HookExport(user32, "ClipCursor", reinterpret_cast<void*>(&hkClipCursor), reinterpret_cast<void**>(&oClipCursor));
+    HookExport(user32, "SetCapture", reinterpret_cast<void*>(&hkSetCapture), reinterpret_cast<void**>(&oSetCapture));
+    HookExport(user32, "ShowCursor", reinterpret_cast<void*>(&hkShowCursor), reinterpret_cast<void**>(&oShowCursor));
     HookExport(user32, "GetRawInputData", reinterpret_cast<void*>(&hkGetRawInputData),
         reinterpret_cast<void**>(&oGetRawInputData));
     HookExport(user32, "GetRawInputBuffer", reinterpret_cast<void*>(&hkGetRawInputBuffer),

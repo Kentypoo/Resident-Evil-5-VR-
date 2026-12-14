@@ -903,14 +903,16 @@ LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     // Allow RE5 to run continuously in background without pausing or throttling when another window is focused:
     if (CameraRigHook_IsVrActive()) {
         if (msg == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE) {
+            ClipCursor(nullptr);
+            ReleaseCapture();
             // Keep game ticking even when desktop loses focus, but NEVER steal focus or trap window
             w = MAKEWPARAM(WA_ACTIVE, HIWORD(w));
             return CallWindowProcA(g_gameWndProc, hwnd, msg, w, l);
         }
-        if (msg == WM_ACTIVATEAPP && w == FALSE)
-            return 0;
-        if (msg == WM_KILLFOCUS)
-            return 0;
+        if ((msg == WM_ACTIVATEAPP && w == FALSE) || msg == WM_KILLFOCUS) {
+            ClipCursor(nullptr);
+            ReleaseCapture();
+        }
     }
     return CallWindowProcA(g_gameWndProc, hwnd, msg, w, l);
 }
