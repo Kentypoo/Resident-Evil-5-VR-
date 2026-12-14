@@ -2926,11 +2926,11 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         if (anyBeltReload && haveHead && handPose[gunIdx].tracked && handPose[offIdx].tracked) {
             // The belt, measured against the head like every other zone here,
             // so leaning forward brings the pouch to meet your hand.
-            constexpr float kPouchUp = -0.35f;
-            constexpr float kPouchNear = -0.05f; // on your support side, not across the middle
+            constexpr float kPouchUp = -0.48f;
+            constexpr float kPouchNear = 0.02f; // on your support side, not across the middle
             constexpr float kPouchFar = 0.50f;
             constexpr float kPouchBack = -0.30f;
-            constexpr float kPouchFwd = 0.50f;
+            constexpr float kPouchFwd = 0.34f;
             constexpr float kSeatMetres = 0.20f; // the magazine reaching the well
             constexpr ULONGLONG kGiveUpMs = 15000;
 
@@ -3003,7 +3003,9 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             };
 
             if (s_stage == 0) {
-                if (offGrip && !s_wasOffGrip && !g_twoHandHeld && !PartnerCollisionPatch_IsOffHandGrabbingProp()
+                if (offGrip && !s_wasOffGrip && !g_twoHandHeld
+                    && !g_slideRacking.load(std::memory_order_acquire)
+                    && !PartnerCollisionPatch_IsOffHandGrabbingProp()
                     && atThePouch && (g_magOutAt != 0 || isShotgun)) {
                     AmmoSlot mag;
                     if (!Ammo_Held(mag)

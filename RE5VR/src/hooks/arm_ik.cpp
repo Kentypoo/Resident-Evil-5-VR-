@@ -4587,6 +4587,8 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     }
 }
 
+bool IsSlideHandgunId(int wid);
+
 void ApplyCockingHandFingerPose(const ArmIkBody& body, const unsigned char* parents, int count,
     const XrInputSettings& settings)
 {
@@ -4631,7 +4633,7 @@ void ApplyCockingHandFingerPose(const ArmIkBody& body, const unsigned char* pare
 
     const bool inSnap = (nowMs < s_snapUntilMs);
     const bool holdingShell = XrInput_ShellInHand();
-    const bool holdingMag = (XrInput_MagazineHeld() == 1);
+    const bool holdingMag = (XrInput_MagazineHeld() == 2);
     bool twoHandCupped = false;
     const bool twoHanded = XrInput_GetTwoHand(&twoHandCupped);
     const bool aimHeld = XrInput_IsAimHeld();
@@ -4717,59 +4719,39 @@ void ApplyCockingHandFingerPose(const ArmIkBody& body, const unsigned char* pare
         if (inPureIdle && leftHandNaturallyFree && s_idleSinceMs != 0 && (nowMs - s_idleSinceMs >= 220ull)) {
             if (captureNativeFingers(s_cachedIdlePose))
                 s_haveIdlePose = true;
-        } else if (inAimTwoHand && s_aimTwoHandSinceMs != 0 && (nowMs - s_aimTwoHandSinceMs >= 150ull)
+        } else if (inAimTwoHand && s_aimTwoHandSinceMs != 0 && (nowMs - s_aimTwoHandSinceMs >= 100ull)
             && grip.weaponId >= 0 && grip.weaponId < 256) {
-            if (captureNativeFingers(s_cachedGripPose[grip.weaponId]))
+            const bool wasCached = s_haveGripPose[grip.weaponId];
+            if (captureNativeFingers(s_cachedGripPose[grip.weaponId])) {
                 s_haveGripPose[grip.weaponId] = true;
+                if (!wasCached)
+                    Log_Printf("FingerPose: captured aiming foregrip pose for wid=0x%02X", grip.weaponId & 0xFF);
+            }
         }
     }
 
     float targetQ[16][4] = {};
     if (racking || inSnap) {
         const int wid = racking ? grip.weaponId : s_snapWid;
-        if (wid == 0x10) {
-            releaseAll();
-            return;
-        }
-        const bool slap = racking ? XrInput_IsSlideRackSlap() : s_snapWasSlap;
-        const CockingHandPose* pose = GetCockingHandPoseForWeapon(wid, slap);
-        if (!pose) {
-            releaseAll();
-            return;
-        }
-        float phase = 0.0f;
-        if (racking) {
-            const float rf = XrInput_SlideRackFrac();
-            s_lastFrac = rf;
-            phase = slap
-                ? std::clamp((rf - 1.0f) * 2.0f, 0.0f, 0.65f)
-                : (std::clamp(rf, 0.0f, 1.0f) * 0.75f);
-        } else {
-            const float remain = static_cast<float>(s_snapUntilMs - nowMs) / 140.0f;
-            const float u = 1.0f - std::clamp(remain, 0.0f, 1.0f);
-            const float startPhase = slap ? 0.25f : (std::clamp(s_lastFrac, 0.0f, 1.0f) * 0.75f);
-            phase = startPhase + (1.0f - startPhase) * u;
-        }
-        const float kf = std::clamp(phase, 0.0f, 1.0f) * 4.0f;
-        const int k0 = std::clamp(static_cast<int>(kf), 0, 3);
-        const int k1 = k0 + 1;
-        const float alpha = std::clamp(kf - static_cast<float>(k0), 0.0f, 1.0f);
-        for (int f = 0; f < 16; ++f) {
-            const float* a = pose->q[k0][f];
-            const float* b = pose->q[k1][f];
-            const float dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-            const float sb = (dot < 0.0f) ? -1.0f : 1.0f;
-            float x = a[0] * (1.0f - alpha) + b[0] * sb * alpha;
-            float y = a[1] * (1.0f - alpha) + b[1] * sb * alpha;
-            float z = a[2] * (1.0f - alpha) + b[2] * sb * alpha;
-            float w = a[3] * (1.0f - alpha) + b[3] * sb * alpha;
-            const float len = std::sqrt(x * x + y * y + z * z + w * w);
-            if (len > 1e-6f) {
-                x /= len; y /= len; z /= len; w /= len;
+        if (IsSlideHandgunId(wid)) {
+            // Default VR idle hand pose for pistol slide racking (steady, natural, no mid-pull animation).
+            if (s_haveIdlePose) {
+                std::memcpy(targetQ, s_cachedIdlePose, sizeof(targetQ));
             } else {
-                x = y = z = 0.0f; w = 1.0f;
+                releaseAll();
+                return;
             }
-            targetQ[f][0] = x; targetQ[f][1] = y; targetQ[f][2] = z; targetQ[f][3] = w;
+        } else {
+            const bool slap = racking ? XrInput_IsSlideRackSlap() : s_snapWasSlap;
+            const CockingHandPose* pose = GetCockingHandPoseForWeapon(wid, slap);
+            if (!pose) {
+                releaseAll();
+                return;
+            }
+            // Hold a steady grip keyframe while pulling the charging handle (no mid-pull finger animation);
+            // only transition on release snap/slap.
+            const int kfIdx = racking ? (slap ? 1 : 2) : 4;
+            std::memcpy(targetQ, pose->q[kfIdx], sizeof(targetQ));
         }
     } else if (holdingShell) {
         const StaticHandPose* staticPose = GetShellHoldHandPose();
@@ -4792,7 +4774,7 @@ void ApplyCockingHandFingerPose(const ArmIkBody& body, const unsigned char* pare
             releaseAll();
             return;
         }
-    } else if (aimHeld && !twoHanded) {
+    } else if (!twoHanded && (aimHeld || grip.kind == ArmIkWeaponGrip::Forward)) {
         if (s_haveIdlePose) {
             std::memcpy(targetQ, s_cachedIdlePose, sizeof(targetQ));
         } else {
@@ -6299,6 +6281,12 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             IkSyncHands theirs;
             holdingTwoHanded = IkSync_GetPartnerHands(theirs) && theirs.twoHanded;
         }
+        static bool s_wasRackPose = false;
+        static bool s_rackRightSide = false;
+        if (!XrInput_IsSlideRacking()) {
+            s_wasRackPose = false;
+            s_rackRightSide = false;
+        }
         if (!remote && !settings.armIkTest && hand != gunArm && haveGunWrist
             && status.handTracked[hand] && XrInput_IsSlideRacking()) {
             const ArmIkWeaponGripInfo rackGrip = ArmIk_GetWeaponGripInfo();
@@ -6313,11 +6301,33 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             ReleaseSRWLockShared(&g_liveSlideLock);
             if (haveSlide) {
                 const bool isHandgun = IsSlideHandgunId(rackGrip.weaponId);
-                constexpr float kDeg2Rad = 3.1415926535f / 180.0f;
-                const float yawDeg = isHandgun ? 78.0f : 70.0f;
-                const float pitchDeg = isHandgun ? -8.0f : 0.0f;
-                const float rollDeg = isHandgun ? -72.0f : -45.0f;
                 const float signLeft = settings.characterLeftHanded ? -1.0f : 1.0f;
+                const float cmToU = upm / 100.0f;
+                const float rearShiftCm = isHandgun
+                    ? ((rackGrip.weaponId == 0x1A) ? 6.5f : 14.0f)
+                    : ((rackGrip.weaponId == 0x03) ? 8.0f : ((rackGrip.weaponId == 0x13) ? -2.5f : 0.0f));
+                const float grabPos[3] = {
+                    slidePos[0] + (signLeft * gunWristRot[0]) * (rearShiftCm * cmToU),
+                    slidePos[1] + (signLeft * gunWristRot[1]) * (rearShiftCm * cmToU),
+                    slidePos[2] + (signLeft * gunWristRot[2]) * (rearShiftCm * cmToU)
+                };
+                if (!s_wasRackPose) {
+                    const float toHand[3] = { target[0] - grabPos[0], target[1] - grabPos[1], target[2] - grabPos[2] };
+                    const float sideDot = toHand[0] * gunWristRot[3] + toHand[1] * gunWristRot[4] + toHand[2] * gunWristRot[5];
+                    s_rackRightSide = isHandgun && (signLeft * sideDot > 1.5f * cmToU);
+                    s_wasRackPose = true;
+                }
+                constexpr float kDeg2Rad = 3.1415926535f / 180.0f;
+                const bool isMp5Rack = (rackGrip.weaponId == 0x13);
+                const float yawDeg = isHandgun
+                    ? (s_rackRightSide ? -135.0f : 10.0f)
+                    : (isMp5Rack ? 10.0f : 70.0f);
+                const float pitchDeg = isHandgun
+                    ? -10.0f
+                    : (isMp5Rack ? -30.0f : 0.0f);
+                const float rollDeg = isHandgun
+                    ? -80.0f
+                    : (isMp5Rack ? -85.0f : -45.0f);
                 const float cy = std::cos(yawDeg * kDeg2Rad), sy = std::sin(yawDeg * kDeg2Rad);
                 const float cp = std::cos(pitchDeg * kDeg2Rad), sp = std::sin(pitchDeg * kDeg2Rad);
                 const float cr = std::cos(rollDeg * kDeg2Rad), sr = signLeft * std::sin(rollDeg * kDeg2Rad);
@@ -6337,18 +6347,9 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 Mul3(rackRelRot, gunWristRot, g_ctrlWorld[slot]);
 
                 const float palmSign = signLeft;
-                const float cmToU = upm / 100.0f;
-                const float rearShiftCm = isHandgun
-                    ? ((rackGrip.weaponId == 0x1A) ? 6.5f : 14.0f)
-                    : ((rackGrip.weaponId == 0x03) ? 8.0f : ((rackGrip.weaponId == 0x13) ? -2.5f : 0.0f));
-                const float grabPos[3] = {
-                    slidePos[0] + (signLeft * gunWristRot[0]) * (rearShiftCm * cmToU),
-                    slidePos[1] + (signLeft * gunWristRot[1]) * (rearShiftCm * cmToU),
-                    slidePos[2] + (signLeft * gunWristRot[2]) * (rearShiftCm * cmToU)
-                };
-                const float fwdOff = (isHandgun ? 14.8f : 14.8f) * cmToU;
-                const float palmOff = (isHandgun ? 4.5f : 3.8f) * cmToU;
-                const float upOff = (isHandgun ? 2.2f : 1.8f) * cmToU;
+                const float fwdOff = (isHandgun ? 9.5f : 14.8f) * cmToU;
+                const float palmOff = (isHandgun ? 4.0f : 3.8f) * cmToU;
+                const float upOff = (isHandgun ? 0.0f : 1.8f) * cmToU;
                 for (int k = 0; k < 3; ++k) {
                     target[k] = grabPos[k]
                         - g_ctrlWorld[slot][6 + k] * fwdOff
@@ -18068,6 +18069,19 @@ void ArmIk_NotifyEjectedRound(int wid, bool isShotgunShell, bool isLiveBullet)
             return;
         for (int k = 0; k < 3; ++k)
             portPos[k] = g_solvedGunPos[k] + gunFwd[k] * (12.0f * cmToU) + gunUp[k] * (6.0f * cmToU);
+    } else {
+        float backCm = 2.0f;
+        float downCm = 0.0f;
+        if (IsSlideHandgunId(wid)) {
+            backCm = (wid == 0x1A) ? 4.0f : 9.0f;
+        } else if (wid == 0x13) {
+            backCm = 18.0f;
+            downCm = 3.0f;
+        } else if (wid == 0x03) {
+            backCm = 4.0f;
+        }
+        for (int k = 0; k < 3; ++k)
+            portPos[k] -= gunFwd[k] * (backCm * cmToU) + gunUp[k] * (downCm * cmToU);
     }
     for (int k = 0; k < 3; ++k)
         portPos[k] += gunRight[k] * (2.5f * cmToU) + gunUp[k] * (1.5f * cmToU);
