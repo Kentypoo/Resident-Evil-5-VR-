@@ -3558,6 +3558,25 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     if (!TryRead(headWorld, head + kOffJointWorldPos, sizeof(headWorld)))
         return;
 
+    unsigned char* const p1Char = ReadSUnitPlayerSlot(0);
+    auto findLiveTrackForChar = [&](const unsigned char* targetChar) -> const HeadTrack* {
+        if (!targetChar)
+            return nullptr;
+        const HeadTrack* fallback = nullptr;
+        for (const HeadTrack& t : g_heads) {
+            if (!t.controller || !t.head || now - t.ms > kHeadTrackExpiryMs)
+                continue;
+            unsigned char* tChar = nullptr;
+            if (!TryRead(&tChar, t.controller + kOffControllerCharacter, sizeof(tChar)) || tChar != targetChar)
+                continue;
+            if (t.direct)
+                return &t;
+            if (!fallback)
+                fallback = &t;
+        }
+        return fallback;
+    };
+
     if (!g_enabled) {
         if (track->collapsed) {
             ApplyPlayerHeadVisibility(nullptr, head, track->joints, track->skel.jointCount, track->skel.headIndex, true);
@@ -3581,32 +3600,47 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
         // walking closer to the offset camera never ping-pongs g_playerController.
         bool currentAlive = false;
         if (g_playerController) {
-            for (const HeadTrack& t : g_heads) {
-                if (t.controller == g_playerController && t.head && now - t.ms <= kHeadTrackExpiryMs) {
-                    currentAlive = true;
-                    break;
+            unsigned char* curChar = nullptr;
+            TryRead(&curChar, g_playerController + kOffControllerCharacter, sizeof(curChar));
+            if (!p1Char || curChar == p1Char) {
+                for (const HeadTrack& t : g_heads) {
+                    if (t.controller == g_playerController && t.head && now - t.ms <= kHeadTrackExpiryMs) {
+                        currentAlive = true;
+                        break;
+                    }
                 }
             }
         }
         if (!currentAlive) {
-            bool anyDirect = false;
-            for (const HeadTrack& t : g_heads) {
-                if (t.controller && t.head && now - t.ms <= kHeadTrackExpiryMs && t.direct)
-                    anyDirect = true;
-            }
-            const HeadTrack* best = nullptr;
-            for (const HeadTrack& t : g_heads) {
-                if (!t.controller || !t.head || now - t.ms > kHeadTrackExpiryMs || (anyDirect && !t.direct))
-                    continue;
-                if (!best || t.distance < best->distance)
-                    best = &t;
-            }
-            if (best && (best->distance < 400.0f || best->direct) && best->controller != g_playerController) {
-                Log_Printf("CameraRigHook: player controller now %p (3rd-person %s, head %.1f from camera)",
-                    best->controller, best->direct ? "main-camera candidate" : "fallback", best->distance);
-                ClearLiveBases();
-                g_playerController = best->controller;
-                g_playerFarSinceMs = 0;
+            const HeadTrack* p1Pick = findLiveTrackForChar(p1Char);
+            if (p1Pick) {
+                if (p1Pick->controller != g_playerController) {
+                    Log_Printf("CameraRigHook: player controller now %p (3rd-person sUnitPlayer[0], head %.1f from camera)",
+                        p1Pick->controller, p1Pick->distance);
+                    ClearLiveBases();
+                    g_playerController = p1Pick->controller;
+                    g_playerFarSinceMs = 0;
+                }
+            } else if (!p1Char) {
+                bool anyDirect = false;
+                for (const HeadTrack& t : g_heads) {
+                    if (t.controller && t.head && now - t.ms <= kHeadTrackExpiryMs && t.direct)
+                        anyDirect = true;
+                }
+                const HeadTrack* best = nullptr;
+                for (const HeadTrack& t : g_heads) {
+                    if (!t.controller || !t.head || now - t.ms > kHeadTrackExpiryMs || (anyDirect && !t.direct))
+                        continue;
+                    if (!best || t.distance < best->distance)
+                        best = &t;
+                }
+                if (best && (best->distance < 400.0f || best->direct) && best->controller != g_playerController) {
+                    Log_Printf("CameraRigHook: player controller now %p (3rd-person %s, head %.1f from camera)",
+                        best->controller, best->direct ? "main-camera candidate" : "fallback", best->distance);
+                    ClearLiveBases();
+                    g_playerController = best->controller;
+                    g_playerFarSinceMs = 0;
+                }
             }
         }
         track->isPlayer = (controller == g_playerController);
@@ -3806,10 +3840,25 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
         TryRead(&bestChar, best->controller + kOffControllerCharacter, sizeof(bestChar));
         // Never allow another alive character (such as AI Sheva during a crank/co-op shot)
         // to steal g_playerController while our own player character still lives in sUnitPlayer.
-        if (currentCharAlive && bestChar != currentChar)
+        if (currentCharAlive && bestChar != currentChar && (!p1Char || currentChar == p1Char))
             currentHolds = true;
     }
-    if (best && best->distance < maxPickDist && best->controller != g_playerController) {
+    if (p1Char && currentChar != p1Char) {
+        if (const HeadTrack* p1Pick = findLiveTrackForChar(p1Char)) {
+            if (p1Pick->controller != g_playerController) {
+                const unsigned char* oldCtrl = g_playerController;
+                ClearLiveBases();
+                g_playerController = p1Pick->controller;
+                g_playerFarSinceMs = 0;
+                if (g_enabled && p1Pick->skel.valid && (!g_playerSkeleton.valid || !SkeletonMatches(p1Pick->skel, g_playerSkeleton))) {
+                    g_playerSkeleton = p1Pick->skel;
+                    g_playerSkeletonSeenMs = now;
+                }
+                Log_Printf("CameraRigHook: reclaimed player controller %p (sUnitPlayer[0]) from %p",
+                    p1Pick->controller, oldCtrl);
+            }
+        }
+    } else if (best && best->distance < maxPickDist && best->controller != g_playerController) {
         if (currentHolds) {
             if (now - g_lastHoldLogMs >= 5000) {
                 g_lastHoldLogMs = now;
@@ -3830,29 +3879,16 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
         // or menu camera so distance exceeds maxPickDist on frame 1. Fall back immediately to
         // the active main-camera controller driving local P1 (sUnitPlayer[0]) so the first
         // rendered frame already collapses the head and locks VR stereo.
-        unsigned char* p1Char = ReadSUnitPlayerSlot(0);
-        if (p1Char) {
-            const HeadTrack* p1Pick = nullptr;
-            for (const HeadTrack& t : g_heads) {
-                if (!t.controller || !t.head || now - t.ms > kHeadTrackExpiryMs || !t.direct)
-                    continue;
-                unsigned char* tChar = nullptr;
-                if (TryRead(&tChar, t.controller + kOffControllerCharacter, sizeof(tChar)) && tChar == p1Char) {
-                    p1Pick = &t;
-                    break;
-                }
+        if (const HeadTrack* p1Pick = findLiveTrackForChar(p1Char)) {
+            ClearLiveBases();
+            g_playerController = p1Pick->controller;
+            g_playerFarSinceMs = 0;
+            if (g_enabled && !g_playerSkeleton.valid && p1Pick->skel.valid) {
+                g_playerSkeleton = p1Pick->skel;
+                g_playerSkeletonSeenMs = now;
             }
-            if (p1Pick) {
-                ClearLiveBases();
-                g_playerController = p1Pick->controller;
-                g_playerFarSinceMs = 0;
-                if (g_enabled && !g_playerSkeleton.valid && p1Pick->skel.valid) {
-                    g_playerSkeleton = p1Pick->skel;
-                    g_playerSkeletonSeenMs = now;
-                }
-                Log_Printf("CameraRigHook: player controller now %p (sUnitPlayer[0] direct fallback, eye %.1f from camera)",
-                    p1Pick->controller, p1Pick->distance);
-            }
+            Log_Printf("CameraRigHook: player controller now %p (sUnitPlayer[0] direct fallback, eye %.1f from camera)",
+                p1Pick->controller, p1Pick->distance);
         }
     }
     // Belt and braces: even if the pick still points here, a mismatched
@@ -5215,6 +5251,7 @@ static float g_rsLastWrittenX = 0.0f;
 static float g_rsLastWrittenZ = 0.0f;
 static unsigned char* g_rsLastChar = nullptr;
 static bool g_rsAnchorSet = false;
+static std::atomic<unsigned long long> g_rsHookTickMs{ 0 };
 
 void RoomscaleCapsule_AddIntentionalStep(unsigned char* character, float stepX, float stepZ)
 {
@@ -5357,9 +5394,11 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         s_postTraversalUntil = 0;
     }
 
-    const bool inCutscene = (!doorOrChest1p && (nowHook - g_lastPlayerHeadMs >= kHookQuietMs))
+    const bool hookQuietNow = (g_lastPlayerHeadMs != 0 && (nowHook - g_lastPlayerHeadMs >= kHookQuietMs));
+    const bool inCutscene = StereoTest_IsInPauseScreen()
         || !g_keepCameraOnHead.load(std::memory_order_relaxed)
         || isTraversal || isTp || isAttacked || (nowHook < s_postTraversalUntil)
+        || CameraRigHook_IsDeathSequenceActive()
         || StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
     if (inCutscene) {
         g_rsWorldX = pos[0] + neckOffsetX;
@@ -5421,9 +5460,9 @@ void UpdateRoomscaleCapsule(unsigned char* character)
                 g_rsWorldX += gameMovedX;
                 g_rsWorldZ += gameMovedZ;
             }
-        } else if (stickActive || (s_lastStickMs != 0 && nowHook - s_lastStickMs < 250ull)
+        } else if (!hookQuietNow && (stickActive || (s_lastStickMs != 0 && nowHook - s_lastStickMs < 250ull)
             || isAttacked || isTraversal || recentVertMove
-            || (actName[0] != '\0' && !isIdleWait && !inPickup)) {
+            || (actName[0] != '\0' && !isIdleWait && !inPickup))) {
             g_rsWorldX += gameMovedX;
             g_rsWorldZ += gameMovedZ;
         }
@@ -7565,8 +7604,10 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
 #endif
             if (g_enabled && vrActive) {
                 unsigned char* capChar = nullptr;
-                if (TryRead(&capChar, controller + kOffControllerCharacter, sizeof(capChar)) && capChar)
+                if (TryRead(&capChar, controller + kOffControllerCharacter, sizeof(capChar)) && capChar) {
+                    g_rsHookTickMs.store(GetTickCount64(), std::memory_order_relaxed);
                     UpdateRoomscaleCapsule(capChar);
+                }
                 unsigned char aimEarly = 0;
                 const bool aimingEarly = TryRead(&aimEarly, controller + kOffControllerAimFlag, sizeof(aimEarly))
                     && aimEarly == 1;
@@ -13341,8 +13382,20 @@ void CameraRigHook_OnEndScene()
 #if RE5VR_DIAGNOSTICS
     LogViewCallers();
 #endif
-    // Before anything else: the game's camera code may not have run this
-    // frame, and if it has not run for a while the head is stuck collapsed.
+    // Before anything else: keep physical roomscale following even when the
+    // gameplay camera hook pauses briefly (e.g., scripted enemy reveals), while
+    // leaving Pause Screen inspection free; then tick the head watchdog.
+    if (g_enabled && g_vrActive.load(std::memory_order_relaxed) && XrInput_GetSettings().roomStep
+        && !ArmIk_IsFbtCalibrating() && !StereoTest_IsInPauseScreen()) {
+        const unsigned long long nowRs = GetTickCount64();
+        if (nowRs - g_rsHookTickMs.load(std::memory_order_relaxed) >= 20ull) {
+            unsigned char* rsChar = ReadSUnitPlayerSlot(0);
+            if (!rsChar && g_lastPlayerChar && HeadJointStillValid(g_lastPlayerJoints, g_lastPlayerHead))
+                rsChar = g_lastPlayerChar;
+            if (rsChar)
+                UpdateRoomscaleCapsule(rsChar);
+        }
+    }
     HeadWatchdog_Tick();
 
     // The camera hook reads the head scale back immediately after writing it,

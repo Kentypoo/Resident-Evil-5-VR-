@@ -1509,10 +1509,35 @@ void ReleaseJointPose(unsigned char* joints, int index)
 
 void ReleaseJointPos(unsigned char* joints, int index)
 {
+    if (joints && index >= 0 && index < kMaxJoints && g_posePosValid[kPlayerBody][index]) {
+        float bindPos[3] = {};
+        if (TryRead(bindPos, joints + index * kJointStride + kOffJointBindOffset, sizeof(bindPos))
+            && std::isfinite(bindPos[0]) && std::isfinite(bindPos[1]) && std::isfinite(bindPos[2])) {
+            TryWrite(joints + index * kJointStride + kOffJointLocalPos, bindPos, sizeof(bindPos));
+        }
+    }
     if (index >= 0 && index < kMaxJoints)
         g_posePosValid[kPlayerBody][index] = false;
     if (joints && index >= 0)
         PoseGuard_ReleasePos(joints, index);
+}
+
+void RestoreWrittenLocalPosToBind(unsigned char* joints, int jointCount)
+{
+    if (!joints || jointCount <= 0)
+        return;
+    const int limit = jointCount < kMaxJoints ? jointCount : kMaxJoints;
+    for (int i = 0; i < limit; ++i) {
+        if (!g_posePosValid[kPlayerBody][i])
+            continue;
+        float bindPos[3] = {};
+        if (TryRead(bindPos, joints + i * kJointStride + kOffJointBindOffset, sizeof(bindPos))
+            && std::isfinite(bindPos[0]) && std::isfinite(bindPos[1]) && std::isfinite(bindPos[2])) {
+            TryWrite(joints + i * kJointStride + kOffJointLocalPos, bindPos, sizeof(bindPos));
+        }
+        g_posePosValid[kPlayerBody][i] = false;
+        PoseGuard_ReleasePos(joints, i);
+    }
 }
 
 // Rotates a whole basis by r: each row is a world direction, so each rotates.
@@ -9832,6 +9857,8 @@ void ArmIk_SetBody(const ArmIkBody& body)
     if (yieldAnim) {
         ClearVrHandAttachState();
         ResetGunRecoil();
+        PoseGuard_Clear();
+        RestoreWrittenLocalPosToBind(body.joints, body.jointCount);
         std::memset(g_poseQuatValid[kPlayerBody], 0, sizeof(g_poseQuatValid[kPlayerBody]));
         std::memset(g_posePosValid[kPlayerBody], 0, sizeof(g_posePosValid[kPlayerBody]));
         g_poseQuatMs[kPlayerBody] = 0;
@@ -10404,6 +10431,7 @@ void ArmIk_OnJointBuilt(unsigned char* joint)
                     g_playerTpAction.store(liveTpOrScripted, std::memory_order_relaxed);
                     PoseGuard_Clear();
                     ClearVrHandAttachState();
+                    RestoreWrittenLocalPosToBind(g_body.joints, g_body.jointCount);
                     std::memset(g_poseQuatValid[kPlayerBody], 0, sizeof(g_poseQuatValid[kPlayerBody]));
                     std::memset(g_posePosValid[kPlayerBody], 0, sizeof(g_posePosValid[kPlayerBody]));
                     g_poseQuatMs[kPlayerBody] = 0;
@@ -13015,9 +13043,11 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
         int jointCount = 0;
         int slideBone = -1;
         float lockShiftCm = 0.0f;
+        float restPos[3] = {};
+        bool haveRestPos = false;
         bool valid = false;
     };
-    static CachedSlideMeta s_cachedMeta[8] = {};
+    static CachedSlideMeta s_cachedMeta[16] = {};
 
     const bool isHandgun = IsSlideHandgunId(slideWid);
     const float minShiftCm = (slideWid == 0x02) ? 3.5f : 2.8f;
@@ -13089,6 +13119,10 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
                 && c.slideBone > 0 && c.slideBone < limit) {
                 s_slideBone = c.slideBone;
                 s_targetLockShiftCm = std::clamp(c.lockShiftCm, minShiftCm, maxShiftCm);
+                if (c.haveRestPos) {
+                    std::memcpy(s_slideRestPos[s_slideBone], c.restPos, sizeof(c.restPos));
+                    s_haveSlideRest[s_slideBone] = true;
+                }
                 break;
             }
         }
@@ -13167,7 +13201,7 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
 
     auto cacheSlideMeta = [&](int bone, float shiftCm) {
         int slot = -1;
-        for (int ci = 0; ci < 8; ++ci) {
+        for (int ci = 0; ci < 16; ++ci) {
             if (s_cachedMeta[ci].wid == slideWid && s_cachedMeta[ci].jointCount == sk.count) {
                 slot = ci;
                 break;
@@ -13181,6 +13215,21 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
         s_cachedMeta[slot].jointCount = sk.count;
         s_cachedMeta[slot].slideBone = bone;
         s_cachedMeta[slot].lockShiftCm = shiftCm;
+        if (bone > 0 && bone < kMaxGunJoints && s_haveSlideRest[bone]) {
+            if (!s_cachedMeta[slot].haveRestPos) {
+                std::memcpy(s_cachedMeta[slot].restPos, s_slideRestPos[bone], sizeof(s_cachedMeta[slot].restPos));
+                s_cachedMeta[slot].haveRestPos = true;
+            } else {
+                const float diffOldNew[3] = {
+                    s_slideRestPos[bone][0] - s_cachedMeta[slot].restPos[0],
+                    s_slideRestPos[bone][1] - s_cachedMeta[slot].restPos[1],
+                    s_slideRestPos[bone][2] - s_cachedMeta[slot].restPos[2]
+                };
+                if (Dot3(diffOldNew, railRear) < -0.05f) {
+                    std::memcpy(s_cachedMeta[slot].restPos, s_slideRestPos[bone], sizeof(s_cachedMeta[slot].restPos));
+                }
+            }
+        }
         s_cachedMeta[slot].valid = true;
     };
 
@@ -13252,9 +13301,7 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
             && !(slideWid == 0x02 && curMotId == 5) && calmAfterShot) {
             CallWeaponSetMotion(sk.object, 0u, 0.0f, 0.0f, 1.0f, 4u);
         }
-        const bool holdFlushNow = (calmAfterShot && s_slideBone > 0 && s_slideBone < limit && s_haveSlideRest[s_slideBone]
-            && ((s_slideCloseHoldUntilMs != 0 && nowMs < s_slideCloseHoldUntilMs) || curMotId != 0
-                || (s_lastSlideReleaseMs != 0 && nowMs - s_lastSlideReleaseMs < 2000ull)));
+        const bool holdFlushNow = (calmAfterShot && s_slideBone > 0 && s_slideBone < limit && s_haveSlideRest[s_slideBone]);
         if (holdFlushNow) {
             float curM[16];
             if (TryRead(curM, sk.joints + s_slideBone * kJointStride + kOffJointWorldMatrix, sizeof(curM))) {
@@ -13266,7 +13313,7 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
                     curRel[2] - s_slideRestPos[s_slideBone][2]
                 };
                 const float curAlongCm = Dot3(diffLocal, railRear) * 100.0f / upm;
-                if (curAlongCm > 0.10f && curAlongCm < 12.0f) {
+                if (curAlongCm > 0.15f && curAlongCm < 12.0f) {
                     const float rootScaleAlongRail = std::clamp(
                         std::fabs(railRear[0]) * rootLen[0] + std::fabs(railRear[1]) * rootLen[1] + std::fabs(railRear[2]) * rootLen[2],
                         0.5f, 1.5f);
@@ -13280,9 +13327,9 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
                     TryWrite(sk.joints + s_slideBone * kJointStride + kOffJointWorldMatrix, curM, sizeof(curM));
                     TryWrite(sk.joints + s_slideBone * kJointStride + kOffJointWorldPos, &curM[12], sizeof(float) * 3);
                     PublishLiveSlideAnchor(slideWid, &curM[12]);
+                    return;
                 }
             }
-            return;
         }
         if (curMotId == 0 && (!lastShot || nowMs - lastShot > 450ull) && magState == 0
             && (s_lastSlideReleaseMs == 0 || nowMs - s_lastSlideReleaseMs > 350ull)) {
@@ -13309,7 +13356,7 @@ void HoldLockedSlide(const GunSkeleton& sk, int magBone, int magWithBone,
                         relPos[1] - s_slideRestPos[j][1],
                         relPos[2] - s_slideRestPos[j][2]
                     };
-                    if (Dot3(diffLocal, railRear) * 100.0f / upm > 0.5f)
+                    if (Dot3(diffLocal, railRear) * 100.0f / upm > 0.15f)
                         continue;
                 }
                 std::memcpy(s_slideRestPos[j], relPos, sizeof(relPos));
@@ -16807,6 +16854,7 @@ void ArmIk_UntwistTorso()
         ReleaseJointPos(g_body.joints, 0);
         ReleaseJointPos(g_body.joints, 1);
         ReleaseJointPose(g_body.joints, 1);
+        RestoreWrittenLocalPosToBind(g_body.joints, g_body.jointCount);
         g_roomscaleDetached = false;
         g_suppressFootAdjust.store(false, std::memory_order_relaxed);
         g_detachRootActive = false;

@@ -467,8 +467,7 @@ void PoseGuard_ReleasePos(unsigned char* joints, int index)
 
 void PoseGuard_Clear()
 {
-    if (!g_armed.exchange(false, std::memory_order_acq_rel))
-        return;
+    const bool wasArmed = g_armed.exchange(false, std::memory_order_acq_rel);
     for (int i = 0; i < kSlots; ++i) {
         InterlockedExchange(&g_slots[i].active, 0);
         g_slots[i].address = nullptr;
@@ -490,8 +489,10 @@ void PoseGuard_Clear()
     for (int i = 0; i < kSlots; ++i)
         g_slotJoints[i] = nullptr;
     g_count = 0;
-    RequestSweep(true); // with every slot inactive this clears the registers
-    Log_Printf("PoseGuard: released the arm pose");
+    if (wasArmed) {
+        RequestSweep(true); // with every slot inactive this clears the registers
+        Log_Printf("PoseGuard: released the arm pose");
+    }
 }
 
 void PoseGuard_Tick()
