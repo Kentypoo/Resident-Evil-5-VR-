@@ -909,7 +909,14 @@ LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             w = MAKEWPARAM(WA_ACTIVE, HIWORD(w));
             return CallWindowProcA(g_gameWndProc, hwnd, msg, w, l);
         }
-        if ((msg == WM_ACTIVATEAPP && w == FALSE) || msg == WM_KILLFOCUS) {
+        if (msg == WM_ACTIVATEAPP && w == FALSE) {
+            ClipCursor(nullptr);
+            ReleaseCapture();
+            // Prevent RE5's WndProc from muting game audio when another desktop window is focused,
+            // while letting DefWindowProc finish normal Windows deactivation cleanly.
+            return DefWindowProcA(hwnd, msg, w, l);
+        }
+        if (msg == WM_KILLFOCUS) {
             ClipCursor(nullptr);
             ReleaseCapture();
         }

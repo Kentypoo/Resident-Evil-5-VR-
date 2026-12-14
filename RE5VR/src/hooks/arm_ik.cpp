@@ -5,6 +5,7 @@
 #include "cocking_hand_poses.h"
 #include "../render/bone_palette.h"
 #include "camera_rig_hook.h"
+#include "filter_patch.h"
 #include "laser_patch.h"
 #include "pose_guard.h"
 #include "../util/build_config.h"
@@ -733,6 +734,7 @@ SRWLOCK g_weaponGripLock = SRWLOCK_INIT;
 ArmIkWeaponGripInfo g_weaponGripInfo = {};
 
 std::atomic<float> g_currentDuckDrop{ 0.0f };
+std::atomic<float> g_currentBodyHeightScale{ 1.0f };
 bool g_duckEngaged = false;
 float g_smoothDuckDrop = 0.0f;
 std::atomic<bool> g_playerAttacked{ false };
@@ -1058,15 +1060,19 @@ bool HasAnyActiveFbtTracker()
     return false;
 }
 
+bool IsTrueCutsceneYield()
+{
+    return StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
+}
+
 bool IsVrFirstPersonArmSpanAllowed()
 {
     return g_solvingBody == kPlayerBody
         && !g_fbtCalibrating.load(std::memory_order_relaxed)
         && CameraRigHook_IsEnabled()
         && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
-        && !CameraRigHook_InScriptedCamera()
+        && !IsTrueCutsceneYield()
         && !CameraRigHook_IsDeathSequenceActive()
-        && !StereoTest_IsInTheatre()
         && XrInput_GetSettings().armIk;
 }
 
@@ -2208,7 +2214,7 @@ void StepArmRecoil(const ArmIkBody& body, const XrInputSettings& settings)
     if (!body.joints || !body.character
         || g_playerAttacked.load(std::memory_order_relaxed)
         || g_playerTpAction.load(std::memory_order_relaxed)
-        || (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
+        || IsTrueCutsceneYield()
         || CameraRigHook_IsDeathSequenceActive()) {
         zeroOutRecoil();
         g_armRecoil.prevAmmoMag = nullptr;
@@ -2516,11 +2522,12 @@ void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, in
         }
     }
 
-    // 6. Scale upper-arm and forearm cross-sections proportionally when lengthening arms in 1P VR
-    // so Chris keeps his thick muscular build without enlarging hands or weapons.
+    // 6. Scale upper-arm and forearm cross-sections subtly when lengthening arms in 1P VR
+    // using a single conservative girth factor that fades cleanly to 1.0x at tight elbow bends
+    // so Chris keeps muscular balance without overscaling/pinching in the inner elbow crease.
     if (IsVrFirstPersonArmSpanAllowed() && std::fabs(g_armSpanScale.load(std::memory_order_relaxed) - 1.0f) > 0.002f) {
         auto scaleJointPerp = [&](int j, const float axis[3], float girthScale) {
-            if (j < 0 || j >= count || std::fabs(girthScale - 1.0f) <= 0.005f)
+            if (j < 0 || j >= count || std::fabs(girthScale - 1.0f) <= 0.004f)
                 return;
             float m[16] = {};
             if (!TryRead(m, joints + j * kJointStride + kOffJointWorldMatrix, sizeof(m))
@@ -2536,53 +2543,61 @@ void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, in
             TryWrite(joints + j * kJointStride + kOffJointWorldMatrix, m, sizeof(m));
         };
 
+        const float spanScale = std::clamp(g_armSpanScale.load(std::memory_order_relaxed), 0.75f, 1.35f);
+        const float baseGirth = std::clamp(1.0f + (spanScale - 1.0f) * 0.30f, 0.94f, 1.08f);
+
         float upperDir[3] = {};
         Sub3(newElbow, liveShoulder, upperDir);
-        const float curUpperLen = Length3(upperDir);
-        if (restL1 > 1.0f && curUpperLen > 1.0f && Normalise3(upperDir)) {
-            const float uRatio = std::clamp(curUpperLen / restL1, 0.85f, 1.35f);
-            if (std::fabs(uRatio - 1.0f) > 0.01f) {
-                scaleJointPerp(arm.shoulder, upperDir, 1.0f + (uRatio - 1.0f) * 0.65f);
-                for (int c = 0; c < count; ++c) {
-                    if (parents[c] != arm.shoulder || c == arm.elbow)
-                        continue;
-                    bool isElbowAncestor = false;
-                    for (int j = arm.elbow, g = 0; g < 8 && j >= 0 && j < count; ++g) {
-                        if (j == c) {
-                            isElbowAncestor = true;
-                            break;
-                        }
-                        const int p = parents[j];
-                        if (p >= count || p == j)
-                            break;
-                        j = p;
-                    }
-                    if (isElbowAncestor)
-                        continue;
-                    const int nHelp = Subtree(parents, count, c, subtree);
-                    for (int i = 0; i < nHelp; ++i)
-                        scaleJointPerp(subtree[i], upperDir, uRatio);
-                }
-            }
-        }
+        const bool haveUpper = Normalise3(upperDir);
 
         float foreDir[3] = {};
         Sub3(newWrist, newElbow, foreDir);
-        const float curForeLen = Length3(foreDir);
-        if (restL2 > 1.0f && curForeLen > 1.0f && Normalise3(foreDir)) {
-            const float fRatio = std::clamp(curForeLen / restL2, 0.85f, 1.35f);
-            if (std::fabs(fRatio - 1.0f) > 0.01f) {
-                int foreChild = arm.wrist;
-                for (int guard = 0; guard < 8 && foreChild >= 0 && foreChild < count && parents[foreChild] != arm.elbow; ++guard)
-                    foreChild = parents[foreChild];
-                scaleJointPerp(arm.elbow, foreDir, fRatio);
-                for (int c = 0; c < count; ++c) {
-                    if (parents[c] != arm.elbow || c == foreChild)
-                        continue;
-                    const int nHelp = Subtree(parents, count, c, subtree);
-                    for (int i = 0; i < nHelp; ++i)
-                        scaleJointPerp(subtree[i], foreDir, fRatio);
+        const bool haveFore = Normalise3(foreDir);
+
+        const float bendDot = (haveUpper && haveFore) ? Dot3(upperDir, foreDir) : 1.0f;
+        const float bendFade = std::clamp(0.5f + 0.5f * bendDot, 0.0f, 1.0f);
+        const float creaseSafeGirth = 1.0f + (baseGirth - 1.0f) * bendFade;
+        const float midBicepGirth = 1.0f + (baseGirth - 1.0f) * (0.4f + 0.6f * bendFade);
+
+        if (haveUpper && std::fabs(baseGirth - 1.0f) > 0.004f) {
+            scaleJointPerp(arm.shoulder, upperDir, 1.0f + (baseGirth - 1.0f) * 0.65f);
+            for (int c = 0; c < count; ++c) {
+                if (parents[c] != arm.shoulder || c == arm.elbow)
+                    continue;
+                bool isElbowAncestor = false;
+                for (int j = arm.elbow, g = 0; g < 8 && j >= 0 && j < count; ++g) {
+                    if (j == c) {
+                        isElbowAncestor = true;
+                        break;
+                    }
+                    const int p = parents[j];
+                    if (p >= count || p == j)
+                        break;
+                    j = p;
                 }
+                if (isElbowAncestor)
+                    continue;
+                float cBind[4] = {};
+                const float cLen = TryRead(cBind, joints + c * kJointStride + kOffJointBindOffset, sizeof(cBind))
+                    ? Length3(cBind) : 0.0f;
+                const float helperGirth = (restL1 > 1.0f && cLen > restL1 * 0.60f) ? creaseSafeGirth : midBicepGirth;
+                const int nHelp = Subtree(parents, count, c, subtree);
+                for (int i = 0; i < nHelp; ++i)
+                    scaleJointPerp(subtree[i], upperDir, helperGirth);
+            }
+        }
+
+        if (haveFore && std::fabs(creaseSafeGirth - 1.0f) > 0.004f) {
+            int foreChild = arm.wrist;
+            for (int guard = 0; guard < 8 && foreChild >= 0 && foreChild < count && parents[foreChild] != arm.elbow; ++guard)
+                foreChild = parents[foreChild];
+            scaleJointPerp(arm.elbow, foreDir, creaseSafeGirth);
+            for (int c = 0; c < count; ++c) {
+                if (parents[c] != arm.elbow || c == foreChild)
+                    continue;
+                const int nHelp = Subtree(parents, count, c, subtree);
+                for (int i = 0; i < nHelp; ++i)
+                    scaleJointPerp(subtree[i], foreDir, creaseSafeGirth);
             }
         }
     }
@@ -4766,6 +4781,25 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             }
         }
     }
+
+    const float bodyHScale = g_currentBodyHeightScale.load(std::memory_order_acquire);
+    if (std::fabs(bodyHScale - 1.0f) > 0.003f) {
+        for (int i = 0; i < count; ++i) {
+            if (i != 0 && !isCoreLegJoint(i) && !isLegSubtreeChild(i))
+                continue;
+            float worldM[16] = {};
+            if (!TryRead(worldM, body.joints + i * kJointStride + kOffJointWorldMatrix, sizeof(worldM))
+                || std::fabs(worldM[15] - 1.0f) > 1e-2f)
+                continue;
+            worldM[1] *= bodyHScale;
+            worldM[5] *= bodyHScale;
+            worldM[9] *= bodyHScale;
+            worldM[13] = charPos[1] + (worldM[13] - charPos[1]) * bodyHScale;
+            if (TryWrite(body.joints + i * kJointStride + kOffJointWorldMatrix, worldM, sizeof(worldM))) {
+                TryWrite(body.joints + i * kJointStride + kOffJointWorldPos, &worldM[12], sizeof(float) * 3);
+            }
+        }
+    }
 }
 
 bool IsSlideHandgunId(int wid);
@@ -5284,7 +5318,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
     }
 
     // Only yield arm IK to the game during genuine cutscenes when arm IK is not active
-    if (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera() && !settings.armIk) {
+    if (IsTrueCutsceneYield() && !settings.armIk) {
         if (remote)
             g_partnerWhy = "the game has taken the camera";
         return;
@@ -9930,7 +9964,7 @@ void ArmIk_SetBody(const ArmIkBody& body)
     // register goes to the partner - which until today got none at all.
     const bool attacked = body.character && CameraRigHook_IsPlayerAttacked(body.character);
     const bool tpAction = body.character && CameraRigHook_IsThirdPersonAction(body.character);
-    const bool scripted = CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera();
+    const bool scripted = IsTrueCutsceneYield();
     const bool deathSeq = CameraRigHook_IsDeathSequenceActive();
     const bool wasAttacked = g_playerAttacked.exchange(attacked, std::memory_order_relaxed);
     const bool wasTpAction = g_playerTpAction.exchange(tpAction || scripted || deathSeq, std::memory_order_relaxed);
@@ -9944,6 +9978,7 @@ void ArmIk_SetBody(const ArmIkBody& body)
         std::memset(g_posePosValid[kPlayerBody], 0, sizeof(g_posePosValid[kPlayerBody]));
         g_poseQuatMs[kPlayerBody] = 0;
         g_currentDuckDrop.store(0.0f, std::memory_order_relaxed);
+        g_currentBodyHeightScale.store(1.0f, std::memory_order_release);
         g_duckEngaged = false;
         g_smoothDuckDrop = 0.0f;
         g_currentHipDrop = 0.0f;
@@ -10403,7 +10438,7 @@ bool CheckLivePlayerBlockedCached(unsigned char* character, bool* outAttacked, b
     }
     const bool liveAttacked = character && CameraRigHook_IsPlayerAttacked(character);
     const bool liveTp = character && CameraRigHook_IsThirdPersonAction(character);
-    const bool liveScripted = (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
+    const bool liveScripted = IsTrueCutsceneYield()
         || CameraRigHook_IsDeathSequenceActive();
     tl_ch = character;
     tl_ms = now;
@@ -11624,7 +11659,7 @@ void PublishVrHandAttachState()
     const XrInputSettings settings = XrInput_GetSettings();
     const bool attacked = g_playerAttacked.load(std::memory_order_relaxed);
     const bool tpAction = g_playerTpAction.load(std::memory_order_relaxed);
-    const bool scripted = (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
+    const bool scripted = IsTrueCutsceneYield()
         || CameraRigHook_IsDeathSequenceActive();
     if (!settings.armIk || attacked || tpAction || scripted || !g_haveBody || !g_body.joints
         || !g_body.character || !g_body.left.valid || !g_body.right.valid || g_body.jointCount < 8) {
@@ -14637,7 +14672,7 @@ void SteadyGunNow()
     const XrInputSettings settings = XrInput_GetSettings();
     const bool attacked = g_playerAttacked.load(std::memory_order_relaxed);
     const bool tpAction = g_playerTpAction.load(std::memory_order_relaxed);
-    const bool scripted = (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
+    const bool scripted = IsTrueCutsceneYield()
         || CameraRigHook_IsDeathSequenceActive();
 
     if (!settings.armIk || attacked || tpAction || scripted || !g_haveBody || !g_body.joints
@@ -16771,7 +16806,7 @@ void ApplyFirstPersonHeadTrack(unsigned char* character, unsigned char* joints, 
     if (g_body.head < 0 || g_body.head >= count)
         return;
     if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed)
-        || (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
+        || IsTrueCutsceneYield()
         || CameraRigHook_IsDeathSequenceActive()
         || CameraRigHook_IsPlayerAttacked(character)
         || CameraRigHook_IsThirdPersonAction(character))
@@ -16929,7 +16964,8 @@ void ArmIk_UntwistTorso()
         || !g_body.left.valid || !g_body.right.valid)
         return;
     if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed)
-        || (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
+        || IsTrueCutsceneYield()
+        || CameraRigHook_IsDeathSequenceActive()
         || CameraRigHook_IsPlayerAttacked(g_body.character)
         || CameraRigHook_IsThirdPersonAction(g_body.character)) {
         ReleaseJointPos(g_body.joints, 0);
@@ -17036,8 +17072,8 @@ void ArmIk_UntwistTorso()
         || (s_lastWeaponOrAimUntwistMs != 0 && (nowMs - s_lastWeaponOrAimUntwistMs <= 900ull));
 
     constexpr float kMaxDuckCm = 55.0f;
-    constexpr float kDuckEngageCm = 7.0f;
-    constexpr float kDuckReleaseCm = 5.5f;
+    constexpr float kDuckEngageCm = 3.5f;
+    constexpr float kDuckReleaseCm = 2.5f;
     float targetDuck = 0.0f;
     float leanW[3] = {};
     if (StereoTest_GetLeanWorld(leanW)) {
@@ -17059,8 +17095,10 @@ void ArmIk_UntwistTorso()
         } else if (rawDy > -kDuckReleaseCm) {
             g_duckEngaged = false;
         }
-        if (g_duckEngaged && rawDy < -kDuckEngageCm)
-            targetDuck = (std::min)(kMaxDuckCm, -rawDy - kDuckEngageCm);
+        if (g_duckEngaged && rawDy < -kDuckReleaseCm) {
+            const float ramp = std::clamp((-rawDy - kDuckReleaseCm) / 3.0f, 0.0f, 1.0f);
+            targetDuck = (std::min)(kMaxDuckCm, (std::max)(0.0f, -rawDy - 2.0f) * ramp);
+        }
     } else {
         g_duckEngaged = false;
     }
@@ -17585,6 +17623,54 @@ void ArmIk_UntwistTorso()
             WriteLocalRotation(g_body.joints, neckPar, charBasis, charBasis);
         WriteLocalRotation(g_body.joints, g_body.head, charBasis, charBasis);
     }
+
+    // Scale 1P character height to match the player's physical height in OpenXR STAGE space
+    // so Chris's shoulders/biceps sit at the player's actual shoulder height.
+    const bool allowHeightScale = !fbtMode && !fbtCalib && !inPickupAct
+        && CameraRigHook_IsEnabled()
+        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        && !IsTrueCutsceneYield()
+        && !CameraRigHook_IsDeathSequenceActive()
+        && settings.armIk;
+    const float bodyHScale = allowHeightScale ? std::clamp(StereoTest_GetBodyHeightScale(), 0.85f, 1.08f) : 1.0f;
+    g_currentBodyHeightScale.store(bodyHScale, std::memory_order_release);
+    float bodyHeightCharPos[4] = {};
+    if (std::fabs(bodyHScale - 1.0f) > 0.003f
+        && TryRead(bodyHeightCharPos, g_body.character + kOffBodyTransform + 0x30, sizeof(bodyHeightCharPos))) {
+        bool isArmOrClav[kMaxJoints] = {};
+        if (leftClav >= 0 && leftClav < count)
+            isArmOrClav[leftClav] = true;
+        if (rightClav >= 0 && rightClav < count)
+            isArmOrClav[rightClav] = true;
+        for (int i = 0; i < count; ++i) {
+            int cur = i;
+            for (int guard = 0; guard < count && cur >= 0 && cur < count; ++guard) {
+                if (cur == g_body.left.shoulder || cur == g_body.right.shoulder) {
+                    isArmOrClav[i] = true;
+                    break;
+                }
+                const int up = s_parent[cur];
+                if (up == 0xFF || up == cur || up >= count)
+                    break;
+                cur = up;
+            }
+        }
+        for (int i = 0; i < count; ++i) {
+            float worldM[16] = {};
+            if (!TryRead(worldM, g_body.joints + i * kJointStride + kOffJointWorldMatrix, sizeof(worldM))
+                || std::fabs(worldM[15] - 1.0f) >= 1e-2f)
+                continue;
+            worldM[13] = bodyHeightCharPos[1] + (worldM[13] - bodyHeightCharPos[1]) * bodyHScale;
+            if (!isArmOrClav[i]) {
+                worldM[1] *= bodyHScale;
+                worldM[5] *= bodyHScale;
+                worldM[9] *= bodyHScale;
+            }
+            if (TryWrite(g_body.joints + i * kJointStride + kOffJointWorldMatrix, worldM, sizeof(worldM))) {
+                TryWrite(g_body.joints + i * kJointStride + kOffJointWorldPos, &worldM[12], sizeof(float) * 3);
+            }
+        }
+    }
 }
 
 void ArmIk_LeanSpine()
@@ -17595,7 +17681,7 @@ void ArmIk_LeanSpine()
     if (!settings.spineLean || !settings.armIk || !g_haveBody || !g_body.joints || g_body.head < 0)
         return;
     if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed)
-        || (CameraRigHook_InScriptedCamera() && CameraRigHook_GameIsDrivingCamera())
+        || IsTrueCutsceneYield()
         || CameraRigHook_IsDeathSequenceActive()
         || (g_body.character && (CameraRigHook_IsPlayerAttacked(g_body.character)
             || CameraRigHook_IsThirdPersonAction(g_body.character))))
@@ -17894,6 +17980,7 @@ void ArmIk_ForgetSkeleton()
     g_neededFor = nullptr; // the next body rebuilds the needed set and clears the index-keyed caches
     g_lowerBody = {};
     g_currentDuckDrop.store(0.0f, std::memory_order_relaxed);
+    g_currentBodyHeightScale.store(1.0f, std::memory_order_release);
     g_duckEngaged = false;
     g_smoothDuckDrop = 0.0f;
     g_currentHipDrop = 0.0f;
@@ -17925,6 +18012,11 @@ void ArmIk_ForgetSkeleton()
 float ArmIk_GetCurrentDuckDrop()
 {
     return g_currentDuckDrop.load(std::memory_order_relaxed);
+}
+
+float ArmIk_GetCurrentBodyHeightScale()
+{
+    return g_currentBodyHeightScale.load(std::memory_order_acquire);
 }
 
 bool ArmIk_ShouldSuppressFootAdjust()

@@ -2477,6 +2477,12 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         return;
     }
 
+    const float bodyHScale = ArmIk_GetCurrentBodyHeightScale();
+    if (bodyHScale > 0.70f && bodyHScale < 1.25f && std::fabs(bodyHScale - 1.0f) > 0.002f) {
+        float cPosH[3] = {};
+        if (character && TryRead(cPosH, character + kOffCharacterPos, sizeof(cPosH)))
+            pivotWorld[1] = cPosH[1] + (pivotWorld[1] - cPosH[1]) / bodyHScale;
+    }
     const float duckDropNow = ArmIk_GetCurrentDuckDrop();
     if (duckDropNow > 0.05f)
         s_lastDuckMs = now;
@@ -5028,7 +5034,7 @@ float WrapDeg180(float a)
     return a;
 }
 
-void UpdateRoomscaleCapsule(unsigned char* character);
+void UpdateRoomscaleCapsuleImpl(unsigned char* character);
 
 void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
 {
@@ -5275,7 +5281,7 @@ void RoomscaleCapsule_AddIntentionalStep(unsigned char* character, float stepX, 
     }
 }
 
-void UpdateRoomscaleCapsule(unsigned char* character)
+void UpdateRoomscaleCapsuleImpl(unsigned char* character)
 {
     if (!character || !XrInput_GetSettings().roomStep)
         return;
@@ -5585,6 +5591,26 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         float* row3 = reinterpret_cast<float*>(character + kOffBodyTransform[t] + 0x30);
         row3[0] = pos[0];
         row3[2] = pos[2];
+    }
+}
+
+void UpdateRoomscaleCapsule(unsigned char* character)
+{
+    if (!character || reinterpret_cast<uintptr_t>(character) < 0x10000)
+        return;
+    float probePos[3] = {};
+    if (!TryRead(probePos, character + kOffCharacterPos, sizeof(probePos))) {
+        g_rsAnchorSet = false;
+        g_rsLastChar = nullptr;
+        g_playerWorldActive.store(false, std::memory_order_release);
+        return;
+    }
+    __try {
+        UpdateRoomscaleCapsuleImpl(character);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_rsAnchorSet = false;
+        g_rsLastChar = nullptr;
+        g_playerWorldActive.store(false, std::memory_order_release);
     }
 }
 
@@ -13393,12 +13419,12 @@ void CameraRigHook_OnEndScene()
     // gameplay camera hook pauses briefly (e.g., scripted enemy reveals), while
     // leaving Pause Screen inspection free; then tick the head watchdog.
     if (g_enabled && g_vrActive.load(std::memory_order_relaxed) && XrInput_GetSettings().roomStep
-        && !ArmIk_IsFbtCalibrating() && !StereoTest_IsInPauseScreen()) {
+        && !ArmIk_IsFbtCalibrating() && !StereoTest_IsInPauseScreen()
+        && !StereoTest_IsInTheatre() && !FilterPatch_IsCinemaScopeActive() && !FilterPatch_IsMoviePlaying()
+        && !CameraRigHook_IsDeathSequenceActive()) {
         const unsigned long long nowRs = GetTickCount64();
         if (nowRs - g_rsHookTickMs.load(std::memory_order_relaxed) >= 20ull) {
             unsigned char* rsChar = ReadSUnitPlayerSlot(0);
-            if (!rsChar && g_lastPlayerChar && HeadJointStillValid(g_lastPlayerJoints, g_lastPlayerHead))
-                rsChar = g_lastPlayerChar;
             if (rsChar)
                 UpdateRoomscaleCapsule(rsChar);
         }

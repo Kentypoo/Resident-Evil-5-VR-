@@ -4014,7 +4014,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     }
 
     // Holding a First Aid Spray / Herb spray in hand: pulling the gun-hand trigger
-    // automatically readies (LT) and activates (RT) the spray without needing to squeeze grip.
+    // automatically readies (LT) and activates (X + RT) the spray without needing to squeeze grip.
     // Cancels immediately when RE5 consumes the spray and switches back to a firearm so it
     // can never fire a stray round.
     {
@@ -4028,15 +4028,21 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             s_healStartMs = 0;
         } else {
             if (trigDown && !s_wasHealTrig) {
-                s_healStartMs = nowHeal;
-                s_healUntilMs = nowHeal + 500ull;
-                Log_Printf("HealSpray: right trigger pulled while holding healing item -> LT+RT");
+                if (s_healStartMs == 0 || nowHeal >= s_healUntilMs)
+                    s_healStartMs = nowHeal;
+                s_healUntilMs = nowHeal + 600ull;
+                Log_Printf("HealSpray: right trigger pulled while holding healing item -> LT+X+RT");
             }
             if (trigDown || nowHeal < s_healUntilMs) {
                 if (s_healStartMs == 0)
                     s_healStartMs = nowHeal;
                 pad.bLeftTrigger = 255;
-                pad.bRightTrigger = (nowHeal - s_healStartMs >= 120ull) ? 255 : 0;
+                if (nowHeal - s_healStartMs >= 120ull) {
+                    pad.bRightTrigger = 255;
+                    pad.wButtons |= XINPUT_GAMEPAD_X;
+                } else {
+                    pad.bRightTrigger = 0;
+                }
             }
         }
         s_wasHealTrig = trigDown;
@@ -4102,8 +4108,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         Log_Printf("XrInput: left trig %.2f grip %.2f stick %.2f,%.2f%s%s%s%s | right trig %.2f grip %.2f "
                    "stick %.2f,%.2f%s%s%s%s -> pad buttons 0x%04X LT %u RT %u L %d,%d R %d,%d",
             hand[kLeft].trigger, hand[kLeft].squeeze, hand[kLeft].stickX, hand[kLeft].stickY,
-            hand[kLeft].stickClick ? " click" : "", hand[kLeft].primary ? " X" : "",
-            hand[kLeft].secondary ? " Y" : "", hand[kLeft].menu ? " menu" : "", hand[kRight].trigger,
+            hand[kLeft].stickClick ? " click" : "", (hand[kLeft].primary || hand[kRight].faceX) ? " X" : "",
+            (hand[kLeft].secondary || hand[kRight].faceY) ? " Y" : "", hand[kLeft].menu ? " menu" : "", hand[kRight].trigger,
             hand[kRight].squeeze, hand[kRight].stickX, hand[kRight].stickY, hand[kRight].stickClick ? " click" : "",
             hand[kRight].primary ? " A" : "", hand[kRight].secondary ? " B" : "", hand[kRight].menu ? " menu" : "",
             pad.wButtons, pad.bLeftTrigger, pad.bRightTrigger, pad.sThumbLX, pad.sThumbLY, pad.sThumbRX,
