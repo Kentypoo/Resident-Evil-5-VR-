@@ -2524,8 +2524,7 @@ void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, in
     }
 
     // 6. Scale upper-arm and forearm cross-sections subtly when lengthening arms in 1P VR
-    // using a single conservative girth factor that fades cleanly to 1.0x at tight elbow bends
-    // so Chris keeps muscular balance without overscaling/pinching in the inner elbow crease.
+    // and preserve elbow crease volume on tight bends so the crease never looks pinched/skinny.
     if (IsVrFirstPersonArmSpanAllowed() && std::fabs(g_armSpanScale.load(std::memory_order_relaxed) - 1.0f) > 0.002f) {
         auto scaleJointPerp = [&](int j, const float axis[3], float girthScale) {
             if (j < 0 || j >= count || std::fabs(girthScale - 1.0f) <= 0.004f)
@@ -2555,7 +2554,7 @@ void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, in
         };
 
         const float spanScale = std::clamp(g_armSpanScale.load(std::memory_order_relaxed), 0.75f, 1.35f);
-        const float baseGirth = std::clamp(1.0f + (spanScale - 1.0f) * 0.30f, 0.94f, 1.08f);
+        const float baseGirth = std::clamp(1.0f + (spanScale - 1.0f) * 0.45f, 0.94f, 1.14f);
 
         float upperDir[3] = {};
         Sub3(newElbow, liveShoulder, upperDir);
@@ -2565,13 +2564,17 @@ void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, in
         Sub3(newWrist, newElbow, foreDir);
         const bool haveFore = Normalise3(foreDir);
 
+        // Counteract linear-blend-skinning volume collapse as the elbow bends instead of fading
+        // girth down to 1.0x at the crease, keeping both sides of the elbow matched and natural.
         const float bendDot = (haveUpper && haveFore) ? Dot3(upperDir, foreDir) : 1.0f;
-        const float bendFade = std::clamp(0.5f + 0.5f * bendDot, 0.0f, 1.0f);
-        const float creaseSafeGirth = 1.0f + (baseGirth - 1.0f) * bendFade;
-        const float midBicepGirth = 1.0f + (baseGirth - 1.0f) * (0.4f + 0.6f * bendFade);
+        const float bendAmount = std::clamp((1.0f - bendDot) * 0.5f, 0.0f, 1.0f);
+        const float elbowBendBoost = bendAmount * 0.14f;
+        const float elbowGirth = std::clamp(baseGirth + elbowBendBoost, 0.94f, 1.24f);
+        const float midBicepGirth = std::clamp(baseGirth + elbowBendBoost * 0.55f, 0.94f, 1.18f);
+        const float shoulderGirth = 1.0f + (baseGirth - 1.0f) * 0.75f;
 
-        if (haveUpper && std::fabs(baseGirth - 1.0f) > 0.004f) {
-            scaleJointPerp(arm.shoulder, upperDir, 1.0f + (baseGirth - 1.0f) * 0.65f);
+        if (haveUpper && (std::fabs(elbowGirth - 1.0f) > 0.004f || std::fabs(baseGirth - 1.0f) > 0.004f)) {
+            scaleJointPerp(arm.shoulder, upperDir, shoulderGirth);
             for (int c = 0; c < count; ++c) {
                 if (parents[c] != arm.shoulder || c == arm.elbow)
                     continue;
@@ -2591,24 +2594,28 @@ void ApplyWorldRotations(unsigned char* joints, const unsigned char* parents, in
                 float cBind[4] = {};
                 const float cLen = TryRead(cBind, joints + c * kJointStride + kOffJointBindOffset, sizeof(cBind))
                     ? Length3(cBind) : 0.0f;
-                const float helperGirth = (restL1 > 1.0f && cLen > restL1 * 0.60f) ? creaseSafeGirth : midBicepGirth;
+                const float helperGirth = (restL1 > 1.0f && cLen > restL1 * 0.60f) ? elbowGirth : midBicepGirth;
                 const int nHelp = Subtree(parents, count, c, subtree);
                 for (int i = 0; i < nHelp; ++i)
                     scaleJointPerp(subtree[i], upperDir, helperGirth);
             }
         }
 
-        if (haveFore && std::fabs(creaseSafeGirth - 1.0f) > 0.004f) {
+        if (haveFore && std::fabs(elbowGirth - 1.0f) > 0.004f) {
             int foreChild = arm.wrist;
             for (int guard = 0; guard < 8 && foreChild >= 0 && foreChild < count && parents[foreChild] != arm.elbow; ++guard)
                 foreChild = parents[foreChild];
-            scaleJointPerp(arm.elbow, foreDir, creaseSafeGirth);
+            scaleJointPerp(arm.elbow, foreDir, elbowGirth);
             for (int c = 0; c < count; ++c) {
                 if (parents[c] != arm.elbow || c == foreChild)
                     continue;
+                float cBind[4] = {};
+                const float cLen = TryRead(cBind, joints + c * kJointStride + kOffJointBindOffset, sizeof(cBind))
+                    ? Length3(cBind) : 0.0f;
+                const float foreHelperGirth = (restL2 > 1.0f && cLen < restL2 * 0.45f) ? elbowGirth : baseGirth;
                 const int nHelp = Subtree(parents, count, c, subtree);
                 for (int i = 0; i < nHelp; ++i)
-                    scaleJointPerp(subtree[i], foreDir, creaseSafeGirth);
+                    scaleJointPerp(subtree[i], foreDir, foreHelperGirth);
             }
         }
     }
