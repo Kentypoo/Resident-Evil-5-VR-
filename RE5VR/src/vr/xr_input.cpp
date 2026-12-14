@@ -2007,7 +2007,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                                 Log_Printf("SlideRack: manually cocked & chambered round (%d of %d, wid=0x%02X)",
                                     mag.loaded, mag.capacity, s_rackWid & 0xFF);
                             } else if (mag.loaded > 0) {
-                                ArmIk_NotifyEjectedRound(s_rackWid, false, false);
+                                ArmIk_NotifyEjectedRound(s_rackWid, false, true);
                                 const int afterLoaded = mag.loaded - 1;
                                 Ammo_SetLoadedFor(mag.mag, afterLoaded);
                                 g_lastSlideEjectMs.store(GetTickCount64(), std::memory_order_release);

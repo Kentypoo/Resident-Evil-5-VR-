@@ -745,6 +745,8 @@ bool g_handWorldValid[2] = {};
 ULONGLONG g_handWorldMs = 0;
 float g_handPalmPos[2][3] = {};
 float g_handPalmPrevPos[2][3] = {};
+float g_handPinchPos[2][3] = {};
+bool g_handPinchValid[2] = {};
 float g_handWorldVel[2][3] = {};
 float g_handWristRot[2][9] = {};
 bool g_handWristRotValid[2] = {};
@@ -4720,13 +4722,11 @@ void ApplyCockingHandFingerPose(const ArmIkBody& body, const unsigned char* pare
         if (inPureIdle && leftHandNaturallyFree && s_idleSinceMs != 0 && (nowMs - s_idleSinceMs >= 220ull)) {
             if (captureNativeFingers(s_cachedIdlePose))
                 s_haveIdlePose = true;
-        } else if (inAimTwoHand && s_aimTwoHandSinceMs != 0 && (nowMs - s_aimTwoHandSinceMs >= 100ull)
-            && grip.weaponId >= 0 && grip.weaponId < 256) {
-            const bool wasCached = s_haveGripPose[grip.weaponId];
+        } else if (inAimTwoHand && s_aimTwoHandSinceMs != 0 && (nowMs - s_aimTwoHandSinceMs >= 300ull)
+            && grip.weaponId >= 0 && grip.weaponId < 256 && !s_haveGripPose[grip.weaponId]) {
             if (captureNativeFingers(s_cachedGripPose[grip.weaponId])) {
                 s_haveGripPose[grip.weaponId] = true;
-                if (!wasCached)
-                    Log_Printf("FingerPose: captured aiming foregrip pose for wid=0x%02X", grip.weaponId & 0xFF);
+                Log_Printf("FingerPose: captured aiming foregrip pose for wid=0x%02X", grip.weaponId & 0xFF);
             }
         }
     }
@@ -4768,6 +4768,15 @@ void ApplyCockingHandFingerPose(const ArmIkBody& body, const unsigned char* pare
             return;
         }
         std::memcpy(targetQ, staticPose->q, sizeof(targetQ));
+    } else if (twoHanded && !twoHandCupped) {
+        if (const StaticHandPose* fgPose = GetForegripHandPoseForWeapon(grip.weaponId)) {
+            std::memcpy(targetQ, fgPose->q, sizeof(targetQ));
+        } else if (!aimHeld && grip.weaponId >= 0 && grip.weaponId < 256 && s_haveGripPose[grip.weaponId]) {
+            std::memcpy(targetQ, s_cachedGripPose[grip.weaponId], sizeof(targetQ));
+        } else {
+            releaseAll();
+            return;
+        }
     } else if (twoHanded && !aimHeld) {
         if (grip.weaponId >= 0 && grip.weaponId < 256 && s_haveGripPose[grip.weaponId]) {
             std::memcpy(targetQ, s_cachedGripPose[grip.weaponId], sizeof(targetQ));
@@ -4902,6 +4911,27 @@ void EnsureSlideGripsLoadedLocked()
     if (g_recordedSlideGripsLoaded)
         return;
     g_recordedSlideGripsLoaded = true;
+    // Built-in default recorded slide/charging-handle grips (user-calibrated);
+    // entries in re5vr_slidegrips.ini override these if present.
+    {
+        const float pPistolL[3] = { 5.7741f, -11.7699f, 5.6249f };
+        const float rPistolL[9] = { 0.256179f, 0.015311f, -0.966508f, 0.936757f, -0.250584f, 0.244324f, 0.238451f, 0.967974f, 0.078537f };
+        UpsertSlideGripLocked("wid_11_L", pPistolL, rPistolL);
+        UpsertSlideGripLocked("pistol_L", pPistolL, rPistolL);
+
+        const float pPistolR[3] = { 27.0004f, 3.4951f, -2.8316f };
+        const float rPistolR[9] = { -0.643034f, 0.113060f, -0.757446f, -0.333349f, 0.849113f, 0.409739f, -0.689482f, -0.515970f, 0.508320f };
+        UpsertSlideGripLocked("wid_11_R", pPistolR, rPistolR);
+        UpsertSlideGripLocked("pistol_R", pPistolR, rPistolR);
+
+        const float pVz61[3] = { 10.3414f, 6.1386f, 4.7725f };
+        const float rVz61[9] = { 0.206911f, 0.150119f, -0.966774f, -0.001106f, 0.988193f, 0.153208f, -0.978359f, 0.030631f, -0.204634f };
+        UpsertSlideGripLocked("wid_03", pVz61, rVz61);
+
+        const float pPsg1[3] = { 7.8647f, 3.7116f, 6.2969f };
+        const float rPsg1[9] = { 0.410904f, 0.253439f, -0.875744f, -0.018644f, 0.962719f, 0.269861f, -0.911488f, 0.094560f, -0.400310f };
+        UpsertSlideGripLocked("wid_20", pPsg1, rPsg1);
+    }
     char path[MAX_PATH];
     SlideGripsIniPath(path, sizeof(path));
     FILE* f = nullptr;
@@ -7164,6 +7194,48 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         computePalmPos(body.left, okL, lwWorld, palmWorld[0]);
         computePalmPos(body.right, okR, rwWorld, palmWorld[1]);
 
+        float pinchWorld[2][3] = {};
+        bool pinchOk[2] = {};
+        if (okL && body.joints && body.jointCount > 0) {
+            float p41[3] = {}, p42[3] = {}, p44[3] = {}, p45[3] = {};
+            bool have41 = false, have42 = false, have44 = false, have45 = false;
+            const int limJ = body.jointCount < kMaxJoints ? body.jointCount : kMaxJoints;
+            for (int j = 0; j < limJ; ++j) {
+                unsigned char links[4] = {};
+                if (!TryRead(links, body.joints + j * kJointStride + kOffJointLinks, sizeof(links)))
+                    continue;
+                const unsigned char bid = links[3];
+                if (bid == 41 && !have41)
+                    have41 = JointWorldPos(body.joints, j, p41);
+                else if (bid == 42 && !have42)
+                    have42 = JointWorldPos(body.joints, j, p42);
+                else if (bid == 44 && !have44)
+                    have44 = JointWorldPos(body.joints, j, p44);
+                else if (bid == 45 && !have45)
+                    have45 = JointWorldPos(body.joints, j, p45);
+                if (have41 && have42 && have44 && have45)
+                    break;
+            }
+            if (have41 && have42 && have44 && have45) {
+                float thumbPad[3] = {}, indexPad[3] = {};
+                for (int k = 0; k < 3; ++k) {
+                    thumbPad[k] = p42[k] + (p42[k] - p41[k]) * 0.45f;
+                    indexPad[k] = p45[k] + (p45[k] - p44[k]) * 0.45f;
+                    pinchWorld[0][k] = (thumbPad[k] + indexPad[k]) * 0.5f;
+                }
+                const float dLw[3] = {
+                    pinchWorld[0][0] - lwWorld[0],
+                    pinchWorld[0][1] - lwWorld[1],
+                    pinchWorld[0][2] - lwWorld[2]
+                };
+                const float pinchDist = Length3(dLw);
+                const float curUpm = g_solvedUpm > 1.0f ? g_solvedUpm : 85.8f;
+                const float minDist = 3.0f * curUpm / 100.0f;
+                const float maxDist = 25.0f * curUpm / 100.0f;
+                pinchOk[0] = std::isfinite(pinchDist) && pinchDist >= minDist && pinchDist <= maxDist;
+            }
+        }
+
         float lwRot[9] = {}, rwRot[9] = {};
         const bool okLRot = okL && WorldRot(body.joints, body.left.wrist, lwRot);
         const bool okRRot = okR && WorldRot(body.joints, body.right.wrist, rwRot);
@@ -7312,6 +7384,10 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         g_handWristRotValid[1] = okRRot;
         if (okRRot)
             std::memcpy(g_handWristRot[1], rwRot, sizeof(rwRot));
+        g_handPinchValid[0] = pinchOk[0];
+        if (pinchOk[0])
+            std::memcpy(g_handPinchPos[0], pinchWorld[0], sizeof(pinchWorld[0]));
+        g_handPinchValid[1] = false;
         g_handWorldUpm = (g_solvedUpm > 1.0f) ? g_solvedUpm : 85.8f;
 
         if (!gunOk) {
@@ -17976,6 +18052,8 @@ bool ArmIk_GetOffHandShellPose(float outCenter[3], float outAxis[3], float outUp
 
     float wp[3] = {};
     float wr[9] = {};
+    float pinchPos[3] = {};
+    bool pinchValid = false;
     float upm = 85.8f;
     AcquireSRWLockShared(&g_handWorldLock);
     const bool valid = (g_handWorldMs != 0 && (now - g_handWorldMs) < 250ull
@@ -17983,13 +18061,16 @@ bool ArmIk_GetOffHandShellPose(float outCenter[3], float outAxis[3], float outUp
     if (valid) {
         std::memcpy(wp, g_handWorldPos[armIdx], sizeof(wp));
         std::memcpy(wr, g_handWristRot[armIdx], sizeof(wr));
+        pinchValid = g_handPinchValid[armIdx];
+        if (pinchValid)
+            std::memcpy(pinchPos, g_handPinchPos[armIdx], sizeof(pinchPos));
         upm = g_handWorldUpm;
     }
     ReleaseSRWLockShared(&g_handWorldLock);
     if (!valid)
         return false;
 
-    // Same wrist-to-held-item flip used in MoveTheMagazine so the shell sits in the palm/fingers.
+    // Same wrist-to-held-item flip used in MoveTheMagazine so the shell orientation matches the hand.
     for (int r = 0; r < 2; ++r)
         for (int k = 0; k < 3; ++k)
             wr[r * 3 + k] = -wr[r * 3 + k];
@@ -18011,11 +18092,13 @@ bool ArmIk_GetOffHandShellPose(float outCenter[3], float outAxis[3], float outUp
         return false;
 
     const float cmToU = upm / 100.0f;
-    const float offUp = 3.2f * cmToU;
-    const float offFwd = 8.5f * cmToU;
-    const float offSide = 1.2f * cmToU;
+    const float offUp = 4.8f * cmToU;
+    const float offFwd = 11.8f * cmToU;
+    const float offSide = 2.0f * cmToU;
     for (int k = 0; k < 3; ++k) {
-        outCenter[k] = wp[k] + up[k] * offUp + axis[k] * offFwd + wr[3 + k] * (rightSign * offSide);
+        outCenter[k] = pinchValid
+            ? pinchPos[k]
+            : (wp[k] + up[k] * offUp + axis[k] * offFwd + wr[3 + k] * (rightSign * offSide));
         outAxis[k] = axis[k];
         outUp[k] = up[k];
         outRight[k] = right[k];
@@ -18344,12 +18427,12 @@ void ArmIk_NotifyEjectedRound(int wid, bool isShotgunShell, bool isLiveBullet)
     float vel[3] = {};
     if (isShotgunShell) {
         if (haveGun) {
-            // Bottom shotgun loading port matches xr_input.cpp's shell-loading port along the receiver underside.
+            // Shotgun ejection port shifted 5 inches (12.7 cm) forward along the receiver.
             for (int k = 0; k < 3; ++k)
-                portPos[k] = g_solvedGunPos[k] + gunFwd[k] * (17.1f * cmToU) - gunRight[k] * (2.4f * cmToU) - gunUp[k] * (2.0f * cmToU);
+                portPos[k] = g_solvedGunPos[k] + gunFwd[k] * (29.8f * cmToU) - gunRight[k] * (2.4f * cmToU) - gunUp[k] * (2.0f * cmToU);
         } else if (havePos) {
             for (int k = 0; k < 3; ++k)
-                portPos[k] -= gunUp[k] * (5.0f * cmToU);
+                portPos[k] += gunFwd[k] * (12.7f * cmToU) - gunUp[k] * (5.0f * cmToU);
         } else {
             return;
         }
