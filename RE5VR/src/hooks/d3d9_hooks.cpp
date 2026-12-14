@@ -33,6 +33,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -217,6 +218,8 @@ CreateTexture_t oCreateTexture = nullptr;
 TexLockRect_t oTexLockRect = nullptr;
 TexUnlockRect_t oTexUnlockRect = nullptr;
 bool g_texVtableHooked = false;
+std::atomic<bool> g_texVtableHookAttempted{ false };
+std::atomic<bool> g_mesTexPatched{ false };
 SRWLOCK g_mesTexLock = SRWLOCK_INIT;
 struct TrackedMesTex {
     IDirect3DTexture9* tex = nullptr;
@@ -235,78 +238,100 @@ TrackedMesTex* FindTrackedMesTex(IDirect3DTexture9* tex)
     return nullptr;
 }
 
+bool PatchMesTexPixelsSafe(void* pBits, int pitch)
+{
+    __try {
+        BYTE* base = static_cast<BYTE*>(pBits);
+        // Verify unique mes_tex signature pixels inside the "LT" glyph (1024x256 A8R8G8B8).
+        const DWORD p0 = *reinterpret_cast<const DWORD*>(base + 136 * pitch + 17 * 4);
+        const DWORD p1 = *reinterpret_cast<const DWORD*>(base + 148 * pitch + 17 * 4);
+        const DWORD p2 = *reinterpret_cast<const DWORD*>(base + 135 * pitch + 27 * 4);
+        const DWORD p3 = *reinterpret_cast<const DWORD*>(base + 144 * pitch + 27 * 4);
+        if (p0 != 0xFF313131u || p1 != 0xFF383838u || p2 != 0xFF2D2D2Du || p3 != 0xFFB2B2B2u)
+            return false;
+
+        // Erase original "LT" glyphs inside x=15..29, y=134..148 using column x=13's metallic gradient.
+        for (int y = 134; y <= 148; ++y) {
+            DWORD* row = reinterpret_cast<DWORD*>(base + y * pitch);
+            const DWORD bg = row[13];
+            for (int x = 15; x <= 29; ++x)
+                row[x] = bg;
+        }
+
+        // Draw crisp 7x14 "R" (x=15..21) and "G" (x=23..29) matching Capcom's button font weight.
+        static const char* const kGlyphR[14] = {
+            "######.",
+            "#######",
+            "##...##",
+            "##...##",
+            "##...##",
+            "##..###",
+            "######.",
+            "#####..",
+            "##..##.",
+            "##...##",
+            "##...##",
+            "##...##",
+            "##...##",
+            "##...##"
+        };
+        static const char* const kGlyphG[14] = {
+            ".#####.",
+            "#######",
+            "##...##",
+            "##.....",
+            "##.....",
+            "##.....",
+            "##..###",
+            "##..###",
+            "##...##",
+            "##...##",
+            "##...##",
+            "##...##",
+            "#######",
+            ".#####."
+        };
+
+        constexpr DWORD kInk = 0xFF2E2E2Eu;
+        for (int r = 0; r < 14; ++r) {
+            DWORD* row = reinterpret_cast<DWORD*>(base + (135 + r) * pitch);
+            for (int c = 0; c < 7; ++c) {
+                if (kGlyphR[r][c] == '#')
+                    row[15 + c] = kInk;
+                if (kGlyphG[r][c] == '#')
+                    row[23 + c] = kInk;
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 void TryPatchMesTexLtToRg(TrackedMesTex& entry)
 {
-    if (entry.patched || !entry.pBits || entry.pitch < 1024 * 4)
+    if (entry.patched || !entry.tex || !entry.pBits || entry.pitch < 1024 * 4)
         return;
-    BYTE* base = static_cast<BYTE*>(entry.pBits);
-    const auto pxAt = [&](int x, int y) -> DWORD {
-        return *reinterpret_cast<const DWORD*>(base + y * entry.pitch + x * 4);
-    };
-    // Verify unique mes_tex signature pixels inside the "LT" glyph (1024x256 A8R8G8B8).
-    if (pxAt(17, 136) != 0xFF313131u || pxAt(17, 148) != 0xFF383838u
-        || pxAt(27, 135) != 0xFF2D2D2Du || pxAt(27, 144) != 0xFFB2B2B2u)
+    D3DSURFACE_DESC desc = {};
+    if (FAILED(entry.tex->GetLevelDesc(0, &desc))
+        || desc.Width != 1024 || desc.Height != 256 || desc.Format != D3DFMT_A8R8G8B8) {
+        entry.tex = nullptr;
+        entry.pBits = nullptr;
+        entry.pitch = 0;
         return;
-
-    // Erase original "LT" glyphs inside x=15..29, y=134..148 using column x=13's metallic gradient.
-    for (int y = 134; y <= 148; ++y) {
-        DWORD* row = reinterpret_cast<DWORD*>(base + y * entry.pitch);
-        const DWORD bg = row[13];
-        for (int x = 15; x <= 29; ++x)
-            row[x] = bg;
     }
-
-    // Draw crisp 7x14 "R" (x=15..21) and "G" (x=23..29) matching Capcom's button font weight.
-    static const char* const kGlyphR[14] = {
-        "######.",
-        "#######",
-        "##...##",
-        "##...##",
-        "##...##",
-        "##..###",
-        "######.",
-        "#####..",
-        "##..##.",
-        "##...##",
-        "##...##",
-        "##...##",
-        "##...##",
-        "##...##"
-    };
-    static const char* const kGlyphG[14] = {
-        ".#####.",
-        "#######",
-        "##...##",
-        "##.....",
-        "##.....",
-        "##.....",
-        "##..###",
-        "##..###",
-        "##...##",
-        "##...##",
-        "##...##",
-        "##...##",
-        "#######",
-        ".#####."
-    };
-
-    constexpr DWORD kInk = 0xFF2E2E2Eu;
-    for (int r = 0; r < 14; ++r) {
-        DWORD* row = reinterpret_cast<DWORD*>(base + (135 + r) * entry.pitch);
-        for (int c = 0; c < 7; ++c) {
-            if (kGlyphR[r][c] == '#')
-                row[15 + c] = kInk;
-            if (kGlyphG[r][c] == '#')
-                row[23 + c] = kInk;
-        }
-    }
+    if (!PatchMesTexPixelsSafe(entry.pBits, entry.pitch))
+        return;
     entry.patched = true;
+    g_mesTexPatched.store(true, std::memory_order_release);
     Log_Printf("HUD: patched CoreResource mes_tex inventory icon LT -> RG");
 }
 
 HRESULT WINAPI hkTexLockRect(IDirect3DTexture9* This, UINT Level, D3DLOCKED_RECT* pLockedRect,
     const RECT* pRect, DWORD Flags)
 {
+    if (g_mesTexPatched.load(std::memory_order_acquire))
+        return oTexLockRect(This, Level, pLockedRect, pRect, Flags);
     const HRESULT hr = oTexLockRect(This, Level, pLockedRect, pRect, Flags);
     if (SUCCEEDED(hr) && Level == 0 && pLockedRect && pLockedRect->pBits && !pRect) {
         AcquireSRWLockExclusive(&g_mesTexLock);
@@ -321,6 +346,8 @@ HRESULT WINAPI hkTexLockRect(IDirect3DTexture9* This, UINT Level, D3DLOCKED_RECT
 
 HRESULT WINAPI hkTexUnlockRect(IDirect3DTexture9* This, UINT Level)
 {
+    if (g_mesTexPatched.load(std::memory_order_acquire))
+        return oTexUnlockRect(This, Level);
     if (Level == 0) {
         AcquireSRWLockExclusive(&g_mesTexLock);
         if (TrackedMesTex* e = FindTrackedMesTex(This)) {
@@ -338,9 +365,10 @@ HRESULT WINAPI hkCreateTexture(IDirect3DDevice9* This, UINT Width, UINT Height, 
     DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DTexture9** ppTexture, HANDLE* pSharedHandle)
 {
     const HRESULT hr = oCreateTexture(This, Width, Height, Levels, Usage, Format, Pool, ppTexture, pSharedHandle);
+    if (g_mesTexPatched.load(std::memory_order_acquire))
+        return hr;
     if (SUCCEEDED(hr) && Width == 1024 && Height == 256 && Format == D3DFMT_A8R8G8B8 && ppTexture && *ppTexture) {
-        AcquireSRWLockExclusive(&g_mesTexLock);
-        if (!g_texVtableHooked) {
+        if (!g_texVtableHookAttempted.exchange(true, std::memory_order_acq_rel)) {
             void* pLock = VTableEntry(*ppTexture, kIDirect3DTexture9_LockRect);
             void* pUnlock = VTableEntry(*ppTexture, kIDirect3DTexture9_UnlockRect);
             if (MH_CreateHook(pLock, reinterpret_cast<void*>(&hkTexLockRect), reinterpret_cast<void**>(&oTexLockRect)) == MH_OK
@@ -350,6 +378,7 @@ HRESULT WINAPI hkCreateTexture(IDirect3DDevice9* This, UINT Width, UINT Height, 
                 g_texVtableHooked = true;
             }
         }
+        AcquireSRWLockExclusive(&g_mesTexLock);
         TrackedMesTex* slot = FindTrackedMesTex(*ppTexture);
         if (!slot) {
             for (TrackedMesTex& e : g_trackedMesTex) {

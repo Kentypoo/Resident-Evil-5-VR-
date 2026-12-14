@@ -63,6 +63,7 @@ ID3D11Query* g_syncQuery = nullptr;
 int g_pendingSlot = -1;
 bool g_readPending = false;
 ULONGLONG g_readPendingStartMs = 0;
+std::atomic<bool> g_resetInProgress{ false };
 
 DXGI_FORMAT ResolveViewFormat(DXGI_FORMAT texFmt, bool* outIsSrgb)
 {
@@ -369,6 +370,7 @@ bool RefreshSharedTextures(ID3D11DeviceContext* d3d11Context)
     g_pendingSlot = -1;
     g_readPending = false;
     g_readPendingStartMs = 0;
+    g_resetInProgress.store(false, std::memory_order_release);
     ReleaseTextures();
 
     ID3D11Device* device = nullptr;
@@ -547,6 +549,20 @@ bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
         *outPoseId = 0;
     if (!g_active || !g_pGetFrontSlot)
         return false;
+    if (g_resetInProgress.load(std::memory_order_acquire)) {
+        if (g_readPending && g_syncQuery) {
+            BOOL done = FALSE;
+            const HRESULT hr = d3d11Context->GetData(g_syncQuery, &done, sizeof(done), 0);
+            if (hr == S_OK && done) {
+                if (g_pEndReadSlot && g_pendingSlot >= 0)
+                    g_pEndReadSlot(g_pendingSlot);
+                g_pendingSlot = -1;
+                g_readPending = false;
+                g_readPendingStartMs = 0;
+            }
+        }
+        return true;
+    }
     if (!RefreshSharedTextures(d3d11Context))
         return false;
     // The headset images keep their size for the whole session; a frame of
@@ -604,9 +620,10 @@ bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
         } else {
             const ULONGLONG nowMs = GetTickCount64();
             const ULONGLONG heldMs = g_readPendingStartMs ? (nowMs - g_readPendingStartMs) : 0ull;
-            if (FAILED(hr) || heldMs >= 250ull) {
+            if (FAILED(hr) || heldMs >= 3000ull) {
                 Log_Printf("D3D12AddonBridge_CopyToEyeSlots #%u: slot=%d sync query %s after %llu ms - force-releasing reader lock to prevent freeze",
                     s_copyCount, g_pendingSlot, FAILED(hr) ? "failed" : "stalled", heldMs);
+                d3d11Context->Flush();
                 if (g_pEndReadSlot && g_pendingSlot >= 0)
                     g_pEndReadSlot(g_pendingSlot);
                 g_pendingSlot = -1;
@@ -805,6 +822,7 @@ void D3D12AddonBridge_Shutdown()
     g_pendingSlot = -1;
     g_readPending = false;
     g_readPendingStartMs = 0;
+    g_resetInProgress.store(false, std::memory_order_release);
 
     if (g_syncQuery) {
         g_syncQuery->Release();
@@ -886,12 +904,7 @@ bool D3D12AddonBridge_WarmUp()
 
 void D3D12AddonBridge_NotifyReset(bool resetting)
 {
-    if (resetting && g_readPending && g_pEndReadSlot && g_pendingSlot >= 0) {
-        g_pEndReadSlot(g_pendingSlot);
-        g_pendingSlot = -1;
-        g_readPending = false;
-        g_readPendingStartMs = 0;
-    }
+    g_resetInProgress.store(resetting, std::memory_order_release);
     using PFN_SetResetting = void(__cdecl*)(bool);
     static PFN_SetResetting s_fn = nullptr;
     if (!s_fn) {

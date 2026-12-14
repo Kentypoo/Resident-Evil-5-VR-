@@ -160,44 +160,32 @@ bool ShouldSkipThreadForPoseGuard(HANDLE t)
     static NtQueryInformationThreadFn s_ntQuery = reinterpret_cast<NtQueryInformationThreadFn>(
         GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread"));
     if (!s_ntQuery)
-        return false;
+        return true;
 
     PVOID startAddr = nullptr;
     // ThreadQuerySetWin32StartAddress = 9
     if (s_ntQuery(t, 9, &startAddr, sizeof(startAddr), nullptr) < 0 || !startAddr)
-        return false;
+        return true;
 
     HMODULE hMod = nullptr;
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             reinterpret_cast<LPCSTR>(startAddr), &hMod) || !hMod) {
-        return false;
+        return true;
     }
+
+    static HMODULE s_exeMod = GetModuleHandleA(nullptr);
+    if (hMod == s_exeMod)
+        return false;
 
     char path[MAX_PATH] = {};
     if (!GetModuleFileNameA(hMod, path, MAX_PATH))
-        return false;
+        return true;
     const char* slash = std::strrchr(path, '\\');
     const char* base = slash ? (slash + 1) : path;
 
-    static const char* const kSkipModules[] = {
-        "D3D12Core.dll",
-        "d3d12.dll",
-        "d3d9_dgvoodoo.dll",
-        "d3d11.dll",
-        "dxgi.dll",
-        "nvwgf2um.dll",
-        "nvldumd.dll",
-        "vrclient.dll",
-        "openxr_loader.dll",
-        "SampleAddon.dll",
-        "d3d9.dll",
-        "gameoverlayrenderer.dll",
-    };
-    for (const char* name : kSkipModules) {
-        if (_stricmp(base, name) == 0)
-            return true;
-    }
-    return false;
+    if (_strnicmp(base, "msvcr", 5) == 0 || _strnicmp(base, "vcruntime", 9) == 0)
+        return false;
+    return true;
 }
 
 // Note: ApplyToAllThreads is strictly for RE5's game/animation threads. D3D12,

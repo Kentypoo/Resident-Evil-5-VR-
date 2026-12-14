@@ -10459,7 +10459,8 @@ void HeadWatchdog_Tick()
     if (forceTpVisible) {
         wantVisible = true;
     } else if (vr1pLocked) {
-        if (hookQuiet && !CameraRigHook_IsCurrentPlayerAttacked()) {
+        if (CameraRigHook_InScriptedCamera() && !CameraRigHook_IsRoomscaleCapsuleActive()
+            && !CameraRigHook_IsCurrentPlayerAttacked()) {
             // While paused (hook quiet), let Chris's head appear as soon as the player's
             // 6DOF headset view moves away from inside his head, with hysteresis to prevent clipping.
             float shift[3] = {};
