@@ -14040,9 +14040,9 @@ void MoveTheMagazine(const XrInputSettings& settings)
                 for (int k = 0; k < 3; ++k)
                     wr[r * 3 + k] = -wr[r * 3 + k];
         } else if (magWid == 0x03) {
-            // VZ61 Scorpion magazine: rotate 25 deg clockwise about the palm normal (row 1)
-            // when looking down at the flat palm (row 0 = 6 o'clock/wrist, row 2 = 3 o'clock/thumb on left hand).
-            const float rad = rightSign * (25.0f * 3.1415926535f / 180.0f);
+            // VZ61 Scorpion magazine: rotate 25 deg opposite direction about the palm normal (row 1)
+            // so the curved magazine clears the palm cleanly.
+            const float rad = -rightSign * (25.0f * 3.1415926535f / 180.0f);
             const float c = std::cos(rad);
             const float s = std::sin(rad);
             for (int k = 0; k < 3; ++k) {
