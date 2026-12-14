@@ -6318,9 +6318,9 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     s_rackRightSide = isHandgun && (signLeft * sideDot > 1.5f * cmToU);
                     s_wasRackPose = true;
                 }
-                // Left-side pistol grip: 2 in (5.08 cm) left; right-side pistol grip: 2 in (5.08 cm) right; MP5: 1.5 in (3.81 cm) left.
+                // Left-side pistol grip: 1.25 in (3.175 cm) left; right-side pistol grip: 2 in (5.08 cm) right; MP5: 1.5 in (3.81 cm) left.
                 const float leftShiftCm = isHandgun
-                    ? (s_rackRightSide ? -5.08f : 5.08f)
+                    ? (s_rackRightSide ? -5.08f : 3.175f)
                     : (isMp5Rack ? 3.81f : 0.0f);
                 const float grabPos[3] = {
                     baseGrabPos[0] - (signLeft * gunWristRot[3]) * (leftShiftCm * cmToU),
@@ -6329,7 +6329,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 };
                 constexpr float kDeg2Rad = 3.1415926535f / 180.0f;
                 const float yawDeg = isHandgun
-                    ? (s_rackRightSide ? -45.0f : 100.0f)
+                    ? (s_rackRightSide ? -45.0f : 65.0f)
                     : (isMp5Rack ? 10.0f : 70.0f);
                 const float pitchDeg = isHandgun
                     ? -10.0f
