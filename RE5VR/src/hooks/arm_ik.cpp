@@ -5305,6 +5305,17 @@ void RecordSlideGripPose(int wid, bool isHandgun, bool rightSide, const float ta
         Sound_Play("magin");
 }
 
+inline void ComputeControllerWristMeters(const float posMeters[3], const float rot[9],
+    float outward, const XrInputSettings& settings, float outWristMeters[3])
+{
+    const float offRightM = (outward * 3.3782f + settings.handOffsetXCm) * 0.01f;
+    const float offUpM = (-3.32f + settings.handOffsetYCm) * 0.01f;
+    const float offFwdM = (-13.54f + settings.handOffsetZCm) * 0.01f;
+    outWristMeters[0] = posMeters[0] + rot[0] * offRightM + rot[3] * offUpM + rot[6] * offFwdM;
+    outWristMeters[1] = posMeters[1] + rot[1] * offRightM + rot[4] * offUpM + rot[7] * offFwdM;
+    outWristMeters[2] = posMeters[2] + rot[2] * offRightM + rot[5] * offUpM + rot[8] * offFwdM;
+}
+
 void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
 {
     ++g_solveRuns;
@@ -6317,14 +6328,8 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             // Shift from OpenXR controller aim point to the physical wrist joint in controller-local axes
             // (pose.rot row 0 = Right, row 1 = Up, row 2 = Forward) so twisting/rotating the controller
             // pivots cleanly around the wrist instead of swinging the hand through a 4-5 inch arc.
-            const float offRightM = (outward * 3.3782f + settings.handOffsetXCm) * 0.01f;
-            const float offUpM = (-3.32f + settings.handOffsetYCm) * 0.01f;
-            const float offFwdM = (-13.54f + settings.handOffsetZCm) * 0.01f;
-            const float wristMeters[3] = {
-                pose.posMeters[0] + pose.rot[0] * offRightM + pose.rot[3] * offUpM + pose.rot[6] * offFwdM,
-                pose.posMeters[1] + pose.rot[1] * offRightM + pose.rot[4] * offUpM + pose.rot[7] * offFwdM,
-                pose.posMeters[2] + pose.rot[2] * offRightM + pose.rot[5] * offUpM + pose.rot[8] * offFwdM
-            };
+            float wristMeters[3] = {};
+            ComputeControllerWristMeters(pose.posMeters, pose.rot, outward, settings, wristMeters);
             const float raw[3] = { wristMeters[0] - headXr[0], wristMeters[1] - headXr[1],
                 wristMeters[2] - headXr[2] };
             if (Length3(raw) > 1.5f)
@@ -7282,13 +7287,24 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
 
             if (g_fbtSnapPending.exchange(false, std::memory_order_acq_rel) && g_fbtTPoseSnap.valid) {
                 auto calibrateArmSpan = [&]() -> bool {
+                    const int xrLeft = settings.swapHands ? 1 : 0;
+                    const int xrRight = settings.swapHands ? 0 : 1;
                     XrHandPose lh = {}, rh = {};
-                    if (!XrInput_GetHandPose(0, lh) || !XrInput_GetHandPose(1, rh))
+                    if (!XrInput_GetHandPose(xrLeft, lh) || !XrInput_GetHandPose(xrRight, rh))
                         return false;
                     float dHand[3] = {};
                     Sub3(rh.posMeters, lh.posMeters, dHand);
                     const float userSpanM = Length3(dHand);
                     if (userSpanM < 0.70f || userSpanM > 2.40f)
+                        return false;
+
+                    float wristL[3] = {}, wristR[3] = {};
+                    ComputeControllerWristMeters(lh.posMeters, lh.rot, -1.0f, settings, wristL);
+                    ComputeControllerWristMeters(rh.posMeters, rh.rot, 1.0f, settings, wristR);
+                    float dWrist[3] = {};
+                    Sub3(wristR, wristL, dWrist);
+                    const float wristSpanM = Length3(dWrist);
+                    if (wristSpanM < 0.50f || wristSpanM > 2.30f)
                         return false;
 
                     float charShoulderWidth = 36.0f;
@@ -7301,8 +7317,6 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     }
                     const float charArmLen = (armUnits > 10.0f) ? std::clamp(armUnits, 30.0f, 80.0f) : 53.2f;
                     const float calUpm = 100.0f / (settings.armIkScale > 0.05f ? settings.armIkScale : 1.0f);
-                    constexpr float kBothHandsGripToWristM = 0.14f; // ~7 cm from wrist joint to VR controller grip center per hand
-                    const float wristSpanM = (std::max)(0.50f, userSpanM - kBothHandsGripToWristM);
                     const float userSpanUnits = wristSpanM * calUpm;
                     const float desiredArmLen = (userSpanUnits - charShoulderWidth) * 0.5f;
                     const float newScale = std::clamp(desiredArmLen / charArmLen, 0.75f, 1.35f);
@@ -17261,8 +17275,10 @@ void ArmIk_UntwistTorso()
             // capsule) so adding detachLocal can never double-shift or feedback-oscillate.
             const float modelX = curJ0Pos[0] - (charRight[0] * curRootL[0] + charForward[0] * curRootL[2]);
             const float modelZ = curJ0Pos[2] - (charRight[2] * curRootL[0] + charForward[2] * curRootL[2]);
-            detachWorldX = rsX - modelX;
-            detachWorldZ = rsZ - modelZ;
+            constexpr float kVrBodyForwardAlignCm = 5.5f;
+            const float bodyAlignFwd = fbtMode ? 0.0f : kVrBodyForwardAlignCm;
+            detachWorldX = (rsX + charForward[0] * bodyAlignFwd) - modelX;
+            detachWorldZ = (rsZ + charForward[2] * bodyAlignFwd) - modelZ;
             const float dLen = std::sqrt(detachWorldX * detachWorldX + detachWorldZ * detachWorldZ);
             constexpr float kMaxDetachCm = 250.0f;
             if (dLen > kMaxDetachCm) {
@@ -17377,6 +17393,9 @@ void ArmIk_UntwistTorso()
                 }
             }
 
+            const bool applyVrShoulderLift = !fbtMode && !fbtCalib && IsVrFirstPersonArmSpanAllowed();
+            const float vrWaistLiftCm = applyVrShoulderLift ? 1.5f : 0.0f;
+            const float vrChestExtraLiftCm = applyVrShoulderLift ? 3.0f : 0.0f;
             if ((s_haveStandingWaist || useFbtPelvis) && s_lockWeight > 0.001f) {
                 float lockedWaistPos[3];
                 float waistBasis[9];
@@ -17388,7 +17407,7 @@ void ArmIk_UntwistTorso()
                     for (int k = 0; k < 3; ++k) {
                         lockedWaistPos[k] = charPos[k]
                             + charRight[k] * s_standingWaistLocal[0]
-                            + charUp[k] * (s_standingWaistLocal[1] - hipDrop)
+                            + charUp[k] * (s_standingWaistLocal[1] + vrWaistLiftCm - hipDrop)
                             + charForward[k] * (s_standingWaistLocal[2] - hipBack);
                     }
                 }
@@ -17488,7 +17507,10 @@ void ArmIk_UntwistTorso()
         float targetPivotPos[3];
         std::memcpy(targetPivotPos, pivotPos, sizeof(targetPivotPos));
         if (s_haveStandingChestRel && s_lockWeight > 0.001f) {
-            const float torsoLen = s_standingChestRel[1] - s_standingWaistLocal[1];
+            const bool applyVrShoulderLift = !fbtMode && !fbtCalib && IsVrFirstPersonArmSpanAllowed();
+            const float vrWaistLiftCm = applyVrShoulderLift ? 1.5f : 0.0f;
+            const float vrChestExtraLiftCm = applyVrShoulderLift ? 3.0f : 0.0f;
+            const float torsoLen = s_standingChestRel[1] - s_standingWaistLocal[1] + vrChestExtraLiftCm;
             const float chestUp[3] = { chestWantBasis[3], chestWantBasis[4], chestWantBasis[5] };
             float lockedPivot[3];
             if (useFbtPelvis && haveActiveWaistPos && torsoLen > 10.0f && torsoLen < 80.0f) {
@@ -17498,7 +17520,7 @@ void ArmIk_UntwistTorso()
                 for (int k = 0; k < 3; ++k) {
                     lockedPivot[k] = charPos[k]
                         + charRight[k] * s_standingWaistLocal[0]
-                        + charUp[k] * (s_standingWaistLocal[1] - hipDrop)
+                        + charUp[k] * (s_standingWaistLocal[1] + vrWaistLiftCm - hipDrop)
                         + charForward[k] * (s_standingWaistLocal[2] - hipBack)
                         + chestUp[k] * torsoLen;
                 }
@@ -17506,7 +17528,7 @@ void ArmIk_UntwistTorso()
                 for (int k = 0; k < 3; ++k) {
                     lockedPivot[k] = charPos[k]
                         + charRight[k] * s_standingChestRel[0]
-                        + charUp[k] * (s_standingChestRel[1] - duckDrop)
+                        + charUp[k] * (s_standingChestRel[1] + vrWaistLiftCm + vrChestExtraLiftCm - duckDrop)
                         + charForward[k] * s_standingChestRel[2];
                 }
             }

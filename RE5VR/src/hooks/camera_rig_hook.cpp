@@ -5335,30 +5335,22 @@ void UpdateRoomscaleCapsuleImpl(unsigned char* character)
 
     float* pos = reinterpret_cast<float*>(character + kOffCharacterPos);
 
-    // Measure dynamic horizontal offset from character root to neck joint
+    // Shift Chris's capsule +5.5 cm forward along his facing direction relative to the
+    // eye/head pivot (rsX, rsZ) so his shoulders sit directly under the player's real
+    // shoulders instead of ~2-3 inches behind them. rsX/rsZ, ComputeBodyEye(), rendered
+    // eyes, and VR controller hand targets remain 100% unchanged.
     float neckOffsetX = 0.0f;
     float neckOffsetZ = 0.0f;
-    bool haveNeckOffset = false;
-    if (false && g_lastPlayerJoints && g_lastPlayerHead) {
-        unsigned char links[4] = {};
-        if (TryRead(links, g_lastPlayerHead + kOffJointLinks, sizeof(links))) {
-            const int neckIndex = links[1];
-            float neckWorld[3];
-            if (neckIndex < 200 && TryRead(neckWorld, g_lastPlayerJoints + neckIndex * kJointStride + kOffJointWorldPos, sizeof(neckWorld))) {
-                neckOffsetX = neckWorld[0] - pos[0];
-                neckOffsetZ = neckWorld[2] - pos[2];
-                haveNeckOffset = true;
-            }
-        }
-    }
-    if (false && !haveNeckOffset) {
-        float row0[4] = {};
-        if (TryRead(row0, character + kOffBodyTransform[0], sizeof(row0))) {
-            const float flat = std::sqrt(row0[0] * row0[0] + row0[2] * row0[2]);
+    constexpr float kVrBodyForwardAlignCm = 5.5f;
+    {
+        float row0Fwd[4] = {};
+        if (TryRead(row0Fwd, character + kOffBodyTransform[0], sizeof(row0Fwd))) {
+            const float flat = std::sqrt(row0Fwd[0] * row0Fwd[0] + row0Fwd[2] * row0Fwd[2]);
             if (flat > 1e-3f) {
-                constexpr float kFallbackNeckOffset = 18.0f; // in cm (~7 inches)
-                neckOffsetX = (row0[0] / flat) * kFallbackNeckOffset;
-                neckOffsetZ = (row0[2] / flat) * kFallbackNeckOffset;
+                const float charFwdX = -row0Fwd[2] / flat;
+                const float charFwdZ = row0Fwd[0] / flat;
+                neckOffsetX = -charFwdX * kVrBodyForwardAlignCm;
+                neckOffsetZ = -charFwdZ * kVrBodyForwardAlignCm;
             }
         }
     }
