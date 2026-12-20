@@ -17166,13 +17166,17 @@ void ArmIk_UntwistTorso()
     const float charForward[3] = { -rDirZ, 0.0f, rDirX };
     const bool applyVrShoulderAlign = !fbtMode && !fbtCalib && IsVrFirstPersonArmSpanAllowed();
     float lookDownPitchRad = 0.0f;
+    float lookDownBackCm = 0.0f;
     if (applyVrShoulderAlign) {
         XRBridgeEyeView lvLook = {}, rvLook = {};
         if (VRBridge_GetEyeViews(lvLook, rvLook)) {
             const float fwdYLook = (lvLook.rotationDelta[7] + rvLook.rotationDelta[7]) * 0.5f;
-            const float lookDownRaw = std::clamp((-fwdYLook - 0.40f) / 0.50f, 0.0f, 1.0f);
+            const float lookDownRaw = std::clamp((-fwdYLook - 0.35f) / 0.55f, 0.0f, 1.0f);
             const float lookDownT = lookDownRaw * lookDownRaw * (3.0f - 2.0f * lookDownRaw);
             lookDownPitchRad = lookDownT * (4.5f * 3.1415926535f / 180.0f);
+            // Pull the chest slightly back through the PoseGuard-held root offset as the
+            // player looks down so the upper chest never moves forward into view.
+            lookDownBackCm = lookDownT * 4.5f;
         }
     }
 
@@ -17310,8 +17314,8 @@ void ArmIk_UntwistTorso()
             // capsule) so adding detachLocal can never double-shift or feedback-oscillate.
             const float modelX = curJ0Pos[0] - (charRight[0] * curRootL[0] + charForward[0] * curRootL[2]);
             const float modelZ = curJ0Pos[2] - (charRight[2] * curRootL[0] + charForward[2] * curRootL[2]);
-            constexpr float kVrBodyForwardAlignCm = 3.8f;
-            const float bodyAlignFwd = fbtMode ? 0.0f : kVrBodyForwardAlignCm;
+            constexpr float kVrBodyForwardAlignCm = 7.6f; // +1.5 in (3.8 cm) forward from prior 3.8 cm
+            const float bodyAlignFwd = fbtMode ? 0.0f : (kVrBodyForwardAlignCm - lookDownBackCm);
             detachWorldX = (rsX + charForward[0] * bodyAlignFwd) - modelX;
             detachWorldZ = (rsZ + charForward[2] * bodyAlignFwd) - modelZ;
             const float dLen = std::sqrt(detachWorldX * detachWorldX + detachWorldZ * detachWorldZ);
@@ -17673,6 +17677,33 @@ void ArmIk_UntwistTorso()
                         g_solvingBody = kPlayerBody;
                         g_solvingJoints = g_body.joints;
                         WriteLocalRotation(g_body.joints, cJoint, wantCW, cParW);
+                        if (applyVrShoulderAlign) {
+                            // Shift shoulders/clavicles +1.5 in (3.8 cm) forward independently of the chest.
+                            // Persisted via WriteLocalPos (PoseGuard_HoldPos) from immutable bind offset
+                            // so there is zero frame-to-frame drift and zero 2-pose flicker.
+                            constexpr float kVrClavForwardExtraCm = 3.8f;
+                            const float clavFwdW[3] = {
+                                charForward[0] * kVrClavForwardExtraCm,
+                                0.0f,
+                                charForward[2] * kVrClavForwardExtraCm
+                            };
+                            float bindPos[3] = {};
+                            if (TryRead(bindPos, g_body.joints + cJoint * kJointStride + kOffJointBindOffset, sizeof(bindPos))
+                                && std::isfinite(bindPos[0]) && std::isfinite(bindPos[1]) && std::isfinite(bindPos[2])) {
+                                const float shiftedLocalPos[3] = {
+                                    bindPos[0] + (clavFwdW[0] * cParW[0] + clavFwdW[1] * cParW[1] + clavFwdW[2] * cParW[2]),
+                                    bindPos[1] + (clavFwdW[0] * cParW[3] + clavFwdW[1] * cParW[4] + clavFwdW[2] * cParW[5]),
+                                    bindPos[2] + (clavFwdW[0] * cParW[6] + clavFwdW[1] * cParW[7] + clavFwdW[2] * cParW[8])
+                                };
+                                WriteLocalPos(g_body.joints, cJoint, shiftedLocalPos);
+                            }
+                            static int s_clavSub[kMaxJoints];
+                            const int nSub = Subtree(s_parent, count, cJoint, s_clavSub);
+                            for (int i = 0; i < nSub; ++i)
+                                TranslateJointWorld(g_body.joints, s_clavSub[i], clavFwdW);
+                        } else {
+                            ReleaseJointPos(g_body.joints, cJoint);
+                        }
                         g_solvingBody = prevSolvingBody;
                         g_solvingJoints = prevSolvingJoints;
                     }
