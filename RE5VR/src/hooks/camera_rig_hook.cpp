@@ -2924,6 +2924,7 @@ bool g_morphHooked = false;
 std::atomic<bool> g_hooksOk{ false };
 std::atomic<bool> g_hideActive{ false };
 std::atomic<void*> g_hideModel{ nullptr };
+std::atomic<void*> g_cpuMorphDirtyModel{ nullptr };
 std::atomic<int> g_headIdx{ -1 };
 uintptr_t g_exeBase = 0;
 
@@ -3061,11 +3062,31 @@ bool TrySetupDrawHideCtx(void* model, void* renderCtx, DrawHideCtx& ctx)
     }
 }
 
+void MaybeRebuildDirtyCpuMorph(void* self)
+{
+    if (!self || !g_origBuildCpuMorphVB)
+        return;
+    if (self != g_cpuMorphDirtyModel.load(std::memory_order_acquire))
+        return;
+    void* expected = self;
+    if (g_cpuMorphDirtyModel.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+        g_origBuildCpuMorphVB(self);
+        static unsigned long long s_lastRebuildLogMs = 0;
+        const unsigned long long now = GetTickCount64();
+        if (now - s_lastRebuildLogMs >= 2000) {
+            s_lastRebuildLogMs = now;
+            Log_Printf("HeadShadow: rebuilt CPU morph VB on head restore (model=%p)", self);
+        }
+    }
+}
+
 void __fastcall DrawModelHook(void* self, void* edxUnused, void* renderCtx)
 {
     if (!g_hideActive.load(std::memory_order_acquire)
         || self != g_hideModel.load(std::memory_order_relaxed)
         || !g_origModelDraw) {
+        if (!g_hideActive.load(std::memory_order_acquire))
+            MaybeRebuildDirtyCpuMorph(self);
         if (g_origModelDraw)
             g_origModelDraw(self, edxUnused, renderCtx);
         return;
@@ -3093,6 +3114,8 @@ bool __fastcall DrawBioModelHook(void* self, void* edxUnused, void* renderCtx, v
     if (!g_hideActive.load(std::memory_order_acquire)
         || self != g_hideModel.load(std::memory_order_relaxed)
         || !g_origBioModelDraw) {
+        if (!g_hideActive.load(std::memory_order_acquire))
+            MaybeRebuildDirtyCpuMorph(self);
         return g_origBioModelDraw ? g_origBioModelDraw(self, edxUnused, renderCtx, drawParams) : false;
     }
 
@@ -3283,9 +3306,14 @@ void RestoreCpuMorphJoints(const SavedJointMat saved[64], int count)
 
 void __stdcall BuildCpuMorphVBHook(void* model)
 {
-    if (!g_hideActive.load(std::memory_order_acquire)
+    const bool inCutscene = StereoTest_IsInTheatre() || FilterPatch_IsMoviePlaying()
+        || (FilterPatch_IsCinemaScopeActive() && CameraRigHook_InScriptedCamera());
+    if (inCutscene
+        || !g_hideActive.load(std::memory_order_acquire)
         || model != g_hideModel.load(std::memory_order_relaxed)
         || !g_origBuildCpuMorphVB) {
+        void* expected = model;
+        g_cpuMorphDirtyModel.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
         if (g_origBuildCpuMorphVB)
             g_origBuildCpuMorphVB(model);
         return;
@@ -3300,8 +3328,10 @@ void __stdcall BuildCpuMorphVBHook(void* model)
     int savedCount = 0;
     const bool collapsed = PrepareCpuMorphHeadCollapse(model, maskCopy, saved, &savedCount);
     g_origBuildCpuMorphVB(model);
-    if (collapsed)
+    if (collapsed) {
         RestoreCpuMorphJoints(saved, savedCount);
+        g_cpuMorphDirtyModel.store(model, std::memory_order_release);
+    }
 }
 
 void Install(uintptr_t moduleBase, bool sayIt)
