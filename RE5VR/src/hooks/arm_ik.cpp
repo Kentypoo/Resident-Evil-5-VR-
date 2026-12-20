@@ -6514,7 +6514,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     haveTrackedPole = Normalise3(trackedPoleWorld);
                 }
             }
-            if (!haveTrackedPole && haveUb && ub.hardwareTracked && ub.haveElbow[xrHand] && ub.haveShoulder[xrHand]) {
+            if (!haveTrackedPole && haveUb && ub.haveHardwareElbow[xrHand] && ub.haveShoulder[xrHand]) {
                 const float elRaw[3] = {
                     ub.elbowMeters[xrHand][0] - ub.shoulderMeters[xrHand][0],
                     ub.elbowMeters[xrHand][1] - ub.shoulderMeters[xrHand][1],

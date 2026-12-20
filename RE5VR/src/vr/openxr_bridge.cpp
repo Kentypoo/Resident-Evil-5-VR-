@@ -2560,6 +2560,8 @@ void XrSubmitOneFrame()
                         readJoint(XR_BODY_JOINT_RIGHT_ARM_UPPER_FB, nextUb.haveShoulder[1], nextUb.shoulderMeters[1]);
                         readJoint(XR_BODY_JOINT_LEFT_ARM_LOWER_FB, nextUb.haveElbow[0], nextUb.elbowMeters[0]);
                         readJoint(XR_BODY_JOINT_RIGHT_ARM_LOWER_FB, nextUb.haveElbow[1], nextUb.elbowMeters[1]);
+                        nextUb.haveHardwareElbow[0] = nextUb.haveElbow[0];
+                        nextUb.haveHardwareElbow[1] = nextUb.haveElbow[1];
                         readJoint(XR_BODY_JOINT_LEFT_HAND_WRIST_FB, nextUb.haveWrist[0], nextUb.wristMeters[0]);
                         readJoint(XR_BODY_JOINT_RIGHT_HAND_WRIST_FB, nextUb.haveWrist[1], nextUb.wristMeters[1]);
                     }
@@ -2595,6 +2597,13 @@ void XrSubmitOneFrame()
                     readViveTracker(kTrackerRightShoulder, nextUb.haveShoulder[1], nextUb.shoulderMeters[1]);
                     readViveTracker(kTrackerLeftElbow, nextUb.haveElbow[0], nextUb.elbowMeters[0]);
                     readViveTracker(kTrackerRightElbow, nextUb.haveElbow[1], nextUb.elbowMeters[1]);
+                    {
+                        XrHandPose tmpEl = {};
+                        if (XrInput_GetTrackerPose(kTrackerLeftElbow, tmpEl))
+                            nextUb.haveHardwareElbow[0] = true;
+                        if (XrInput_GetTrackerPose(kTrackerRightElbow, tmpEl))
+                            nextUb.haveHardwareElbow[1] = true;
+                    }
                     readViveTracker(kTrackerLeftFoot, nextUb.haveFoot[0], nextUb.footMeters[0], nullptr, nextUb.footRot[0]);
                     readViveTracker(kTrackerRightFoot, nextUb.haveFoot[1], nextUb.footMeters[1], nullptr, nextUb.footRot[1]);
                     readViveTracker(kTrackerLeftKnee, nextUb.haveKnee[0], nextUb.kneeMeters[0]);

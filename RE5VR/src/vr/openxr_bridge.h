@@ -130,6 +130,7 @@ struct XRBridgeUpperBodyPose {
     bool haveShoulder[2] = {};
     float shoulderMeters[2][3] = {}; // Left(0)/Right(1) shoulder (upper arm root) in g_xrLocalSpace
     bool haveElbow[2] = {};
+    bool haveHardwareElbow[2] = {}; // true ONLY from XR_FB_body_tracking or physical/emulated Vive Elbow Trackers
     float elbowMeters[2][3] = {};   // Left(0)/Right(1) elbow in g_xrLocalSpace
     bool haveWrist[2] = {};
     float wristMeters[2][3] = {};   // Left(0)/Right(1) wrist in g_xrLocalSpace
