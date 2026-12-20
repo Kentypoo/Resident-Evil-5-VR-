@@ -1008,6 +1008,7 @@ bool IsVrThirdPersonCameraOffsetActive()
 }
 std::atomic<bool> g_tpHeadAimingNow{ false };
 std::atomic<bool> g_scopedSniperAiming{ false };
+std::atomic<bool> g_inVehicleTurret{ false };
 std::atomic<float> g_tpHeadAimPitchVal{ 0.0f };
 std::atomic<unsigned long long> g_tpHeadAimPitchMs{ 0 };
 
@@ -2202,6 +2203,25 @@ bool IsActionSequenceName(const char* actName)
         || ContainsCaseInsensitive(actName, "qte")
         || ContainsCaseInsensitive(actName, "evact")
         || ContainsCaseInsensitive(actName, "plevent");
+}
+
+bool IsVehicleTurretActionName(const char* actName)
+{
+    if (!actName || !actName[0])
+        return false;
+    return ContainsCaseInsensitive(actName, "gunemp_")
+        || ContainsCaseInsensitive(actName, "boatair")
+        || ContainsCaseInsensitive(actName, "jeep")
+        || ContainsCaseInsensitive(actName, "humvee")
+        || ContainsCaseInsensitive(actName, "turret")
+        || ContainsCaseInsensitive(actName, "vehicle")
+        || ContainsCaseInsensitive(actName, "gatling")
+        || ContainsCaseInsensitive(actName, "truck")
+        || ContainsCaseInsensitive(actName, "car_")
+        || ContainsCaseInsensitive(actName, "pl_act_car")
+        || ContainsCaseInsensitive(actName, "s203")
+        || ContainsCaseInsensitive(actName, "s107")
+        || ContainsCaseInsensitive(actName, "mounted");
 }
 
 bool IsTraversalOrScriptedActionName(const char* actName)
@@ -5158,7 +5178,8 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
     // without turning Chris's body when the player turns their head.
     // Also yield while scoped with a sniper rifle so head-aiming owns Chris's azimuth 1:1 with zero deadzone.
     if (IsPlayerAttackedImpl(character) || inTraversalAnim || inCutsceneOrTheatre
-        || g_scopedSniperAiming.load(std::memory_order_relaxed)) {
+        || g_scopedSniperAiming.load(std::memory_order_relaxed)
+        || g_inVehicleTurret.load(std::memory_order_relaxed)) {
         s_lastTarget = theta;
         g_playspaceThetaDeg.store(s_heading, std::memory_order_relaxed);
         g_playspaceMs.store(nowMs, std::memory_order_relaxed);
@@ -5430,8 +5451,25 @@ void UpdateRoomscaleCapsuleImpl(unsigned char* character)
     }
 
     const bool hookQuietNow = (g_lastPlayerHeadMs != 0 && (nowHook - g_lastPlayerHeadMs >= kHookQuietMs));
+    const bool isVehicleAct = IsVehicleTurretActionName(actName);
+    const bool inNonPlayOverlay = StereoTest_IsInPauseScreen() || StereoTest_IsInTheatre()
+        || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying()
+        || CameraRigHook_IsDeathSequenceActive();
+    const bool vehicleTurretNow = g_enabled && g_vrActive.load(std::memory_order_relaxed)
+        && !inNonPlayOverlay && !isAttacked
+        && (isVehicleAct || (hookQuietNow && StereoTest_IsHudVisible() && !isTraversal && !isTp && !normalRecoverable));
+    {
+        static bool s_wasVehicleTurret = false;
+        g_inVehicleTurret.store(vehicleTurretNow, std::memory_order_release);
+        if (vehicleTurretNow != s_wasVehicleTurret) {
+            s_wasVehicleTurret = vehicleTurretNow;
+            Log_Printf("VehicleTurret: %s (act=%s, hookQuiet=%d)",
+                vehicleTurretNow ? "ACTIVE" : "inactive", actName[0] ? actName : "none", hookQuietNow ? 1 : 0);
+        }
+    }
     const bool inCutscene = StereoTest_IsInPauseScreen()
         || !g_keepCameraOnHead.load(std::memory_order_relaxed)
+        || hookQuietNow || isVehicleAct
         || isTraversal || isTp || isAttacked || (nowHook < s_postTraversalUntil)
         || CameraRigHook_IsDeathSequenceActive()
         || StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
@@ -8441,7 +8479,10 @@ void ViewRefused(const char* why);
 bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[3])
 {
     if (!g_enabled || !g_keepCameraOnHead.load(std::memory_order_relaxed) || !forward
-        || !outEye || CameraRigHook_IsCurrentPlayerInThirdPersonAction())
+        || !outEye || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        || g_inVehicleTurret.load(std::memory_order_acquire))
+        return false;
+    if (g_lastPlayerHeadMs != 0 && (GetTickCount64() - g_lastPlayerHeadMs) > 150ull)
         return false;
     if (!g_lastPlayerHead)
         return false;
@@ -8513,8 +8554,11 @@ void ViewRefused(const char* why)
 
 bool BuildHeadLockedView(void* self, float* out)
 {
-    if (!g_enabled || CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
-        ViewRefused(CameraRigHook_IsCurrentPlayerInThirdPersonAction() ? "3rd-person action active" : "first person is off");
+    if (!g_enabled || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        || g_inVehicleTurret.load(std::memory_order_acquire)
+        || (g_lastPlayerHeadMs != 0 && (GetTickCount64() - g_lastPlayerHeadMs) > 150ull)) {
+        ViewRefused(CameraRigHook_IsCurrentPlayerInThirdPersonAction() ? "3rd-person action active"
+            : (g_inVehicleTurret.load(std::memory_order_relaxed) ? "vehicle turret active" : "first person is off"));
         return false;
     }
     if (CameraRigHook_IsDeathSequenceActive()) {
@@ -14911,4 +14955,9 @@ bool CameraRigHook_IsThirdPersonHeadAiming()
 bool CameraRigHook_IsScopedSniperAiming()
 {
     return g_scopedSniperAiming.load(std::memory_order_acquire);
+}
+
+bool CameraRigHook_IsInVehicleTurret()
+{
+    return g_inVehicleTurret.load(std::memory_order_acquire);
 }

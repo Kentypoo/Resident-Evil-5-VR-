@@ -347,6 +347,7 @@ void CameraRigHook_ApplySettings(const CameraRigSettings& s);
 void CameraRigHook_SetFirstPerson(bool on);
 bool CameraRigHook_IsThirdPersonHeadAiming();
 bool CameraRigHook_IsScopedSniperAiming();
+bool CameraRigHook_IsInVehicleTurret();
 
 struct CameraRigStatus {
     int player = 0;             // 0 not identified yet, 1 Chris, 2 Sheva, 3 someone else

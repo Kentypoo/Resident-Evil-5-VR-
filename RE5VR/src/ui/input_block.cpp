@@ -611,10 +611,25 @@ DWORD WINAPI hkXInputGetCapabilities(DWORD index, DWORD flags, XINPUT_CAPABILITI
     return ERROR_SUCCESS;
 }
 
-// Rumble sent to a pad that isn't there. Saying it worked keeps a game from
-// deciding the pad went away.
+// Rumble sent to a pad that isn't there (or swallowed when VR motion
+// controllers are driving slot 0, so RE5's long dual-motor Xbox rumble never
+// leaks into VR controllers).
 DWORD WINAPI hkXInputSetState(DWORD index, XINPUT_VIBRATION* vibration)
 {
+    static bool s_clearedNativeRumble = false;
+    if (index == 0 && XrInput_GetSettings().enabled) {
+        XINPUT_GAMEPAD probe = {};
+        if (XrInput_GetPad(&probe)) {
+            if (!s_clearedNativeRumble) {
+                s_clearedNativeRumble = true;
+                XINPUT_VIBRATION zero = {};
+                oXInputSetState(0, &zero);
+            }
+            return ERROR_SUCCESS;
+        }
+    }
+    if (index == 0)
+        s_clearedNativeRumble = false;
     const DWORD r = oXInputSetState(index, vibration);
     if (r == ERROR_SUCCESS || index != 0)
         return r;

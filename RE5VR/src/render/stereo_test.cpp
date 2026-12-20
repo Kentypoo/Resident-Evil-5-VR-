@@ -241,6 +241,8 @@ unsigned long long g_cameraAwaySince = 0;
 unsigned g_hudDrawsThisFrame = 0;
 unsigned g_hudDrawsLastFrame = 0;
 unsigned long long g_hudGoneSince = 0;
+std::atomic<float> g_lastScopeZoom{ 1.0f };
+std::atomic<bool> g_resetFloorAlign{ false };
 // Hard cuts since the camera last left your body. A film is cut together; a
 // chest opening, a vault and a melee are each one continuous move.
 int g_cameraCuts = 0;
@@ -814,6 +816,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     if (!g_enabled || g_suppressed || g_inTheatre) {
         g_stereoPath = kStereoPathOff;
         g_haveLiveEyeFwd.store(false, std::memory_order_relaxed);
+        g_lastScopeZoom.store(1.0f, std::memory_order_relaxed);
         return false;
     }
 
@@ -844,6 +847,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     static bool s_frameTpNow = false;
     static bool s_frameDeathSeq = false;
     static bool s_frameScopedSniper = false;
+    static bool s_frameInVehicleTurret = false;
     if (g_presentCount != s_statePresentCount) {
         s_statePresentCount = g_presentCount;
         s_frameInCutscene = FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
@@ -851,11 +855,13 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         s_frameTpNow = (s_frameTpAction && !s_frameInCutscene) || !CameraRigHook_IsEnabled();
         s_frameDeathSeq = CameraRigHook_IsDeathSequenceActive();
         s_frameScopedSniper = CameraRigHook_IsScopedSniperAiming();
+        s_frameInVehicleTurret = CameraRigHook_IsInVehicleTurret();
     }
     const bool inCutscene = s_frameInCutscene;
     const bool tpNow = s_frameTpNow;
     const bool deathSeq = s_frameDeathSeq;
     const bool scopedSniper = s_frameScopedSniper;
+    const bool inVehicleTurret = s_frameInVehicleTurret;
     if (g_stereoCacheValid && g_stereoCachePresentCount == g_presentCount
         && g_stereoCacheEnabled == g_enabled && g_stereoCacheInTheatre == g_inTheatre
         && g_stereoCacheTp == tpNow && g_stereoCacheFrameFixes == g_frameFixes
@@ -894,6 +900,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     // asymmetric per-eye angles OpenXR reports every frame.
     CameraBasis baseBasis;
     DecomposeCameraMatrix(baseMatrix, baseBasis);
+    const CameraBasis origScopeBasis = baseBasis;
 
     // VR Horizon Leveling:
     // In VR, the virtual horizon must always remain strictly level with the physical world (Up = 0, 1, 0).
@@ -937,7 +944,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         if (g_presentCount != s_headingFrameCount) {
             s_headingFrameCount = g_presentCount;
             s_haveFrameHeading = CameraRigHook_GetPlayspaceYawDeg(&s_frameHeadingDeg);
-            if (inThirdPerson && (!s_wasInThirdPerson || CameraRigHook_IsThirdPersonHeadAiming())) {
+            if ((inThirdPerson || inVehicleTurret) && (!s_wasInThirdPerson || CameraRigHook_IsThirdPersonHeadAiming())) {
                 const float hxRaw = leftView.rotationDelta[6] + rightView.rotationDelta[6];
                 const float hzRaw = leftView.rotationDelta[8] + rightView.rotationDelta[8];
                 const float hLen = std::sqrt(hxRaw * hxRaw + hzRaw * hzRaw);
@@ -960,12 +967,12 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 yawMat.m[6] = hfx;
                 yawMat.m[8] = hfz;
                 s_tpEntryInvYaw = Mat3Transpose(yawMat);
-            } else if (!inThirdPerson) {
+            } else if (!inThirdPerson && !inVehicleTurret) {
                 s_tpEntryInvYaw = Mat3Identity();
             }
-            s_wasInThirdPerson = inThirdPerson;
+            s_wasInThirdPerson = inThirdPerson || inVehicleTurret;
         }
-        if (flatLen > 1e-4f && rgtLen > 1e-4f && s_haveFrameHeading && !inThirdPerson && !inCutscene && !deathSeq) {
+        if (flatLen > 1e-4f && rgtLen > 1e-4f && s_haveFrameHeading && !inThirdPerson && !inVehicleTurret && !inCutscene && !deathSeq) {
             constexpr float kPiF = 3.14159265358979f;
             const float want = (s_frameHeadingDeg - 90.0f) * kPiF / 180.0f;
             const float have = std::atan2(baseBasis.forward[0], baseBasis.forward[2]);
@@ -986,7 +993,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             baseBasis.right[0] = rgtSign * baseBasis.forward[2];
             baseBasis.right[1] = 0.0f;
             baseBasis.right[2] = -rgtSign * baseBasis.forward[0];
-        } else if (inThirdPerson) {
+        } else if (inThirdPerson || inVehicleTurret) {
             ApplyHeadRotation(baseBasis, s_tpEntryInvYaw);
         }
     }
@@ -1105,7 +1112,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         }
     }
     const bool tpAction = s_frameTpAction;
-    bool haveBodyEye = !tpAction && !inCutscene && !deathSeq && s_haveFrameBodyEye;
+    bool haveBodyEye = !tpAction && !inVehicleTurret && !inCutscene && !deathSeq && s_haveFrameBodyEye;
     float bodyEye[3] = { s_frameBodyEye[0], s_frameBodyEye[1], s_frameBodyEye[2] };
     float awayUnits = 0.0f;
     if (haveBodyEye) {
@@ -1427,11 +1434,13 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     const float scopeZoom = (scopedSniper && baseBasis.scaleY > 2.6f)
         ? std::clamp(baseBasis.scaleY / 2.0f, 1.5f, 10.0f)
         : 1.0f;
+    g_lastScopeZoom.store(scopeZoom, std::memory_order_relaxed);
+    const bool scopeZoomActive = scopeZoom > 1.01f;
     {
         static bool s_wasScopeZoom = false;
         static float s_lastLoggedScaleY = 0.0f;
         static ULONGLONG s_lastScopeLogMs = 0;
-        const bool isZooming = scopeZoom > 1.01f;
+        const bool isZooming = scopeZoomActive;
         const ULONGLONG nowScope = GetTickCount64();
         if ((isZooming && !s_wasScopeZoom)
             || (scopedSniper && std::fabs(baseBasis.scaleY - s_lastLoggedScaleY) >= 0.4f
@@ -1444,6 +1453,23 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     }
 
     auto buildEyeBasis = [&](const XRBridgeEyeView& view, bool leftEye) {
+        if (scopeZoomActive) {
+            // While actively zoomed through a sniper scope, lock each eye to RE5's
+            // exact scope camera position and bullet-ray basis (no body-eye offset,
+            // no extra head rotation, and no roomscale parallax) so the scope crosshair
+            // matches RE5's exact bullet ray pixel-for-pixel.
+            CameraBasis basis = origScopeBasis;
+            const float offset = (leftEye ? -g_halfSeparation : g_halfSeparation) / scopeZoom;
+            for (int i = 0; i < 3; ++i)
+                basis.camPos[i] += basis.right[i] * offset;
+            const float tanL = std::tan(view.angleLeft);
+            const float tanR = std::tan(view.angleRight);
+            const float tanU = std::tan(view.angleUp);
+            const float tanD = std::tan(view.angleDown);
+            basis.scaleX = ((2.0f / (tanR - tanL)) / g_fovWidenMultiplier) * scopeZoom;
+            basis.scaleY = ((2.0f / (tanU - tanD)) / g_fovWidenMultiplier) * scopeZoom;
+            return basis;
+        }
         CameraBasis basis = baseBasis;
         if (haveBodyEye) {
             std::memcpy(basis.camPos, bodyEye, sizeof(bodyEye));
@@ -1605,6 +1631,10 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 static bool s_haveCharStandingEye = false;
                 static float s_cachedFloorAlignCm = 0.0f;
                 if (leftEye) {
+                    if (g_resetFloorAlign.exchange(false, std::memory_order_acquire)) {
+                        s_everStoodInStage = false;
+                        s_cachedFloorAlignCm = 0.0f;
+                    }
                     if (VRBridge_IsStageSpace()) {
                         if (headMeters[1] >= 1.35f && headMeters[1] <= 2.25f)
                             s_everStoodInStage = true;
@@ -1624,7 +1654,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                                 }
                             }
                         }
-                        if (s_haveCharStandingEye) {
+                        if (s_haveCharStandingEye && ref[1] >= 1.40f) {
                             s_cachedFloorAlignCm = std::clamp(ref[1] * scale - s_charStandingEyeCm, -35.0f, 25.0f);
                         } else {
                             s_cachedFloorAlignCm = 0.0f;
@@ -1713,7 +1743,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                     basis.camPos[i] += eyeShiftWorld[i];
                 }
                 g_haveTpLean.store(false, std::memory_order_release);
-            } else if (tpActionShift || inCutscene || fbtCalibNow || (!capsuleLive && CameraRigHook_InScriptedCamera())) {
+            } else if (tpActionShift || inVehicleTurret || inCutscene || fbtCalibNow || (!capsuleLive && CameraRigHook_InScriptedCamera())) {
                 g_haveTpLean.store(false, std::memory_order_release);
                 if (CameraRigHook_IsCurrentPlayerAttacked()) {
                     // Preserve 6DOF freeze when grabbed, attacked, or knocked down so the
@@ -1728,7 +1758,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                     }
                     const float relDx = dx - g_pausedLeanRefDx;
                     const float relDy = (dy - g_pausedLeanRefDy)
-                        + ((fbtCalibNow && !tpActionShift && !inCutscene) ? floorAlignCm : 0.0f);
+                        + ((fbtCalibNow && !tpActionShift && !inVehicleTurret && !inCutscene) ? floorAlignCm : 0.0f);
                     const float relDz = dz - g_pausedLeanRefDz;
                     for (int i = 0; i < 3; ++i) {
                         eyeShiftWorld[i] = baseBasis.right[i] * relDx
@@ -2326,14 +2356,17 @@ HRESULT DrawHudPerEye(IDirect3DDevice9* pDevice, UINT primCount, DrawFn draw)
     const float halfW = vp.Width * 0.5f;
     const float hudW = halfW * g_hudScale;
     const float hudH = vp.Height * g_hudScale * 0.5f; // keeps the full frame's aspect
+    const bool scopeZoomActive = (g_lastScopeZoom.load(std::memory_order_relaxed) > 1.01f);
+    const float hudDist = scopeZoomActive ? 1000.0f : g_hudDistanceMeters;
 
     HRESULT hr = D3D_OK;
     for (int eye = 0; eye < 2; ++eye) {
         const float halfX0 = vp.X + (eye ? halfW : 0.0f);
         float tanOffX = 0.0f, tanOffY = 0.0f;
-        UpdateAndGetHudAngularOffset(views, haveViews, eye, tanOffX, tanOffY);
+        if (!scopeZoomActive)
+            UpdateAndGetHudAngularOffset(views, haveViews, eye, tanOffX, tanOffY);
         float centreX = 0.0f, centreY = 0.0f;
-        EyeCentreForDistance(views, haveViews, ipd, eye, g_hudDistanceMeters, static_cast<float>(vp.X),
+        EyeCentreForDistance(views, haveViews, ipd, eye, hudDist, static_cast<float>(vp.X),
             static_cast<float>(vp.Y), static_cast<float>(vp.Width), static_cast<float>(vp.Height), centreX, centreY,
             tanOffX, tanOffY);
 
@@ -4080,8 +4113,19 @@ void StereoTest_RecentreLean()
     g_leanReferenceSet = false;
     g_haveLeanWorld = false;
     g_pausedLeanAnchorSet = false;
+    g_resetFloorAlign.store(true, std::memory_order_release);
     std::memset(g_eyeShiftWorld, 0, sizeof(g_eyeShiftWorld));
     ReleaseSRWLockExclusive(&s_leanLock);
+}
+
+bool StereoTest_IsHudVisible()
+{
+    return g_hudDrawsLastFrame >= 1;
+}
+
+float StereoTest_GetScopeZoom()
+{
+    return g_lastScopeZoom.load(std::memory_order_relaxed);
 }
 
 bool StereoTest_IsEnabled()

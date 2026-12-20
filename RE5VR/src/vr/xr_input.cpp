@@ -193,6 +193,7 @@ struct PendingHaptic {
 SRWLOCK g_hapticLock = SRWLOCK_INIT;
 PendingHaptic g_pendingHaptic[2] = {};
 ULONGLONG g_hapticStopAtMs[2] = {};
+std::atomic<bool> g_questTouchActive{ false };
 XrInputSettings g_settings;
 XINPUT_GAMEPAD g_pad = {};
 ULONGLONG g_padMs = 0; // when the pad below was last filled in
@@ -838,6 +839,35 @@ bool IsActiveProfileSteamFrame()
     return false;
 }
 
+bool IsQuestTouchProfilePath(const char* path)
+{
+    return path && (strcmp(path, "/interaction_profiles/oculus/touch_controller") == 0
+        || strcmp(path, "/interaction_profiles/meta/touch_controller_plus") == 0
+        || strcmp(path, "/interaction_profiles/meta/touch_pro_controller") == 0);
+}
+
+bool IsActiveProfileQuestTouch()
+{
+    if (g_session == XR_NULL_HANDLE || g_instance == XR_NULL_HANDLE)
+        return false;
+    const XrPath hands[2] = { g_handPath[kRight], g_handPath[kLeft] };
+    for (XrPath hp : hands) {
+        if (hp == XR_NULL_PATH)
+            continue;
+        XrInteractionProfileState state = { XR_TYPE_INTERACTION_PROFILE_STATE };
+        if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(g_session, hp, &state))
+            && state.interactionProfile != XR_NULL_PATH) {
+            char profile[XR_MAX_PATH_LENGTH] = {};
+            uint32_t len = 0;
+            if (XR_SUCCEEDED(xrPathToString(g_instance, state.interactionProfile, XR_MAX_PATH_LENGTH, &len, profile))
+                && len > 0 && IsQuestTouchProfilePath(profile)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool IsActiveProfileIndex()
 {
     if (g_session == XR_NULL_HANDLE || g_instance == XR_NULL_HANDLE)
@@ -1314,12 +1344,14 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             info.action = g_haptic;
             info.subactionPath = g_handPath[i];
             if (todo[i].pending) {
+                if (g_hapticStopAtMs[i] != 0)
+                    xrStopHapticFeedback(session, &info);
                 XrHapticVibration v = { XR_TYPE_HAPTIC_VIBRATION };
                 v.amplitude = todo[i].amp;
                 v.duration = static_cast<XrDuration>(todo[i].sec * 1e9);
                 v.frequency = XR_FREQUENCY_UNSPECIFIED;
                 xrApplyHapticFeedback(session, &info, reinterpret_cast<const XrHapticBaseHeader*>(&v));
-                g_hapticStopAtMs[i] = nowHap + static_cast<ULONGLONG>(todo[i].sec * 1000.0f) + 15ull;
+                g_hapticStopAtMs[i] = nowHap + static_cast<ULONGLONG>(todo[i].sec * 1000.0f);
             } else if (g_hapticStopAtMs[i] != 0 && nowHap >= g_hapticStopAtMs[i]) {
                 xrStopHapticFeedback(session, &info);
                 g_hapticStopAtMs[i] = 0;
@@ -1357,13 +1389,17 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
 
     const bool isFrameController = g_frameControllerExt && IsActiveProfileSteamFrame();
     const bool isIndexController = IsActiveProfileIndex();
+    const bool isQuestTouch = !isFrameController && !isIndexController && IsActiveProfileQuestTouch();
+    if (hand[kLeft].anyActive || hand[kRight].anyActive)
+        g_questTouchActive.store(isQuestTouch, std::memory_order_release);
     const bool inActiveGameplay = CameraRigHook_IsRoomscaleCapsuleActive();
     static int s_lastControllerKind = -1;
-    const int curKind = isFrameController ? 1 : 0;
+    const int curKind = isFrameController ? 1 : (isQuestTouch ? 2 : 0);
     if (curKind != s_lastControllerKind && (hand[kLeft].anyActive || hand[kRight].anyActive)) {
         s_lastControllerKind = curKind;
         Log_Printf("XrInput: active controller profile -> %s",
-            isFrameController ? "Steam Frame (Xbox 360 layout)" : "Standard / Oculus Touch layout");
+            isFrameController ? "Steam Frame (Xbox 360 layout)"
+            : (isQuestTouch ? "Meta Quest Touch" : "Standard / OpenXR layout"));
     }
 
     // Two different questions, and they had one answer between them
@@ -1422,7 +1458,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         const ULONGLONG nowFireMs = GetTickCount64();
         if (firing && !s_wasFiring && (nowFireMs - s_lastFirePulseMs) >= 75ull) {
             s_lastFirePulseMs = nowFireMs;
-            XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.95f, 0.040f);
+            XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.95f, 0.025f);
         }
         s_wasFiring = firing;
         if (firing)
@@ -1598,6 +1634,9 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         case XrDpadMethod::LeftTrigger:
             dpadFromLook = (padLeft.trigger > 0.5f) && !(touchingLaserForSwitch && !gunIsLeft);
             break;
+        case XrDpadMethod::LeftTriggerLeftStick:
+            dpadFromMove = (padLeft.trigger > 0.5f) && !(touchingLaserForSwitch && !gunIsLeft);
+            break;
         case XrDpadMethod::RightThumbrest:
             dpadFromMove = padRight.thumbrest;
             break;
@@ -1667,10 +1706,11 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // than the game's camera - the game would turn the body, and the body is
     // the head's now - so it goes to the playspace heading and the game sees
     // none of it. Aiming gives it straight back.
-    CameraRigHook_SetLookTurn(bodyFollows ? lookX : 0.0f);
-    pad.sThumbRX = bodyFollows ? 0 : ToAxis(lookX);
-    // In Gamepad Mode (VR Third-Person), allow standard right-stick vertical look/aim alongside head aiming.
-    pad.sThumbRY = settings.gamepadMode ? ToAxis(lookY) : 0;
+    const bool inVehicleTurret = CameraRigHook_IsInVehicleTurret();
+    CameraRigHook_SetLookTurn((bodyFollows && !inVehicleTurret) ? lookX : 0.0f);
+    pad.sThumbRX = (bodyFollows && !inVehicleTurret) ? 0 : ToAxis(lookX);
+    // In Gamepad Mode (VR Third-Person) or mounted vehicle turrets, allow right-stick vertical look/aim.
+    pad.sThumbRY = (settings.gamepadMode || inVehicleTurret) ? ToAxis(lookY) : 0;
 
     // Where the gun hand points, for 3DOF aiming. Rotation only: the hand's
     // position in the room is deliberately ignored.
@@ -1687,10 +1727,13 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 location.pose.orientation.x, location.pose.orientation.y,
                 location.pose.orientation.z, location.pose.orientation.w);
             VRBridge_ApplyDashboardStageComp(nullptr, aimMat.m);
+            const float questWeaponYawDeg = isQuestTouch ? -4.0f : 0.0f;
             if (isGun) {
-                ApplyLocalYawRightDeg(aimMat.m, 4.0f);
+                ApplyLocalYawRightDeg(aimMat.m, 4.0f + questWeaponYawDeg);
                 ApplyLocalPitchDeg(aimMat.m, -17.0f);
                 ApplyLocalRollCwDeg(aimMat.m, -5.0f);
+            } else if (isQuestTouch) {
+                ApplyLocalYawRightDeg(aimMat.m, questWeaponYawDeg);
             }
             const float* f = aimMat.m + 6;
             const float flat = std::sqrt(f[0] * f[0] + f[2] * f[2]);
@@ -1752,10 +1795,15 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         handPose[i].ms = GetTickCount64();
     }
 
-    if (isGun && handPose[gunHand].tracked) {
-        ApplyLocalYawRightDeg(handPose[gunHand].rot, 4.0f);
-        ApplyLocalPitchDeg(handPose[gunHand].rot, -17.0f);
-        ApplyLocalRollCwDeg(handPose[gunHand].rot, -5.0f);
+    if (handPose[gunHand].tracked && (isGun || isQuestTouch)) {
+        const float questWeaponYawDeg = isQuestTouch ? -4.0f : 0.0f;
+        if (isGun) {
+            ApplyLocalYawRightDeg(handPose[gunHand].rot, 4.0f + questWeaponYawDeg);
+            ApplyLocalPitchDeg(handPose[gunHand].rot, -17.0f);
+            ApplyLocalRollCwDeg(handPose[gunHand].rot, -5.0f);
+        } else if (isQuestTouch) {
+            ApplyLocalYawRightDeg(handPose[gunHand].rot, questWeaponYawDeg);
+        }
         const float* f = handPose[gunHand].rot + 6;
         const float flat = std::sqrt(f[0] * f[0] + f[2] * f[2]);
         constexpr float kPi = 3.14159265358979f;
@@ -2640,7 +2688,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         enum Zone { kNone, kKnife, kSlotRight, kSlotLeft, kSlotUp, kSlotDown };
 
         static bool s_wasGrip = false;
-        static bool s_consumed = false; // this grip hold was a draw, so not an aim
+        static bool s_consumed = false; // knife draw/stow consumes grip until released
+        static ULONGLONG s_holsterAimDelayUntil = 0; // weapon draw delays aim briefly, then aims seamlessly
         static float s_bodyYaw = 0.0f;
         static bool s_haveYaw = false;
         static ULONGLONG s_pressUntil = 0;
@@ -2794,15 +2843,16 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             }
 
             if (settings.holsters && zone != kNone) {
-                // The press is CONSUMED. Otherwise every draw raises your
-                // weapon on the way out, because this grip is also aim.
-                s_consumed = true;
                 if (zone == kKnife) {
+                    // Knife draw/stow consumes this press until release so the knife isn't lowered next frame.
+                    s_consumed = true;
                     g_knifeLatched = !g_knifeLatched;
                     Log_Printf("Holster: knife %s", g_knifeLatched ? "out" : "away");
                 } else {
-                    // Drawing anything else puts the knife away, which is what
-                    // the character would do anyway.
+                    // Drawing anything else puts the knife away, and delays aim briefly during the equip tap
+                    // so holding grip smoothly aims/throws/shoots without releasing and re-squeezing grip.
+                    s_consumed = false;
+                    s_holsterAimDelayUntil = nowHol + 140ull;
                     g_knifeLatched = false;
                     s_pressButton = zone == kSlotRight ? XINPUT_GAMEPAD_DPAD_RIGHT
                         : zone == kSlotLeft            ? XINPUT_GAMEPAD_DPAD_LEFT
@@ -2821,9 +2871,11 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 g_knifeLatched = false;
             }
         }
-        if (!gripNow)
+        if (!gripNow) {
             s_consumed = false;
-        if (s_consumed)
+            s_holsterAimDelayUntil = 0;
+        }
+        if (s_consumed || nowHol < s_holsterAimDelayUntil)
             pad.bLeftTrigger = 0;
         if (nowHol < s_pressUntil)
             pad.wButtons |= s_pressButton;
@@ -4240,4 +4292,9 @@ bool XrInput_IsOffHandWorldGrabHeld()
         return false;
     const int offIdx = XrInput_GunHandIsLeft() ? 1 : 0;
     return g_gripNow[offIdx].load(std::memory_order_acquire) > 0.45f;
+}
+
+bool XrInput_IsQuestTouchActive()
+{
+    return g_questTouchActive.load(std::memory_order_acquire);
 }

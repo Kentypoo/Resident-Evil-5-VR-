@@ -508,6 +508,7 @@ void ApplySettings(const AllSettings& in)
     X("VR", "DisableGameMouse", xrInput.disableGameMouse)            \
     X("VR", "MotionControllers", xrInput.enabled)                    \
     X("VR", "MotionDpadMethod", xrInput.dpadMethod)                  \
+    X("VR", "QuestDpadDefaultApplied", xrInput.questDpadDefaultApplied) \
     X("VR", "MotionDeadzone", xrInput.deadzone)                      \
     X("VR", "SixDofArms", xrInput.armIk)                             \
     X("VR", "SixDofDrivesPose", xrInput.armIkWriteLocal)             \
@@ -2006,8 +2007,9 @@ void DrawVrTab(AllSettings& s, bool& changed)
             "Hold left stick in, right stick",
             "Right stick is always the d-pad",
             "No d-pad",
+            "Hold left trigger, left stick",
         };
-        changed |= ImGui::Combo("D-pad", &s.xrInput.dpadMethod, kDpadMethods, 5);
+        changed |= ImGui::Combo("D-pad", &s.xrInput.dpadMethod, kDpadMethods, 6);
         HelpMarker("A pad has a d-pad and a controller doesn't, so one stick stands in for it while you hold the "
                    "modifier. The thumbrest option only exists on Quest and Rift Touch controllers.");
         changed |= ImGui::SliderFloat("Stick deadzone", &s.xrInput.deadzone, 0.0f, 0.5f, "%.2f");
@@ -3757,6 +3759,23 @@ void Menu_OnPresent(IDirect3DDevice9* device)
             }
             Log_Printf("Menu: starting VR automatically (StartInVR=1)");
             VRBridge_RequestXrMode(true);
+        }
+    }
+
+    // One-time automatic Quest Touch default: set D-pad to "Hold left trigger, left stick"
+    // unless the user already chose a different custom D-pad mode.
+    if (XrInput_IsQuestTouchActive()) {
+        XrInputSettings xs = XrInput_GetSettings();
+        if (!xs.questDpadDefaultApplied) {
+            AllSettings s = CaptureSettings();
+            s.xrInput.questDpadDefaultApplied = true;
+            if (s.xrInput.dpadMethod == static_cast<int>(XrDpadMethod::LeftTrigger)) {
+                s.xrInput.dpadMethod = static_cast<int>(XrDpadMethod::LeftTriggerLeftStick);
+                Log_Printf("Menu: Quest Touch detected - defaulting D-pad to 'Hold left trigger, left stick'");
+            }
+            ApplySettings(s);
+            g_lastChangeMs = nowMs;
+            g_dirty = true;
         }
     }
 

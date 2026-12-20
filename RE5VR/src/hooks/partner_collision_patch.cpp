@@ -2904,7 +2904,13 @@ void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
                         skipRb, skipHandArm);
                     static ULONGLONG s_lastPulseMs[2] = {};
                     const ULONGLONG now = GetTickCount64();
+                    const ULONGLONG lastShotMs = XrInput_LastShotMs();
+                    const bool recentShot = (lastShotMs != 0 && (now - lastShotMs) < 250ull);
+                    const int gunCtrl = settings.swapHands ? (1 - geom.gunHandIdx) : geom.gunHandIdx;
                     for (int c = 0; c < 2; ++c) {
+                        const bool suppressOffHandBuzz = recentShot && !g_heldProp.active && (c != gunCtrl);
+                        if (suppressOffHandBuzz)
+                            continue;
                         if (breakPulse[c]) {
                             s_lastPulseMs[c] = now;
                             XrInput_Pulse(c, 0.90f, 0.08f);

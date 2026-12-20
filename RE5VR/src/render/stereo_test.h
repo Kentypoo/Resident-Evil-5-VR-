@@ -235,5 +235,7 @@ bool StereoTest_TheatreHeld();
 bool StereoTest_IsInTheatre();
 
 bool StereoTest_IsInPauseScreen();
+bool StereoTest_IsHudVisible();
+float StereoTest_GetScopeZoom();
 void StereoTest_SetPauseMenuHidden(bool hidden);
 bool StereoTest_IsPauseMenuHidden();

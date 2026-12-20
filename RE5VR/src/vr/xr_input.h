@@ -38,12 +38,14 @@ enum class XrDpadMethod {
     LeftStickClick,   // hold the left stick in, then the right stick
     RightStickAlways, // the right stick is always the d-pad, never the camera
     Off,
+    LeftTriggerLeftStick, // hold the left trigger, then the left stick
 };
 
 struct XrInputSettings {
     bool enabled = true;
     bool gamepadMode = false; // VR Third-Person: controllers act as a pure Xbox gamepad (no 6DOF hands/gestures)
     int dpadMethod = 0; // an XrDpadMethod, kept as an int so it stores in re5vr.ini
+    bool questDpadDefaultApplied = false; // auto-select LeftTriggerLeftStick once when Quest Touch is detected
     float deadzone = 0.15f; // stick centre to ignore, as a fraction of full tilt
     bool swapHands = false; // left-handed: the hands trade roles
     // The CHARACTER's handedness, which is a different fact from the player's
@@ -632,6 +634,7 @@ bool XrInput_GetPad(XINPUT_GAMEPAD* out);
 
 // One line for the menu's Status tab, e.g. "Touch controllers, both hands".
 void XrInput_DescribeStatus(char* out, size_t size);
+bool XrInput_IsQuestTouchActive();
 
 // Where the gun hand is pointing, in the VR reference space, degrees: yaw 0
 // straight ahead and growing to the left, pitch positive upward. False when

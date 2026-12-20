@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <intrin.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -814,11 +815,15 @@ extern "C" void __cdecl RenderViewBuilt(void* renderCtx)
             *reinterpret_cast<int*>(sRender + 0x17550) = 0; // force mLodOffset = 0 (highest quality LOD table)
         }
         float* pLodScale = reinterpret_cast<float*>(renderView + 0x1F0);
+        const float scopeZoom = std::clamp(StereoTest_GetScopeZoom(), 1.0f, 12.0f);
+        const float effProj22 = kVrMainEffectiveProj22 * scopeZoom;
         float vrLodScale = 0.0f;
-        if (ComputeLodScaleFromSRender(base, kVrMainEffectiveProj22, &vrLodScale)) {
+        if (ComputeLodScaleFromSRender(base, effProj22, &vrLodScale)) {
+            if (*pLodScale > 1e-6f && *pLodScale < 1e6f && *pLodScale < vrLodScale)
+                vrLodScale = *pLodScale;
             *pLodScale = vrLodScale;
         } else if (*pLodScale > 0.0f && *pLodScale < 1e6f) {
-            *pLodScale *= 0.08f;
+            *pLodScale *= (0.08f / scopeZoom);
             vrLodScale = *pLodScale;
         }
         if (isMainScene && vrLodScale > 0.0f && vrLodScale < 1e6f) {
@@ -859,10 +864,12 @@ extern "C" void __cdecl ShadowRecvPrepared(void* renderCtx)
         // receiver meshes use the exact same LOD 0 geometry as Z-prepass, eliminating black
         // LOD-mismatch Z-fighting triangles across floors, walls, and characters.
         float vrLodScale = 0.0f;
-        if (!ComputeLodScaleFromSRender(base, kVrMainEffectiveProj22, &vrLodScale)) {
+        const float scopeZoom = std::clamp(StereoTest_GetScopeZoom(), 1.0f, 12.0f);
+        const float effProj22 = kVrMainEffectiveProj22 * scopeZoom;
+        if (!ComputeLodScaleFromSRender(base, effProj22, &vrLodScale)) {
             vrLodScale = g_lastVrMainLodScale.load(std::memory_order_relaxed);
             if (!(vrLodScale > 0.0f && vrLodScale < 1e6f))
-                vrLodScale = 1.0f / (0.5f * kVrMainEffectiveProj22);
+                vrLodScale = 1.0f / (0.5f * effProj22);
         }
         *reinterpret_cast<float*>(renderView + 0x1F0) = vrLodScale;
 
