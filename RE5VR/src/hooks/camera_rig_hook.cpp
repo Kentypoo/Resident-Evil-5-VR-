@@ -13521,16 +13521,19 @@ void CameraRigHook_OnEndScene()
             const bool fbtCal = ArmIk_IsFbtCalibrating();
             const bool skelActive = ArmIk_IsPlayerSkeletonActive(60ull);
             const unsigned long long curBuildGen = ArmIk_GetPlayerSkeletonBuildGen();
+            const bool hookQuiet = CameraRigHook_InScriptedCamera();
+            const unsigned long long rsFallbackMs = hookQuiet ? 8ull : 25ull;
+            const unsigned long long ikFallbackMs = hookQuiet ? 6ull : 25ull;
             static unsigned long long s_lastPumpedRsGen = 0;
             if (skelActive && XrInput_GetSettings().roomStep && !fbtCal
                 && curBuildGen != 0 && curBuildGen != s_lastPumpedRsGen
-                && (nowEnd - g_rsHookTickMs.load(std::memory_order_relaxed) >= 8ull)) {
+                && (nowEnd - g_rsHookTickMs.load(std::memory_order_relaxed) >= rsFallbackMs)) {
                 UpdateRoomscaleCapsule(rsChar);
                 s_lastPumpedRsGen = curBuildGen;
             }
             if (skelActive && !fbtCal && curBuildGen != 0
                 && curBuildGen != g_lastPumpedBuildGen.load(std::memory_order_relaxed)
-                && (nowEnd - g_lastArmIkTickMs.load(std::memory_order_relaxed) >= 6ull)
+                && (nowEnd - g_lastArmIkTickMs.load(std::memory_order_relaxed) >= ikFallbackMs)
                 && TryAcquireSRWLockExclusive(&g_armIkPumpLock)) {
                 unsigned char* curJoints = nullptr;
                 const unsigned long long genNow = ArmIk_GetPlayerSkeletonBuildGen();

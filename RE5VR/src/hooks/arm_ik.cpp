@@ -17164,25 +17164,26 @@ void ArmIk_UntwistTorso()
     g_currentHipBack = hipBack;
     g_currentTorsoPitchRad = torsoPitchRad;
 
-    const float cp = std::cos(torsoPitchRad), sp = std::sin(torsoPitchRad);
+    const float charForward[3] = { -rDirZ, 0.0f, rDirX };
+    const bool applyVrShoulderAlign = !fbtMode && !fbtCalib && IsVrFirstPersonArmSpanAllowed();
+    float lookDownPitchRad = 0.0f;
+    if (applyVrShoulderAlign) {
+        XRBridgeEyeView lvLook = {}, rvLook = {};
+        if (VRBridge_GetEyeViews(lvLook, rvLook)) {
+            const float fwdYLook = (lvLook.rotationDelta[7] + rvLook.rotationDelta[7]) * 0.5f;
+            const float lookDownRaw = std::clamp((-fwdYLook - 0.40f) / 0.50f, 0.0f, 1.0f);
+            const float lookDownT = lookDownRaw * lookDownRaw * (3.0f - 2.0f * lookDownRaw);
+            lookDownPitchRad = lookDownT * (4.5f * 3.1415926535f / 180.0f);
+        }
+    }
+
+    const float chestPitchRad = torsoPitchRad - lookDownPitchRad;
+    const float cp = std::cos(chestPitchRad), sp = std::sin(chestPitchRad);
     float chestWantBasis[9] = {
         charBasis[0], charBasis[1], charBasis[2],
         charBasis[3] * cp + charBasis[6] * sp, charBasis[4] * cp + charBasis[7] * sp, charBasis[5] * cp + charBasis[8] * sp,
         charBasis[6] * cp - charBasis[3] * sp, charBasis[7] * cp - charBasis[4] * sp, charBasis[8] * cp - charBasis[5] * sp
     };
-
-    const float charForward[3] = { -rDirZ, 0.0f, rDirX };
-    const bool applyVrShoulderAlign = !fbtMode && !fbtCalib && IsVrFirstPersonArmSpanAllowed();
-    float lookDownBackCm = 0.0f;
-    if (applyVrShoulderAlign) {
-        XRBridgeEyeView lvLook = {}, rvLook = {};
-        if (VRBridge_GetEyeViews(lvLook, rvLook)) {
-            const float fwdYLook = (lvLook.rotationDelta[7] + rvLook.rotationDelta[7]) * 0.5f;
-            const float lookDownRaw = std::clamp((-fwdYLook - 0.20f) / 0.65f, 0.0f, 1.0f);
-            const float lookDownT = lookDownRaw * lookDownRaw * (3.0f - 2.0f * lookDownRaw);
-            lookDownBackCm = lookDownT * 4.0f;
-        }
-    }
 
     float pivotPos[3];
     if (JointWorldPos(g_body.joints, chestPivot, pivotPos)) {
@@ -17310,7 +17311,7 @@ void ArmIk_UntwistTorso()
             // capsule) so adding detachLocal can never double-shift or feedback-oscillate.
             const float modelX = curJ0Pos[0] - (charRight[0] * curRootL[0] + charForward[0] * curRootL[2]);
             const float modelZ = curJ0Pos[2] - (charRight[2] * curRootL[0] + charForward[2] * curRootL[2]);
-            constexpr float kVrBodyForwardAlignCm = 0.0f;
+            constexpr float kVrBodyForwardAlignCm = 3.8f;
             const float bodyAlignFwd = fbtMode ? 0.0f : kVrBodyForwardAlignCm;
             detachWorldX = (rsX + charForward[0] * bodyAlignFwd) - modelX;
             detachWorldZ = (rsZ + charForward[2] * bodyAlignFwd) - modelZ;
@@ -17429,8 +17430,8 @@ void ArmIk_UntwistTorso()
             }
 
             const bool applyVrShoulderLift = !fbtMode && !fbtCalib && IsVrFirstPersonArmSpanAllowed();
-            const float vrWaistLiftCm = applyVrShoulderLift ? 0.5f : 0.0f;
-            const float vrChestExtraLiftCm = applyVrShoulderLift ? 1.5f : 0.0f;
+            const float vrWaistLiftCm = applyVrShoulderLift ? 1.5f : 0.0f;
+            const float vrChestExtraLiftCm = applyVrShoulderLift ? 2.5f : 0.0f;
             if ((s_haveStandingWaist || useFbtPelvis) && s_lockWeight > 0.001f) {
                 float lockedWaistPos[3];
                 float waistBasis[9];
@@ -17542,8 +17543,8 @@ void ArmIk_UntwistTorso()
         float targetPivotPos[3];
         std::memcpy(targetPivotPos, pivotPos, sizeof(targetPivotPos));
         if (s_haveStandingChestRel && s_lockWeight > 0.001f) {
-            const float vrWaistLiftCm = applyVrShoulderAlign ? 0.5f : 0.0f;
-            const float vrChestExtraLiftCm = applyVrShoulderAlign ? 1.5f : 0.0f;
+            const float vrWaistLiftCm = applyVrShoulderAlign ? 1.5f : 0.0f;
+            const float vrChestExtraLiftCm = applyVrShoulderAlign ? 2.5f : 0.0f;
             const float torsoLen = s_standingChestRel[1] - s_standingWaistLocal[1] + vrChestExtraLiftCm;
             const float chestUp[3] = { chestWantBasis[3], chestWantBasis[4], chestWantBasis[5] };
             float lockedPivot[3];
@@ -17569,10 +17570,6 @@ void ArmIk_UntwistTorso()
             for (int k = 0; k < 3; ++k) {
                 targetPivotPos[k] = pivotPos[k] * (1.0f - s_lockWeight) + lockedPivot[k] * s_lockWeight;
             }
-        }
-        if (lookDownBackCm > 0.001f) {
-            targetPivotPos[0] -= charForward[0] * lookDownBackCm;
-            targetPivotPos[2] -= charForward[2] * lookDownBackCm;
         }
 
         float curChestT[9];
@@ -17682,25 +17679,6 @@ void ArmIk_UntwistTorso()
                     }
                 }
             }
-        }
-    }
-
-    // Keep shoulders/clavicles aligned forward & up independently of the chest so
-    // the arms stay lined up while the chest sits safely back out of downward view.
-    if (applyVrShoulderAlign && leftClav >= 0 && rightClav >= 0) {
-        const float clavFwdCm = 4.5f + lookDownBackCm * 0.85f;
-        const float clavUpCm = 2.5f;
-        const float clavShift[3] = {
-            charForward[0] * clavFwdCm,
-            clavUpCm,
-            charForward[2] * clavFwdCm
-        };
-        const int clavJoints[2] = { leftClav, rightClav };
-        static int s_clavSub[kMaxJoints];
-        for (int h = 0; h < 2; ++h) {
-            const int nSub = Subtree(s_parent, count, clavJoints[h], s_clavSub);
-            for (int i = 0; i < nSub; ++i)
-                TranslateJointWorld(g_body.joints, s_clavSub[i], clavShift);
         }
     }
 
