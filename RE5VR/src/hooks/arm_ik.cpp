@@ -4525,8 +4525,8 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             const float dx = pelvisWorldPos[0] - charPos[0];
             const float dz = pelvisWorldPos[2] - charPos[2];
             const float hLen = std::sqrt(dx * dx + dz * dz);
-            if (hLen > 45.0f) {
-                const float sc = 45.0f / hLen;
+            if (hLen > 58.0f) {
+                const float sc = 58.0f / hLen;
                 pelvisWorldPos[0] = charPos[0] + dx * sc;
                 pelvisWorldPos[2] = charPos[2] + dz * sc;
             }
@@ -17193,18 +17193,63 @@ void ArmIk_UntwistTorso()
         const float charRight[3] = { rDirX, 0.0f, rDirZ };
         const float charUp[3] = { 0.0f, 1.0f, 0.0f };
         const float fbtRight[3] = { -rDirX, 0.0f, -rDirZ };
+        const bool haveVrEyeAnchor = fbtMode && !fbtCalib && g_holsterBodyFrame.valid
+            && (nowMs - g_holsterBodyFrame.ms <= 120ull);
+        const float chestUpm = (g_fbtCal.fbtUpm > 10.0f) ? g_fbtCal.fbtUpm : 91.5f;
         float fbtAnchorEye[3] = {};
-        if (JointWorldPos(g_body.joints, g_body.head, fbtAnchorEye)) {
-            if (fbtMode && !fbtCalib && g_fbtCal.valid && g_fbtCal.chest.valid) {
-                float cFrame[9] = {}, cHeadXr[3] = {}, cCosY = 1.0f, cSinY = 0.0f;
+        bool haveFbtAnchorEye = false;
+        if (haveVrEyeAnchor) {
+            std::memcpy(fbtAnchorEye, g_holsterBodyFrame.eyeAnchor, sizeof(fbtAnchorEye));
+            haveFbtAnchorEye = true;
+        } else {
+            haveFbtAnchorEye = JointWorldPos(g_body.joints, g_body.head, fbtAnchorEye);
+        }
+        bool haveFbtNeckTarget = false;
+        float fbtNeckTargetW[3] = {};
+        bool haveFbtChestTrackerRot = false;
+        float fbtChestTrackerRot[9] = {};
+        if (fbtMode && !fbtCalib && haveFbtAnchorEye) {
+            // Compute player's real C7/T1 neck base directly beneath the live VR headset eye anchor
+            // (zero circular self-reference against Chris's animated/shifted head joint).
+            float cFrame[9] = {}, cHeadXr[3] = {}, cCosY = 1.0f, cSinY = 0.0f;
+            const bool haveRoomB = FbtComputeRoomBasis(charForward, cFrame, cHeadXr, &cCosY, &cSinY);
+            XRBridgeEyeView lvN = {}, rvN = {};
+            float neckOffR = 0.0f, neckOffU = -0.14f, neckOffF = -0.09f;
+            if (VRBridge_GetEyeViews(lvN, rvN)) {
+                const float huR = (lvN.rotationDelta[3] + rvN.rotationDelta[3]) * 0.5f;
+                const float huU = (lvN.rotationDelta[4] + rvN.rotationDelta[4]) * 0.5f;
+                const float huF = (lvN.rotationDelta[5] + rvN.rotationDelta[5]) * 0.5f;
+                const float hfR = (lvN.rotationDelta[6] + rvN.rotationDelta[6]) * 0.5f;
+                const float hfU = (lvN.rotationDelta[7] + rvN.rotationDelta[7]) * 0.5f;
+                const float hfF = (lvN.rotationDelta[8] + rvN.rotationDelta[8]) * 0.5f;
+                const float refOffR = -(hfR * 0.09f + huR * 0.14f);
+                const float refOffU = -(hfU * 0.09f + huU * 0.14f);
+                const float refOffF = -(hfF * 0.09f + huF * 0.14f);
+                if (haveRoomB) {
+                    neckOffR = refOffR * cCosY - refOffF * cSinY;
+                    neckOffU = refOffU;
+                    neckOffF = refOffR * cSinY + refOffF * cCosY;
+                } else {
+                    neckOffR = refOffR;
+                    neckOffU = refOffU;
+                    neckOffF = refOffF;
+                }
+            }
+            for (int k = 0; k < 3; ++k) {
+                fbtNeckTargetW[k] = fbtAnchorEye[k]
+                    + (fbtRight[k] * neckOffR + charUp[k] * neckOffU + charForward[k] * neckOffF) * chestUpm;
+            }
+            haveFbtNeckTarget = true;
+
+            if (haveRoomB && g_fbtCal.valid && g_fbtCal.chest.valid) {
                 float cPosW[3] = {}, cRotW[9] = {};
                 bool cHaveRot = false;
-                const float chestUpm = (g_fbtCal.fbtUpm > 10.0f) ? g_fbtCal.fbtUpm : 91.5f;
-                if (FbtComputeRoomBasis(charForward, cFrame, cHeadXr, &cCosY, &cSinY)
-                    && FbtGetLiveTrackerWorld(kTrackerChest, cFrame, cHeadXr, cCosY, cSinY,
+                if (FbtGetLiveTrackerWorld(kTrackerChest, cFrame, cHeadXr, cCosY, cSinY,
                         fbtRight, charUp, charForward, fbtAnchorEye, chestUpm, cPosW, cRotW, &cHaveRot)
                     && cHaveRot) {
-                    FbtApplyBoneCalibRot(g_fbtCal.chest, cRotW, chestWantBasis);
+                    FbtApplyBoneCalibRot(g_fbtCal.chest, cRotW, fbtChestTrackerRot);
+                    std::memcpy(chestWantBasis, fbtChestTrackerRot, sizeof(chestWantBasis));
+                    haveFbtChestTrackerRot = true;
                 }
             }
         }
@@ -17509,23 +17554,114 @@ void ArmIk_UntwistTorso()
             ReleaseJointPose(g_body.joints, 1);
         }
 
-        // Lock all spine joints between pelvis (Joint 1) and chestPivot (e.g. Joint 2) to chestWantBasis:
-        for (int spIdx = s_parent[chestPivot]; spIdx > 1 && spIdx < count; spIdx = s_parent[spIdx]) {
-            float spM[16];
-            if (TryRead(spM, g_body.joints + spIdx * kJointStride + kOffJointWorldMatrix, sizeof(spM))) {
-                spM[0] = chestWantBasis[0]; spM[1] = chestWantBasis[1]; spM[2] = chestWantBasis[2];
-                spM[4] = chestWantBasis[3]; spM[5] = chestWantBasis[4]; spM[6] = chestWantBasis[5];
-                spM[8] = chestWantBasis[6]; spM[9] = chestWantBasis[7]; spM[10] = chestWantBasis[8];
-                TryWrite(g_body.joints + spIdx * kJointStride + kOffJointWorldMatrix, spM, sizeof(spM));
+        // Neck-anchored FBT spine orientation:
+        // Blend chestWantBasis's Up axis toward the live pelvis -> headset-neck chord so:
+        //   - bending over to touch your toes arches the back deeply (even if chest tracker lags)
+        //   - thrusting your pelvis way forward leans the spine backward while keeping the neck
+        //     locked straight under your headset instead of pushing the torso out in front of you.
+        float fbtNeckToChestLen = 16.0f;
+        if (fbtMode && !fbtCalib && haveFbtNeckTarget) {
+            const int rawNeckIdx = (g_body.head >= 0 && g_body.head < count) ? s_parent[g_body.head] : -1;
+            float nTmp[3], cTmp[3];
+            if (rawNeckIdx >= 0 && rawNeckIdx < count && rawNeckIdx != chestPivot
+                && JointWorldPos(g_body.joints, rawNeckIdx, nTmp)
+                && JointWorldPos(g_body.joints, chestPivot, cTmp)) {
+                const float dNC = std::sqrt((nTmp[0] - cTmp[0]) * (nTmp[0] - cTmp[0])
+                    + (nTmp[1] - cTmp[1]) * (nTmp[1] - cTmp[1])
+                    + (nTmp[2] - cTmp[2]) * (nTmp[2] - cTmp[2]));
+                if (dNC > 8.0f && dNC < 26.0f)
+                    fbtNeckToChestLen = dNC;
             }
-            if (settings.armIkWriteLocal) {
-                const int prevSolvingBody = g_solvingBody;
-                unsigned char* const prevSolvingJoints = g_solvingJoints;
-                g_solvingBody = kPlayerBody;
-                g_solvingJoints = g_body.joints;
-                WriteLocalRotation(g_body.joints, spIdx, chestWantBasis, chestWantBasis);
-                g_solvingBody = prevSolvingBody;
-                g_solvingJoints = prevSolvingJoints;
+            if (useFbtPelvis && haveActiveWaistPos) {
+                float chord[3] = {
+                    fbtNeckTargetW[0] - activeWaistPos[0],
+                    fbtNeckTargetW[1] - activeWaistPos[1],
+                    fbtNeckTargetW[2] - activeWaistPos[2]
+                };
+                if (Normalise3(chord)) {
+                    float targetUp[3] = { chord[0], chord[1], chord[2] };
+                    if (haveFbtChestTrackerRot) {
+                        for (int k = 0; k < 3; ++k)
+                            targetUp[k] = fbtChestTrackerRot[3 + k] * 0.35f + chord[k] * 0.65f;
+                        if (!Normalise3(targetUp))
+                            std::memcpy(targetUp, chord, sizeof(targetUp));
+                    }
+                    const float curUp[3] = { chestWantBasis[3], chestWantBasis[4], chestWantBasis[5] };
+                    const Rot3 rSwing = RotBetween(curUp, targetUp);
+                    for (int r = 0; r < 3; ++r) {
+                        float rowIn[3] = { chestWantBasis[r * 3], chestWantBasis[r * 3 + 1], chestWantBasis[r * 3 + 2] };
+                        float rowOut[3];
+                        RotApply(rSwing, rowIn, rowOut);
+                        chestWantBasis[r * 3] = rowOut[0];
+                        chestWantBasis[r * 3 + 1] = rowOut[1];
+                        chestWantBasis[r * 3 + 2] = rowOut[2];
+                    }
+                }
+            }
+        }
+
+        // Distribute spinal curve smoothly from pelvis (Joint 1) up to chestPivot:
+        // Previously wrote WriteLocalRotation(spIdx, chestWantBasis, chestWantBasis) which stored
+        // IDENTITY as the local rotation and flattened the back into a stiff board on rebuild.
+        int spineChain[16] = {};
+        int spineChainLen = 0;
+        for (int spIdx = s_parent[chestPivot]; spIdx > 1 && spIdx < count && spineChainLen < 16; spIdx = s_parent[spIdx])
+            spineChain[spineChainLen++] = spIdx;
+        // Reverse into bottom-to-top order (pelvis child -> ... -> parent of chestPivot)
+        for (int a = 0, b = spineChainLen - 1; a < b; ++a, --b)
+            std::swap(spineChain[a], spineChain[b]);
+
+        if (fbtMode && !fbtCalib && useFbtPelvis && spineChainLen > 0) {
+            float waistT[9], relSpine[9], spAxis[3] = {};
+            float spAngle = 0.0f;
+            Transpose3(g_fbtLivePelvisRot, waistT);
+            Mul3(waistT, chestWantBasis, relSpine);
+            HeadExtractAxisAngle(relSpine, spAxis, &spAngle);
+            float prevBasis[9];
+            std::memcpy(prevBasis, g_fbtLivePelvisRot, sizeof(prevBasis));
+            for (int si = 0; si < spineChainLen; ++si) {
+                const int spIdx = spineChain[si];
+                const float frac = static_cast<float>(si + 1) / static_cast<float>(spineChainLen + 1);
+                float rFrac[9], spBasis[9];
+                HeadFromAxisAngle(spAxis, spAngle * frac, rFrac);
+                Mul3(g_fbtLivePelvisRot, rFrac, spBasis);
+                float spM[16];
+                if (TryRead(spM, g_body.joints + spIdx * kJointStride + kOffJointWorldMatrix, sizeof(spM))) {
+                    spM[0] = spBasis[0]; spM[1] = spBasis[1]; spM[2] = spBasis[2];
+                    spM[4] = spBasis[3]; spM[5] = spBasis[4]; spM[6] = spBasis[5];
+                    spM[8] = spBasis[6]; spM[9] = spBasis[7]; spM[10] = spBasis[8];
+                    TryWrite(g_body.joints + spIdx * kJointStride + kOffJointWorldMatrix, spM, sizeof(spM));
+                }
+                if (settings.armIkWriteLocal) {
+                    const int prevSolvingBody = g_solvingBody;
+                    unsigned char* const prevSolvingJoints = g_solvingJoints;
+                    g_solvingBody = kPlayerBody;
+                    g_solvingJoints = g_body.joints;
+                    WriteLocalRotation(g_body.joints, spIdx, spBasis, prevBasis);
+                    g_solvingBody = prevSolvingBody;
+                    g_solvingJoints = prevSolvingJoints;
+                }
+                std::memcpy(prevBasis, spBasis, sizeof(prevBasis));
+            }
+        } else {
+            for (int si = 0; si < spineChainLen; ++si) {
+                const int spIdx = spineChain[si];
+                float spM[16];
+                if (TryRead(spM, g_body.joints + spIdx * kJointStride + kOffJointWorldMatrix, sizeof(spM))) {
+                    spM[0] = chestWantBasis[0]; spM[1] = chestWantBasis[1]; spM[2] = chestWantBasis[2];
+                    spM[4] = chestWantBasis[3]; spM[5] = chestWantBasis[4]; spM[6] = chestWantBasis[5];
+                    spM[8] = chestWantBasis[6]; spM[9] = chestWantBasis[7]; spM[10] = chestWantBasis[8];
+                    TryWrite(g_body.joints + spIdx * kJointStride + kOffJointWorldMatrix, spM, sizeof(spM));
+                }
+                if (settings.armIkWriteLocal) {
+                    const int prevSolvingBody = g_solvingBody;
+                    unsigned char* const prevSolvingJoints = g_solvingJoints;
+                    g_solvingBody = kPlayerBody;
+                    g_solvingJoints = g_body.joints;
+                    WriteLocalRotation(g_body.joints, spIdx, chestWantBasis, chestWantBasis);
+                    g_solvingBody = prevSolvingBody;
+                    g_solvingJoints = prevSolvingJoints;
+                }
             }
         }
 
@@ -17551,13 +17687,19 @@ void ArmIk_UntwistTorso()
 
         float targetPivotPos[3];
         std::memcpy(targetPivotPos, pivotPos, sizeof(targetPivotPos));
-        if (s_haveStandingChestRel && s_lockWeight > 0.001f) {
+        if ((s_haveStandingChestRel || (fbtMode && !fbtCalib && haveFbtNeckTarget)) && s_lockWeight > 0.001f) {
             const float vrWaistLiftCm = 0.0f;
             const float vrChestExtraLiftCm = 0.0f;
             const float torsoLen = s_standingChestRel[1] - s_standingWaistLocal[1] + vrChestExtraLiftCm;
             const float chestUp[3] = { chestWantBasis[3], chestWantBasis[4], chestWantBasis[5] };
             float lockedPivot[3];
-            if (useFbtPelvis && haveActiveWaistPos && torsoLen > 10.0f && torsoLen < 80.0f) {
+            if (fbtMode && !fbtCalib && haveFbtNeckTarget) {
+                // Anchor the top of the chest directly beneath the player's real headset neck base
+                // so the neck can NEVER detach from the head or push Chris's headless body forward
+                // in front of you when bringing the pelvis forward or bending over to touch your toes.
+                for (int k = 0; k < 3; ++k)
+                    lockedPivot[k] = fbtNeckTargetW[k] - chestUp[k] * fbtNeckToChestLen;
+            } else if (useFbtPelvis && haveActiveWaistPos && torsoLen > 10.0f && torsoLen < 80.0f) {
                 for (int k = 0; k < 3; ++k)
                     lockedPivot[k] = activeWaistPos[k] + chestUp[k] * torsoLen;
             } else if (s_haveStandingWaist && torsoLen > 10.0f && torsoLen < 80.0f) {
