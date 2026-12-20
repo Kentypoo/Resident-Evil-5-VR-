@@ -17316,6 +17316,12 @@ void ArmIk_UntwistTorso()
             const float modelZ = curJ0Pos[2] - (charRight[2] * curRootL[0] + charForward[2] * curRootL[2]);
             constexpr float kVrBodyForwardAlignCm = 7.6f; // +1.5 in (3.8 cm) forward from prior 3.8 cm
             const float bodyAlignFwd = fbtMode ? 0.0f : (kVrBodyForwardAlignCm - lookDownBackCm);
+            // Compute pure Havok/wall roomscale separation WITHOUT bodyAlignFwd so the
+            // permanent VR 1P chest forward offset never tricks SolveLowerBody into
+            // thinking the player is detached and overriding normal walking legs!
+            const float rawDetachX = rsX - modelX;
+            const float rawDetachZ = rsZ - modelZ;
+            const float rawDetachLen = std::sqrt(rawDetachX * rawDetachX + rawDetachZ * rawDetachZ);
             detachWorldX = (rsX + charForward[0] * bodyAlignFwd) - modelX;
             detachWorldZ = (rsZ + charForward[2] * bodyAlignFwd) - modelZ;
             const float dLen = std::sqrt(detachWorldX * detachWorldX + detachWorldZ * detachWorldZ);
@@ -17332,18 +17338,19 @@ void ArmIk_UntwistTorso()
             g_clampedCharWorldXZ[0] = charPos[0];
             g_clampedCharWorldXZ[1] = charPos[2];
             g_haveClampedCharWorldXZ = true;
+            g_roomscaleDetached = g_roomscaleDetached ? (rawDetachLen > 1.5f) : (rawDetachLen > 3.0f);
+        } else {
+            g_roomscaleDetached = false;
         }
         const float detachLen = std::sqrt(detachWorldX * detachWorldX + detachWorldZ * detachWorldZ);
-        const bool prevDetached = g_roomscaleDetached;
-        const bool roomscaleDetached = prevDetached ? (detachLen > 1.5f) : (detachLen > 3.0f);
-        g_roomscaleDetached = roomscaleDetached;
+        const bool roomscaleDetached = g_roomscaleDetached;
         const float detachLocalX = detachWorldX * charRight[0] + detachWorldZ * charRight[2];
         const float detachLocalZ = detachWorldX * charForward[0] + detachWorldZ * charForward[2];
 
         const bool wantDuckRoot = (duckDrop > 0.5f || inPickupAct) && g_lowerBody.valid && g_lowerBody.haveStandingRoot;
         const bool wantDetachRoot = (detachLen > 0.5f) && g_lowerBody.haveStandingRoot;
         g_detachRootActive = wantDetachRoot;
-        g_suppressFootAdjust.store(wantDetachRoot || roomscaleDetached || wantDuckRoot || g_lowerBodyDriven, std::memory_order_relaxed);
+        g_suppressFootAdjust.store(roomscaleDetached || wantDuckRoot || g_lowerBodyDriven, std::memory_order_relaxed);
         if (wantDuckRoot || wantDetachRoot) {
             const float hipBackUse = wantDuckRoot ? effHipBack : 0.0f;
             const float rootY = wantDuckRoot ? (g_lowerBody.standingRootY - effHipDrop)
