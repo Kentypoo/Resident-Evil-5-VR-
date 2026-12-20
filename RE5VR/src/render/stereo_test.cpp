@@ -303,6 +303,8 @@ UINT g_backBufferHeight = 0;
 bool g_rt0ScreenShapedValid = false;
 bool g_rt0IsScreenShaped = true;
 bool g_rt0CachedMonoSmall = true;
+UINT g_rt0Width = 0;
+UINT g_rt0Height = 0;
 bool g_haveCachedViewport = false;
 D3DVIEWPORT9 g_cachedViewport = {};
 
@@ -324,6 +326,9 @@ bool g_stereoCacheTp = false;
 bool g_stereoCacheFrameFixes = false;
 bool g_stereoCacheResult = false;
 int g_stereoCachePath = kStereoPathOff;
+D3DVIEWPORT9 g_stereoCacheVp = {};
+UINT g_stereoCacheRt0W = 0;
+UINT g_stereoCacheRt0H = 0;
 
 // What the draw hooks did with each draw, logged every 5 s while in VR.
 struct DrawCensus {
@@ -740,6 +745,8 @@ bool ComputeRenderTargetScreenShaped(IDirect3DSurface9* rt)
     D3DSURFACE_DESC d = {};
     if (FAILED(rt->GetDesc(&d)) || !d.Width || !d.Height)
         return true;
+    g_rt0Width = d.Width;
+    g_rt0Height = d.Height;
     if (g_monoSmallTargets.load(std::memory_order_relaxed)) {
         const bool fullSize = d.Width * 10 >= g_backBufferWidth * 9 && d.Height * 10 >= g_backBufferHeight * 9;
         if (!fullSize) {
@@ -862,9 +869,18 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     const bool deathSeq = s_frameDeathSeq;
     const bool scopedSniper = s_frameScopedSniper;
     const bool inVehicleTurret = s_frameInVehicleTurret;
+    if (!g_haveCachedViewport && SUCCEEDED(pDevice->GetViewport(&g_cachedViewport)))
+        g_haveCachedViewport = true;
+    const UINT rtW = g_rt0Width ? g_rt0Width : g_backBufferWidth;
+    const UINT rtH = g_rt0Height ? g_rt0Height : g_backBufferHeight;
+    const D3DVIEWPORT9& vpNow = g_cachedViewport;
+    const bool haveVpNow = g_haveCachedViewport && rtW > 0 && rtH > 0 && vpNow.Width > 0 && vpNow.Height > 0;
     if (g_stereoCacheValid && g_stereoCachePresentCount == g_presentCount
         && g_stereoCacheEnabled == g_enabled && g_stereoCacheInTheatre == g_inTheatre
         && g_stereoCacheTp == tpNow && g_stereoCacheFrameFixes == g_frameFixes
+        && (!haveVpNow || (g_stereoCacheVp.X == vpNow.X && g_stereoCacheVp.Y == vpNow.Y
+            && g_stereoCacheVp.Width == vpNow.Width && g_stereoCacheVp.Height == vpNow.Height))
+        && g_stereoCacheRt0W == rtW && g_stereoCacheRt0H == rtH
         && std::memcmp(g_stereoCacheBaseMatrix, baseMatrix, sizeof(baseMatrix)) == 0) {
         std::memcpy(ctx.leftMatrix, g_stereoCacheLeftMatrix, sizeof(ctx.leftMatrix));
         std::memcpy(ctx.rightMatrix, g_stereoCacheRightMatrix, sizeof(ctx.rightMatrix));
@@ -2033,6 +2049,59 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     FitEyeFovToViewportHalf(ctx.leftMatrix, true);
     FitEyeFovToViewportHalf(ctx.rightMatrix, false);
 
+    // Compensate letterboxed/pillarboxed sub-RT viewports (e.g. Chapter 3-1 boat cutscene)
+    // so the 3D scene keeps true HMD angular proportions instead of stretching horizontally.
+    if (haveVpNow) {
+        static bool s_wasInCutsceneLog = false;
+        if (inCutscene && !s_wasInCutsceneLog) {
+            Log_Printf("StereoTest: 3D cutscene viewport vp=(%lu,%lu %lux%lu) rt0=%ux%u bb=%ux%u baseScale=(%.3f,%.3f)",
+                static_cast<unsigned long>(vpNow.X), static_cast<unsigned long>(vpNow.Y),
+                static_cast<unsigned long>(vpNow.Width), static_cast<unsigned long>(vpNow.Height),
+                rtW, rtH, g_backBufferWidth, g_backBufferHeight, baseBasis.scaleX, baseBasis.scaleY);
+        }
+        s_wasInCutsceneLog = inCutscene;
+
+        const bool subY = (vpNow.Height != rtH || vpNow.Y != 0);
+        const bool subX = (vpNow.Width != rtW || vpNow.X != 0);
+        if (subY) {
+            const float fRtH = static_cast<float>(rtH);
+            const float fVpH = static_cast<float>(vpNow.Height);
+            const float fVpY = static_cast<float>(vpNow.Y);
+            const float sy = fRtH / fVpH;
+            const float oy = (fVpH + 2.0f * fVpY - fRtH) / fVpH;
+            for (int i = 0; i < 4; ++i) {
+                ctx.leftMatrix[4 + i] = ctx.leftMatrix[4 + i] * sy + oy * ctx.leftMatrix[12 + i];
+                ctx.rightMatrix[4 + i] = ctx.rightMatrix[4 + i] * sy + oy * ctx.rightMatrix[12 + i];
+            }
+        }
+        if (subX) {
+            const float fRtW = static_cast<float>(rtW);
+            const float fVpW = static_cast<float>(vpNow.Width);
+            const float fVpX = static_cast<float>(vpNow.X);
+            const float sx = fRtW / fVpW;
+            const float ox = (fRtW - fVpW - 2.0f * fVpX) / fVpW;
+            for (int i = 0; i < 4; ++i) {
+                ctx.leftMatrix[i] = ctx.leftMatrix[i] * sx + ox * ctx.leftMatrix[12 + i];
+                ctx.rightMatrix[i] = ctx.rightMatrix[i] * sx + ox * ctx.rightMatrix[12 + i];
+            }
+        }
+        if (subX || subY) {
+            static D3DVIEWPORT9 s_lastSubVp = {};
+            static UINT s_lastSubRtW = 0, s_lastSubRtH = 0;
+            if (s_lastSubVp.X != vpNow.X || s_lastSubVp.Y != vpNow.Y
+                || s_lastSubVp.Width != vpNow.Width || s_lastSubVp.Height != vpNow.Height
+                || s_lastSubRtW != rtW || s_lastSubRtH != rtH) {
+                s_lastSubVp = vpNow;
+                s_lastSubRtW = rtW;
+                s_lastSubRtH = rtH;
+                Log_Printf("StereoTest: compensated sub-RT viewport vp=(%lu,%lu %lux%lu) in rt0=%ux%u (inCutscene=%d)",
+                    static_cast<unsigned long>(vpNow.X), static_cast<unsigned long>(vpNow.Y),
+                    static_cast<unsigned long>(vpNow.Width), static_cast<unsigned long>(vpNow.Height),
+                    rtW, rtH, inCutscene ? 1 : 0);
+            }
+        }
+    }
+
     // Log the real per-eye angles once - these have never actually been
     // looked at, and the gap between the two eyes' frustum centres is the
     // exact convergence error the correction above removes.
@@ -2078,6 +2147,9 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     g_stereoCacheFrameFixes = g_frameFixes;
     g_stereoCacheResult = true;
     g_stereoCachePath = kStereoPathCamera;
+    g_stereoCacheVp = haveVpNow ? vpNow : D3DVIEWPORT9{};
+    g_stereoCacheRt0W = rtW;
+    g_stereoCacheRt0H = rtH;
     g_stereoCacheValid = true;
     if (g_backBufferWidth > 0 && g_backBufferHeight > 0
         && (!g_sceneDepthSurface || g_sceneDepthPresentCount != g_presentCount)) {
@@ -2114,17 +2186,21 @@ void SetEyeState(IDirect3DDevice9* pDevice, const StereoDrawContext& ctx, bool l
             g_haveCachedViewport = true;
     }
     const D3DVIEWPORT9& vp = g_cachedViewport;
+    const UINT rtW = g_rt0Width ? g_rt0Width : g_backBufferWidth;
+    const LONG eyeLeft = leftEye ? 0 : static_cast<LONG>(rtW > 0 ? rtW / 2 : vp.X + vp.Width / 2);
+    const LONG eyeRight = leftEye
+        ? static_cast<LONG>(rtW > 0 ? rtW / 2 : vp.X + vp.Width / 2)
+        : static_cast<LONG>(rtW > 0 ? rtW : vp.X + vp.Width);
+    const LONG vpLeft = static_cast<LONG>(vp.X);
+    const LONG vpRight = static_cast<LONG>(vp.X + vp.Width);
 
     RECT r;
     r.top = static_cast<LONG>(vp.Y);
     r.bottom = static_cast<LONG>(vp.Y + vp.Height);
-    if (leftEye) {
-        r.left = static_cast<LONG>(vp.X);
-        r.right = static_cast<LONG>(vp.X + vp.Width / 2);
-    } else {
-        r.left = static_cast<LONG>(vp.X + vp.Width / 2);
-        r.right = static_cast<LONG>(vp.X + vp.Width);
-    }
+    r.left = (std::max)(vpLeft, eyeLeft);
+    r.right = (std::min)(vpRight, eyeRight);
+    if (r.right < r.left)
+        r.right = r.left;
 
     pDevice->SetScissorRect(&r);
     if (leftEye)
@@ -3522,6 +3598,8 @@ void StereoTest_OnDeviceReset()
 {
     g_haveBackBufferSize = false;
     g_rt0ScreenShapedValid = false;
+    g_rt0Width = 0;
+    g_rt0Height = 0;
     g_haveCachedViewport = false;
     g_stereoCacheValid = false;
 }

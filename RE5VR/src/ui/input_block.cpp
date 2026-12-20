@@ -763,8 +763,8 @@ bool MergeMotionPad(XINPUT_GAMEPAD& g)
     g.sThumbLX = add(g.sThumbLX, vr.sThumbLX);
     g.sThumbLY = add(g.sThumbLY, vr.sThumbLY);
     g.sThumbRX = add(g.sThumbRX, vr.sThumbRX);
-    if (StereoTest_IsEnabled()) {
-        // In VR, the headset controls pitch directly. Never let stick tilt the camera pitch.
+    if (StereoTest_IsEnabled() && !CameraRigHook_IsInVehicleTurret() && !XrInput_GetSettings().gamepadMode) {
+        // In VR 1P, the headset controls pitch directly. Allow vertical stick in vehicle turrets (2-3 jeep) and VR 3rd-person.
         g.sThumbRY = 0;
     } else {
         g.sThumbRY = add(g.sThumbRY, vr.sThumbRY);

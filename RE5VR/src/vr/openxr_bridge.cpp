@@ -2021,6 +2021,19 @@ void PumpXrEvents()
                 // Do NOT trigger recenter on STAGE-only chaperone / OVRAS updates:
                 // those shift STAGE without user recentering and would reset roomscale/lean anchors.
             }
+        } else if (event.type == XR_TYPE_EVENT_DATA_VIVE_TRACKER_CONNECTED_HTCX) {
+            const auto& trEvent = reinterpret_cast<const XrEventDataViveTrackerConnectedHTCX&>(event);
+            char persistentStr[XR_MAX_PATH_LENGTH] = "<none>";
+            char roleStr[XR_MAX_PATH_LENGTH] = "";
+            if (trEvent.paths) {
+                uint32_t outLen = 0;
+                if (trEvent.paths->persistentPath != XR_NULL_PATH)
+                    xrPathToString(g_xrInstance, trEvent.paths->persistentPath, sizeof(persistentStr), &outLen, persistentStr);
+                if (trEvent.paths->rolePath != XR_NULL_PATH)
+                    xrPathToString(g_xrInstance, trEvent.paths->rolePath, sizeof(roleStr), &outLen, roleStr);
+            }
+            Log_Printf("FBT: Vive Tracker connected persistent=%s role=%s",
+                persistentStr, roleStr[0] ? roleStr : "<UNASSIGNED - assign in SteamVR Manage Trackers>");
         }
         event = { XR_TYPE_EVENT_DATA_BUFFER };
     }

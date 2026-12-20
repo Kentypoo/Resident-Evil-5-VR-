@@ -10953,25 +10953,42 @@ void ArmIk_GetFbtSummary(char* buf, int bufSize)
         _snprintf_s(buf, bufSize, _TRUNCATE, "Calibrating: step into Chris & pull both triggers");
         return;
     }
+    auto formatMask = [](unsigned m, char* list, size_t listSize) {
+        list[0] = '\0';
+        auto append = [&](const char* label) {
+            if (list[0])
+                strcat_s(list, listSize, ", ");
+            strcat_s(list, listSize, label);
+        };
+        if (m & (1u << kTrackerWaist)) append("Waist");
+        if (m & (1u << kTrackerChest)) append("Chest");
+        if ((m & ((1u << kTrackerLeftFoot) | (1u << kTrackerRightFoot))) == ((1u << kTrackerLeftFoot) | (1u << kTrackerRightFoot)))
+            append("L/R Feet");
+        else if (m & (1u << kTrackerLeftFoot)) append("L Foot");
+        else if (m & (1u << kTrackerRightFoot)) append("R Foot");
+        if (m & ((1u << kTrackerLeftKnee) | (1u << kTrackerRightKnee))) append("Knees");
+        if (m & ((1u << kTrackerLeftElbow) | (1u << kTrackerRightElbow))) append("Elbows");
+        if (m & ((1u << kTrackerLeftShoulder) | (1u << kTrackerRightShoulder))) append("Shoulders");
+    };
     if (!g_fbtActive.load(std::memory_order_acquire)) {
-        _snprintf_s(buf, bufSize, _TRUNCATE, "Off");
+        unsigned detectedMask = 0;
+        for (int role = 0; role < kTrackerRoleCount; ++role) {
+            XrHandPose tp = {};
+            if (XrInput_GetTrackerPose(role, tp))
+                detectedMask |= (1u << role);
+        }
+        if (detectedMask != 0) {
+            char list[128] = "";
+            formatMask(detectedMask, list, sizeof(list));
+            _snprintf_s(buf, bufSize, _TRUNCATE, "Ready (%s) - click Calibrate", list);
+        } else {
+            _snprintf_s(buf, bufSize, _TRUNCATE, "Off (no trackers - assign roles in SteamVR Manage Trackers)");
+        }
         return;
     }
     const unsigned m = g_fbtCal.trackerMask;
     char list[128] = "";
-    auto append = [&](const char* label) {
-        if (list[0])
-            strcat_s(list, ", ");
-        strcat_s(list, label);
-    };
-    if (m & (1u << kTrackerWaist)) append("Waist");
-    if (m & (1u << kTrackerChest)) append("Chest");
-    if ((m & ((1u << kTrackerLeftFoot) | (1u << kTrackerRightFoot))) == ((1u << kTrackerLeftFoot) | (1u << kTrackerRightFoot)))
-        append("L/R Feet");
-    else if (m & (1u << kTrackerLeftFoot)) append("L Foot");
-    else if (m & (1u << kTrackerRightFoot)) append("R Foot");
-    if (m & ((1u << kTrackerLeftKnee) | (1u << kTrackerRightKnee))) append("Knees");
-    if (m & ((1u << kTrackerLeftElbow) | (1u << kTrackerRightElbow))) append("Elbows");
+    formatMask(m, list, sizeof(list));
     if (!list[0])
         _snprintf_s(buf, bufSize, _TRUNCATE, "Active (no trackers - 1P body anims stopped)");
     else

@@ -159,6 +159,7 @@ XrAction g_stickClick = XR_NULL_HANDLE; // bool
 XrAction g_primary = XR_NULL_HANDLE;    // bool: A right, X left
 XrAction g_secondary = XR_NULL_HANDLE;  // bool: B right, Y left
 XrAction g_menu = XR_NULL_HANDLE;       // bool
+XrAction g_indexTrackpadForce = XR_NULL_HANDLE; // float: Valve Index trackpad press (avoids float->bool binding mismatch)
 XrAction g_thumbrest = XR_NULL_HANDLE;  // bool (touch), Touch controllers only
 XrAction g_aimPose = XR_NULL_HANDLE;    // pose: where the controller points
 XrAction g_haptic = XR_NULL_HANDLE;     // output: the only thing we send BACK
@@ -534,8 +535,32 @@ void SuggestEveryProfile()
     }
     {
         // Index: no thumbrest, and no menu button either (the system button
-        // belongs to SteamVR), so a firm press on the trackpad is Start.
-        const Binding b[] = {
+        // belongs to SteamVR), so a firm press on either trackpad is Start.
+        // Include a dedicated float action for trackpad/force plus a fallback
+        // to the original 17 bindings so OpenXR runtimes never drop the profile.
+        const Binding bFull[] = {
+            { g_trigger, "/user/hand/left/input/trigger/value" },
+            { g_trigger, "/user/hand/right/input/trigger/value" },
+            { g_squeeze, "/user/hand/left/input/squeeze/value" },
+            { g_squeeze, "/user/hand/right/input/squeeze/value" },
+            { g_stick, "/user/hand/left/input/thumbstick" },
+            { g_stick, "/user/hand/right/input/thumbstick" },
+            { g_stickClick, "/user/hand/left/input/thumbstick/click" },
+            { g_stickClick, "/user/hand/right/input/thumbstick/click" },
+            { g_primary, "/user/hand/left/input/a/click" },
+            { g_primary, "/user/hand/right/input/a/click" },
+            { g_secondary, "/user/hand/left/input/b/click" },
+            { g_secondary, "/user/hand/right/input/b/click" },
+            { g_menu, "/user/hand/left/input/trackpad/force" },
+            { g_menu, "/user/hand/right/input/trackpad/force" },
+            { g_indexTrackpadForce, "/user/hand/left/input/trackpad/force" },
+            { g_indexTrackpadForce, "/user/hand/right/input/trackpad/force" },
+            { g_aimPose, "/user/hand/left/input/aim/pose" },
+            { g_aimPose, "/user/hand/right/input/aim/pose" },
+            { g_haptic, "/user/hand/left/output/haptic" },
+            { g_haptic, "/user/hand/right/output/haptic" },
+        };
+        const Binding bFallback[] = {
             { g_trigger, "/user/hand/left/input/trigger/value" },
             { g_trigger, "/user/hand/right/input/trigger/value" },
             { g_squeeze, "/user/hand/left/input/squeeze/value" },
@@ -554,7 +579,8 @@ void SuggestEveryProfile()
             { g_haptic, "/user/hand/left/output/haptic" },
             { g_haptic, "/user/hand/right/output/haptic" },
         };
-        Suggest("/interaction_profiles/valve/index_controller", b, _countof(b));
+        if (!Suggest("/interaction_profiles/valve/index_controller", bFull, _countof(bFull)))
+            Suggest("/interaction_profiles/valve/index_controller", bFallback, _countof(bFallback));
     }
     {
         // Vive wands: a trackpad instead of a stick, and no face buttons.
@@ -666,6 +692,7 @@ struct HandState {
     bool primary = false;
     bool secondary = false;
     bool menu = false;
+    float trackpadForce = 0.0f;
     bool thumbrest = false;
     bool faceX = false;
     bool faceY = false;
@@ -1241,6 +1268,7 @@ void XrInput_OnInstanceCreated(XrInstance instance, bool viveTrackersSupported, 
     g_primary = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "primary", "A or X");
     g_secondary = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "secondary", "B or Y");
     g_menu = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "menu", "Menu");
+    g_indexTrackpadForce = CreateAction(XR_ACTION_TYPE_FLOAT_INPUT, "index_trackpad_force", "Index trackpad press");
     g_thumbrest = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "thumbrest", "Thumbrest touch");
     g_aimPose = CreateAction(XR_ACTION_TYPE_POSE_INPUT, "aim_pose", "Where the controller points");
     g_haptic = CreateAction(XR_ACTION_TYPE_VIBRATION_OUTPUT, "haptic", "Vibration");
@@ -1320,8 +1348,10 @@ void XrInput_AttachToSession(XrSession session)
             spaceInfo.subactionPath = g_trackerPath[i];
             spaceInfo.poseInActionSpace.orientation = { 0, 0, 0, 1 };
             const XrResult sr = xrCreateActionSpace(session, &spaceInfo, &g_trackerSpace[i]);
-            if (XR_FAILED(sr))
+            if (XR_FAILED(sr)) {
                 g_trackerSpace[i] = XR_NULL_HANDLE;
+                Log_Printf("FBT: xrCreateActionSpace(role %d) failed -> %s", i, XrName(sr));
+            }
         }
     }
 }
@@ -1404,6 +1434,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         h.primary = ReadBool(g_primary, p, &h, kBoundPrimary);
         h.secondary = ReadBool(g_secondary, p, &h, kBoundSecondary);
         h.menu = ReadBool(g_menu, p, &h, kBoundMenu);
+        if (g_indexTrackpadForce != XR_NULL_HANDLE)
+            h.trackpadForce = ReadFloat(g_indexTrackpadForce, p, &h, 0);
         h.thumbrest = ReadBool(g_thumbrest, p, &h, kBoundThumbrest);
         if (g_frameControllerExt) {
             h.faceX = ReadBool(g_faceX, p, &h, kBoundFaceXY);
@@ -1424,12 +1456,13 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         g_questTouchActive.store(isQuestTouch, std::memory_order_release);
     const bool inActiveGameplay = CameraRigHook_IsRoomscaleCapsuleActive();
     static int s_lastControllerKind = -1;
-    const int curKind = isFrameController ? 1 : (isQuestTouch ? 2 : 0);
+    const int curKind = isFrameController ? 1 : (isQuestTouch ? 2 : (isIndexController ? 3 : 0));
     if (curKind != s_lastControllerKind && (hand[kLeft].anyActive || hand[kRight].anyActive)) {
         s_lastControllerKind = curKind;
         Log_Printf("XrInput: active controller profile -> %s",
             isFrameController ? "Steam Frame (Xbox 360 layout)"
-            : (isQuestTouch ? "Meta Quest Touch" : "Standard / OpenXR layout"));
+            : (isQuestTouch ? "Meta Quest Touch"
+            : (isIndexController ? "Valve Index" : "Standard / OpenXR layout")));
     }
 
     // Two different questions, and they had one answer between them
@@ -1464,8 +1497,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         pad.bRightTrigger = static_cast<BYTE>((rt > 1.0f ? 1.0f : (rt < 0.0f ? 0.0f : rt)) * 255.0f);
     } else {
         const bool menuLtFromTrigger = !inActiveGameplay && (padLeft.trigger > 0.5f);
-        const bool menuLtFromGrip = !inActiveGameplay && !padRight.primary
-            && (gun.squeeze > (isIndexController ? 0.85f : 0.5f));
+        const bool menuLtFromGrip = !isIndexController && !inActiveGameplay && !padRight.primary
+            && (gun.squeeze > 0.5f);
         const bool aimFromGrip = inActiveGameplay && (gun.squeeze > 0.5f);
         pad.bLeftTrigger = (aimFromGrip || menuLtFromTrigger || menuLtFromGrip) ? 255 : 0;
         pad.bRightTrigger = static_cast<BYTE>((gun.trigger > 1.0f ? 1.0f : gun.trigger) * 255.0f);
@@ -1552,7 +1585,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         // A and B live on the right controller and X and Y on the left, on every
         // headset that has them, and that does not change because Sheva is left
         // handed.
-        if (padRight.primary || (isIndexController && !inActiveGameplay && padLeft.primary))
+        if (padRight.primary)
             pad.wButtons |= XINPUT_GAMEPAD_A;
         if (padRight.secondary)
             pad.wButtons |= XINPUT_GAMEPAD_B;
@@ -1599,9 +1632,14 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 s_wasLeftMenu = leftMenuNow;
                 s_wasRightMenu = rightMenuNow;
             } else {
-                const bool menuNow = off.menu || gun.menu;
+                const bool indexTrackpadNow = isIndexController
+                    && (hand[kLeft].trackpadForce > 0.25f || hand[kRight].trackpadForce > 0.25f);
+                const bool indexMenuStickNow = isIndexController && !inActiveGameplay
+                    && (padRight.stickClick != padLeft.stickClick);
+                const bool menuNow = off.menu || gun.menu || indexTrackpadNow || indexMenuStickNow;
                 if (menuNow && !s_wasMenu) {
-                    if (off.squeeze > 0.5f) {
+                    const float backGripThresh = isIndexController ? 0.80f : 0.5f;
+                    if (off.squeeze > backGripThresh) {
                         s_backUntil = nowMenu + kPressMs;
                         Log_Printf("Menu button with the grip held - Back (skip)");
                     } else {
@@ -1879,7 +1917,17 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     }
 
     XrHandPose trackerPose[kTrackerRoleCount] = {};
+    unsigned activeTrackerMask = 0;
+    unsigned liveTrackerMask = 0;
     for (int i = 0; i < kTrackerRoleCount && baseSpace != XR_NULL_HANDLE; ++i) {
+        if (g_trackerPose != XR_NULL_HANDLE && g_trackerPath[i] != XR_NULL_PATH) {
+            XrActionStateGetInfo getInfo = { XR_TYPE_ACTION_STATE_GET_INFO };
+            getInfo.action = g_trackerPose;
+            getInfo.subactionPath = g_trackerPath[i];
+            XrActionStatePose poseState = { XR_TYPE_ACTION_STATE_POSE };
+            if (XR_SUCCEEDED(xrGetActionStatePose(session, &getInfo, &poseState)) && poseState.isActive)
+                activeTrackerMask |= (1u << i);
+        }
         if (g_trackerSpace[i] == XR_NULL_HANDLE)
             continue;
         XrSpaceLocation loc = { XR_TYPE_SPACE_LOCATION };
@@ -1923,6 +1971,17 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             }
         }
         trackerPose[i].ms = GetTickCount64();
+        liveTrackerMask |= (1u << i);
+    }
+    static unsigned s_lastLoggedActiveTrackerMask = 0;
+    if (activeTrackerMask != s_lastLoggedActiveTrackerMask) {
+        s_lastLoggedActiveTrackerMask = activeTrackerMask;
+        Log_Printf("FBT: active Vive Tracker action states changed -> mask=0x%03X", activeTrackerMask);
+    }
+    static unsigned s_lastLoggedTrackerMask = 0;
+    if (liveTrackerMask != s_lastLoggedTrackerMask) {
+        s_lastLoggedTrackerMask = liveTrackerMask;
+        Log_Printf("FBT: live tracked Vive Trackers changed -> mask=0x%03X", liveTrackerMask);
     }
 
     // ---- Two hands on the gun (2026-09-22) ----------------------------------
@@ -4274,7 +4333,7 @@ void XrInput_OnInstanceDestroyed()
     // The action set and its actions belong to the instance and go with it.
     g_actionSet = XR_NULL_HANDLE;
     g_trigger = g_squeeze = g_stick = g_stickClick = XR_NULL_HANDLE;
-    g_primary = g_secondary = g_menu = g_thumbrest = XR_NULL_HANDLE;
+    g_primary = g_secondary = g_menu = g_indexTrackpadForce = g_thumbrest = XR_NULL_HANDLE;
     g_faceX = g_faceY = g_bumper = XR_NULL_HANDLE;
     g_dpadUp = g_dpadDown = g_dpadLeft = g_dpadRight = g_view = XR_NULL_HANDLE;
     g_frameControllerExt = false;

@@ -43,8 +43,6 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 
 namespace {
 
-// Defined below, next to the developer tab; used by the VR tab above it.
-void DrawArmCalibration();
 // Defined further down, with the input handling.
 void OpenMenu(bool open);
 
@@ -55,12 +53,6 @@ void OpenMenu(bool open);
 // get into the pose after letting go of the sticks, and the countdown is drawn
 // over the game so nobody has to guess when it fires.
 ULONGLONG g_calFiresAtMs = 0;
-
-void StartTPoseCalibration()
-{
-    g_calFiresAtMs = GetTickCount64() + 5000;
-    Log_Printf("Menu: T-pose calibration in five seconds - arms out to the sides, palms down");
-}
 
 // A figure in the pose being asked for, drawn rather than shipped as an image:
 // a stick person is legible at any resolution, costs nothing, and cannot go
@@ -1913,6 +1905,11 @@ void DrawVrTab(AllSettings& s, bool& changed)
             if (ImGui::Button("Exit FBT Mode"))
                 ArmIk_DisableFbt();
         }
+        if (ArmIk_IsCalibrated()) {
+            ImGui::SameLine();
+            if (ImGui::Button("Reset 1:1 Hands"))
+                ArmIk_ResetCalibration();
+        }
         HelpMarker("Puts Chris into a T-pose. When FBT trackers are connected, step inside Chris's body with arms "
                    "spread wide and pull both triggers to align full-body tracking and arm span. When no trackers "
                    "are connected, hold both arms straight out in a T-pose and pull both triggers to calibrate "
@@ -1922,6 +1919,8 @@ void DrawVrTab(AllSettings& s, bool& changed)
         ImGui::SameLine();
         if (ArmIk_IsFbtActive())
             ImGui::TextColored(kGood, "FBT: %s", fbtSummary);
+        else if (hasTrackers)
+            ImGui::TextColored(ImVec4(0.55f, 0.88f, 1.0f, 1.0f), "FBT: %s", fbtSummary);
         else
             ImGui::TextDisabled("FBT: %s", fbtSummary);
         if (hasCustomSpan) {
@@ -2020,7 +2019,6 @@ void DrawVrTab(AllSettings& s, bool& changed)
 #endif
         changed |= ImGui::Checkbox("Disable mouse in game", &s.xrInput.disableGameMouse);
         HelpMarker("Blocks physical mouse input from moving the camera or firing weapons in the game during VR.");
-        DrawArmCalibration();
         changed |= ImGui::SliderFloat("Arm reach", &s.xrInput.armIkScale, 0.5f, 2.0f, "%.2fx");
         changed |= ImGui::SliderFloat("Shoulder movement", &s.xrInput.armIkShoulder, 0.0f, 1.0f, "%.2f");
         HelpMarker("How much the shoulder travels when you reach past comfortable, the way a real one does. "
@@ -2842,25 +2840,6 @@ void DrawMenuTab(AllSettings& s, bool& changed, bool& resetAll)
             ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
-}
-
-// One path for this now: the button and the stick gesture both start the same
-// countdown, and the menu gets out of the way so the figure is visible.
-void DrawArmCalibration()
-{
-    if (ImGui::Button("Calibrate Full Body Trackers (T-pose)")) {
-        StartTPoseCalibration();
-        OpenMenu(false);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Reset to Default 1:1 Hands")) {
-        ArmIk_ResetCalibration();
-    }
-    ImGui::SameLine();
-    ImGui::TextDisabled(ArmIk_IsCalibrated() ? "(custom calibrated)" : "(1:1 auto-aligned)");
-    HelpMarker("Default mode automatically aligns wrists 1:1 to VR controllers without calibration. "
-               "Calibration is ONLY intended for full-body tracking setups. If you ever calibrated accidentally, "
-               "click 'Reset to Default 1:1 Hands' to return to neutral.");
 }
 
 #if RE5VR_DIAGNOSTICS
