@@ -1297,10 +1297,10 @@ bool FbtGetLiveTrackerWorld(XrTrackerRole role, const float frame[9], const floa
             hasP = ub.haveShoulder[1]; pM = ub.shoulderMeters[1];
             break;
         case kTrackerLeftElbow:
-            hasP = ub.haveElbow[0]; pM = ub.elbowMeters[0];
+            hasP = ub.haveHardwareElbow[0]; pM = ub.elbowMeters[0];
             break;
         case kTrackerRightElbow:
-            hasP = ub.haveElbow[1]; pM = ub.elbowMeters[1];
+            hasP = ub.haveHardwareElbow[1]; pM = ub.elbowMeters[1];
             break;
         case kTrackerLeftFoot:
             hasP = ub.haveFoot[0]; pM = ub.footMeters[0];
@@ -6653,10 +6653,13 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 g_haveTrackedClav[slot] = Normalise3(g_trackedClavDir[slot]);
                 g_trackedClavWeight[slot] = ub.hardwareTracked ? 0.85f : 0.65f;
             }
-            if (g_fbtActive.load(std::memory_order_relaxed) && g_fbtCal.valid && g_fbtCal.elbow[hand].valid) {
+            const XrTrackerRole elbowRole = (hand == 0) ? kTrackerLeftElbow : kTrackerRightElbow;
+            XrHandPose rawElTp = {};
+            const bool haveRealElbowTracker = XrInput_GetTrackerPose(elbowRole, rawElTp)
+                || (haveUb && ub.haveHardwareElbow[xrHand]);
+            if (haveRealElbowTracker && g_fbtActive.load(std::memory_order_relaxed) && g_fbtCal.valid && g_fbtCal.elbow[hand].valid) {
                 float ePosW[3] = {}, eRotW[9] = {}, calElW[3] = {}, shNow[3] = {};
                 bool haveERot = false;
-                const XrTrackerRole elbowRole = (hand == 0) ? kTrackerLeftElbow : kTrackerRightElbow;
                 const float calUpm = (g_fbtCal.fbtUpm > 10.0f) ? g_fbtCal.fbtUpm : upm;
                 if (JointWorldPos(body.joints, arm.shoulder, shNow)
                     && FbtGetLiveTrackerWorld(elbowRole, frame, headXr, cosY, sinY, right, up, forward, eyeAnchor,
