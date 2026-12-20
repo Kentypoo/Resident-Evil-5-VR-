@@ -565,6 +565,7 @@ bool XrInput_GetTwoHand(bool* cupped);
 // something you hold, and which hand you hold it in should not depend on which
 // character you are playing.
 bool XrInput_GripHeld(int hand);
+bool XrInput_IsLocomoting();
 
 // A magazine is in your off hand right now. Two-handing the weapon and the
 // wrist tap both live where a reload passes through, and neither should fire

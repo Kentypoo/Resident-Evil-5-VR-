@@ -5260,19 +5260,23 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         }
         XRBridgeUpperBodyPose ub = {};
         const bool haveUbPose = VRBridge_GetUpperBodyPose(ub) && ub.active;
-        const float bodyRightDeg = haveUbPose ? ub.torsoYawDeg : headRightDeg;
+        const bool locomotingNow = XrInput_IsLocomoting();
+        // Immediate HMD steering locomotion: when moving with the stick, steer straight to headRightDeg
+        // on frame 1 with zero neck deadzone and zero turn lag. When standing still, keep the subtle
+        // neck deadzone so casual head glances don't rotate your torso or holsters unnecessarily.
+        const float bodyRightDeg = (locomotingNow || !haveUbPose) ? headRightDeg : ub.torsoYawDeg;
         s_overlay = WrapDeg180(-bodyRightDeg);
         const float target = WrapDeg180(s_heading + s_overlay);
         const float delta = WrapDeg180(target - theta);
 
-        // When upper-body pose is active, ub.torsoYawDeg already includes the 20-deg neck deadzone,
-        // so avoid stacking a second 10-deg deadzone on top of it.
-        const float deadzone = haveUbPose ? 0.5f : 10.0f;
+        const float deadzone = locomotingNow ? 0.0f : (haveUbPose ? 0.5f : 10.0f);
         if (std::fabs(delta) > deadzone) {
             const float excess = (delta > 0.0f) ? (delta - deadzone) : (delta + deadzone);
-            float turnAlpha = 1.0f - std::exp(-50.0f * dt);
-            if (turnAlpha < 0.05f) turnAlpha = 0.05f;
-            if (turnAlpha > 0.85f) turnAlpha = 0.85f;
+            float turnAlpha = locomotingNow ? 1.0f : (1.0f - std::exp(-50.0f * dt));
+            if (!locomotingNow) {
+                if (turnAlpha < 0.05f) turnAlpha = 0.05f;
+                if (turnAlpha > 0.85f) turnAlpha = 0.85f;
+            }
             TurnBodyBy(character, excess * turnAlpha);
             s_lastTarget = WrapDeg180(theta + excess * turnAlpha);
         } else {

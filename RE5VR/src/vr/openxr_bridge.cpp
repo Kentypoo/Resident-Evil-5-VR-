@@ -2805,10 +2805,10 @@ void XrSubmitOneFrame()
                                     hp[h].posMeters[2] - baseShoulder[2]
                                 };
                                 const float dist = std::sqrt(toHand[0] * toHand[0] + toHand[1] * toHand[1] + toHand[2] * toHand[2]);
-                                if (dist > 0.25f) {
-                                    const float protract = (std::min)((dist - 0.25f) * 0.10f, 0.045f) / dist;
+                                if (dist > 0.20f) {
+                                    const float protract = (std::min)((dist - 0.20f) * 0.16f, 0.070f) / dist;
                                     baseShoulder[0] += toHand[0] * protract;
-                                    baseShoulder[1] += toHand[1] * protract * 0.65f;
+                                    baseShoulder[1] += toHand[1] * protract * 0.75f;
                                     baseShoulder[2] += toHand[2] * protract;
                                 }
                             }

@@ -154,6 +154,7 @@ XrAction g_squeeze = XR_NULL_HANDLE;    // float (grip)
 // The raw grip, published so a chord elsewhere can ask about it. The hand state
 // itself is a local inside the pad build and nothing outside could see it.
 std::atomic<float> g_gripNow[2] = {};
+std::atomic<bool> g_locomoting{ false };
 XrAction g_stick = XR_NULL_HANDLE;      // vector2
 XrAction g_stickClick = XR_NULL_HANDLE; // bool
 XrAction g_primary = XR_NULL_HANDLE;    // bool: A right, X left
@@ -1114,6 +1115,11 @@ bool XrInput_GripHeld(int hand)
     return g_gripNow[hand].load(std::memory_order_relaxed) > 0.5f;
 }
 
+bool XrInput_IsLocomoting()
+{
+    return g_locomoting.load(std::memory_order_relaxed);
+}
+
 bool XrInput_GetTwoHand(bool* cupped)
 {
     if (cupped)
@@ -1827,6 +1833,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     if (padRight.stickClick)
         pad.wButtons |= XINPUT_GAMEPAD_RIGHT_THUMB;
 
+    g_locomoting.store((moveX * moveX + moveY * moveY) > 0.01f, std::memory_order_relaxed);
     pad.sThumbLX = ToAxis(moveX);
     pad.sThumbLY = ToAxis(moveY);
     // Turning with your head (2026-09-24). After the d-pad has had its say, so
@@ -4421,6 +4428,7 @@ void XrInput_OnSessionEnding()
     g_aimTriggerHeld.store(false, std::memory_order_release);
     g_menuBoundAny.store(false, std::memory_order_release);
     g_lastFocusedGripHeldMs.store(0, std::memory_order_release);
+    g_locomoting.store(false, std::memory_order_release);
     g_lastDirectMenuMs.store(0, std::memory_order_release);
     g_dashboardStartUntilMs.store(0, std::memory_order_release);
     g_dashboardBackUntilMs.store(0, std::memory_order_release);
@@ -4443,6 +4451,7 @@ void XrInput_OnInstanceDestroyed()
     g_attached = false;
     g_menuBoundAny.store(false, std::memory_order_release);
     g_lastFocusedGripHeldMs.store(0, std::memory_order_release);
+    g_locomoting.store(false, std::memory_order_release);
     g_lastDirectMenuMs.store(0, std::memory_order_release);
     g_dashboardStartUntilMs.store(0, std::memory_order_release);
     g_dashboardBackUntilMs.store(0, std::memory_order_release);

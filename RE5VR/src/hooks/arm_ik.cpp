@@ -862,7 +862,7 @@ constexpr float kClavicleShare = 0.0f;
 // How far out the arm has to be before the collarbone starts helping, as a
 // fraction of its full span. Below this the shoulder stays put and the depth
 // is entirely the arm's, which is what keeps close work 1:1.
-constexpr float kClavicleOnset = 0.20f;
+constexpr float kClavicleOnset = 0.14f;
 // How much of your hand's turn the forearm carries, leaving the rest for the
 // wrist. Half is roughly how a real arm splits pronation, and it keeps either
 // joint from being asked for an angle that tears the mesh.
@@ -3369,7 +3369,7 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                         float tt = (frac - kClavicleOnset) / (1.0f - kClavicleOnset);
                         tt = tt < 0.0f ? 0.0f : (tt > 1.50f ? 1.50f : tt);
                         const float shDial = (XrInput_GetSettings().armIkShoulder > 0.05f) ? XrInput_GetSettings().armIkShoulder : 0.35f;
-                        clavShare = (std::min)(0.60f, shDial * tt * 1.5f);
+                        clavShare = (std::min)(0.78f, shDial * tt * 1.85f);
                         if (hand >= 0 && hand < 2) {
                             g_lastReachFrac[hand] = frac;
                             g_lastClavShare[hand] = clavShare;
@@ -3404,40 +3404,41 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                                 for (int i = 0; i < 3; ++i)
                                     clavDir[i] = baseClavDir[i] + (toward[i] - baseClavDir[i]) * clavShare;
                                 if (Normalise3(clavDir)) {
-                                    // A COLLARBONE SWINGS, IT DOES NOT TWIST
-                                    // (2026-09-25, user: "it's almost like the
-                                    // shoulder is over twisting or something and
-                                    // isn't staying true to the body").
-                                    //
-                                    // Passing nullptr here means "take the roll
-                                    // from the pole", and the pole is the ELBOW
-                                    // preference: down, a little out, a little
-                                    // back. That is the right reference for a
-                                    // bone whose job is to choose an elbow plane.
-                                    // It is the wrong one for a collarbone, which
-                                    // has no elbow and no business rolling at all.
-                                    //
-                                    // So this was rebuilding the collarbone's
-                                    // whole orientation every frame and taking its
-                                    // twist from a vector that has nothing to do
-                                    // with it. Rolling a collarbone rotates the
-                                    // entire shoulder mass about the line from the
-                                    // sternum to the shoulder, which is exactly
-                                    // "over twisting and not staying true to the
-                                    // body" - and it is worst with the arm raised,
-                                    // because that is when the share is at its
-                                    // largest and the pole is nearest useless.
-                                    //
-                                    // It keeps its own roll now. Only the
-                                    // DIRECTION it points is ours; a real one
-                                    // elevates and protracts, it does not spin.
+                                    // Anatomical cone clamp around bindDir (max 38 deg) so neither shoulder
+                                    // can ever swing backwards or get stuck sideways during extreme reaches.
+                                    constexpr float kMaxClavSwingRad = 38.0f * (3.1415926535f / 180.0f);
+                                    const float kMinClavCos = std::cos(kMaxClavSwingRad);
+                                    const float dBind = Dot3(clavDir, bindDir);
+                                    if (dBind < kMinClavCos) {
+                                        float tanV[3] = {
+                                            clavDir[0] - bindDir[0] * dBind,
+                                            clavDir[1] - bindDir[1] * dBind,
+                                            clavDir[2] - bindDir[2] * dBind
+                                        };
+                                        if (Normalise3(tanV)) {
+                                            const float sinMax = std::sin(kMaxClavSwingRad);
+                                            for (int i = 0; i < 3; ++i)
+                                                clavDir[i] = bindDir[i] * kMinClavCos + tanV[i] * sinMax;
+                                            Normalise3(clavDir);
+                                        } else {
+                                            std::memcpy(clavDir, bindDir, sizeof(clavDir));
+                                        }
+                                    }
+
+                                    // Read the clavicle's PARENT (chest/spine) FIRST so keepRoll is strictly
+                                    // stateless — reading keepRoll from shoulderParentAbs (the previous frame's
+                                    // own clavicle write!) caused roll feedback that left a shoulder stuck sideways.
+                                    float clavParentAbs[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+                                    if (parents[clav] < count)
+                                        WorldRot(joints, parents[clav], clavParentAbs);
+
                                     float keepRoll[3] = {};
                                     const int clavB = (clavAxis + 1) % 3;
                                     if (g_boneInRow != 0) {
-                                        std::memcpy(keepRoll, shoulderParentAbs + clavB * 3, sizeof(keepRoll));
+                                        std::memcpy(keepRoll, clavParentAbs + clavB * 3, sizeof(keepRoll));
                                     } else {
                                         for (int r = 0; r < 3; ++r)
-                                            keepRoll[r] = shoulderParentAbs[r * 3 + clavB];
+                                            keepRoll[r] = clavParentAbs[r * 3 + clavB];
                                     }
                                     const bool haveRoll = Length3(keepRoll) > 0.5f;
 #if RE5VR_DIAGNOSTICS
@@ -3469,12 +3470,10 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                                         }
                                     }
 #endif
-                                    float wantClav[9], clavParentAbs[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+                                    float wantClav[9];
                                     BasisForBone(clavAxis, clavSign, clavDir,
                                         haveRoll ? keepRoll : poleDir, haveRoll ? keepRoll : nullptr, handed,
                                         wantClav);
-                                    if (parents[clav] < count)
-                                        WorldRot(joints, parents[clav], clavParentAbs);
                                     WriteLocalRotation(joints, clav, wantClav, clavParentAbs);
                                     // The shoulder hangs off the collarbone we have
                                     // just decided, not the one it is wearing.
@@ -6641,17 +6640,17 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 const float handRelZ = local[2];
                 const float handCross = -local[0] * outward;
                 if (handRelY > -0.05f)
-                    clLocal[1] += std::clamp((handRelY + 0.05f) * 0.14f, 0.0f, 0.07f);
-                if (handRelZ > 0.20f || handCross > -0.05f) {
-                    const float pro = std::clamp((handRelZ - 0.20f) * 0.12f + (std::max)(0.0f, handCross + 0.05f) * 0.16f, 0.0f, 0.075f);
+                    clLocal[1] += std::clamp((handRelY + 0.05f) * 0.20f, 0.0f, 0.10f);
+                if (handRelZ > 0.15f || handCross > -0.05f) {
+                    const float pro = std::clamp((handRelZ - 0.15f) * 0.18f + (std::max)(0.0f, handCross + 0.05f) * 0.22f, 0.0f, 0.105f);
                     clLocal[2] += pro;
                 } else if (handRelZ < 0.05f) {
-                    clLocal[2] += std::clamp((handRelZ - 0.05f) * 0.12f, -0.045f, 0.0f);
+                    clLocal[2] += std::clamp((handRelZ - 0.05f) * 0.15f, -0.055f, 0.0f);
                 }
                 for (int i = 0; i < 3; ++i)
                     g_trackedClavDir[slot][i] = right[i] * clLocal[0] + up[i] * clLocal[1] + forward[i] * clLocal[2];
                 g_haveTrackedClav[slot] = Normalise3(g_trackedClavDir[slot]);
-                g_trackedClavWeight[slot] = ub.hardwareTracked ? 0.85f : 0.65f;
+                g_trackedClavWeight[slot] = ub.hardwareTracked ? 0.90f : 0.80f;
             }
             const XrTrackerRole elbowRole = (hand == 0) ? kTrackerLeftElbow : kTrackerRightElbow;
             XrHandPose rawElTp = {};
