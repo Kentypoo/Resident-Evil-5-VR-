@@ -1447,43 +1447,79 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     const float hx = s_lastHx;
     const float hz = s_lastHz;
 
-    const float scopeZoom = (scopedSniper && baseBasis.scaleY > 2.6f)
-        ? std::clamp(baseBasis.scaleY / 2.0f, 1.5f, 10.0f)
+    const bool scopePassActive = scopedSniper && baseBasis.scaleY > 2.2f;
+    const float scopeZoom = scopePassActive
+        ? std::clamp(baseBasis.scaleY / 2.0f, 1.0f, 10.0f)
         : 1.0f;
-    g_lastScopeZoom.store(scopeZoom, std::memory_order_relaxed);
-    const bool scopeZoomActive = scopeZoom > 1.01f;
     {
-        static bool s_wasScopeZoom = false;
+        static unsigned s_scopeZoomFrame = ~0u;
+        static float s_frameMaxScopeZoom = 1.0f;
+        if (!scopedSniper) {
+            s_frameMaxScopeZoom = 1.0f;
+            s_scopeZoomFrame = g_presentCount;
+            g_lastScopeZoom.store(1.0f, std::memory_order_relaxed);
+        } else {
+            if (g_presentCount != s_scopeZoomFrame) {
+                s_scopeZoomFrame = g_presentCount;
+                s_frameMaxScopeZoom = scopeZoom;
+            } else if (scopeZoom > s_frameMaxScopeZoom) {
+                s_frameMaxScopeZoom = scopeZoom;
+            }
+            g_lastScopeZoom.store(s_frameMaxScopeZoom, std::memory_order_relaxed);
+        }
+    }
+    // Move VR camera forward along the exact aiming ray instead of zooming FOV:
+    // ~1.5 m at initial scope (scaleY ~3.4), scaling smoothly up to 18 m at max zoom.
+    static unsigned s_scopeAdvFrame = ~0u;
+    static float s_smoothScopeAdvanceCm = 0.0f;
+    if (!scopedSniper) {
+        s_smoothScopeAdvanceCm = 0.0f;
+    } else if (scopePassActive && g_presentCount != s_scopeAdvFrame) {
+        s_scopeAdvFrame = g_presentCount;
+        const float targetAdvanceCm = std::clamp((scopeZoom - 1.0f) * 220.0f, 0.0f, 1800.0f);
+        s_smoothScopeAdvanceCm += (targetAdvanceCm - s_smoothScopeAdvanceCm) * 0.35f;
+    }
+    const float scopeAdvanceCm = scopePassActive ? s_smoothScopeAdvanceCm : 0.0f;
+    {
+        static bool s_wasScopedSniper = false;
         static float s_lastLoggedScaleY = 0.0f;
         static ULONGLONG s_lastScopeLogMs = 0;
-        const bool isZooming = scopeZoomActive;
         const ULONGLONG nowScope = GetTickCount64();
-        if ((isZooming && !s_wasScopeZoom)
-            || (scopedSniper && std::fabs(baseBasis.scaleY - s_lastLoggedScaleY) >= 0.4f
-                && (nowScope - s_lastScopeLogMs) >= 500ull)) {
+        if (scopedSniper && (!s_wasScopedSniper
+            || (scopePassActive && std::fabs(baseBasis.scaleY - s_lastLoggedScaleY) >= 0.5f
+                && (nowScope - s_lastScopeLogMs) >= 500ull))) {
             s_lastLoggedScaleY = baseBasis.scaleY;
             s_lastScopeLogMs = nowScope;
-            Log_Printf("StereoTest: sniper scope zoom %.2fx (baseScaleY=%.2f)", scopeZoom, baseBasis.scaleY);
+            Log_Printf("StereoTest: sniper scope advance %.0f cm (zoom=%.2fx, baseScaleY=%.2f)",
+                scopeAdvanceCm, scopeZoom, baseBasis.scaleY);
         }
-        s_wasScopeZoom = isZooming;
+        s_wasScopedSniper = scopedSniper;
     }
 
     auto buildEyeBasis = [&](const XRBridgeEyeView& view, bool leftEye) {
-        if (scopeZoomActive) {
-            // While actively zoomed through a sniper scope, lock each eye to RE5's
-            // exact scope camera position and bullet-ray basis (no body-eye offset,
-            // no extra head rotation, and no roomscale parallax) so the scope crosshair
-            // matches RE5's exact bullet ray pixel-for-pixel.
+        if (scopePassActive) {
+            // Lock to RE5's exact scope bullet-ray basis and advance the VR camera
+            // smoothly forward along origScopeBasis.forward at true 1:1 native VR FOV
+            // (no FOV zoom-scale distortion or hyper-sensitive head motion).
             CameraBasis basis = origScopeBasis;
-            const float offset = (leftEye ? -g_halfSeparation : g_halfSeparation) / scopeZoom;
+            const float offset = (leftEye ? -g_halfSeparation : g_halfSeparation) * 0.35f;
             for (int i = 0; i < 3; ++i)
-                basis.camPos[i] += basis.right[i] * offset;
+                basis.camPos[i] += basis.forward[i] * scopeAdvanceCm + basis.right[i] * offset;
             const float tanL = std::tan(view.angleLeft);
             const float tanR = std::tan(view.angleRight);
             const float tanU = std::tan(view.angleUp);
             const float tanD = std::tan(view.angleDown);
-            basis.scaleX = ((2.0f / (tanR - tanL)) / g_fovWidenMultiplier) * scopeZoom;
-            basis.scaleY = ((2.0f / (tanU - tanD)) / g_fovWidenMultiplier) * scopeZoom;
+            basis.scaleX = (2.0f / (tanR - tanL)) / g_fovWidenMultiplier;
+            basis.scaleY = (2.0f / (tanU - tanD)) / g_fovWidenMultiplier;
+            // Report forward eye offset to culling_patch so geometry near the advanced
+            // camera position is never frustum-culled.
+            const float off[3] = { basis.camPos[0] - baseBasis.camPos[0], basis.camPos[1] - baseBasis.camPos[1],
+                basis.camPos[2] - baseBasis.camPos[2] };
+            const float far3 = Length3(off);
+            if (far3 > g_eyeOffThisFrame)
+                g_eyeOffThisFrame = far3;
+            for (int k = 0; k < 3; ++k)
+                g_eyeOffSum[k] += off[k];
             return basis;
         }
         CameraBasis basis = baseBasis;
@@ -1513,7 +1549,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         }
         ApplyHeadRotation(basis, delta);
 
-        const float offset = (leftEye ? -g_halfSeparation : g_halfSeparation) / scopeZoom;
+        const float offset = leftEye ? -g_halfSeparation : g_halfSeparation;
         for (int i = 0; i < 3; ++i)
             basis.camPos[i] += basis.right[i] * offset;
 
@@ -1906,8 +1942,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         const float tanR = std::tan(view.angleRight);
         const float tanU = std::tan(view.angleUp);
         const float tanD = std::tan(view.angleDown);
-        basis.scaleX = ((2.0f / (tanR - tanL)) / g_fovWidenMultiplier) * scopeZoom;
-        basis.scaleY = ((2.0f / (tanU - tanD)) / g_fovWidenMultiplier) * scopeZoom;
+        basis.scaleX = (2.0f / (tanR - tanL)) / g_fovWidenMultiplier;
+        basis.scaleY = (2.0f / (tanU - tanD)) / g_fovWidenMultiplier;
 
         // How far this eye ended up from the camera the game thinks it is
         // drawing from, for the culling.
@@ -2450,14 +2486,14 @@ HRESULT DrawHudPerEye(IDirect3DDevice9* pDevice, UINT primCount, DrawFn draw)
     const float halfW = vp.Width * 0.5f;
     const float hudW = halfW * g_hudScale;
     const float hudH = vp.Height * g_hudScale * 0.5f; // keeps the full frame's aspect
-    const bool scopeZoomActive = (g_lastScopeZoom.load(std::memory_order_relaxed) > 1.01f);
-    const float hudDist = scopeZoomActive ? 1000.0f : g_hudDistanceMeters;
+    const bool scopeHudLock = CameraRigHook_IsScopedSniperAiming();
+    const float hudDist = scopeHudLock ? 1000.0f : g_hudDistanceMeters;
 
     HRESULT hr = D3D_OK;
     for (int eye = 0; eye < 2; ++eye) {
         const float halfX0 = vp.X + (eye ? halfW : 0.0f);
         float tanOffX = 0.0f, tanOffY = 0.0f;
-        if (!scopeZoomActive)
+        if (!scopeHudLock)
             UpdateAndGetHudAngularOffset(views, haveViews, eye, tanOffX, tanOffY);
         float centreX = 0.0f, centreY = 0.0f;
         EyeCentreForDistance(views, haveViews, ipd, eye, hudDist, static_cast<float>(vp.X),
