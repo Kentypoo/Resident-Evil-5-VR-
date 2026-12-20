@@ -1484,7 +1484,19 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         const bool trigNow = s_wasFiring ? (trigVal > 0.38f) : (trigVal > 0.62f);
         const bool slideHeldNow = g_slideLockedBack.load(std::memory_order_relaxed)
             || g_mp5BoltLocked.load(std::memory_order_relaxed);
-        const bool firing = !holdingHealItem && aiming && trigNow && !slideHeldNow;
+        const ArmIkWeaponGripInfo fireGrip = ArmIk_GetWeaponGripInfo();
+        AmmoSlot fireMag;
+        const bool haveFireMag = Ammo_Held(fireMag) && fireMag.capacity > 0
+            && (!fireGrip.equippedOwner || !fireMag.owner || fireMag.owner == fireGrip.equippedOwner);
+        const bool emptyNow = IsFirearmGrip(fireGrip.kind) && (haveFireMag
+            ? (fireMag.loaded <= 0)
+            : (fireGrip.equippedCapacity > 0 && fireGrip.equippedLoaded >= 0 && fireGrip.equippedLoaded <= 0));
+        const bool chamberEmptyNow = settings.realisticReload && IsMagazineWeapon(fireGrip.weaponId)
+            && g_chamberEmpty.load(std::memory_order_acquire);
+        const bool shotgunUnpumpedNow = IsPumpShotgun(fireGrip.weaponId)
+            && g_shotgunNeedsPump.load(std::memory_order_acquire);
+        const bool firing = !holdingHealItem && aiming && trigNow && !slideHeldNow
+            && !emptyNow && !chamberEmptyNow && !shotgunUnpumpedNow;
         const ULONGLONG nowFireMs = GetTickCount64();
         if (firing && !s_wasFiring && (nowFireMs - s_lastFirePulseMs) >= 75ull) {
             s_lastFirePulseMs = nowFireMs;
