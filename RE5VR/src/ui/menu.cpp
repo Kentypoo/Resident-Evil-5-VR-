@@ -709,54 +709,7 @@ void SaveSettings(const AllSettings& s)
         }
         fclose(curIni);
     }
-    if (!preservedCal) {
-        text += "\r\n[Calibration]\r\n"
-                "Calibrated=1\r\n"
-                "Left_UnitsPerMetre=80.2122\r\n"
-                "Left_Shoulder_0=-0.2141\r\n"
-                "Left_Shoulder_1=-0.2719\r\n"
-                "Left_Shoulder_2=-0.1487\r\n"
-                "Left_Wrist_0=-0.957203\r\n"
-                "Left_CtrlRef_0=-0.213569\r\n"
-                "Left_Wrist_1=0.289414\r\n"
-                "Left_CtrlRef_1=0.289157\r\n"
-                "Left_Wrist_2=-0.001249\r\n"
-                "Left_CtrlRef_2=-0.933154\r\n"
-                "Left_Wrist_3=0.289157\r\n"
-                "Left_CtrlRef_3=0.103349\r\n"
-                "Left_Wrist_4=0.956519\r\n"
-                "Left_CtrlRef_4=0.956519\r\n"
-                "Left_Wrist_5=0.038191\r\n"
-                "Left_CtrlRef_5=0.272744\r\n"
-                "Left_Wrist_6=-0.012248\r\n"
-                "Left_CtrlRef_6=-0.971446\r\n"
-                "Left_Wrist_7=-0.036195\r\n"
-                "Left_CtrlRef_7=0.038191\r\n"
-                "Left_Wrist_8=0.999270\r\n"
-                "Left_CtrlRef_8=0.234167\r\n"
-                "Right_UnitsPerMetre=80.4341\r\n"
-                "Right_Shoulder_0=0.2141\r\n"
-                "Right_Shoulder_1=-0.2719\r\n"
-                "Right_Shoulder_2=-0.1487\r\n"
-                "Right_Wrist_0=-0.977836\r\n"
-                "Right_CtrlRef_0=-0.085071\r\n"
-                "Right_Wrist_1=-0.101939\r\n"
-                "Right_CtrlRef_1=-0.146618\r\n"
-                "Right_Wrist_2=-0.182881\r\n"
-                "Right_CtrlRef_2=-0.985528\r\n"
-                "Right_Wrist_3=-0.146618\r\n"
-                "Right_CtrlRef_3=0.240138\r\n"
-                "Right_Wrist_4=0.956940\r\n"
-                "Right_CtrlRef_4=0.956940\r\n"
-                "Right_Wrist_5=0.250537\r\n"
-                "Right_CtrlRef_5=-0.163094\r\n"
-                "Right_Wrist_6=-0.149467\r\n"
-                "Right_CtrlRef_6=-0.967004\r\n"
-                "Right_Wrist_7=-0.271798\r\n"
-                "Right_CtrlRef_7=0.250537\r\n"
-                "Right_Wrist_8=0.950676\r\n"
-                "Right_CtrlRef_8=0.046200\r\n";
-    }
+    (void)preservedCal;
 
     // The list keeps each section's keys together, so one pass is enough.
     // Write beside the file and swap it in, so a crash mid-write can't leave

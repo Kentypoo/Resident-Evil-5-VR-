@@ -290,8 +290,13 @@ float g_ctrlWorld[kArmSlots][9] = {};
 bool g_haveCtrl[kArmSlots] = {};
 // The controller orientation captured at the T-pose. Twist shared up the arm is
 // measured from this, so neutral really is zero and both directions are equal.
-float g_ctrlRef[kArmSlots][9] = {};
-bool g_haveCtrlRef[kArmSlots] = {};
+float g_ctrlRef[kArmSlots][9] = {
+    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
+    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
+    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
+    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f }
+};
+bool g_haveCtrlRef[kArmSlots] = { true, true, false, false };
 // The partner's skeleton, for touch. Read only, and only ever this frame's.
 unsigned char* g_otherJoints = nullptr;
 int g_otherCount = 0;
@@ -345,14 +350,14 @@ float g_wristOffset[kArmSlots][9] = {
     { 0.0f, 0.0f,  1.0f,  -1.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f },
     { 0.0f, 0.0f, -1.0f,   1.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f }
 };
-bool g_haveWristOffset[kArmSlots] = {};
+bool g_haveWristOffset[kArmSlots] = { true, true, false, false };
 float g_armOffset[kArmSlots][9] = {
-    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
-    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
-    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f },
-    { 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f }
+    { 0.0f, 0.0f,  1.0f,  -1.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f },
+    { 0.0f, 0.0f, -1.0f,   1.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f },
+    { 1.0f, 0.0f,  0.0f,   0.0f, 1.0f, 0.0f,   0.0f, 0.0f, 1.0f },
+    { 1.0f, 0.0f,  0.0f,   0.0f, 1.0f, 0.0f,   0.0f, 0.0f, 1.0f }
 };
-bool g_haveArmOffset[kArmSlots] = {};
+bool g_haveArmOffset[kArmSlots] = { true, true, false, false };
 // The weapon socket: a joint sitting exactly where the wrist is but hanging off
 // the ELBOW rather than the hand (joint 51, id 75, on this skeleton). It is what
 // a held item is actually attached to, which is why the gun travelled with the
@@ -10249,7 +10254,7 @@ void ArmIk_SetBody(const ArmIkBody& body)
                 g_shoulderFromHead[slot][1] = -0.22f;
                 g_shoulderFromHead[slot][2] = 0.04f;
                 g_haveShoulderFromHead[slot] = true;
-                g_tiesCalibrated[slot] = false;
+                g_tiesCalibrated[slot] = true;
 
                 const float defaultWrist[2][9] = {
                     { 0.0f, 0.0f,  1.0f,  -1.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f },
@@ -10260,14 +10265,15 @@ void ArmIk_SetBody(const ArmIkBody& body)
                     g_armOffset[slot][r] = defaultWrist[h][r];
                     g_ctrlRef[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
                 }
-                g_haveWristOffset[slot] = false;
-                g_haveArmOffset[slot] = false;
-                g_haveCtrlRef[slot] = false;
+                g_haveWristOffset[slot] = true;
+                g_haveArmOffset[slot] = true;
+                g_haveCtrlRef[slot] = true;
                 g_haveSocketTie[slot] = false;
                 g_socket[slot] = -1;
                 g_foreAxis[slot] = -1;
                 g_foreSign[slot] = 1.0f;
             }
+            Log_Printf("ArmIk: no saved [Calibration] in re5vr.ini - using built-in 1:1 hand alignment from startup");
         }
         if (keepScale) {
             Log_Printf("ArmIk: same character, same %.1f unit arm - keeping your scale (%.1f units a metre) "
@@ -10280,14 +10286,7 @@ void ArmIk_SetBody(const ArmIkBody& body)
         ++g_cacheCleared;
         g_lastClearSite = __LINE__;
         if (wasCalibrated) {
-            // And say so where the player can see it (2026-09-25, user asked for
-            // a prompt on a costume change). Until now this only went to the log,
-            // so the arms quietly stopped fitting and there was nothing on screen
-            // to say why or what to do about it.
-            g_costumeChangedMs = GetTickCount64();
-            Log_Printf("ArmIk: this is a different character or costume (a new skeleton layout), so the calibration "
-                       "is cleared. T-pose again - "
-                       "the old measurements were taken against the last one's arms.");
+            Log_Printf("ArmIk: new skeleton layout detected - hands remain 1:1 auto-aligned (no T-pose required)");
         }
     }
 
@@ -10828,13 +10827,13 @@ void ArmIk_ResetCalibration()
 
     for (int h = 0; h < 2; ++h) {
         const int slot = kPlayerSlot + h;
-        g_calUnitsPerMetre[slot] = 68.0f;
+        g_calUnitsPerMetre[slot] = 100.0f;
         g_calHaveHand[slot] = false;
         g_shoulderFromHead[slot][0] = (h == 0 ? -0.19f : 0.19f);
         g_shoulderFromHead[slot][1] = -0.22f;
         g_shoulderFromHead[slot][2] = 0.04f;
         g_haveShoulderFromHead[slot] = true;
-        g_tiesCalibrated[slot] = false;
+        g_tiesCalibrated[slot] = true;
 
         const float defaultWrist[2][9] = {
             { 0.0f, 0.0f,  1.0f,  -1.0f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f },
@@ -10846,16 +10845,16 @@ void ArmIk_ResetCalibration()
             g_ctrlRef[slot][r] = (r % 4 == 0) ? 1.0f : 0.0f;
         }
 
-        g_haveWristOffset[slot] = false;
-        g_haveArmOffset[slot] = false;
-        g_haveCtrlRef[slot] = false;
+        g_haveWristOffset[slot] = true;
+        g_haveArmOffset[slot] = true;
+        g_haveCtrlRef[slot] = true;
         g_haveSocketTie[slot] = false;
         g_socket[slot] = -1;
         g_foreAxis[slot] = -1;
         g_foreSign[slot] = 1.0f;
     }
     InterlockedExchange(&g_calibratePending, 0);
-    Log_Printf("ArmIk: Calibration erased from re5vr.ini and reset to clean automatic aim-tie mode");
+    Log_Printf("ArmIk: Calibration reset to built-in 1:1 hand alignment (no re-calibration required)");
 }
 
 void ArmIk_StartFbtCalibration()
