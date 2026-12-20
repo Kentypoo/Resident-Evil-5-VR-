@@ -3373,10 +3373,10 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                         }
                     }
                     const bool haveTrackedClav = (hand >= 0 && hand < kArmSlots) && g_haveTrackedClav[hand];
-                    // Clavicle orientation is locked cleanly by ArmIk_UntwistTorso so SolveArm does not overwrite g_poseQuat[clav]:
-                    const bool lockClavWhileAiming = true;
-                    // When aiming, clavicle is locked to standing rest pose by ArmIk_UntwistTorso:
-                    if (haveClav && !lockClavWhileAiming && g_boneInRow >= 0) {
+                    // Unlocked: SolveArm is the sole writer of clav local rotation (ArmIk_UntwistTorso
+                    // skips locking clav rotation when armIk && armIkWriteLocal) so shoulders naturally
+                    // shrug, protract forward when reaching, and retract with zero fighting or flicker.
+                    if (haveClav && g_boneInRow >= 0) {
                         const int rootJoint = RootJoint(parents, count, arm.shoulder);
                         float bindDir[3];
                         float clavPos[3];
@@ -17805,15 +17805,18 @@ void ArmIk_UntwistTorso()
                     float curCW[9], cPos[3];
                     if (!WorldRot(g_body.joints, cJoint, curCW) || !JointWorldPos(g_body.joints, cJoint, cPos))
                         continue;
+                    const bool solveArmOwnsClav = settings.armIk && settings.armIkWriteLocal;
                     float wantCW[9];
                     Mul3(s_standClavRel[h], chestWantBasis, wantCW);
-                    float curCWT[9], Mc[9];
-                    Transpose3(curCW, curCWT);
-                    Mul3(curCWT, wantCW, Mc);
+                    if (!solveArmOwnsClav) {
+                        float curCWT[9], Mc[9];
+                        Transpose3(curCW, curCWT);
+                        Mul3(curCWT, wantCW, Mc);
 
-                    LeanOneJoint(g_body.joints + cJoint * kJointStride, Mc, cPos);
-                    if (shoulderJoints[h] >= 0 && shoulderJoints[h] < count)
-                        LeanOneJoint(g_body.joints + shoulderJoints[h] * kJointStride, Mc, cPos);
+                        LeanOneJoint(g_body.joints + cJoint * kJointStride, Mc, cPos);
+                        if (shoulderJoints[h] >= 0 && shoulderJoints[h] < count)
+                            LeanOneJoint(g_body.joints + shoulderJoints[h] * kJointStride, Mc, cPos);
+                    }
 
                     if (settings.armIkWriteLocal) {
                         const int cPar = s_parent[cJoint];
@@ -17825,7 +17828,8 @@ void ArmIk_UntwistTorso()
                         unsigned char* const prevSolvingJoints = g_solvingJoints;
                         g_solvingBody = kPlayerBody;
                         g_solvingJoints = g_body.joints;
-                        WriteLocalRotation(g_body.joints, cJoint, wantCW, cParW);
+                        if (!solveArmOwnsClav)
+                            WriteLocalRotation(g_body.joints, cJoint, wantCW, cParW);
                         if (applyVrShoulderAlign) {
                             // Shift shoulders/clavicles +1.5 in (3.8 cm) forward independently of the chest.
                             // Persisted via WriteLocalPos (PoseGuard_HoldPos) from immutable bind offset
