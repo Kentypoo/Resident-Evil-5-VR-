@@ -4942,8 +4942,9 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                         sc[r] = 1.0f;
                 }
             }
-            const bool isAnkleChild = (p == g_lowerBody.left.ankle || p == g_lowerBody.right.ankle
-                || i == g_lowerBody.left.toe || i == g_lowerBody.right.toe);
+            const bool isToeJoint = (i == g_lowerBody.left.toe || i == g_lowerBody.right.toe
+                || p == g_lowerBody.left.toe || p == g_lowerBody.right.toe);
+            const bool isAnkleChild = (p == g_lowerBody.left.ankle || p == g_lowerBody.right.ankle || isToeJoint);
             if (isAnkleChild) {
                 float bindOff[4] = {};
                 if (TryRead(bindOff, body.joints + i * kJointStride + kOffJointBindOffset, sizeof(bindOff))
@@ -4953,12 +4954,20 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                         locPos[1] - bindOff[1],
                         locPos[2] - bindOff[2]
                     };
-                    if (Length3(bd) > 2.5f) {
+                    if ((fbtMode && !fbtCalib) || Length3(bd) > 2.5f) {
                         locPos[0] = bindOff[0];
                         locPos[1] = bindOff[1];
                         locPos[2] = bindOff[2];
+                        if (fbtMode && !fbtCalib)
+                            TryWrite(body.joints + i * kJointStride + kOffJointLocalPos, locPos, sizeof(locPos));
                     }
                 }
+            }
+            if (fbtMode && !fbtCalib && isToeJoint) {
+                // No toe trackers in FBT: lock toes rigidly to the rest of the foot (identity bind local rot)
+                // so the toes move 1:1 with the foot tracker and RE5's crouch/idle animations never bend them.
+                q[0] = 0.0f; q[1] = 0.0f; q[2] = 0.0f; q[3] = 1.0f;
+                TryWrite(body.joints + i * kJointStride + kOffJointLocalRot, q, sizeof(q));
             }
             float locR[9] = {};
             QuatToMat3(q, g_quatConvention == 1, locR);

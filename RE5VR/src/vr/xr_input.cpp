@@ -160,6 +160,7 @@ XrAction g_primary = XR_NULL_HANDLE;    // bool: A right, X left
 XrAction g_secondary = XR_NULL_HANDLE;  // bool: B right, Y left
 XrAction g_menu = XR_NULL_HANDLE;       // bool
 XrAction g_indexTrackpadForce = XR_NULL_HANDLE; // float: Valve Index trackpad press (avoids float->bool binding mismatch)
+XrAction g_indexSqueezeForce = XR_NULL_HANDLE;  // float: Valve Index grip force sensor (requires actual squeeze, not cap-sense touch)
 XrAction g_thumbrest = XR_NULL_HANDLE;  // bool (touch), Touch controllers only
 XrAction g_aimPose = XR_NULL_HANDLE;    // pose: where the controller points
 XrAction g_haptic = XR_NULL_HANDLE;     // output: the only thing we send BACK
@@ -490,6 +491,8 @@ void SuggestEveryProfile()
             { g_trigger, "/user/hand/right/input/trigger/value" },
             { g_squeeze, "/user/hand/left/input/squeeze/value" },
             { g_squeeze, "/user/hand/right/input/squeeze/value" },
+            { g_indexSqueezeForce, "/user/hand/left/input/squeeze/force" },
+            { g_indexSqueezeForce, "/user/hand/right/input/squeeze/force" },
             { g_stick, "/user/hand/left/input/thumbstick" },
             { g_stick, "/user/hand/right/input/thumbstick" },
             { g_stickClick, "/user/hand/left/input/thumbstick/click" },
@@ -512,6 +515,8 @@ void SuggestEveryProfile()
             { g_trigger, "/user/hand/right/input/trigger/value" },
             { g_squeeze, "/user/hand/left/input/squeeze/value" },
             { g_squeeze, "/user/hand/right/input/squeeze/value" },
+            { g_indexSqueezeForce, "/user/hand/left/input/squeeze/force" },
+            { g_indexSqueezeForce, "/user/hand/right/input/squeeze/force" },
             { g_stick, "/user/hand/left/input/thumbstick" },
             { g_stick, "/user/hand/right/input/thumbstick" },
             { g_stickClick, "/user/hand/left/input/thumbstick/click" },
@@ -548,6 +553,8 @@ void SuggestEveryProfile()
             { g_trigger, "/user/hand/right/input/trigger/value" },
             { g_squeeze, "/user/hand/left/input/squeeze/value" },
             { g_squeeze, "/user/hand/right/input/squeeze/value" },
+            { g_indexSqueezeForce, "/user/hand/left/input/squeeze/force" },
+            { g_indexSqueezeForce, "/user/hand/right/input/squeeze/force" },
             { g_stick, "/user/hand/left/input/thumbstick" },
             { g_stick, "/user/hand/right/input/thumbstick" },
             { g_stickClick, "/user/hand/left/input/thumbstick/click" },
@@ -570,6 +577,8 @@ void SuggestEveryProfile()
             { g_trigger, "/user/hand/right/input/trigger/value" },
             { g_squeeze, "/user/hand/left/input/squeeze/value" },
             { g_squeeze, "/user/hand/right/input/squeeze/value" },
+            { g_indexSqueezeForce, "/user/hand/left/input/squeeze/force" },
+            { g_indexSqueezeForce, "/user/hand/right/input/squeeze/force" },
             { g_stick, "/user/hand/left/input/thumbstick" },
             { g_stick, "/user/hand/right/input/thumbstick" },
             { g_stickClick, "/user/hand/left/input/thumbstick/click" },
@@ -646,6 +655,8 @@ void SuggestEveryProfile()
             { g_trigger, "/user/hand/right/input/trigger/value" },
             { g_squeeze, "/user/hand/left/input/squeeze/value" },
             { g_squeeze, "/user/hand/right/input/squeeze/value" },
+            { g_indexSqueezeForce, "/user/hand/left/input/squeeze/force" },
+            { g_indexSqueezeForce, "/user/hand/right/input/squeeze/force" },
             { g_stick, "/user/hand/left/input/thumbstick" },
             { g_stick, "/user/hand/right/input/thumbstick" },
             { g_stickClick, "/user/hand/left/input/thumbstick/click" },
@@ -727,6 +738,7 @@ enum BoundBit {
     kBoundBumper = 1 << 9,
     kBoundDpad = 1 << 10,
     kBoundView = 1 << 11,
+    kBoundIndexSqueezeForce = 1 << 12,
 };
 
 void DescribeBound(unsigned bound, char* out, size_t size)
@@ -1274,6 +1286,7 @@ void XrInput_OnInstanceCreated(XrInstance instance, bool viveTrackersSupported, 
     g_secondary = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "secondary", "B or Y");
     g_menu = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "menu", "Menu");
     g_indexTrackpadForce = CreateAction(XR_ACTION_TYPE_FLOAT_INPUT, "index_trackpad_force", "Index trackpad press");
+    g_indexSqueezeForce = CreateAction(XR_ACTION_TYPE_FLOAT_INPUT, "index_squeeze_force", "Index grip force");
     g_thumbrest = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "thumbrest", "Thumbrest touch");
     g_aimPose = CreateAction(XR_ACTION_TYPE_POSE_INPUT, "aim_pose", "Where the controller points");
     g_haptic = CreateAction(XR_ACTION_TYPE_VIBRATION_OUTPUT, "haptic", "Vibration");
@@ -1432,6 +1445,25 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         const XrPath p = g_handPath[i];
         h.trigger = ReadFloat(g_trigger, p, &h, kBoundTrigger);
         h.squeeze = ReadFloat(g_squeeze, p, &h, kBoundSqueeze);
+        float indexSqueezeForce = 0.0f;
+        if (g_indexSqueezeForce != XR_NULL_HANDLE)
+            indexSqueezeForce = ReadFloat(g_indexSqueezeForce, p, &h, kBoundIndexSqueezeForce);
+        if ((h.bound & kBoundIndexSqueezeForce) != 0) {
+            // Valve Index: /input/squeeze/value hits 1.0 just from resting fingers on the grip;
+            // /input/squeeze/force measures actual pressure. Use crisp hysteresis so light touch
+            // never triggers grips while a deliberate squeeze holds comfortably without death-gripping.
+            static bool s_indexGripHeld[2] = { false, false };
+            static bool s_loggedIndexForce = false;
+            if (!s_loggedIndexForce) {
+                s_loggedIndexForce = true;
+                Log_Printf("XrInput: Valve Index grip using squeeze/force pressure sensor (engage=0.30, release=0.14)");
+            }
+            const bool heldNow = s_indexGripHeld[i]
+                ? (indexSqueezeForce > 0.14f)
+                : (indexSqueezeForce >= 0.30f);
+            s_indexGripHeld[i] = heldNow;
+            h.squeeze = heldNow ? (0.85f + 0.15f * std::clamp(indexSqueezeForce, 0.0f, 1.0f)) : 0.0f;
+        }
         if (i >= 0 && i < 2)
             g_gripNow[i].store(h.squeeze, std::memory_order_relaxed);
         ReadStick(g_stick, p, &h.stickX, &h.stickY, &h, kBoundStick);
@@ -4401,7 +4433,7 @@ void XrInput_OnInstanceDestroyed()
     // The action set and its actions belong to the instance and go with it.
     g_actionSet = XR_NULL_HANDLE;
     g_trigger = g_squeeze = g_stick = g_stickClick = XR_NULL_HANDLE;
-    g_primary = g_secondary = g_menu = g_indexTrackpadForce = g_thumbrest = XR_NULL_HANDLE;
+    g_primary = g_secondary = g_menu = g_indexTrackpadForce = g_indexSqueezeForce = g_thumbrest = XR_NULL_HANDLE;
     g_faceX = g_faceY = g_bumper = XR_NULL_HANDLE;
     g_dpadUp = g_dpadDown = g_dpadLeft = g_dpadRight = g_view = XR_NULL_HANDLE;
     g_frameControllerExt = false;
