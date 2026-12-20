@@ -1477,6 +1477,24 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
 
         Mat3 delta{};
         std::memcpy(delta.m, view.rotationDelta, sizeof(delta.m));
+        if (!tpNow && !inCutscene && !deathSeq && CameraRigHook_IsCurrentPlayerAttacked()) {
+            // Gate yaw while grabbed or hit so the player can never turn 180-360 deg
+            // around to see Chris's headless back, while keeping pitch/roll natural.
+            constexpr float kMaxAttackedYawRad = 75.0f * 3.1415926535f / 180.0f;
+            const float hmdYaw = std::atan2(delta.m[6], delta.m[8]);
+            const float clampedYaw = std::clamp(hmdYaw, -kMaxAttackedYawRad, kMaxAttackedYawRad);
+            if (std::fabs(hmdYaw - clampedYaw) > 1e-4f) {
+                const float angle = clampedYaw - hmdYaw;
+                const float c = std::cos(angle);
+                const float s = std::sin(angle);
+                Mat3 invYaw = Mat3Identity();
+                invYaw.m[0] = c;
+                invYaw.m[2] = -s;
+                invYaw.m[6] = s;
+                invYaw.m[8] = c;
+                delta = Mat3Multiply(delta, invYaw);
+            }
+        }
         ApplyHeadRotation(basis, delta);
 
         const float offset = (leftEye ? -g_halfSeparation : g_halfSeparation) / scopeZoom;

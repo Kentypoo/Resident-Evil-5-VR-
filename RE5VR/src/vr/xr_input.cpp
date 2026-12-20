@@ -479,7 +479,29 @@ bool Suggest(const char* profile, const Binding* bindings, int count)
 void SuggestEveryProfile()
 {
     {
-        const Binding b[] = {
+        const Binding bFull[] = {
+            { g_trigger, "/user/hand/left/input/trigger/value" },
+            { g_trigger, "/user/hand/right/input/trigger/value" },
+            { g_squeeze, "/user/hand/left/input/squeeze/value" },
+            { g_squeeze, "/user/hand/right/input/squeeze/value" },
+            { g_stick, "/user/hand/left/input/thumbstick" },
+            { g_stick, "/user/hand/right/input/thumbstick" },
+            { g_stickClick, "/user/hand/left/input/thumbstick/click" },
+            { g_stickClick, "/user/hand/right/input/thumbstick/click" },
+            { g_primary, "/user/hand/left/input/x/click" },
+            { g_primary, "/user/hand/right/input/a/click" },
+            { g_secondary, "/user/hand/left/input/y/click" },
+            { g_secondary, "/user/hand/right/input/b/click" },
+            { g_menu, "/user/hand/left/input/menu/click" },
+            { g_menu, "/user/hand/right/input/system/click" },
+            { g_aimPose, "/user/hand/left/input/aim/pose" },
+            { g_aimPose, "/user/hand/right/input/aim/pose" },
+            { g_thumbrest, "/user/hand/left/input/thumbrest/touch" },
+            { g_thumbrest, "/user/hand/right/input/thumbrest/touch" },
+            { g_haptic, "/user/hand/left/output/haptic" },
+            { g_haptic, "/user/hand/right/output/haptic" },
+        };
+        const Binding bFallback[] = {
             { g_trigger, "/user/hand/left/input/trigger/value" },
             { g_trigger, "/user/hand/right/input/trigger/value" },
             { g_squeeze, "/user/hand/left/input/squeeze/value" },
@@ -500,7 +522,15 @@ void SuggestEveryProfile()
             { g_haptic, "/user/hand/left/output/haptic" },
             { g_haptic, "/user/hand/right/output/haptic" },
         };
-        Suggest("/interaction_profiles/oculus/touch_controller", b, _countof(b));
+        const char* const kTouchProfiles[] = {
+            "/interaction_profiles/oculus/touch_controller",
+            "/interaction_profiles/meta/touch_controller_plus",
+            "/interaction_profiles/meta/touch_pro_controller",
+        };
+        for (const char* prof : kTouchProfiles) {
+            if (!Suggest(prof, bFull, _countof(bFull)))
+                Suggest(prof, bFallback, _countof(bFallback));
+        }
     }
     {
         // Index: no thumbrest, and no menu button either (the system button
@@ -1532,18 +1562,42 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         {
             constexpr ULONGLONG kPressMs = 100;
             static bool s_wasMenu = false;
+            static bool s_wasLeftMenu = false;
+            static bool s_wasRightMenu = false;
             static ULONGLONG s_startUntil = 0, s_backUntil = 0;
             const ULONGLONG nowMenu = GetTickCount64();
-            const bool menuNow = off.menu || gun.menu;
-            if (menuNow && !s_wasMenu) {
-                if (off.squeeze > 0.5f) {
-                    s_backUntil = nowMenu + kPressMs;
-                    Log_Printf("Menu button with the grip held - Back (skip)");
-                } else {
-                    s_startUntil = nowMenu + kPressMs;
+            if (isQuestTouch) {
+                // On Quest Touch: left menu -> Back/Select (with grip held -> Start fallback
+                // if Meta OS intercepts the right Meta button); right menu -> Start.
+                const bool leftMenuNow = hand[kLeft].menu;
+                const bool rightMenuNow = hand[kRight].menu;
+                if (leftMenuNow && !s_wasLeftMenu) {
+                    if (off.squeeze > 0.5f) {
+                        s_startUntil = nowMenu + kPressMs;
+                        Log_Printf("Quest menu: left menu + grip -> Start");
+                    } else {
+                        s_backUntil = nowMenu + kPressMs;
+                        Log_Printf("Quest menu: left menu -> Back/Select");
+                    }
                 }
+                if (rightMenuNow && !s_wasRightMenu) {
+                    s_startUntil = nowMenu + kPressMs;
+                    Log_Printf("Quest menu: right menu -> Start");
+                }
+                s_wasLeftMenu = leftMenuNow;
+                s_wasRightMenu = rightMenuNow;
+            } else {
+                const bool menuNow = off.menu || gun.menu;
+                if (menuNow && !s_wasMenu) {
+                    if (off.squeeze > 0.5f) {
+                        s_backUntil = nowMenu + kPressMs;
+                        Log_Printf("Menu button with the grip held - Back (skip)");
+                    } else {
+                        s_startUntil = nowMenu + kPressMs;
+                    }
+                }
+                s_wasMenu = menuNow;
             }
-            s_wasMenu = menuNow;
             if (nowMenu < s_startUntil)
                 pad.wButtons |= XINPUT_GAMEPAD_START;
             if (nowMenu < s_backUntil)
@@ -2193,17 +2247,21 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             if (gripInfo.kind == ArmIkWeaponGrip::Forward) {
                 const bool isShotgun = IsShotgunWeaponId(gripInfo.weaponId);
                 const bool isMp5 = (gripInfo.weaponId == 0x13);
-                const float minAlong = isMp5 ? 0.17f : (isShotgun ? 0.18f : 0.08f);
-                const float sleeveRadius = isMp5 ? 0.13f : (isShotgun ? 0.12f : kSleeveRadius);
+                const bool isVz61 = (gripInfo.weaponId == 0x03);
+                const float minAlong = isMp5 ? 0.17f : (isShotgun ? 0.18f : (isVz61 ? 0.10f : 0.08f));
+                const float sleeveRadius = isMp5 ? 0.13f : (isShotgun ? 0.12f : (isVz61 ? 0.085f : kSleeveRadius));
                 const float maxFar = isMp5
                     ? 0.39f
-                    : (gripInfo.barrelLenCm > 15.0f
-                        ? (isShotgun
-                            ? std::clamp(gripInfo.barrelLenCm * 0.01f + 0.08f, 0.35f, 0.65f)
-                            : std::clamp(gripInfo.barrelLenCm * 0.01f + 0.14f, 0.42f, 0.80f))
-                        : (isShotgun ? 0.60f : kSleeveFar));
+                    : (isVz61
+                        ? 0.28f
+                        : (gripInfo.barrelLenCm > 15.0f
+                            ? (isShotgun
+                                ? std::clamp(gripInfo.barrelLenCm * 0.01f + 0.08f, 0.35f, 0.65f)
+                                : std::clamp(gripInfo.barrelLenCm * 0.01f + 0.14f, 0.42f, 0.80f))
+                            : (isShotgun ? 0.60f : kSleeveFar)));
                 const bool mp5BelowHandle = !isMp5 || (perpY < 0.095f);
-                accept = along > minAlong && along < maxFar && lateral < sleeveRadius && mp5BelowHandle;
+                const bool vz61BelowBolt = !isVz61 || (perpY < 0.045f);
+                accept = along > minAlong && along < maxFar && lateral < sleeveRadius && mp5BelowHandle && vz61BelowBolt;
                 nextCupped = false;
             } else if (gripInfo.kind == ArmIkWeaponGrip::TopHandle) {
                 accept = along > 0.05f && along < 0.70f && lateral < 0.35f;
@@ -2786,8 +2844,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 float maxFwd;
             };
             static constexpr HolsterZoneSpec kZones[] = {
-                { kKnife,     -0.24f, -0.10f, -0.07f, 0.16f, 0.16f, 0.17f, 0.10f }, // left shoulder (~3-4 in from neck to outer shoulder)
-                { kSlotUp,    +0.24f, -0.10f, -0.08f, 0.16f, 0.16f, 0.16f, 0.08f }, // right shoulder (d-pad up, ~3-4 in from neck to outer shoulder)
+                { kKnife,     -0.22f, -0.12f, -0.05f, 0.21f, 0.20f, 0.22f, 0.16f }, // left shoulder (widened for Quest 3)
+                { kSlotUp,    +0.22f, -0.12f, -0.05f, 0.22f, 0.20f, 0.22f, 0.16f }, // right shoulder (d-pad up, widened for Quest 3)
                 { kSlotRight, +0.26f, -0.68f, +0.02f, 0.13f, 0.14f, 0.14f, 0.16f }, // right hip (d-pad right)
                 { kSlotLeft,  -0.26f, -0.68f, +0.04f, 0.13f, 0.14f, 0.14f, 0.18f }, // left hip (d-pad left)
                 { kSlotDown,   0.00f, -0.34f, +0.10f, 0.12f, 0.11f, 0.11f, 0.21f }, // chest (d-pad down)

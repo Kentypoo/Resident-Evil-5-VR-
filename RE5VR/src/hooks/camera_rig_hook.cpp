@@ -5362,7 +5362,7 @@ void UpdateRoomscaleCapsuleImpl(unsigned char* character)
     // eyes, and VR controller hand targets remain 100% unchanged.
     float neckOffsetX = 0.0f;
     float neckOffsetZ = 0.0f;
-    constexpr float kVrBodyForwardAlignCm = 5.5f;
+    constexpr float kVrBodyForwardAlignCm = 0.0f;
     {
         float row0Fwd[4] = {};
         if (TryRead(row0Fwd, character + kOffBodyTransform[0], sizeof(row0Fwd))) {
@@ -5456,7 +5456,7 @@ void UpdateRoomscaleCapsuleImpl(unsigned char* character)
         || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying()
         || CameraRigHook_IsDeathSequenceActive();
     const bool vehicleTurretNow = g_enabled && g_vrActive.load(std::memory_order_relaxed)
-        && !inNonPlayOverlay && !isAttacked
+        && !inNonPlayOverlay && !isAttacked && !doorOrChest1p
         && (isVehicleAct || (hookQuietNow && StereoTest_IsHudVisible() && !isTraversal && !isTp && !normalRecoverable));
     {
         static bool s_wasVehicleTurret = false;
@@ -5469,7 +5469,8 @@ void UpdateRoomscaleCapsuleImpl(unsigned char* character)
     }
     const bool inCutscene = StereoTest_IsInPauseScreen()
         || !g_keepCameraOnHead.load(std::memory_order_relaxed)
-        || hookQuietNow || isVehicleAct
+        || vehicleTurretNow || isVehicleAct
+        || (hookQuietNow && !doorOrChest1p && !ArmIk_IsPlayerSkeletonActive(60ull))
         || isTraversal || isTp || isAttacked || (nowHook < s_postTraversalUntil)
         || CameraRigHook_IsDeathSequenceActive()
         || StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
@@ -5533,7 +5534,7 @@ void UpdateRoomscaleCapsuleImpl(unsigned char* character)
                 g_rsWorldX += gameMovedX;
                 g_rsWorldZ += gameMovedZ;
             }
-        } else if (!hookQuietNow && (stickActive || (s_lastStickMs != 0 && nowHook - s_lastStickMs < 250ull)
+        } else if ((doorOrChest1p || !hookQuietNow) && (stickActive || (s_lastStickMs != 0 && nowHook - s_lastStickMs < 250ull)
             || isAttacked || isTraversal || recentVertMove
             || (actName[0] != '\0' && !isIdleWait && !inPickup))) {
             g_rsWorldX += gameMovedX;
@@ -8482,7 +8483,8 @@ bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[
         || !outEye || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
         || g_inVehicleTurret.load(std::memory_order_acquire))
         return false;
-    if (g_lastPlayerHeadMs != 0 && (GetTickCount64() - g_lastPlayerHeadMs) > 150ull)
+    if (g_lastPlayerHeadMs != 0 && (GetTickCount64() - g_lastPlayerHeadMs) > 150ull
+        && !ArmIk_IsPlayerSkeletonActive(150ull))
         return false;
     if (!g_lastPlayerHead)
         return false;
@@ -8491,6 +8493,15 @@ bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[
         return false;
     // Pure first-person: always compute body eye unconditionally without 3rd-person dropouts
     (void)camPos;
+    const bool playerAttacked = (g_lastPlayerChar && IsPlayerAttackedImpl(g_lastPlayerChar));
+    if (playerAttacked) {
+        // When grabbed or hit, anchor directly inside Chris's hunched head joint
+        // (slightly forward) instead of floating above his neck collar.
+        outEye[0] = pivot[0] + forward[0] * 3.0f;
+        outEye[1] = pivot[1];
+        outEye[2] = pivot[2] + forward[2] * 3.0f;
+        return true;
+    }
     float eyeAbove = kEyeAbovePivot;
     if (g_vrEyeOnNeck.load(std::memory_order_relaxed) && g_lastPlayerJoints) {
         unsigned char links[4] = {};
@@ -8556,7 +8567,8 @@ bool BuildHeadLockedView(void* self, float* out)
 {
     if (!g_enabled || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
         || g_inVehicleTurret.load(std::memory_order_acquire)
-        || (g_lastPlayerHeadMs != 0 && (GetTickCount64() - g_lastPlayerHeadMs) > 150ull)) {
+        || (g_lastPlayerHeadMs != 0 && (GetTickCount64() - g_lastPlayerHeadMs) > 150ull
+            && !ArmIk_IsPlayerSkeletonActive(150ull))) {
         ViewRefused(CameraRigHook_IsCurrentPlayerInThirdPersonAction() ? "3rd-person action active"
             : (g_inVehicleTurret.load(std::memory_order_relaxed) ? "vehicle turret active" : "first person is off"));
         return false;
@@ -13509,13 +13521,16 @@ void CameraRigHook_OnEndScene()
             const bool fbtCal = ArmIk_IsFbtCalibrating();
             const bool skelActive = ArmIk_IsPlayerSkeletonActive(60ull);
             const unsigned long long curBuildGen = ArmIk_GetPlayerSkeletonBuildGen();
+            static unsigned long long s_lastPumpedRsGen = 0;
             if (skelActive && XrInput_GetSettings().roomStep && !fbtCal
-                && (nowEnd - g_rsHookTickMs.load(std::memory_order_relaxed) >= 20ull)) {
+                && curBuildGen != 0 && curBuildGen != s_lastPumpedRsGen
+                && (nowEnd - g_rsHookTickMs.load(std::memory_order_relaxed) >= 8ull)) {
                 UpdateRoomscaleCapsule(rsChar);
+                s_lastPumpedRsGen = curBuildGen;
             }
             if (skelActive && !fbtCal && curBuildGen != 0
                 && curBuildGen != g_lastPumpedBuildGen.load(std::memory_order_relaxed)
-                && (nowEnd - g_lastArmIkTickMs.load(std::memory_order_relaxed) >= 20ull)
+                && (nowEnd - g_lastArmIkTickMs.load(std::memory_order_relaxed) >= 6ull)
                 && TryAcquireSRWLockExclusive(&g_armIkPumpLock)) {
                 unsigned char* curJoints = nullptr;
                 const unsigned long long genNow = ArmIk_GetPlayerSkeletonBuildGen();

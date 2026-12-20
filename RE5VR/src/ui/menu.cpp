@@ -1991,16 +1991,10 @@ void DrawVrTab(AllSettings& s, bool& changed)
 
     ImGui::SeparatorText("Motion controllers");
     {
-        changed |= ImGui::Checkbox("Use motion controllers", &s.xrInput.enabled);
-        HelpMarker("Your VR controllers act as a gamepad: right grip aims, right trigger fires, the left stick "
-                   "moves and the right stick looks. The gun still points where the game points it; this is "
-                   "buttons and sticks, not motion aiming.");
-
         char controllers[160] = "";
         XrInput_DescribeStatus(controllers, sizeof(controllers));
         ImGui::TextDisabled("Seen: %s", controllers);
 
-        ImGui::BeginDisabled(!s.xrInput.enabled);
         static const char* const kDpadMethods[] = {
             "Hold left trigger, right stick",
             "Right thumbrest touch, left stick",
@@ -2014,42 +2008,6 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "modifier. The thumbrest option only exists on Quest and Rift Touch controllers.");
         changed |= ImGui::SliderFloat("Stick deadzone", &s.xrInput.deadzone, 0.0f, 0.5f, "%.2f");
         HelpMarker("How much of the stick's centre to ignore. Raise it if you drift while standing still.");
-        changed |= ImGui::Checkbox("Body follows your head", &s.xrInput.bodyFollowsHead);
-        HelpMarker("Your character's body always faces where your headset faces, and the right stick turns the "
-                   "whole room. Your view, hands and walking direction all stay true to your real head. Not "
-                   "applied while aiming - the gun takes the body then. Replaces 'Look to turn'.");
-        if (!s.xrInput.bodyFollowsHead) {
-            changed |= ImGui::Checkbox("Look to turn", &s.xrInput.headTurn);
-            HelpMarker("Turn your head and your character turns to face the same way, so his body is always where "
-                       "you are looking. Your thumb still works; the two add together. Turning back stops him, "
-                       "because he only turns while your head is ahead of him.");
-            ImGui::BeginDisabled(!s.xrInput.headTurn);
-            changed |= ImGui::SliderFloat("Before he turns", &s.xrInput.headTurnDeadDeg, 5.0f, 60.0f, "%.0f deg");
-            HelpMarker("How far you can glance without him following. Too small and he chases every look; too "
-                       "large and you have to crane round before anything happens.");
-            changed |= ImGui::SliderFloat("Full speed at", &s.xrInput.headTurnFullDeg, 20.0f, 120.0f, "%.0f deg");
-            HelpMarker("How far past that before he turns as fast as the stick would.");
-            ImGui::EndDisabled();
-        }
-        // 3DOF aiming, as one checkbox (2026-09-17). It used to be a pile of
-        // ini keys because it was a servo chasing the gun around and needed
-        // tuning per person. It is not that any more: the pitch is written
-        // straight into the game's own aim and the yaw turns the body, both
-        // absolute, so there is nothing left to tune and nothing to explain.
-        // Everything it needs - writing the rate rather than the stick, the
-        // body turn, the ceiling, the filter - is set to what worked and moved
-        // out of sight. The individual knobs live on in the Developer tab.
-        //
-        // Left-handed belongs here too and is still out: it decides which real
-        // hand points the gun, which needs testing with someone left-handed
-        // rather than a guess.
-        changed |= ImGui::Checkbox("3DOF", &s.xrInput.pointToAim);
-        HelpMarker("The gun turns to wherever your controller points. Aiming only - your arms stay on the "
-                   "game's own animation.");
-        changed |= ImGui::Checkbox("6DOF arms", &s.xrInput.armIk);
-        // Not greyed out when 6DOF is off (2026-09-18): dimmed controls read as
-        // absent, and the user went looking for these and could not find them.
-        ImGui::Indent();
 #if RE5VR_DIAGNOSTICS
         // On is the intended setting and always has been, so a release build
         // simply IS that setting rather than offering a switch nobody should
@@ -2062,7 +2020,6 @@ void DrawVrTab(AllSettings& s, bool& changed)
 #endif
         changed |= ImGui::Checkbox("Disable mouse in game", &s.xrInput.disableGameMouse);
         HelpMarker("Blocks physical mouse input from moving the camera or firing weapons in the game during VR.");
-        changed |= ImGui::Checkbox("Turn the gun with your hand", &s.xrInput.armIkWrist);
         DrawArmCalibration();
         changed |= ImGui::SliderFloat("Arm reach", &s.xrInput.armIkScale, 0.5f, 2.0f, "%.2fx");
         changed |= ImGui::SliderFloat("Shoulder movement", &s.xrInput.armIkShoulder, 0.0f, 1.0f, "%.2f");
@@ -2084,8 +2041,6 @@ void DrawVrTab(AllSettings& s, bool& changed)
         HelpMarker("How thick a body is. Raise it if you can push into somebody before you feel them; lower it "
                    "if you cannot reach past an arm to what is behind it.");
         ImGui::EndDisabled();
-        changed |= ImGui::Checkbox("Untwist torso and square shoulders", &s.xrInput.untwistTorso);
-        HelpMarker("Squares Chris\'s chest and shoulders with your physical torso in VR, untwisting the 3rd-person bladed stance.");
         if (ImGui::TreeNode("Hand & Controller Alignment")) {
             changed |= ImGui::SliderFloat("Reach multiplier", &s.xrInput.armReachMult, 0.70f, 1.40f, "%.2fx");
             HelpMarker("1.00x gives true 1:1 hand tracking and allows elbows to bend immediately when hands are pulled toward the chest.");
@@ -2100,45 +2055,18 @@ void DrawVrTab(AllSettings& s, bool& changed)
             changed |= ImGui::SliderFloat("Hand roll", &s.xrInput.handRollDeg, -90.0f, 90.0f, "%.0f deg");
             ImGui::TreePop();
         }
-        changed |= ImGui::Checkbox("Your body leans with you", &s.xrInput.spineLean);
-        HelpMarker("Lean out from cover and your character leans too, from the base of his spine, instead of "
-                   "only the camera moving. Needs leaning and peeking turned on, since it follows the same "
-                   "head movement. Whether it moves you out of the way of a swing is something to find out.");
-        ImGui::BeginDisabled(!s.xrInput.spineLean);
-        changed |= ImGui::SliderFloat("How far he leans", &s.xrInput.spineLeanAmount, 0.0f, 1.5f, "%.2f");
-        HelpMarker("1 puts his head where yours is. Less keeps him nearer upright, more exaggerates it.");
-        changed |= ImGui::SliderFloat("Most he will bend", &s.xrInput.spineLeanMaxDeg, 5.0f, 60.0f, "%.0f deg");
-        HelpMarker("A ceiling on the bend, so a big step in the room does not fold him in half.");
-        ImGui::EndDisabled();
-        changed |= ImGui::Checkbox("Step in your room and he steps", &s.xrInput.roomStep);
-        HelpMarker("Walk or sidestep where you are standing and your character walks to catch up, so you and he "
-                   "stay in the same place. Needs leaning and peeking on, since it follows the same head "
-                   "movement, and it does nothing while you are aiming because the game will not let you walk "
-                   "then. This is the only kind of dodging that moves what an enemy can hit.");
         changed |= ImGui::Checkbox("Holsters", &s.xrInput.holsters);
         HelpMarker("Reach to a spot on your body and squeeze the gun hand's grip to draw from it. Over your "
                    "left shoulder is the knife; right shoulder is d-pad up, right hip is d-pad right, left hip "
                    "is d-pad left, and chest is d-pad down. That grip does not raise your weapon while it is drawing.");
-        changed |= ImGui::Checkbox("Two hands on the gun", &s.xrInput.twoHanded);
-        HelpMarker("Put your other hand on the gun - cupping a pistol, or out along a rifle or shotgun - and "
-                   "squeeze its grip. Long guns then point along the line between your hands. With holsters "
-                   "on, that grip no longer readies the knife; the knife comes from its holster.");
-        ImGui::BeginDisabled(!s.xrInput.twoHanded);
         changed |= ImGui::SliderFloat("Support hand height", &s.xrInput.twoHandRaiseCm, -10.0f, 10.0f, "%.1f cm");
         HelpMarker("Vertical trim for where your off hand grips under a rifle, shotgun or SMG. 0 sits under the "
                    "barrel automatically; adjust if you want it slightly lower or higher.");
-        changed |= ImGui::Checkbox("Lock the gun in the hand", &s.xrInput.gunLock);
-        HelpMarker("The weapon keeps the place in your hand it already had, instead of being rebuilt every frame "
-                   "from the character's animation. This is what takes out the shake while firing and the hop on "
-                   "the way into aim. The correction is made inside the game's own code, where it cannot be "
-                   "overwritten before the frame is drawn.");
-        ImGui::BeginDisabled(!s.xrInput.gunLock);
         changed |= ImGui::SliderFloat("Firing kick, one hand", &s.xrInput.kickOneHanded, 0.0f, 2.0f, "%.2f");
         HelpMarker("How much the gun jumps in your hand when it fires, held one-handed. 1 is the game's full kick, "
                    "0 holds it dead still.");
         changed |= ImGui::SliderFloat("Firing kick, two hands", &s.xrInput.kickTwoHanded, 0.0f, 2.0f, "%.2f");
         HelpMarker("The same with your other hand on the gun.");
-        ImGui::EndDisabled();
 #if RE5VR_DIAGNOSTICS
         changed |= ImGui::Checkbox("Freeze the body while firing (experimental)", &s.xrInput.steadyHandsFiring);
         HelpMarker("Every bone of your character is pinned to the pose it had when the burst started, except the "
@@ -2156,23 +2084,10 @@ void DrawVrTab(AllSettings& s, bool& changed)
         HelpMarker("How much the gun rolls with your support hand. Pointing the gun at your other hand cannot "
                    "roll it on its own, so without this a rifle stays flat however you turn your wrists. Works "
                    "on a cupped pistol as well, which makes lining up the sights easier.");
-        ImGui::EndDisabled();
         changed |= ImGui::Checkbox("Point at this menu with your gun hand", &s.xrInput.menuLaser);
         HelpMarker("Aim your controller at the menu and the cursor goes where you point, trigger to click and "
                    "grip for a right click. The mouse and the pad still work; whichever you used last is the "
                    "one in charge.");
-        changed |= ImGui::Checkbox("VR menu follows your head", &s.menu.vrMenuFollowsHead);
-        HelpMarker("Off (default) leaves this menu hanging still in space right where you opened it so you can "
-                   "look around freely. Turn on to lock the menu to your head.");
-        changed |= ImGui::Checkbox("Tell the game where you are looking from", &s.xrInput.cameraFollowsEye);
-        HelpMarker("The mod replaces the view the renderer draws with, but the game keeps its own camera "
-                   "and sorts see-through surfaces, measures fade distances and picks detail levels from "
-                   "that. When the two disagree - during a stomp, a punch or any action camera - "
-                   "transparencies come out in the wrong order and look like a stipple that never "
-                   "resolves.\n\n"
-                   "This moves the game's own camera to your eye as well. It needs to know where that "
-                   "camera keeps its position, which it works out by watching; the log says when it has "
-                   "settled on an answer.");
         changed |= ImGui::Checkbox("Tap your wrist for the inventory", &s.xrInput.wristInventory);
         HelpMarker("Tap the top of your other wrist with your gun hand, the way you glance at a watch, and "
                    "the inventory opens. No button, and it has to be a tap rather than your hands resting "
@@ -2283,38 +2198,6 @@ void DrawVrTab(AllSettings& s, bool& changed)
                        "ammunition, so reloading early costs you nothing.\n\n"
                        "Realistic lets those rounds leave with the magazine, the way they would.");
         }
-        if (ImGui::Checkbox("Magazine sounds", &s.xrInput.reloadSounds)) {
-            changed = true;
-            Sound_Forget(); // so a file swapped while the game runs is picked up
-        }
-        ImGui::BeginDisabled(!s.xrInput.reloadSounds);
-        changed |= ImGui::SliderFloat("Magazine volume", &s.xrInput.reloadSoundVolume, 0.0f, 1.0f, "%.2f");
-        HelpMarker("These play beside the game rather than through it, so RE5's own effects slider cannot "
-                   "reach them. This is theirs.");
-        ImGui::EndDisabled();
-        HelpMarker("Plays re5vr_magout.wav when the magazine drops, re5vr_magin.wav when it goes in and "
-                   "re5vr_dryfire.wav on an empty trigger, "
-                   "from the Resident Evil 5 folder next to the game. The mod ships neither: put any short "
-                   "WAV there and it is used. Nothing breaks if they are missing, those steps are just "
-                   "silent. The eject is the one worth having, since the game's own reload noise only "
-                   "plays when the magazine goes back in.");
-        {
-            int bone = -1, which = 0, outOf = 0;
-            if (ArmIk_MagazinePick(bone, which, outOf)) {
-                ImGui::Text("This weapon: part %d of %d is the magazine (bone %d)", which, outOf, bone);
-                ImGui::BeginDisabled(outOf < 2);
-                if (ImGui::Button("That was the wrong part"))
-                    ArmIk_NextMagazinePick();
-                ImGui::EndDisabled();
-                HelpMarker("If the thing that drops out of your gun is a shell or a bolt rather than the "
-                           "magazine, press this and reload again. The mod can measure what MOVES on any "
-                           "weapon, but which mover is the magazine is a guess, and no rule about grips or "
-                           "timings survives thirty different guns. You can see it; it cannot. One press "
-                           "per weapon at most, and it is remembered for good.");
-            } else {
-                ImGui::TextDisabled("This weapon has not been watched through a reload yet.");
-            }
-        }
 #if RE5VR_DIAGNOSTICS
         changed |= ImGui::InputInt("Magazine bone", &s.xrInput.magazineBone);
         changed |= ImGui::InputInt("Carried with it", &s.xrInput.magazineWithBone);
@@ -2403,8 +2286,6 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "or nothing.");
         changed |= ImGui::SliderFloat("Poke angle", &s.xrInput.armIkPokeDeg, -180.0f, 180.0f, "%.0f deg");
 #endif
-        ImGui::Unindent();
-        ImGui::EndDisabled();
     }
 
     ImGui::SeparatorText("3rd-person actions");
@@ -2967,7 +2848,6 @@ void DrawMenuTab(AllSettings& s, bool& changed, bool& resetAll)
 // countdown, and the menu gets out of the way so the figure is visible.
 void DrawArmCalibration()
 {
-    ImGui::TextDisabled("Hands are auto-aligned 1:1 to VR controllers by default (zero calibration needed).");
     if (ImGui::Button("Calibrate Full Body Trackers (T-pose)")) {
         StartTPoseCalibration();
         OpenMenu(false);
