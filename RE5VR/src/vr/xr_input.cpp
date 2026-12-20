@@ -1840,7 +1840,12 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // position in the room is deliberately ignored.
     const int gunHand = gunIsLeft ? kLeft : kRight;
     const ArmIkWeaponGripInfo gripInfo = ArmIk_GetWeaponGripInfo();
-    const bool isGun = IsFirearmGrip(gripInfo.kind);
+    const bool isKnife = g_knifeLatched
+        || (pad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0
+        || gripInfo.weaponId == 0x01 || gripInfo.weaponId == 0x0E
+        || gripInfo.weaponId == 0x14 || gripInfo.weaponId == 0x22
+        || gripInfo.weaponId == 0x23 || gripInfo.weaponId == 0x24;
+    const bool isGun = !isKnife && IsFirearmGrip(gripInfo.kind);
     float gunYawDeg = 0.0f, gunPitchDeg = 0.0f;
     bool gunAimed = false;
     if (g_aimSpace[gunHand] != XR_NULL_HANDLE && baseSpace != XR_NULL_HANDLE) {
@@ -1851,13 +1856,15 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 location.pose.orientation.x, location.pose.orientation.y,
                 location.pose.orientation.z, location.pose.orientation.w);
             VRBridge_ApplyDashboardStageComp(nullptr, aimMat.m);
-            const float questWeaponYawDeg = isQuestTouch ? -4.0f : 0.0f;
             if (isGun) {
-                ApplyLocalYawRightDeg(aimMat.m, 4.0f + questWeaponYawDeg);
+                const float questGunYawDeg = isQuestTouch ? -7.0f : 0.0f;
+                ApplyLocalYawRightDeg(aimMat.m, 4.0f + questGunYawDeg);
                 ApplyLocalPitchDeg(aimMat.m, -17.0f);
                 ApplyLocalRollCwDeg(aimMat.m, -5.0f);
             } else if (isQuestTouch) {
-                ApplyLocalYawRightDeg(aimMat.m, questWeaponYawDeg);
+                ApplyLocalYawRightDeg(aimMat.m, -4.0f);
+                if (isKnife)
+                    ApplyLocalPitchDeg(aimMat.m, -25.0f);
             }
             const float* f = aimMat.m + 6;
             const float flat = std::sqrt(f[0] * f[0] + f[2] * f[2]);
@@ -1920,13 +1927,26 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     }
 
     if (handPose[gunHand].tracked && (isGun || isQuestTouch)) {
-        const float questWeaponYawDeg = isQuestTouch ? -4.0f : 0.0f;
         if (isGun) {
-            ApplyLocalYawRightDeg(handPose[gunHand].rot, 4.0f + questWeaponYawDeg);
+            const float questGunYawDeg = isQuestTouch ? -7.0f : 0.0f;
+            ApplyLocalYawRightDeg(handPose[gunHand].rot, 4.0f + questGunYawDeg);
             ApplyLocalPitchDeg(handPose[gunHand].rot, -17.0f);
             ApplyLocalRollCwDeg(handPose[gunHand].rot, -5.0f);
         } else if (isQuestTouch) {
-            ApplyLocalYawRightDeg(handPose[gunHand].rot, questWeaponYawDeg);
+            ApplyLocalYawRightDeg(handPose[gunHand].rot, -4.0f);
+            if (isKnife)
+                ApplyLocalPitchDeg(handPose[gunHand].rot, -25.0f);
+        }
+        if (isQuestTouch) {
+            static int s_lastQuestAlignMode = -1;
+            const int alignMode = isGun ? 1 : (isKnife ? 2 : 0);
+            if (alignMode != s_lastQuestAlignMode) {
+                s_lastQuestAlignMode = alignMode;
+                Log_Printf("XrInput: Quest Touch alignment -> %s (yaw=%.1f deg, pitch=%.1f deg)",
+                    isGun ? "gun" : (isKnife ? "knife" : "item"),
+                    isGun ? -3.0f : -4.0f,
+                    isGun ? -17.0f : (isKnife ? -25.0f : 0.0f));
+            }
         }
         const float* f = handPose[gunHand].rot + 6;
         const float flat = std::sqrt(f[0] * f[0] + f[2] * f[2]);
