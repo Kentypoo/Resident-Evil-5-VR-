@@ -195,6 +195,11 @@ SRWLOCK g_hapticLock = SRWLOCK_INIT;
 PendingHaptic g_pendingHaptic[2] = {};
 ULONGLONG g_hapticStopAtMs[2] = {};
 std::atomic<bool> g_questTouchActive{ false };
+std::atomic<bool> g_menuBoundAny{ false };
+std::atomic<ULONGLONG> g_lastFocusedGripHeldMs{ 0 };
+std::atomic<ULONGLONG> g_lastDirectMenuMs{ 0 };
+std::atomic<ULONGLONG> g_dashboardStartUntilMs{ 0 };
+std::atomic<ULONGLONG> g_dashboardBackUntilMs{ 0 };
 XrInputSettings g_settings;
 XINPUT_GAMEPAD g_pad = {};
 ULONGLONG g_padMs = 0; // when the pad below was last filled in
@@ -1452,8 +1457,12 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     const bool isFrameController = g_frameControllerExt && IsActiveProfileSteamFrame();
     const bool isIndexController = IsActiveProfileIndex();
     const bool isQuestTouch = !isFrameController && !isIndexController && IsActiveProfileQuestTouch();
-    if (hand[kLeft].anyActive || hand[kRight].anyActive)
+    if (hand[kLeft].anyActive || hand[kRight].anyActive) {
         g_questTouchActive.store(isQuestTouch, std::memory_order_release);
+        g_menuBoundAny.store(((hand[kLeft].bound | hand[kRight].bound) & kBoundMenu) != 0, std::memory_order_relaxed);
+        if (hand[kLeft].squeeze > 0.5f || hand[kRight].squeeze > 0.5f)
+            g_lastFocusedGripHeldMs.store(GetTickCount64(), std::memory_order_relaxed);
+    }
     const bool inActiveGameplay = CameraRigHook_IsRoomscaleCapsuleActive();
     static int s_lastControllerKind = -1;
     const int curKind = isFrameController ? 1 : (isQuestTouch ? 2 : (isIndexController ? 3 : 0));
@@ -1612,22 +1621,30 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             static ULONGLONG s_startUntil = 0, s_backUntil = 0;
             const ULONGLONG nowMenu = GetTickCount64();
             if (isQuestTouch) {
-                // On Quest Touch: left menu -> Back/Select (with grip held -> Start fallback
-                // if Meta OS intercepts the right Meta button); right menu -> Start.
+                // On Quest Touch: plain menu (left or right) -> Start (opens pause menu alongside
+                // SteamVR menu); either grip held + menu -> Back/Select.
                 const bool leftMenuNow = hand[kLeft].menu;
                 const bool rightMenuNow = hand[kRight].menu;
+                const bool anyGripNow = (hand[kLeft].squeeze > 0.5f || hand[kRight].squeeze > 0.5f);
                 if (leftMenuNow && !s_wasLeftMenu) {
-                    if (off.squeeze > 0.5f) {
-                        s_startUntil = nowMenu + kPressMs;
-                        Log_Printf("Quest menu: left menu + grip -> Start");
-                    } else {
+                    g_lastDirectMenuMs.store(nowMenu, std::memory_order_relaxed);
+                    if (anyGripNow) {
                         s_backUntil = nowMenu + kPressMs;
-                        Log_Printf("Quest menu: left menu -> Back/Select");
+                        Log_Printf("Quest menu: grip + left menu -> Back/Select");
+                    } else {
+                        s_startUntil = nowMenu + kPressMs;
+                        Log_Printf("Quest menu: left menu -> Start");
                     }
                 }
                 if (rightMenuNow && !s_wasRightMenu) {
-                    s_startUntil = nowMenu + kPressMs;
-                    Log_Printf("Quest menu: right menu -> Start");
+                    g_lastDirectMenuMs.store(nowMenu, std::memory_order_relaxed);
+                    if (anyGripNow) {
+                        s_backUntil = nowMenu + kPressMs;
+                        Log_Printf("Quest menu: grip + right menu -> Back/Select");
+                    } else {
+                        s_startUntil = nowMenu + kPressMs;
+                        Log_Printf("Quest menu: right menu -> Start");
+                    }
                 }
                 s_wasLeftMenu = leftMenuNow;
                 s_wasRightMenu = rightMenuNow;
@@ -1638,8 +1655,9 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     && (padRight.stickClick != padLeft.stickClick);
                 const bool menuNow = off.menu || gun.menu || indexTrackpadNow || indexMenuStickNow;
                 if (menuNow && !s_wasMenu) {
+                    g_lastDirectMenuMs.store(nowMenu, std::memory_order_relaxed);
                     const float backGripThresh = isIndexController ? 0.80f : 0.5f;
-                    if (off.squeeze > backGripThresh) {
+                    if (hand[kLeft].squeeze > backGripThresh || hand[kRight].squeeze > backGripThresh) {
                         s_backUntil = nowMenu + kPressMs;
                         Log_Printf("Menu button with the grip held - Back (skip)");
                     } else {
@@ -1648,9 +1666,11 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 }
                 s_wasMenu = menuNow;
             }
-            if (nowMenu < s_startUntil)
+            const bool dashStart = nowMenu < g_dashboardStartUntilMs.load(std::memory_order_acquire);
+            const bool dashBack = nowMenu < g_dashboardBackUntilMs.load(std::memory_order_acquire);
+            if (nowMenu < s_startUntil || dashStart)
                 pad.wButtons |= XINPUT_GAMEPAD_START;
-            if (nowMenu < s_backUntil)
+            if (nowMenu < s_backUntil || dashBack)
                 pad.wButtons |= XINPUT_GAMEPAD_BACK;
         }
     }
@@ -4244,7 +4264,10 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
 
     AcquireSRWLockExclusive(&g_lock);
     g_pad = pad;
-    g_padMs = anyHand ? GetTickCount64() : 0;
+    const ULONGLONG nowPub = GetTickCount64();
+    const bool synthDashPulse = (nowPub < g_dashboardStartUntilMs.load(std::memory_order_acquire))
+        || (nowPub < g_dashboardBackUntilMs.load(std::memory_order_acquire));
+    g_padMs = (anyHand || synthDashPulse) ? nowPub : 0;
     g_gunYawDeg = gunYawDeg;
     g_gunPitchDeg = gunPitchDeg;
     g_gunAimMs = gunAimed ? GetTickCount64() : 0;
@@ -4298,6 +4321,26 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     }
 }
 
+void XrInput_OnSystemDashboardOpened()
+{
+    if (!g_questTouchActive.load(std::memory_order_acquire)
+        && g_menuBoundAny.load(std::memory_order_acquire)) {
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (now - g_lastDirectMenuMs.load(std::memory_order_relaxed) < 350ull)
+        return;
+    constexpr ULONGLONG kDashPulseMs = 180ull;
+    const bool gripHeld = (now - g_lastFocusedGripHeldMs.load(std::memory_order_relaxed)) <= 350ull;
+    if (gripHeld) {
+        g_dashboardBackUntilMs.store(now + kDashPulseMs, std::memory_order_release);
+        Log_Printf("Quest/SteamVR menu: grip + menu (dashboard open) -> Back/Select");
+    } else {
+        g_dashboardStartUntilMs.store(now + kDashPulseMs, std::memory_order_release);
+        Log_Printf("Quest/SteamVR menu: menu (dashboard open) -> Start");
+    }
+}
+
 void XrInput_OnSessionEnding()
 {
     for (XrSpace& space : g_aimSpace) {
@@ -4324,6 +4367,11 @@ void XrInput_OnSessionEnding()
     g_padMs = 0;
     g_gunAimMs = 0;
     g_aimTriggerHeld.store(false, std::memory_order_release);
+    g_menuBoundAny.store(false, std::memory_order_release);
+    g_lastFocusedGripHeldMs.store(0, std::memory_order_release);
+    g_lastDirectMenuMs.store(0, std::memory_order_release);
+    g_dashboardStartUntilMs.store(0, std::memory_order_release);
+    g_dashboardBackUntilMs.store(0, std::memory_order_release);
     strcpy_s(g_status, "VR off");
     ReleaseSRWLockExclusive(&g_lock);
 }
@@ -4341,6 +4389,11 @@ void XrInput_OnInstanceDestroyed()
     g_instance = XR_NULL_HANDLE;
     g_session = XR_NULL_HANDLE;
     g_attached = false;
+    g_menuBoundAny.store(false, std::memory_order_release);
+    g_lastFocusedGripHeldMs.store(0, std::memory_order_release);
+    g_lastDirectMenuMs.store(0, std::memory_order_release);
+    g_dashboardStartUntilMs.store(0, std::memory_order_release);
+    g_dashboardBackUntilMs.store(0, std::memory_order_release);
 }
 
 bool XrInput_IsSlideLockedBack()

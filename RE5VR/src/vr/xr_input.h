@@ -688,6 +688,7 @@ void XrInput_OnInstanceCreated(XrInstance instance, bool viveTrackersSupported =
 void XrInput_AttachToSession(XrSession session);
 // Every frame from the submit thread, after xrWaitFrame.
 void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime);
+void XrInput_OnSystemDashboardOpened();
 void XrInput_OnSessionEnding();
 void XrInput_OnInstanceDestroyed();
 #endif

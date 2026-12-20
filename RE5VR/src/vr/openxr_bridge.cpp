@@ -1939,8 +1939,12 @@ void PumpXrEvents()
     while (xrPollEvent(g_xrInstance, &event) == XR_SUCCESS) {
         if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             const auto& stateEvent = reinterpret_cast<const XrEventDataSessionStateChanged&>(event);
-            g_xrSessionState.store(static_cast<int>(stateEvent.state), std::memory_order_relaxed);
+            const int prevState = g_xrSessionState.exchange(static_cast<int>(stateEvent.state), std::memory_order_relaxed);
             Log_Printf("XRBridge: session state -> %d", static_cast<int>(stateEvent.state));
+            if (prevState == static_cast<int>(XR_SESSION_STATE_FOCUSED)
+                && stateEvent.state == XR_SESSION_STATE_VISIBLE) {
+                XrInput_OnSystemDashboardOpened();
+            }
             if (stateEvent.state == XR_SESSION_STATE_READY && !g_xrSessionRunning) {
                 XrSessionBeginInfo beginInfo{ XR_TYPE_SESSION_BEGIN_INFO };
                 beginInfo.primaryViewConfigurationType = kDiagnosticViewConfigType;
