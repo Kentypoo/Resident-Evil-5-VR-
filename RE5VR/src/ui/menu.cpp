@@ -1905,11 +1905,6 @@ void DrawVrTab(AllSettings& s, bool& changed)
             if (ImGui::Button("Exit FBT Mode"))
                 ArmIk_DisableFbt();
         }
-        if (ArmIk_IsCalibrated()) {
-            ImGui::SameLine();
-            if (ImGui::Button("Reset 1:1 Hands"))
-                ArmIk_ResetCalibration();
-        }
         HelpMarker("Puts Chris into a T-pose. When FBT trackers are connected, step inside Chris's body with arms "
                    "spread wide and pull both triggers to align full-body tracking and arm span. When no trackers "
                    "are connected, hold both arms straight out in a T-pose and pull both triggers to calibrate "
