@@ -1098,6 +1098,9 @@ struct FbtCalibration {
     FbtCalibBone knee[2];
     FbtCalibBone elbow[2];
     FbtCalibBone shoulder[2];
+    float footFwdLocal[2][3] = { { 0,0,1 }, { 0,0,1 } };
+    float footUpLocal[2][3] = { { 0,1,0 }, { 0,1,0 } };
+    bool haveFootAxes[2] = {};
     int trackerCount = 0;
     unsigned int trackerMask = 0;
 };
@@ -4609,6 +4612,13 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     }
 
     const ArmIkLeg* legs[2] = { &g_lowerBody.left, &g_lowerBody.right };
+    static float s_prevLegPerp[2][3] = {};
+    static bool s_havePrevLegPerp[2] = {};
+    static unsigned char* s_prevLegChar = nullptr;
+    if (body.character != s_prevLegChar) {
+        s_prevLegChar = body.character;
+        s_havePrevLegPerp[0] = s_havePrevLegPerp[1] = false;
+    }
     for (int side = 0; side < 2; ++side) {
         const ArmIkLeg& leg = *legs[side];
         if (!leg.valid)
@@ -4623,6 +4633,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
 
         float ankleTarget[3] = {};
         float fbtAnkleRot[9] = {};
+        float fbtRawFootRot[9] = {};
         bool haveFbtAnkleRot = false;
         const XrTrackerRole footRole = (side == 0) ? kTrackerLeftFoot : kTrackerRightFoot;
         const XrTrackerRole kneeRole = (side == 0) ? kTrackerLeftKnee : kTrackerRightKnee;
@@ -4636,6 +4647,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                 if (ankleTarget[1] < charPos[1] + 4.0f)
                     ankleTarget[1] = charPos[1] + 4.0f;
                 if (haveFRot) {
+                    std::memcpy(fbtRawFootRot, fRotW, sizeof(fbtRawFootRot));
                     FbtApplyBoneCalibRot(g_fbtCal.foot[side], fRotW, fbtAnkleRot);
                     haveFbtAnkleRot = true;
                 }
@@ -4677,37 +4689,116 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         const float hSq = (std::max)(0.0f, L1 * L1 - a * a);
         const float h = std::sqrt(hSq);
 
-        float pole[3] = {};
-        bool havePole = false;
+        // Build a rock-solid horizontal anatomical fallback pole (never raw fbtAnkleRot row 2,
+        // which can swing sideways or collinear with dir when pointing toes down and snap the knee inward!).
+        float toeFwdW[3] = { forward[0], 0.0f, forward[2] };
+        float footFlatBlend = 0.0f;
+        if (haveFbtAnkleRot && g_fbtCal.haveFootAxes[side]) {
+            const float* fL = g_fbtCal.footFwdLocal[side];
+            for (int i = 0; i < 3; ++i) {
+                toeFwdW[i] = fbtAnkleRot[0 * 3 + i] * fL[0]
+                    + fbtAnkleRot[1 * 3 + i] * fL[1]
+                    + fbtAnkleRot[2 * 3 + i] * fL[2];
+            }
+        }
+        const float basePoleYaw = std::clamp(targetYaw[side], -0.50f, 0.50f);
+        const float bpc = std::cos(basePoleYaw), bps = std::sin(basePoleYaw);
+        float basePole[3] = {};
+        for (int i = 0; i < 3; ++i)
+            basePole[i] = forward[i] * bpc + right[i] * (bps + sideOutward * (fbtCalib ? 0.0f : 0.15f));
+        Normalise3(basePole);
+
+        float horizPole[3] = { basePole[0], basePole[1], basePole[2] };
+        if (haveFbtAnkleRot && g_fbtCal.haveFootAxes[side]) {
+            // Project calibrated toe-forward strictly onto the horizontal plane and clamp yaw within +-55 deg
+            // of body forward. When pitching toes nearly straight up/down, fade foot-yaw influence to 0 so
+            // the knee stays pointing forward instead of snapping inward.
+            const float tFwd = Dot3(toeFwdW, forward);
+            const float tRgt = Dot3(toeFwdW, right);
+            const float horizLen = std::sqrt(tFwd * tFwd + tRgt * tRgt);
+            const float yawWeight = std::clamp((horizLen - 0.30f) / 0.35f, 0.0f, 1.0f) * 0.55f;
+            if (yawWeight > 0.01f && tFwd > 0.05f) {
+                const float clampedFootYaw = std::clamp(std::atan2(tRgt, tFwd), -0.96f, 0.96f);
+                const float fc = std::cos(clampedFootYaw), fs = std::sin(clampedFootYaw);
+                float footPole[3] = {};
+                for (int i = 0; i < 3; ++i)
+                    footPole[i] = forward[i] * fc + right[i] * (fs + sideOutward * 0.08f);
+                Normalise3(footPole);
+                for (int i = 0; i < 3; ++i)
+                    horizPole[i] = basePole[i] * (1.0f - yawWeight) + footPole[i] * yawWeight;
+                if (!Normalise3(horizPole))
+                    std::memcpy(horizPole, basePole, sizeof(horizPole));
+            }
+        }
+
+        float pole[3] = { horizPole[0], horizPole[1], horizPole[2] };
+        bool haveKneeTrackerPole = false;
         if (!fbtCalib && haveRoomXform && fbtMode && g_fbtCal.valid && g_fbtCal.knee[side].valid) {
             float kPosW[3] = {}, kRotW[9] = {}, trackedKnee[3] = {};
             bool haveKRot = false;
             if (FbtGetLiveTrackerWorld(kneeRole, frame, headXr, cosY, sinY, right, up, forward, eyeAnchor, solveUpm,
                     kPosW, kRotW, &haveKRot)) {
                 FbtApplyBoneCalibPos(g_fbtCal.knee[side], kPosW, kRotW, haveKRot, right, up, forward, trackedKnee);
-                Sub3(trackedKnee, hipPos, pole);
-                havePole = Normalise3(pole);
+                float kneeVec[3];
+                Sub3(trackedKnee, hipPos, kneeVec);
+                if (Normalise3(kneeVec)) {
+                    // Reject/fade knee tracker pole if it approaches collinear with hip->ankle (prevents 180 flip).
+                    const float kneeAlong = Dot3(kneeVec, dir);
+                    float kneePerp[3] = {
+                        kneeVec[0] - dir[0] * kneeAlong,
+                        kneeVec[1] - dir[1] * kneeAlong,
+                        kneeVec[2] - dir[2] * kneeAlong
+                    };
+                    const float kpLen = Length3(kneePerp);
+                    if (kpLen > 0.10f) {
+                        const float kw = std::clamp((kpLen - 0.10f) / 0.20f, 0.0f, 1.0f);
+                        for (int i = 0; i < 3; ++i)
+                            pole[i] = horizPole[i] * (1.0f - kw) + kneeVec[i] * kw;
+                        if (Normalise3(pole))
+                            haveKneeTrackerPole = true;
+                        else
+                            std::memcpy(pole, horizPole, sizeof(pole));
+                    }
+                }
             }
         }
-        if (!havePole && haveFbtAnkleRot) {
-            pole[0] = fbtAnkleRot[6];
-            pole[1] = fbtAnkleRot[7];
-            pole[2] = fbtAnkleRot[8];
-            havePole = Normalise3(pole);
-        }
-        if (!havePole) {
-            const float poleYaw = std::clamp(targetYaw[side], -0.50f, 0.50f);
-            const float pc = std::cos(poleYaw), ps = std::sin(poleYaw);
-            for (int i = 0; i < 3; ++i)
-                pole[i] = forward[i] * pc + right[i] * (ps + sideOutward * (fbtCalib ? 0.0f : 0.15f));
-        }
+        (void)haveKneeTrackerPole;
+
         const float along = Dot3(pole, dir);
         float perp[3] = { pole[0] - dir[0] * along, pole[1] - dir[1] * along, pole[2] - dir[2] * along };
-        if (!Normalise3(perp)) {
-            perp[0] = forward[0];
-            perp[1] = forward[1];
-            perp[2] = forward[2];
+        const float perpLen = Length3(perp);
+        if (perpLen < 0.25f && s_havePrevLegPerp[side]) {
+            const float* prev = s_prevLegPerp[side];
+            const float pAlong = Dot3(prev, dir);
+            float prevProj[3] = { prev[0] - dir[0] * pAlong, prev[1] - dir[1] * pAlong, prev[2] - dir[2] * pAlong };
+            if (Normalise3(prevProj)) {
+                if (perpLen > 1e-4f) {
+                    Normalise3(perp);
+                    if (perpLen < 0.12f && Dot3(perp, prevProj) < 0.0f) {
+                        perp[0] = -perp[0];
+                        perp[1] = -perp[1];
+                        perp[2] = -perp[2];
+                    }
+                    const float w = std::clamp((perpLen - 0.05f) / 0.20f, 0.0f, 1.0f);
+                    for (int i = 0; i < 3; ++i)
+                        perp[i] = perp[i] * w + prevProj[i] * (1.0f - w);
+                    Normalise3(perp);
+                } else {
+                    std::memcpy(perp, prevProj, sizeof(perp));
+                }
+            }
         }
+        if (!Normalise3(perp)) {
+            if (s_havePrevLegPerp[side]) {
+                std::memcpy(perp, s_prevLegPerp[side], sizeof(perp));
+            } else {
+                perp[0] = forward[0];
+                perp[1] = forward[1];
+                perp[2] = forward[2];
+            }
+        }
+        std::memcpy(s_prevLegPerp[side], perp, sizeof(perp));
+        s_havePrevLegPerp[side] = true;
 
         const float kneePos[3] = {
             hipPos[0] + dir[0] * a + perp[0] * h,
@@ -4732,6 +4823,58 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
 
         if (haveFbtAnkleRot) {
             std::memcpy(wantAnkle, fbtAnkleRot, sizeof(wantAnkle));
+            // Keep planted flat feet level on the floor while bending knees, without blocking tippy-toes
+            // or lifted-leg ankle pitch/roll (rising > 1.5..4.5 cm above standing ankle height unlocks 100% 3DOF).
+            if (g_fbtCal.haveFootAxes[side]) {
+                const float ankleAboveChar = ankleTarget[1] - charPos[1];
+                const float floorRef = (leg.ankleAboveFloor > 5.0f) ? leg.ankleAboveFloor : 10.0f;
+                footFlatBlend = 1.0f - std::clamp((ankleAboveChar - (floorRef + 1.5f)) / 3.0f, 0.0f, 1.0f);
+                if (footFlatBlend > 0.001f) {
+                    const float* uL = g_fbtCal.footUpLocal[side];
+                    float curUpW[3] = {};
+                    for (int i = 0; i < 3; ++i) {
+                        curUpW[i] = fbtAnkleRot[0 * 3 + i] * uL[0]
+                            + fbtAnkleRot[1 * 3 + i] * uL[1]
+                            + fbtAnkleRot[2 * 3 + i] * uL[2];
+                    }
+                    if (Normalise3(curUpW)) {
+                        const float dotUp = std::clamp(curUpW[1], -1.0f, 1.0f);
+                        const float fullAng = std::acos(dotUp);
+                        const float tiltAng = fullAng * footFlatBlend;
+                        if (tiltAng > 1e-4f && fullAng > 1e-4f) {
+                            // Shortest swing from curUpW toward world up (0, 1, 0), applied on the right.
+                            float axis[3] = { -curUpW[2], 0.0f, curUpW[0] }; // Cross3(curUpW, (0,1,0))
+                            if (Normalise3(axis)) {
+                                const float c = std::cos(tiltAng);
+                                const float s = std::sin(tiltAng);
+                                const float oneMinusC = 1.0f - c;
+                                for (int r = 0; r < 3; ++r) {
+                                    const float* v = fbtAnkleRot + r * 3;
+                                    const float kv = Dot3(axis, v);
+                                    float kxv[3];
+                                    Cross3(axis, v, kxv);
+                                    for (int i = 0; i < 3; ++i)
+                                        wantAnkle[r * 3 + i] = v[i] * c + kxv[i] * s + axis[i] * kv * oneMinusC;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            static unsigned long long s_footDiagMs[2] = {};
+            const unsigned long long nowDiag = GetTickCount64();
+            if (fbtMode && !fbtCalib && nowDiag - s_footDiagMs[side] >= 1000) {
+                s_footDiagMs[side] = nowDiag;
+                float playDbg = 0.0f;
+                CameraRigHook_GetPlayspaceYawDeg(&playDbg);
+                const float bodyYawDbg = std::atan2(forward[0], forward[2]) * (180.0f / 3.1415926535f);
+                Log_Printf("FBT FootDiag[%c]: cosY=%.2f sinY=%.2f play=%.1f body=%.1f ankY=%.1f flat=%.2f trU=(%.2f,%.2f,%.2f) toeW=(%.2f,%.2f,%.2f) pole=(%.2f,%.2f,%.2f)",
+                    side == 0 ? 'L' : 'R', cosY, sinY, playDbg, bodyYawDbg,
+                    ankleTarget[1] - charPos[1], footFlatBlend,
+                    fbtRawFootRot[3], fbtRawFootRot[4], fbtRawFootRot[5],
+                    toeFwdW[0], toeFwdW[1], toeFwdW[2],
+                    pole[0], pole[1], pole[2]);
+            }
         } else {
             const float c = std::cos(targetYaw[side]);
             const float s = std::sin(targetYaw[side]);
@@ -7381,6 +7524,27 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                         capRole(kTrackerChest, g_fbtTPoseSnap.haveChest, g_fbtTPoseSnap.chestPos, g_fbtTPoseSnap.chestRot, g_fbtCal.chest);
                         capRole(kTrackerLeftFoot, g_fbtTPoseSnap.haveAnkle[0], g_fbtTPoseSnap.anklePos[0], g_fbtTPoseSnap.ankleRot[0], g_fbtCal.foot[0]);
                         capRole(kTrackerRightFoot, g_fbtTPoseSnap.haveAnkle[1], g_fbtTPoseSnap.anklePos[1], g_fbtTPoseSnap.ankleRot[1], g_fbtCal.foot[1]);
+                        for (int s = 0; s < 2; ++s) {
+                            if (!g_fbtTPoseSnap.haveAnkle[s])
+                                continue;
+                            float calFwdW[3] = { forward[0], 0.0f, forward[2] };
+                            float toePosW[3] = {};
+                            if (snapLegs[s]->toe >= 0 && JointWorldPos(body.joints, snapLegs[s]->toe, toePosW)) {
+                                float dt[3] = {};
+                                Sub3(toePosW, g_fbtTPoseSnap.anklePos[s], dt);
+                                dt[1] = 0.0f;
+                                if (Normalise3(dt))
+                                    std::memcpy(calFwdW, dt, sizeof(calFwdW));
+                            } else {
+                                Normalise3(calFwdW);
+                            }
+                            const float* ar = g_fbtTPoseSnap.ankleRot[s];
+                            for (int r = 0; r < 3; ++r) {
+                                g_fbtCal.footFwdLocal[s][r] = Dot3(ar + r * 3, calFwdW);
+                                g_fbtCal.footUpLocal[s][r] = Dot3(ar + r * 3, up);
+                            }
+                            g_fbtCal.haveFootAxes[s] = true;
+                        }
                         capRole(kTrackerLeftKnee, g_fbtTPoseSnap.haveKnee[0], g_fbtTPoseSnap.kneePos[0], g_fbtTPoseSnap.kneeRot[0], g_fbtCal.knee[0]);
                         capRole(kTrackerRightKnee, g_fbtTPoseSnap.haveKnee[1], g_fbtTPoseSnap.kneePos[1], g_fbtTPoseSnap.kneeRot[1], g_fbtCal.knee[1]);
                         capRole(kTrackerLeftElbow, g_fbtTPoseSnap.haveElbow[0], g_fbtTPoseSnap.elbowPos[0], g_fbtTPoseSnap.elbowRot[0], g_fbtCal.elbow[0]);
