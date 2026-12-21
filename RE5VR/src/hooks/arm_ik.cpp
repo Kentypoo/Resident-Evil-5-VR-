@@ -795,6 +795,7 @@ unsigned long long g_liveSlideMs = 0;
 float g_currentHipDrop = 0.0f;
 float g_currentHipBack = 0.0f;
 float g_smoothFloorShiftY = 0.0f;
+float g_prevWrittenRootShiftY = 0.0f;
 float g_rigidPelvisLiftY = 0.0f;
 float g_currentTorsoPitchRad = 0.0f;
 bool g_lowerBodyDriven = false;
@@ -4532,7 +4533,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     // s_standingWaistLocal and s_standingChestRel in non-FBT modes so stopping never pushes
     // the pelvis forward under the chest (causing a backward lean).
     const float rootRx = (!fbtMode && !fbtCalib) ? 0.0f : g_lowerBody.standingRootX;
-    const float rootRy = g_lowerBody.standingRootY - (fbtCalib ? 0.0f : g_currentHipDrop) + g_rigidPelvisLiftY;
+    const float rootRy = g_lowerBody.standingRootY - (fbtCalib ? 0.0f : g_currentHipDrop);
     const float rootRz = ((!fbtMode && !fbtCalib) ? 0.0f : g_lowerBody.standingRootZ) - (fbtCalib ? 0.0f : g_currentHipBack);
     float pelvisWorldPos[3] = {
         charPos[0] + across[0] * rootRx + up[0] * rootRy + forward[0] * rootRz,
@@ -10276,6 +10277,7 @@ void ArmIk_SetBody(const ArmIkBody& body)
         g_lowerBodyDriven = false;
         g_roomscaleDetached = false;
         g_smoothFloorShiftY = 0.0f;
+        g_prevWrittenRootShiftY = 0.0f;
         g_rigidPelvisLiftY = 0.0f;
         g_suppressFootAdjust.store(false, std::memory_order_relaxed);
         g_detachRootActive = false;
@@ -17309,6 +17311,7 @@ void ArmIk_UntwistTorso()
         RestoreWrittenLocalPosToBind(g_body.joints, g_body.jointCount);
         g_roomscaleDetached = false;
         g_smoothFloorShiftY = 0.0f;
+        g_prevWrittenRootShiftY = 0.0f;
         g_rigidPelvisLiftY = 0.0f;
         g_suppressFootAdjust.store(false, std::memory_order_relaxed);
         g_detachRootActive = false;
@@ -17757,11 +17760,14 @@ void ArmIk_UntwistTorso()
         static float s_smoothFloorY = 0.0f;
         static bool s_haveSmoothFloorY = false;
         static unsigned char* s_lastFloorChar = nullptr;
-        if (g_body.character != s_lastFloorChar || !s_haveSmoothFloorY
+        static unsigned char* s_lastFloorJoints = nullptr;
+        if (g_body.character != s_lastFloorChar || g_body.joints != s_lastFloorJoints || !s_haveSmoothFloorY
             || std::fabs(charPos[1] - s_smoothFloorY) > 25.0f) {
             s_lastFloorChar = g_body.character;
+            s_lastFloorJoints = g_body.joints;
             s_smoothFloorY = charPos[1];
             s_haveSmoothFloorY = true;
+            g_prevWrittenRootShiftY = 0.0f;
         } else {
             const float dyFloor = charPos[1] - s_smoothFloorY;
             if (std::fabs(dyFloor) > 2.5f) {
@@ -17769,7 +17775,7 @@ void ArmIk_UntwistTorso()
                 s_smoothFloorY += (targetY - s_smoothFloorY) * 0.16f;
             }
         }
-        const float floorShiftY = s_smoothFloorY - charPos[1];
+        const float floorShiftY = std::clamp(s_smoothFloorY - charPos[1], -15.0f, 15.0f);
         g_smoothFloorShiftY = floorShiftY;
         const float torsoCharPos[3] = { charPos[0], s_smoothFloorY, charPos[2] };
 
@@ -17873,13 +17879,14 @@ void ArmIk_UntwistTorso()
 
         const bool wantDuckRoot = (duckDrop > 0.5f || inPickupAct) && g_lowerBody.valid && g_lowerBody.haveStandingRoot;
         const bool wantDetachRoot = (detachLen > 0.5f) && g_lowerBody.haveStandingRoot;
-        const bool wantFloorSmoothRoot = (std::fabs(floorShiftY) > 0.05f || std::fabs(g_rigidPelvisLiftY) > 0.05f) && g_lowerBody.haveStandingRoot;
+        const bool wantFloorSmoothRoot = (std::fabs(floorShiftY) > 0.05f) && g_lowerBody.haveStandingRoot;
         g_detachRootActive = wantDetachRoot;
         g_suppressFootAdjust.store(roomscaleDetached || wantDuckRoot || g_lowerBodyDriven, std::memory_order_relaxed);
         if (wantDuckRoot || wantDetachRoot || wantFloorSmoothRoot) {
             const float hipBackUse = wantDuckRoot ? effHipBack : 0.0f;
-            const float rootY = (wantDuckRoot ? (g_lowerBody.standingRootY - effHipDrop)
-                : (haveCurRootL ? curRootL[1] : g_lowerBody.standingRootY)) + floorShiftY + g_rigidPelvisLiftY;
+            // Subtract previous frame's written shift so Joint 0 local Y never feedback-accumulates.
+            const float rawRootY = haveCurRootL ? (curRootL[1] - g_prevWrittenRootShiftY) : g_lowerBody.standingRootY;
+            const float rootY = (wantDuckRoot ? (g_lowerBody.standingRootY - effHipDrop) : rawRootY) + floorShiftY;
             const float rootLpos[3] = {
                 g_lowerBody.standingRootX + detachLocalX,
                 rootY,
@@ -17893,18 +17900,18 @@ void ArmIk_UntwistTorso()
             g_solvingBody = prevSolvingBody;
             g_solvingJoints = prevSolvingJoints;
 
-            // Shift this frame's already-built joint world positions (pelvis, legs, waist,
-            // spine, chest, arms) horizontally AND vertically together so terrain bumps smooth
-            // the whole skeleton cleanly with zero belt/waist stretch or squash.
+            // Shift this frame's already-built joint world positions by ONLY the incremental
+            // delta relative to last frame's written shift (avoids double-shifting Joint 0!).
             const float targetJ0X = charPos[0]
                 + charRight[0] * g_lowerBody.standingRootX
                 + charForward[0] * (g_lowerBody.standingRootZ - hipBackUse);
             const float targetJ0Z = charPos[2]
                 + charRight[2] * g_lowerBody.standingRootX
                 + charForward[2] * (g_lowerBody.standingRootZ - hipBackUse);
+            const float shiftY = floorShiftY - g_prevWrittenRootShiftY;
+            g_prevWrittenRootShiftY = floorShiftY;
             if (haveCurJ0) {
                 const float shiftX = targetJ0X - curJ0Pos[0];
-                const float shiftY = floorShiftY + g_rigidPelvisLiftY;
                 const float shiftZ = targetJ0Z - curJ0Pos[2];
                 if (std::fabs(shiftX) > 0.05f || std::fabs(shiftY) > 0.05f || std::fabs(shiftZ) > 0.05f) {
                     const float delta[3] = { shiftX, shiftY, shiftZ };
@@ -17924,6 +17931,13 @@ void ArmIk_UntwistTorso()
                 WriteJointWorldBasisPos(g_body.joints, 0, charBasis, rootWorldPos);
             }
         } else {
+            if (std::fabs(g_prevWrittenRootShiftY) > 0.05f && haveCurJ0) {
+                const float delta[3] = { 0.0f, -g_prevWrittenRootShiftY, 0.0f };
+                for (int i = 0; i < count; ++i)
+                    TranslateJointWorld(g_body.joints, i, delta);
+                pivotPos[1] -= g_prevWrittenRootShiftY;
+            }
+            g_prevWrittenRootShiftY = 0.0f;
             ReleaseJointPos(g_body.joints, 0);
         }
 
@@ -17948,9 +17962,9 @@ void ArmIk_UntwistTorso()
         bool haveActiveWaistPos = false;
         if (JointWorldPos(g_body.joints, 1, waistPos)) {
             const float relW[3] = {
-                waistPos[0] - charPos[0],
-                waistPos[1] - charPos[1],
-                waistPos[2] - charPos[2]
+                waistPos[0] - torsoCharPos[0],
+                waistPos[1] - torsoCharPos[1],
+                waistPos[2] - torsoCharPos[2]
             };
             const float curWaistLocal[3] = {
                 Dot3(relW, charRight),
@@ -17976,13 +17990,13 @@ void ArmIk_UntwistTorso()
                 std::memcpy(waistBasis, chestWantBasis, sizeof(waistBasis));
                 if (useFbtPelvis) {
                     std::memcpy(lockedWaistPos, g_fbtLivePelvisPos, sizeof(lockedWaistPos));
+                    lockedWaistPos[1] += g_rigidPelvisLiftY;
                     std::memcpy(waistBasis, g_fbtLivePelvisRot, sizeof(waistBasis));
                 } else {
-                    const float waistBaseY = g_lowerBody.haveStandingRoot ? g_lowerBody.standingRootY : s_standingWaistLocal[1];
                     for (int k = 0; k < 3; ++k) {
                         lockedWaistPos[k] = torsoCharPos[k]
                             + charRight[k] * s_standingWaistLocal[0]
-                            + charUp[k] * (waistBaseY + vrWaistLiftCm - hipDrop)
+                            + charUp[k] * (s_standingWaistLocal[1] + vrWaistLiftCm - hipDrop)
                             + charForward[k] * (s_standingWaistLocal[2] - hipBack);
                     }
                 }
@@ -18208,28 +18222,19 @@ void ArmIk_UntwistTorso()
                 if (haveActiveWaistPos) {
                     const float rigidWaistY = lockedPivot[1] - chestUp[1] * torsoLen;
                     const float rawPelvisY = activeWaistPos[1] - g_rigidPelvisLiftY;
-                    nextRigidPelvisLiftY = std::clamp(rigidWaistY - rawPelvisY, -25.0f, 35.0f);
+                    nextRigidPelvisLiftY = std::clamp(rigidWaistY - rawPelvisY, -20.0f, 30.0f);
                 }
             } else if (useFbtPelvis && haveActiveWaistPos) {
                 for (int k = 0; k < 3; ++k)
                     lockedPivot[k] = activeWaistPos[k] + chestUp[k] * torsoLen;
             } else if (s_haveStandingWaist) {
-                // Always lock chest at exact anatomical torsoLen above the waist so the torso
-                // NEVER stretches or compresses relative to the pelvis/lower body.
-                const float waistBaseY = g_lowerBody.haveStandingRoot ? g_lowerBody.standingRootY : s_standingWaistLocal[1];
+                // Keep chest at exact anatomical torsoLen above s_standingWaistLocal[1] (never standingRootY!).
                 for (int k = 0; k < 3; ++k) {
                     lockedPivot[k] = torsoCharPos[k]
                         + charRight[k] * s_standingWaistLocal[0]
-                        + charUp[k] * (waistBaseY - hipDrop)
+                        + charUp[k] * (s_standingWaistLocal[1] - hipDrop)
                         + charForward[k] * (s_standingWaistLocal[2] - hipBack)
                         + chestUp[k] * torsoLen;
-                }
-                if (haveActiveWaistPos) {
-                    const float deltaW = (torsoCharPos[1] + waistBaseY - hipDrop) - activeWaistPos[1];
-                    if (std::fabs(deltaW) > 0.05f) {
-                        activeWaistPos[1] += deltaW;
-                        TryWrite(g_body.joints + 1 * kJointStride + kOffJointWorldPos, activeWaistPos, sizeof(activeWaistPos));
-                    }
                 }
             } else {
                 for (int k = 0; k < 3; ++k) {
