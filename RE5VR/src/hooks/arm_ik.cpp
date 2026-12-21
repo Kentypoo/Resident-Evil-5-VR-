@@ -768,6 +768,14 @@ float g_gunPushPrevStart[3] = {};
 float g_gunPushPrevEnd[3] = {};
 float g_gunPushStartVel[3] = {};
 float g_gunPushEndVel[3] = {};
+bool g_footPushValid[2] = {};
+bool g_footPushTracked[2] = {};
+float g_footPushStart[2][3] = {};
+float g_footPushEnd[2][3] = {};
+float g_footPushPrevRelStart[2][3] = {};
+float g_footPushPrevRelEnd[2][3] = {};
+float g_footPushStartVel[2][3] = {};
+float g_footPushEndVel[2][3] = {};
 float g_knifeBladeStart[3] = {};
 float g_knifeBladeEnd[3] = {};
 ULONGLONG g_knifeBladeMs = 0;
@@ -1129,6 +1137,12 @@ struct FbtCalibration {
     bool haveNeckOffEye = false;
     int trackerCount = 0;
     unsigned int trackerMask = 0;
+    float footCalXrY[2] = {};
+    bool haveFootCalXrY[2] = {};
+    float calFloorAnkleY = 12.2f;
+    float waistCalXrY = 0.0f;
+    bool haveWaistCalXrY = false;
+    float calPelvisAboveFloor = 109.5f;
 };
 FbtCalibration g_fbtCal = {};
 float g_fbtLivePelvisPos[3] = {};
@@ -1288,7 +1302,8 @@ bool FbtComputeRoomBasis(const float forward[3], float outFrame[9], float outHea
 
 bool FbtGetLiveTrackerWorld(XrTrackerRole role, const float frame[9], const float headXr[3],
     float cosY, float sinY, const float right[3], const float up[3], const float forward[3],
-    const float eyeAnchor[3], float upm, float outPosW[3], float outRotW[9], bool* outHaveRot)
+    const float eyeAnchor[3], float upm, float outPosW[3], float outRotW[9], bool* outHaveRot,
+    float* outSmoothedXrY = nullptr)
 {
     if (outHaveRot)
         *outHaveRot = false;
@@ -1454,6 +1469,8 @@ bool FbtGetLiveTrackerWorld(XrTrackerRole role, const float frame[9], const floa
         }
     }
 
+    if (outSmoothedXrY)
+        *outSmoothedXrY = usePos[1];
     FbtTransformPoint(usePos, headXr, frame, cosY, sinY, right, up, forward, eyeAnchor, upm, outPosW);
     if (hasRot) {
         FbtTransformRot(useRot, frame, cosY, sinY, right, up, forward, outRotW);
@@ -4882,9 +4899,12 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     if (fbtMode && !fbtCalib && haveRoomXform && g_fbtCal.valid && g_fbtCal.waist.valid) {
         float wPosW[3] = {}, wRotW[9] = {};
         bool haveWRot = false;
+        float wXrY = 0.0f;
         if (FbtGetLiveTrackerWorld(kTrackerWaist, frame, headXr, cosY, sinY, right, up, forward, eyeAnchor, solveUpm,
-                wPosW, wRotW, &haveWRot)) {
+                wPosW, wRotW, &haveWRot, &wXrY)) {
             FbtApplyBoneCalibPos(g_fbtCal.waist, wPosW, wRotW, haveWRot, right, up, forward, pelvisWorldPos);
+            if (g_fbtCal.haveWaistCalXrY)
+                pelvisWorldPos[1] = charPos[1] + g_fbtCal.calPelvisAboveFloor + (wXrY - g_fbtCal.waistCalXrY) * solveUpm;
             const float dx = pelvisWorldPos[0] - charPos[0];
             const float dz = pelvisWorldPos[2] - charPos[2];
             const float hLen = std::sqrt(dx * dx + dz * dz);
@@ -5043,9 +5063,12 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         if (!fbtCalib && haveRoomXform && fbtMode && g_fbtCal.valid && g_fbtCal.foot[side].valid) {
             float fPosW[3] = {}, fRotW[9] = {};
             bool haveFRot = false;
+            float fXrY = 0.0f;
             if (FbtGetLiveTrackerWorld(footRole, frame, headXr, cosY, sinY, right, up, forward, eyeAnchor, solveUpm,
-                    fPosW, fRotW, &haveFRot)) {
+                    fPosW, fRotW, &haveFRot, &fXrY)) {
                 FbtApplyBoneCalibPos(g_fbtCal.foot[side], fPosW, fRotW, haveFRot, right, up, forward, ankleTarget);
+                if (g_fbtCal.haveFootCalXrY[side])
+                    ankleTarget[1] = charPos[1] + g_fbtCal.calFloorAnkleY + (fXrY - g_fbtCal.footCalXrY[side]) * solveUpm;
                 if (ankleTarget[1] < charPos[1] + 4.0f)
                     ankleTarget[1] = charPos[1] + 4.0f;
                 if (haveFRot) {
@@ -8028,25 +8051,42 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
 
                         g_fbtCal = {};
                         g_fbtCal.fbtUpm = newUpm;
+                        const float calSymAnkleUp = (g_lowerBody.left.valid && g_lowerBody.right.valid)
+                            ? (std::min)(g_lowerBody.left.ankleAboveFloor, g_lowerBody.right.ankleAboveFloor)
+                            : 12.2f;
+                        g_fbtCal.calFloorAnkleY = std::clamp(calSymAnkleUp, 8.0f, 18.0f);
 
                         auto capRole = [&](XrTrackerRole role, bool haveBone, const float bPos[3], const float bRot[9],
-                            FbtCalibBone& outCal, float maxLeverU = 18.0f) {
+                            FbtCalibBone& outCal, float maxLeverU = 18.0f, float* outCapXrY = nullptr) {
                             if (!haveBone)
                                 return;
                             float tPosW[3] = {}, tRotW[9] = {};
                             bool haveTRot = false;
                             if (FbtGetLiveTrackerWorld(role, snapFrame, snapHeadXr, sCosY, sSinY,
-                                    right, up, forward, g_fbtTPoseSnap.eyePos, newUpm, tPosW, tRotW, &haveTRot)) {
+                                    right, up, forward, g_fbtTPoseSnap.eyePos, newUpm, tPosW, tRotW, &haveTRot, outCapXrY)) {
                                 FbtCaptureBoneCalib(bPos, bRot, tPosW, tRotW, haveTRot, right, up, forward, maxLeverU, outCal);
                                 g_fbtCal.trackerMask |= (1u << static_cast<unsigned>(role));
                                 ++g_fbtCal.trackerCount;
                             }
                         };
 
-                        capRole(kTrackerWaist, g_fbtTPoseSnap.havePelvis, g_fbtTPoseSnap.pelvisPos, g_fbtTPoseSnap.pelvisRot, g_fbtCal.waist, 34.0f);
+                        float wCapXrY = 0.0f;
+                        capRole(kTrackerWaist, g_fbtTPoseSnap.havePelvis, g_fbtTPoseSnap.pelvisPos, g_fbtTPoseSnap.pelvisRot, g_fbtCal.waist, 34.0f, &wCapXrY);
+                        if (g_fbtCal.waist.valid) {
+                            g_fbtCal.waistCalXrY = wCapXrY;
+                            g_fbtCal.haveWaistCalXrY = true;
+                            g_fbtCal.calPelvisAboveFloor = std::clamp(g_fbtTPoseSnap.pelvisPos[1] - g_fbtTPoseSnap.floorY, 75.0f, 130.0f);
+                        }
                         capRole(kTrackerChest, g_fbtTPoseSnap.haveChest, g_fbtTPoseSnap.chestPos, g_fbtTPoseSnap.chestRot, g_fbtCal.chest);
-                        capRole(kTrackerLeftFoot, g_fbtTPoseSnap.haveAnkle[0], g_fbtTPoseSnap.anklePos[0], g_fbtTPoseSnap.ankleRot[0], g_fbtCal.foot[0]);
-                        capRole(kTrackerRightFoot, g_fbtTPoseSnap.haveAnkle[1], g_fbtTPoseSnap.anklePos[1], g_fbtTPoseSnap.ankleRot[1], g_fbtCal.foot[1]);
+                        float fCapXrY[2] = {};
+                        capRole(kTrackerLeftFoot, g_fbtTPoseSnap.haveAnkle[0], g_fbtTPoseSnap.anklePos[0], g_fbtTPoseSnap.ankleRot[0], g_fbtCal.foot[0], 18.0f, &fCapXrY[0]);
+                        capRole(kTrackerRightFoot, g_fbtTPoseSnap.haveAnkle[1], g_fbtTPoseSnap.anklePos[1], g_fbtTPoseSnap.ankleRot[1], g_fbtCal.foot[1], 18.0f, &fCapXrY[1]);
+                        for (int s = 0; s < 2; ++s) {
+                            if (g_fbtCal.foot[s].valid) {
+                                g_fbtCal.footCalXrY[s] = fCapXrY[s];
+                                g_fbtCal.haveFootCalXrY[s] = true;
+                            }
+                        }
                         for (int s = 0; s < 2; ++s) {
                             if (!g_fbtTPoseSnap.haveAnkle[s])
                                 continue;
@@ -8316,6 +8356,39 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             }
         }
 
+        float charPosFoot[4] = {};
+        const bool haveCharPosFoot = body.character
+            && TryRead(charPosFoot, body.character + kOffBodyTransform + 0x30, sizeof(charPosFoot));
+        const bool fbtActiveFoot = ArmIk_IsFbtActive();
+        const ArmIkLeg* fLegs[2] = { &g_lowerBody.left, &g_lowerBody.right };
+        bool fOk[2] = {};
+        bool fTracked[2] = {};
+        float fStart[2][3] = {};
+        float fEnd[2][3] = {};
+        for (int s = 0; s < 2; ++s) {
+            if (!g_lowerBody.valid || !fLegs[s]->valid || !JointWorldPos(body.joints, fLegs[s]->ankle, fStart[s]))
+                continue;
+            bool gotToe = false;
+            if (fLegs[s]->toe >= 0 && JointWorldPos(body.joints, fLegs[s]->toe, fEnd[s])) {
+                float fd[3] = {};
+                Sub3(fEnd[s], fStart[s], fd);
+                if (Normalise3(fd)) {
+                    for (int k = 0; k < 3; ++k)
+                        fEnd[s][k] += fd[k] * 5.0f;
+                    gotToe = true;
+                }
+            }
+            if (!gotToe) {
+                for (int k = 0; k < 3; ++k)
+                    fEnd[s][k] = fStart[s][k] + forward[k] * 14.0f;
+            }
+            if (std::isfinite(fStart[s][0]) && std::isfinite(fStart[s][1]) && std::isfinite(fStart[s][2])
+                && std::isfinite(fEnd[s][0]) && std::isfinite(fEnd[s][1]) && std::isfinite(fEnd[s][2])) {
+                fOk[s] = true;
+                fTracked[s] = fbtActiveFoot && g_fbtCal.valid && g_fbtCal.foot[s].valid;
+            }
+        }
+
         AcquireSRWLockExclusive(&g_handWorldLock);
         const double dtSec = g_handWorldMs ? static_cast<double>(nowHand - g_handWorldMs) * 0.001 : 0.0;
         const bool validDt = (dtSec >= 0.004 && dtSec <= 0.2);
@@ -8404,6 +8477,55 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
             std::memcpy(g_gunPushEndVel, newEndVel, sizeof(newEndVel));
             g_gunPushHandIdx = gunArm;
             g_gunPushValid = true;
+        }
+        for (int s = 0; s < 2; ++s) {
+            if (!fOk[s]) {
+                g_footPushValid[s] = false;
+                g_footPushTracked[s] = false;
+                std::memset(g_footPushStartVel[s], 0, sizeof(g_footPushStartVel[s]));
+                std::memset(g_footPushEndVel[s], 0, sizeof(g_footPushEndVel[s]));
+                continue;
+            }
+            const float relS[3] = {
+                haveCharPosFoot ? (fStart[s][0] - charPosFoot[0]) : fStart[s][0],
+                haveCharPosFoot ? (fStart[s][1] - charPosFoot[1]) : fStart[s][1],
+                haveCharPosFoot ? (fStart[s][2] - charPosFoot[2]) : fStart[s][2]
+            };
+            const float relE[3] = {
+                haveCharPosFoot ? (fEnd[s][0] - charPosFoot[0]) : fEnd[s][0],
+                haveCharPosFoot ? (fEnd[s][1] - charPosFoot[1]) : fEnd[s][1],
+                haveCharPosFoot ? (fEnd[s][2] - charPosFoot[2]) : fEnd[s][2]
+            };
+            float newStartVel[3] = {}, newEndVel[3] = {};
+            if (validDt && g_footPushValid[s]) {
+                const float invDt = static_cast<float>(1.0 / dtSec);
+                const float rawSV[3] = {
+                    (relS[0] - g_footPushPrevRelStart[s][0]) * invDt,
+                    (relS[1] - g_footPushPrevRelStart[s][1]) * invDt,
+                    (relS[2] - g_footPushPrevRelStart[s][2]) * invDt
+                };
+                const float rawEV[3] = {
+                    (relE[0] - g_footPushPrevRelEnd[s][0]) * invDt,
+                    (relE[1] - g_footPushPrevRelEnd[s][1]) * invDt,
+                    (relE[2] - g_footPushPrevRelEnd[s][2]) * invDt
+                };
+                if (Length3(rawSV) <= 4000.0f) {
+                    for (int k = 0; k < 3; ++k)
+                        newStartVel[k] = g_footPushStartVel[s][k] * 0.35f + rawSV[k] * 0.65f;
+                }
+                if (Length3(rawEV) <= 4000.0f) {
+                    for (int k = 0; k < 3; ++k)
+                        newEndVel[k] = g_footPushEndVel[s][k] * 0.35f + rawEV[k] * 0.65f;
+                }
+            }
+            std::memcpy(g_footPushPrevRelStart[s], relS, sizeof(relS));
+            std::memcpy(g_footPushPrevRelEnd[s], relE, sizeof(relE));
+            std::memcpy(g_footPushStart[s], fStart[s], sizeof(fStart[s]));
+            std::memcpy(g_footPushEnd[s], fEnd[s], sizeof(fEnd[s]));
+            std::memcpy(g_footPushStartVel[s], newStartVel, sizeof(newStartVel));
+            std::memcpy(g_footPushEndVel[s], newEndVel, sizeof(newEndVel));
+            g_footPushTracked[s] = fTracked[s];
+            g_footPushValid[s] = true;
         }
         g_handWorldMs = nowHand;
         ReleaseSRWLockExclusive(&g_handWorldLock);
@@ -19727,9 +19849,17 @@ bool ArmIk_GetPushGeometry(ArmIkPushGeometry& out)
         std::memcpy(out.gunEnd, g_gunPushEnd, sizeof(out.gunEnd));
         std::memcpy(out.gunStartVel, g_gunPushStartVel, sizeof(out.gunStartVel));
         std::memcpy(out.gunEndVel, g_gunPushEndVel, sizeof(out.gunEndVel));
+        for (int s = 0; s < 2; ++s) {
+            out.footValid[s] = g_footPushValid[s];
+            out.footTracked[s] = g_footPushTracked[s];
+            std::memcpy(out.footStart[s], g_footPushStart[s], sizeof(out.footStart[s]));
+            std::memcpy(out.footEnd[s], g_footPushEnd[s], sizeof(out.footEnd[s]));
+            std::memcpy(out.footStartVel[s], g_footPushStartVel[s], sizeof(out.footStartVel[s]));
+            std::memcpy(out.footEndVel[s], g_footPushEndVel[s], sizeof(out.footEndVel[s]));
+        }
     }
     ReleaseSRWLockShared(&g_handWorldLock);
-    return fresh && (out.handValid[0] || out.handValid[1] || out.gunValid);
+    return fresh && (out.handValid[0] || out.handValid[1] || out.gunValid || out.footValid[0] || out.footValid[1]);
 }
 
 bool ArmIk_GetOffHandShellPose(float outCenter[3], float outAxis[3], float outUp[3], float outRight[3], float* outUpm)

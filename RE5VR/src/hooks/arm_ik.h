@@ -349,6 +349,12 @@ struct ArmIkPushGeometry {
     float gunEnd[3];         // RE5 world units (muzzle/tip)
     float gunStartVel[3];    // RE5 world units/sec
     float gunEndVel[3];      // RE5 world units/sec
+    bool footValid[2];       // 0 = left, 1 = right
+    bool footTracked[2];     // true when FBT foot trackers are actively driving ankles
+    float footStart[2][3];   // RE5 world units (ankle joint)
+    float footEnd[2][3];     // RE5 world units (boot toe tip)
+    float footStartVel[2][3];// RE5 world units/sec (character-root-relative kick velocity)
+    float footEndVel[2][3];  // RE5 world units/sec (character-root-relative kick velocity)
 };
 bool ArmIk_GetPushGeometry(ArmIkPushGeometry& out);
 

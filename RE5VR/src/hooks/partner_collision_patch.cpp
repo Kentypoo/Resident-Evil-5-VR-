@@ -1945,7 +1945,7 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
     if (!world || !g_worldLock || !g_worldUnlock || !g_entityActivate)
         return;
 
-    PushPrimitive prims[5] = {};
+    PushPrimitive prims[7] = {};
     int primCount = 0;
     constexpr float kToMeters = 0.01f;
 
@@ -2029,6 +2029,31 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
         }
     }
 
+    const char* footTags[2] = { "left foot", "right foot" };
+    for (int s = 0; s < 2 && primCount < 7; ++s) {
+        if (!geom.footValid[s]
+            || !IsFinite3(geom.footStart[s]) || !IsFinite3(geom.footEnd[s])
+            || !IsFinite3(geom.footStartVel[s]) || !IsFinite3(geom.footEndVel[s]))
+            continue;
+        PushPrimitive& pr = prims[primCount++];
+        float halfSq = 0.0f;
+        for (int k = 0; k < 3; ++k) {
+            pr.a[k] = geom.footStart[s][k] * kToMeters;
+            pr.b[k] = geom.footEnd[s][k] * kToMeters;
+            pr.center[k] = (pr.a[k] + pr.b[k]) * 0.5f;
+            pr.velA[k] = geom.footStartVel[s][k] * kToMeters;
+            pr.velB[k] = geom.footEndVel[s][k] * kToMeters;
+            const float hk = (pr.b[k] - pr.a[k]) * 0.5f;
+            halfSq += hk * hk;
+        }
+        pr.radius = 0.068f;
+        pr.boundR = std::sqrt(halfSq) + pr.radius;
+        pr.ctrlIdx = -1;
+        pr.samples = 5;
+        pr.isWeapon = geom.footTracked[s];
+        pr.tag = footTags[s];
+    }
+
     if (primCount == 0)
         return;
 
@@ -2104,7 +2129,19 @@ struct GunBashHitPod {
     float segEnd[3];
 };
 
-static bool TryGunBashEnemiesLocked(void* player, void* weapon, const ArmIkPushGeometry& geom, ULONGLONG nowMs,
+struct MeleeSegment {
+    const float* start;
+    const float* end;
+    const float* startVel;
+    const float* endVel;
+    float padCm;
+    float minSpeedMps;
+    float minIntoMps;
+    float fastSpeedMps;
+    float minTorsoYCm;
+};
+
+static bool TryGunBashEnemiesLocked(void* player, void* weapon, const MeleeSegment& seg, ULONGLONG nowMs,
     GunBashCooldownEntry* cooldowns, int maxCooldowns, GunBashHitPod* outHit)
 {
     __try {
@@ -2124,14 +2161,14 @@ static bool TryGunBashEnemiesLocked(void* player, void* weapon, const ArmIkPushG
             enemyCount = 64u;
 
         const float gunMid[3] = {
-            (geom.gunStart[0] + geom.gunEnd[0]) * 0.5f,
-            (geom.gunStart[1] + geom.gunEnd[1]) * 0.5f,
-            (geom.gunStart[2] + geom.gunEnd[2]) * 0.5f
+            (seg.start[0] + seg.end[0]) * 0.5f,
+            (seg.start[1] + seg.end[1]) * 0.5f,
+            (seg.start[2] + seg.end[2]) * 0.5f
         };
 
         void* bestEnemy = nullptr;
         int bestHp = 0;
-        float bestDistCm = 11.0f;
+        float bestDistCm = seg.padCm;
         float bestSpeedMps = 0.0f;
         float bestHitPt[3] = {};
         float bestIntoDir[3] = {};
@@ -2200,8 +2237,8 @@ static bool TryGunBashEnemiesLocked(void* player, void* weapon, const ArmIkPushG
                 float gPos[3] = {};
                 float gVelMps[3] = {};
                 for (int k = 0; k < 3; ++k) {
-                    gPos[k] = geom.gunStart[k] + (geom.gunEnd[k] - geom.gunStart[k]) * t;
-                    gVelMps[k] = (geom.gunStartVel[k] + (geom.gunEndVel[k] - geom.gunStartVel[k]) * t) * 0.01f;
+                    gPos[k] = seg.start[k] + (seg.end[k] - seg.start[k]) * t;
+                    gVelMps[k] = (seg.startVel[k] + (seg.endVel[k] - seg.startVel[k]) * t) * 0.01f;
                 }
                 const float spd = std::sqrt(gVelMps[0] * gVelMps[0] + gVelMps[1] * gVelMps[1] + gVelMps[2] * gVelMps[2]);
 
@@ -2230,8 +2267,8 @@ static bool TryGunBashEnemiesLocked(void* player, void* weapon, const ArmIkPushG
                     }
                 }
 
-                // 2. Vertical torso fallback segment (+25 cm .. +165 cm)
-                const float segA[3] = { enemyRoot[0], enemyRoot[1] + 25.0f, enemyRoot[2] };
+                // 2. Vertical torso fallback segment (+seg.minTorsoYCm .. +165 cm)
+                const float segA[3] = { enemyRoot[0], enemyRoot[1] + seg.minTorsoYCm, enemyRoot[2] };
                 const float segB[3] = { enemyRoot[0], enemyRoot[1] + 165.0f, enemyRoot[2] };
                 const float segTy = std::clamp((gPos[1] - segA[1]) / (segB[1] - segA[1]), 0.0f, 1.0f);
                 const float closest[3] = {
@@ -2266,7 +2303,7 @@ static bool TryGunBashEnemiesLocked(void* player, void* weapon, const ArmIkPushG
                 continue;
             const float vInto = (eBestVelDir[0] * eBestIntoDir[0] + eBestVelDir[1] * eBestIntoDir[1]
                 + eBestVelDir[2] * eBestIntoDir[2]) * eBestSpeedMps;
-            if (!((eBestSpeedMps >= 1.65f && vInto >= 0.70f) || eBestSpeedMps >= 2.20f))
+            if (!((eBestSpeedMps >= seg.minSpeedMps && vInto >= seg.minIntoMps) || eBestSpeedMps >= seg.fastSpeedMps))
                 continue;
 
             bestDistCm = eBestDist;
@@ -2392,13 +2429,48 @@ static void TryGunBashEnemies(const ArmIkPushGeometry& geom, bool swapHands)
 
     static GunBashCooldownEntry s_cooldowns[16] = {};
     GunBashHitPod hit = {};
-    if (TryGunBashEnemiesLocked(player, weapon, geom, GetTickCount64(), s_cooldowns, 16, &hit)) {
+    const MeleeSegment seg = {
+        geom.gunStart, geom.gunEnd, geom.gunStartVel, geom.gunEndVel,
+        11.0f, 1.65f, 0.70f, 2.20f, 25.0f
+    };
+    if (TryGunBashEnemiesLocked(player, weapon, seg, GetTickCount64(), s_cooldowns, 16, &hit)) {
         int gunCtrl = swapHands ? (1 - geom.gunHandIdx) : geom.gunHandIdx;
         if (gunCtrl < 0 || gunCtrl > 1)
             gunCtrl = 1;
         XrInput_Pulse(gunCtrl, 0.95f, 0.09f);
         Log_Printf("HandPhysics: GUN BASH enemy=%p (hp=%d dmg=%d) at %.2f m/s",
             hit.enemy, hit.hp, hit.dmg, hit.speed);
+    }
+}
+
+static void TryFootKickEnemies(const ArmIkPushGeometry& geom)
+{
+    if (!g_gunBashReady || CameraRigHook_IsGunMeleeFirstPersonActive())
+        return;
+
+    void* player = nullptr;
+    void* weapon = nullptr;
+    int weaponId = -1;
+    if (!ArmIk_GetLocalPlayerAndWeapon(&player, &weapon, &weaponId))
+        return;
+
+    static GunBashCooldownEntry s_footCooldowns[16] = {};
+    const char* tags[2] = { "left foot", "right foot" };
+    const ULONGLONG now = GetTickCount64();
+    for (int s = 0; s < 2; ++s) {
+        if (!geom.footValid[s] || !geom.footTracked[s]
+            || !IsFinite3(geom.footStart[s]) || !IsFinite3(geom.footEnd[s])
+            || !IsFinite3(geom.footStartVel[s]) || !IsFinite3(geom.footEndVel[s]))
+            continue;
+        GunBashHitPod hit = {};
+        const MeleeSegment seg = {
+            geom.footStart[s], geom.footEnd[s], geom.footStartVel[s], geom.footEndVel[s],
+            13.0f, 1.55f, 0.65f, 2.10f, 10.0f
+        };
+        if (TryGunBashEnemiesLocked(player, weapon, seg, now, s_footCooldowns, 16, &hit)) {
+            Log_Printf("HandPhysics: FOOT KICK (%s) enemy=%p (hp=%d dmg=%d) at %.2f m/s",
+                tags[s], hit.enemy, hit.hp, hit.dmg, hit.speed);
+        }
     }
 }
 
@@ -2604,7 +2676,7 @@ struct BreakableHitPod {
     float speed;
 };
 
-static int TryGunBashBreakablesLocked(void* player, void* weapon, const ArmIkPushGeometry& geom, bool hasSweep,
+static int TryGunBashBreakablesLocked(void* player, void* weapon, const MeleeSegment& seg, bool hasSweep,
     const float prevEnd[3], ULONGLONG nowMs, GunBashCooldownEntry* cooldowns, int maxCooldowns,
     BreakableHitPod* outHits, int maxOutHits)
 {
@@ -2618,26 +2690,26 @@ static int TryGunBashBreakablesLocked(void* player, void* weapon, const ArmIkPus
             || !pool || reinterpret_cast<uintptr_t>(pool) < 0x10000)
             return 0;
 
-        const float startSpd = std::sqrt(geom.gunStartVel[0] * geom.gunStartVel[0]
-            + geom.gunStartVel[1] * geom.gunStartVel[1] + geom.gunStartVel[2] * geom.gunStartVel[2]) * 0.01f;
-        const float endSpd = std::sqrt(geom.gunEndVel[0] * geom.gunEndVel[0]
-            + geom.gunEndVel[1] * geom.gunEndVel[1] + geom.gunEndVel[2] * geom.gunEndVel[2]) * 0.01f;
+        const float startSpd = std::sqrt(seg.startVel[0] * seg.startVel[0]
+            + seg.startVel[1] * seg.startVel[1] + seg.startVel[2] * seg.startVel[2]) * 0.01f;
+        const float endSpd = std::sqrt(seg.endVel[0] * seg.endVel[0]
+            + seg.endVel[1] * seg.endVel[1] + seg.endVel[2] * seg.endVel[2]) * 0.01f;
         const float peakSpeedMps = (std::max)(startSpd, endSpd);
-        if (peakSpeedMps < 1.55f)
+        if (peakSpeedMps < seg.minSpeedMps)
             return 0;
 
         const float gunMid[3] = {
-            (geom.gunStart[0] + geom.gunEnd[0]) * 0.5f,
-            (geom.gunStart[1] + geom.gunEnd[1]) * 0.5f,
-            (geom.gunStart[2] + geom.gunEnd[2]) * 0.5f
+            (seg.start[0] + seg.end[0]) * 0.5f,
+            (seg.start[1] + seg.end[1]) * 0.5f,
+            (seg.start[2] + seg.end[2]) * 0.5f
         };
 
-        float atkDir[3] = { geom.gunEndVel[0], geom.gunEndVel[1], geom.gunEndVel[2] };
+        float atkDir[3] = { seg.endVel[0], seg.endVel[1], seg.endVel[2] };
         float dirLen = std::sqrt(atkDir[0] * atkDir[0] + atkDir[1] * atkDir[1] + atkDir[2] * atkDir[2]);
         if (dirLen <= 1e-3f) {
-            atkDir[0] = geom.gunEnd[0] - geom.gunStart[0];
-            atkDir[1] = geom.gunEnd[1] - geom.gunStart[1];
-            atkDir[2] = geom.gunEnd[2] - geom.gunStart[2];
+            atkDir[0] = seg.end[0] - seg.start[0];
+            atkDir[1] = seg.end[1] - seg.start[1];
+            atkDir[2] = seg.end[2] - seg.start[2];
             dirLen = std::sqrt(atkDir[0] * atkDir[0] + atkDir[1] * atkDir[1] + atkDir[2] * atkDir[2]);
         }
         if (dirLen > 1e-4f) {
@@ -2655,7 +2727,7 @@ static int TryGunBashBreakablesLocked(void* player, void* weapon, const ArmIkPus
         const unsigned char* weaponBytes = static_cast<const unsigned char*>(weapon);
         const unsigned char* playerBytes = static_cast<const unsigned char*>(player);
         const uint32_t weaponUniqueId = g_hitGetUniqueId(const_cast<unsigned char*>(weaponBytes) + 0x1290, nullptr);
-        constexpr float kPadCm = 3.5f;
+        const float kPadCm = seg.padCm;
 
         for (int line = 0; line < 32 && outCount < maxOutHits; ++line) {
             const unsigned char* entry = sUnitBytes + (line + 1) * 0x20;
@@ -2730,9 +2802,9 @@ static int TryGunBashBreakablesLocked(void* player, void* weapon, const ArmIkPus
                     float candPt[3] = {};
                     float candDist = 0.0f;
                     uint32_t candType = 0u;
-                    bool got = TestSegVsHitPrim(geom.gunStart, geom.gunEnd, kPadCm, prim, candPt, &candDist, &candType);
+                    bool got = TestSegVsHitPrim(seg.start, seg.end, kPadCm, prim, candPt, &candDist, &candType);
                     if (!got && hasSweep) {
-                        got = TestSegVsHitPrim(prevEnd, geom.gunEnd, kPadCm, prim, candPt, &candDist, &candType);
+                        got = TestSegVsHitPrim(prevEnd, seg.end, kPadCm, prim, candPt, &candDist, &candType);
                     }
                     if (got && (!hitUnit || candDist < bestDistCm)) {
                         hitUnit = true;
@@ -2850,7 +2922,11 @@ static void TryGunBashBreakables(const ArmIkPushGeometry& geom, bool swapHands)
     static GunBashCooldownEntry s_cooldowns[32] = {};
     constexpr int kMaxBreakableHits = 2;
     BreakableHitPod hits[kMaxBreakableHits] = {};
-    const int hitCount = TryGunBashBreakablesLocked(player, weapon, geom, hasSweep, prevEnd, now,
+    const MeleeSegment seg = {
+        geom.gunStart, geom.gunEnd, geom.gunStartVel, geom.gunEndVel,
+        3.5f, 1.55f, 0.0f, 1.55f, 0.0f
+    };
+    const int hitCount = TryGunBashBreakablesLocked(player, weapon, seg, hasSweep, prevEnd, now,
         s_cooldowns, 32, hits, kMaxBreakableHits);
     if (hitCount > 0) {
         g_lastGunWorldImpactMs = now;
@@ -2861,6 +2937,61 @@ static void TryGunBashBreakables(const ArmIkPushGeometry& geom, bool swapHands)
         for (int i = 0; i < hitCount; ++i) {
             Log_Printf("HandPhysics: GUN BREAK %s=%p (prim=%u) at %.2f m/s",
                 hits[i].dtiName ? hits[i].dtiName : "uObjModel", hits[i].unit,
+                static_cast<unsigned>(hits[i].primType), hits[i].speed);
+        }
+    }
+}
+
+static void TryFootKickBreakables(const ArmIkPushGeometry& geom)
+{
+    if (!g_gunBashReady || CameraRigHook_IsGunMeleeFirstPersonActive())
+        return;
+
+    void* player = nullptr;
+    void* weapon = nullptr;
+    int weaponId = -1;
+    if (!ArmIk_GetLocalPlayerAndWeapon(&player, &weapon, &weaponId))
+        return;
+
+    static bool s_prevFootValid[2] = {};
+    static ULONGLONG s_prevFootMs[2] = {};
+    static float s_prevFootEnd[2][3] = {};
+    static GunBashCooldownEntry s_footBreakCooldowns[32] = {};
+
+    const char* tags[2] = { "left foot", "right foot" };
+    const ULONGLONG now = GetTickCount64();
+    for (int s = 0; s < 2; ++s) {
+        if (!geom.footValid[s] || !geom.footTracked[s]
+            || !IsFinite3(geom.footStart[s]) || !IsFinite3(geom.footEnd[s])
+            || !IsFinite3(geom.footStartVel[s]) || !IsFinite3(geom.footEndVel[s])) {
+            s_prevFootValid[s] = false;
+            continue;
+        }
+        bool hasSweep = false;
+        float prevEnd[3] = {};
+        if (s_prevFootValid[s] && (now - s_prevFootMs[s]) <= 120ull) {
+            std::memcpy(prevEnd, s_prevFootEnd[s], sizeof(prevEnd));
+            const float dx = geom.footEnd[s][0] - prevEnd[0];
+            const float dy = geom.footEnd[s][1] - prevEnd[1];
+            const float dz = geom.footEnd[s][2] - prevEnd[2];
+            const float sweepLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+            hasSweep = (sweepLen >= 1.0f && sweepLen < 120.0f);
+        }
+        s_prevFootValid[s] = true;
+        s_prevFootMs[s] = now;
+        std::memcpy(s_prevFootEnd[s], geom.footEnd[s], sizeof(s_prevFootEnd[s]));
+
+        constexpr int kMaxBreakableHits = 2;
+        BreakableHitPod hits[kMaxBreakableHits] = {};
+        const MeleeSegment seg = {
+            geom.footStart[s], geom.footEnd[s], geom.footStartVel[s], geom.footEndVel[s],
+            5.5f, 1.50f, 0.0f, 1.50f, 0.0f
+        };
+        const int hitCount = TryGunBashBreakablesLocked(player, weapon, seg, hasSweep, prevEnd, now,
+            s_footBreakCooldowns, 32, hits, kMaxBreakableHits);
+        for (int i = 0; i < hitCount; ++i) {
+            Log_Printf("HandPhysics: FOOT BREAK (%s) %s=%p (prim=%u) at %.2f m/s",
+                tags[s], hits[i].dtiName ? hits[i].dtiName : "uObjModel", hits[i].unit,
                 static_cast<unsigned>(hits[i].primType), hits[i].speed);
         }
     }
@@ -3020,6 +3151,7 @@ void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
         if (ArmIk_GetPushGeometry(geom)) {
             if (settings.handPushObjects || settings.gunBashEnemies) {
                 TryGunBashBreakables(geom, settings.swapHands);
+                TryFootKickBreakables(geom);
             }
             if (g_worldLock && settings.handPushObjects) {
                 void* hkpWorld = nullptr;
@@ -3060,6 +3192,7 @@ void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
             }
             if (settings.gunBashEnemies) {
                 TryGunBashEnemies(geom, settings.swapHands);
+                TryFootKickEnemies(geom);
             }
         } else {
             ClearOffHandHeldProp();
