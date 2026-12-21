@@ -150,6 +150,7 @@ static bool g_worldImpactReady = false;
 static ULONGLONG g_lastGunWorldImpactMs = 0;
 static float g_lastGunWorldImpactPos[3] = {};
 static std::atomic<bool> g_offHandGrabbingProp{ false };
+static std::atomic<float> g_sniperRayDistCm{ -1.0f };
 static uintptr_t g_moduleBase = 0;
 static const DWORD* g_pHavokTlsIndex = nullptr;
 
@@ -2895,6 +2896,30 @@ void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
     const bool inCutsceneOrTheatre = StereoTest_IsInTheatre()
         || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
     if (sHavok && CameraRigHook_IsVrActive() && !inCutsceneOrTheatre
+        && CameraRigHook_IsScopedSniperAiming()) {
+        float sOrig[3] = {}, sDir[3] = {};
+        if (StereoTest_GetSniperAnchorRay(sOrig, sDir)) {
+            constexpr float kMaxSniperRayCm = 20000.0f; // 200 m
+            const float sEnd[3] = {
+                sOrig[0] + sDir[0] * kMaxSniperRayCm,
+                sOrig[1] + sDir[1] * kMaxSniperRayCm,
+                sOrig[2] + sDir[2] * kMaxSniperRayCm
+            };
+            float sHitPos[3] = {}, sHitNorm[3] = {};
+            uint32_t sMat = 0;
+            if (RaycastStageWorld(sOrig, sEnd, sHitPos, sHitNorm, &sMat)) {
+                const float dx = sHitPos[0] - sOrig[0];
+                const float dy = sHitPos[1] - sOrig[1];
+                const float dz = sHitPos[2] - sOrig[2];
+                g_sniperRayDistCm.store(std::sqrt(dx * dx + dy * dy + dz * dz), std::memory_order_relaxed);
+            } else {
+                g_sniperRayDistCm.store(-1.0f, std::memory_order_relaxed);
+            }
+        }
+    } else {
+        g_sniperRayDistCm.store(-1.0f, std::memory_order_relaxed);
+    }
+    if (sHavok && CameraRigHook_IsVrActive() && !inCutsceneOrTheatre
         && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
         ArmIkPushGeometry geom = {};
         if (ArmIk_GetPushGeometry(geom)) {
@@ -3172,6 +3197,11 @@ bool PartnerCollision_GetDisabled()
 bool PartnerCollisionPatch_IsOffHandGrabbingProp()
 {
     return g_offHandGrabbingProp.load(std::memory_order_acquire);
+}
+
+float PartnerCollisionPatch_GetSniperRayDistCm()
+{
+    return g_sniperRayDistCm.load(std::memory_order_relaxed);
 }
 
 void PartnerCollision_SetDisabled(bool disabled)

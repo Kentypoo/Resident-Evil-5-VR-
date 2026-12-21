@@ -4437,13 +4437,13 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     const bool inPickupAct = body.character && CameraRigHook_IsPlayerInPickupAction(body.character);
     const bool gripHeld = XrInput_GripHeld(0) || XrInput_GripHeld(1) || XrInput_IsAimHeld();
     const bool inWeaponActNow = g_inWeaponActNow.load(std::memory_order_relaxed);
-    // Use RE5's natural smooth default idle animation when standing still or roomscale walking
-    // with the gun down (keeps legs directly under Chris with smooth transitions and zero lean-back).
-    // Only override with centered upright standing legs (and smooth directional strides when moving)
-    // while aiming a weapon, readying the knife, or holding grip.
+    // Half-body mode: keep RE5's smooth default idle pose when standing completely still with gun down,
+    // and drive our centered upright legs with smooth directional procedural walking strides whenever
+    // moving (aiming OR not aiming, joystick OR roomscale), plus while aiming/knife/grip.
+    // Full-body tracking mode (FBT) remains 100% pure trackers with zero procedural walk overrides.
     const bool holdStandLegs = !fbtMode && !fbtCalib
         && g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot
-        && (body.aiming || inWeaponActNow || gripHeld);
+        && (g_lowerBodyLocomoting || body.aiming || inWeaponActNow || gripHeld);
     const bool wantLowerBody = fbtMode || fbtCalib || duckDrop > 0.5f || inPickupAct || g_roomscaleDetached || holdStandLegs;
 
     if (!wantLowerBody) {

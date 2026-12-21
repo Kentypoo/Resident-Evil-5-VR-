@@ -4,6 +4,7 @@
 #include "../hooks/filter_patch.h"
 #include "../hooks/laser_patch.h"
 #include "../hooks/arm_ik.h"
+#include "../hooks/partner_collision_patch.h"
 #include "../hooks/constant_probe.h"
 #include "../hooks/fade_probe.h"
 #include "../hooks/head_hide_probe.h"
@@ -242,6 +243,10 @@ unsigned g_hudDrawsThisFrame = 0;
 unsigned g_hudDrawsLastFrame = 0;
 unsigned long long g_hudGoneSince = 0;
 std::atomic<float> g_lastScopeZoom{ 1.0f };
+SRWLOCK g_sniperRayLock = SRWLOCK_INIT;
+bool g_sniperAnchorValid = false;
+float g_sniperAnchorOrigin[3] = {};
+float g_sniperAnchorDir[3] = { 0.0f, 0.0f, 1.0f };
 std::atomic<bool> g_resetFloorAlign{ false };
 // Hard cuts since the camera last left your body. A film is cut together; a
 // chest opening, a vault and a melee are each one continuous move.
@@ -1470,10 +1475,11 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             g_lastScopeZoom.store(s_frameMaxScopeZoom, std::memory_order_relaxed);
         }
     }
-    // Move VR camera forward along the initial sightline proportional to scope magnification:
-    // ~9 m at initial PSG-1 zoom (baseScaleY ~3.22), scaling up to ~66 m at max zoom (10.75, cap 75 m).
-    // Anchor pos+fwd on scope entry so turning your head pivots IN PLACE at the zoomed position
-    // with ZERO sideways boom-arm strafing or nausea.
+    // Move VR camera forward along the initial headset sightline proportional to scope magnification,
+    // clamped by a live sScr::rayCast distance so targets zoom accurately even past 100 m while
+    // never flying behind closer enemies or through walls. Keep 1:1 native VR FOV and 1:1 IPD.
+    // Crucially, build eye rotation from zero-latency baseBasis + ApplyHeadRotation(delta) instead
+    // of the game-thread-lagged origScopeBasis so head turns have 1.00x tracking with zero drag/strafe.
     const bool origNearBody = !haveBodyEye || [&]() {
         const float dx = origScopeBasis.camPos[0] - bodyEye[0];
         const float dy = origScopeBasis.camPos[1] - bodyEye[1];
@@ -1488,21 +1494,56 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     if (!scopedSniper) {
         s_smoothScopeAdvanceCm = 0.0f;
         s_haveScopeAnchor = false;
-    } else if (scopePassActive && origNearBody) {
-        if (!s_haveScopeAnchor) {
+        AcquireSRWLockExclusive(&g_sniperRayLock);
+        g_sniperAnchorValid = false;
+        ReleaseSRWLockExclusive(&g_sniperRayLock);
+    } else if (scopePassActive) {
+        if (!s_haveScopeAnchor && (haveBodyEye || origNearBody)) {
+            CameraBasis entryBasis = baseBasis;
+            Mat3 centerDelta{};
+            for (int k = 0; k < 9; ++k)
+                centerDelta.m[k] = 0.5f * (leftView.rotationDelta[k] + rightView.rotationDelta[k]);
+            ApplyHeadRotation(entryBasis, centerDelta);
+            const float efLen = Length3(entryBasis.forward);
+            if (efLen > 1e-4f) {
+                entryBasis.forward[0] /= efLen;
+                entryBasis.forward[1] /= efLen;
+                entryBasis.forward[2] /= efLen;
+            } else {
+                entryBasis.forward[0] = origScopeBasis.forward[0];
+                entryBasis.forward[1] = origScopeBasis.forward[1];
+                entryBasis.forward[2] = origScopeBasis.forward[2];
+            }
             std::memcpy(s_scopeAnchorPos, haveBodyEye ? bodyEye : origScopeBasis.camPos, sizeof(s_scopeAnchorPos));
-            std::memcpy(s_scopeAnchorFwd, origScopeBasis.forward, sizeof(s_scopeAnchorFwd));
+            std::memcpy(s_scopeAnchorFwd, entryBasis.forward, sizeof(s_scopeAnchorFwd));
             s_haveScopeAnchor = true;
+            AcquireSRWLockExclusive(&g_sniperRayLock);
+            std::memcpy(g_sniperAnchorOrigin, s_scopeAnchorPos, sizeof(g_sniperAnchorOrigin));
+            std::memcpy(g_sniperAnchorDir, s_scopeAnchorFwd, sizeof(g_sniperAnchorDir));
+            g_sniperAnchorValid = true;
+            ReleaseSRWLockExclusive(&g_sniperRayLock);
         }
-        if (g_presentCount != s_scopeAdvFrame) {
+        if (s_haveScopeAnchor && g_presentCount != s_scopeAdvFrame) {
             s_scopeAdvFrame = g_presentCount;
-            const float targetAdvanceCm = std::clamp((baseBasis.scaleY - 2.0f) * 750.0f, 0.0f, 7500.0f);
-            s_smoothScopeAdvanceCm += (targetAdvanceCm - s_smoothScopeAdvanceCm) * 0.35f;
+            const float mag = (std::max)(1.0f, baseBasis.scaleY / 0.70f);
+            const float rayDistCm = PartnerCollisionPatch_GetSniperRayDistCm();
+            float targetAdvanceCm = 0.0f;
+            if (rayDistCm > 200.0f) {
+                const float idealAdv = rayDistCm * (1.0f - 1.0f / mag);
+                const float safeMax = (std::min)(rayDistCm - 200.0f, 12000.0f);
+                targetAdvanceCm = std::clamp(idealAdv, 0.0f, safeMax);
+            } else {
+                targetAdvanceCm = std::clamp((baseBasis.scaleY - 2.0f) * 900.0f, 0.0f, 9500.0f);
+            }
+            s_smoothScopeAdvanceCm += (targetAdvanceCm - s_smoothScopeAdvanceCm) * 0.30f;
         }
-    } else if (!scopePassActive) {
+    } else {
         s_haveScopeAnchor = false;
+        AcquireSRWLockExclusive(&g_sniperRayLock);
+        g_sniperAnchorValid = false;
+        ReleaseSRWLockExclusive(&g_sniperRayLock);
     }
-    const bool useScopeCamera = scopePassActive && origNearBody && s_haveScopeAnchor;
+    const bool useScopeCamera = scopePassActive && s_haveScopeAnchor;
     const float scopeAdvanceCm = useScopeCamera ? s_smoothScopeAdvanceCm : 0.0f;
     {
         static bool s_wasScopedSniper = false;
@@ -1514,24 +1555,24 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 || (nowScope - s_lastScopeLogMs) >= 1000ull)))) {
             s_lastLoggedScaleY = baseBasis.scaleY;
             s_lastScopeLogMs = nowScope;
-            const float db = haveBodyEye ? std::sqrt(
-                (origScopeBasis.camPos[0] - bodyEye[0]) * (origScopeBasis.camPos[0] - bodyEye[0]) +
-                (origScopeBasis.camPos[1] - bodyEye[1]) * (origScopeBasis.camPos[1] - bodyEye[1]) +
-                (origScopeBasis.camPos[2] - bodyEye[2]) * (origScopeBasis.camPos[2] - bodyEye[2])) : -1.0f;
-            Log_Printf("StereoTest: sniper scope adv=%.0f cm zoom=%.2fx scaleY=%.2f halfSep=%.2f near=%d db=%.0f orig=(%.0f,%.0f,%.0f) fwd=(%.2f,%.2f,%.2f) rt=%ux%u",
-                scopeAdvanceCm, scopeZoom, baseBasis.scaleY, g_halfSeparation, origNearBody ? 1 : 0, db,
-                origScopeBasis.camPos[0], origScopeBasis.camPos[1], origScopeBasis.camPos[2],
-                origScopeBasis.forward[0], origScopeBasis.forward[1], origScopeBasis.forward[2],
-                rtW, rtH);
+            const float rayCm = PartnerCollisionPatch_GetSniperRayDistCm();
+            Log_Printf("StereoTest: sniper scope adv=%.0f cm ray=%.0f cm zoom=%.2fx scaleY=%.2f halfSep=%.2f near=%d anchorFwd=(%.2f,%.2f,%.2f)",
+                scopeAdvanceCm, rayCm, scopeZoom, baseBasis.scaleY, g_halfSeparation, origNearBody ? 1 : 0,
+                s_scopeAnchorFwd[0], s_scopeAnchorFwd[1], s_scopeAnchorFwd[2]);
         }
         s_wasScopedSniper = scopedSniper;
     }
 
     auto buildEyeBasis = [&](const XRBridgeEyeView& view, bool leftEye) {
         if (useScopeCamera) {
-            // Pivot IN PLACE at the anchored zoomed point along the sightline (zero strafing),
-            // keeping true 1:1 native VR FOV and true 1:1 IPD (zero enlarged world scale).
-            CameraBasis basis = origScopeBasis;
+            // Zero-latency predicted HMD orientation on top of playspace-aligned, horizon-leveled
+            // baseBasis (no game-thread lag, no 2.07x double-rotation, zero drag/strafe/pan).
+            // Eyes pivot in place at s_scopeAnchorPos + s_scopeAnchorFwd * scopeAdvanceCm with
+            // true 1:1 native VR FOV and true 1:1 IPD (zero enlarged world scale).
+            CameraBasis basis = baseBasis;
+            Mat3 delta{};
+            std::memcpy(delta.m, view.rotationDelta, sizeof(delta.m));
+            ApplyHeadRotation(basis, delta);
             const float offset = leftEye ? -g_halfSeparation : g_halfSeparation;
             for (int i = 0; i < 3; ++i)
                 basis.camPos[i] = s_scopeAnchorPos[i] + s_scopeAnchorFwd[i] * scopeAdvanceCm + basis.right[i] * offset;
@@ -4326,6 +4367,20 @@ bool StereoTest_IsHudVisible()
 float StereoTest_GetScopeZoom()
 {
     return g_lastScopeZoom.load(std::memory_order_relaxed);
+}
+
+bool StereoTest_GetSniperAnchorRay(float outOrigin[3], float outDir[3])
+{
+    if (!outOrigin || !outDir)
+        return false;
+    AcquireSRWLockShared(&g_sniperRayLock);
+    const bool valid = g_sniperAnchorValid;
+    if (valid) {
+        std::memcpy(outOrigin, g_sniperAnchorOrigin, sizeof(g_sniperAnchorOrigin));
+        std::memcpy(outDir, g_sniperAnchorDir, sizeof(g_sniperAnchorDir));
+    }
+    ReleaseSRWLockShared(&g_sniperRayLock);
+    return valid;
 }
 
 bool StereoTest_IsEnabled()

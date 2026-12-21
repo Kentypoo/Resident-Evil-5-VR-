@@ -9,3 +9,4 @@ void PartnerCollisionPatch_Install();
 bool PartnerCollision_GetDisabled();
 void PartnerCollision_SetDisabled(bool disabled);
 bool PartnerCollisionPatch_IsOffHandGrabbingProp();
+float PartnerCollisionPatch_GetSniperRayDistCm();

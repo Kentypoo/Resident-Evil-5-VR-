@@ -238,5 +238,6 @@ bool StereoTest_IsInTheatre();
 bool StereoTest_IsInPauseScreen();
 bool StereoTest_IsHudVisible();
 float StereoTest_GetScopeZoom();
+bool StereoTest_GetSniperAnchorRay(float outOrigin[3], float outDir[3]);
 void StereoTest_SetPauseMenuHidden(bool hidden);
 bool StereoTest_IsPauseMenuHidden();
