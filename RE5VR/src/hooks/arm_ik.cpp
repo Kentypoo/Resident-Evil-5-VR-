@@ -4661,6 +4661,21 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             targetYaw[s] = std::clamp(baseYaw[s], -0.60f, 0.60f);
         }
     }
+    // During procedural walking (non-FBT), narrow the foot track to hip width (~10.5 cm,
+    // matching Chris's 9.2 cm hip socket) and straighten toe-out to ~4.5 deg so his walk
+    // looks natural and athletic like Capcom's instead of wide/bow-legged.
+    if (!fbtMode && !fbtCalib && s_walkStrideWeight > 0.005f) {
+        const float wWalk = s_walkStrideWeight;
+        constexpr float kWalkTrackCm = 10.5f;
+        constexpr float kWalkToeOutRad = 0.08f; // ~4.5 deg
+        for (int s = 0; s < 2; ++s) {
+            const float signS = (s == 0) ? -1.0f : 1.0f;
+            const float walkR = signS * kWalkTrackCm;
+            const float walkYaw = signS * kWalkToeOutRad;
+            targetRight[s] = targetRight[s] + (walkR - targetRight[s]) * wWalk;
+            targetYaw[s] = targetYaw[s] + (walkYaw - targetYaw[s]) * wWalk;
+        }
+    }
 
     const ArmIkLeg* legs[2] = { &g_lowerBody.left, &g_lowerBody.right };
     static float s_prevLegPerp[2][3] = {};
@@ -4728,8 +4743,8 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                 }
                 const float speedRef = (std::max)(g_lowerBodySpeedCmS, 20.0f);
                 const float strideAmpFwd = std::clamp((speedRef - 10.0f) * 0.28f, 0.0f, 22.0f);
-                const float strideAmpRight = std::clamp((speedRef - 10.0f) * 0.22f, 0.0f, 12.0f);
-                const float liftAmp = std::clamp((speedRef - 10.0f) * 0.14f, 0.0f, 11.0f);
+                const float strideAmpRight = std::clamp((speedRef - 10.0f) * 0.20f, 0.0f, 10.0f);
+                const float liftAmp = std::clamp((speedRef - 10.0f) * 0.11f, 0.0f, 8.5f);
                 const float phase = s_walkPhase + (side ? 3.14159265f : 0.0f);
                 const float sPh = std::sin(phase) * s_walkStrideWeight;
                 const float cPh = (std::max)(0.0f, std::cos(phase)) * s_walkStrideWeight;
@@ -4779,9 +4794,10 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         }
         const float basePoleYaw = std::clamp(targetYaw[side], -0.50f, 0.50f);
         const float bpc = std::cos(basePoleYaw), bps = std::sin(basePoleYaw);
+        const float kneeOutBias = fbtCalib ? 0.0f : (0.15f * (1.0f - s_walkStrideWeight));
         float basePole[3] = {};
         for (int i = 0; i < 3; ++i)
-            basePole[i] = forward[i] * bpc + right[i] * (bps + sideOutward * (fbtCalib ? 0.0f : 0.15f));
+            basePole[i] = forward[i] * bpc + right[i] * (bps + sideOutward * kneeOutBias);
         Normalise3(basePole);
 
         float horizPole[3] = { basePole[0], basePole[1], basePole[2] };
