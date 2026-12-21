@@ -5858,11 +5858,11 @@ void UpdateRoomscaleCapsuleImpl(unsigned char* character)
         } else if (aimingNow) {
             // Never absorb root motion while aiming (AimWalk updates g_rsWorld explicitly).
         } else if (inWeaponAnim || inWeaponGrace) {
-            if (stickActive || isAttacked) {
+            if (stickActive || (s_lastStickMs != 0 && nowHook - s_lastStickMs < 750ull) || isAttacked) {
                 g_rsWorldX += gameMovedX;
                 g_rsWorldZ += gameMovedZ;
             }
-        } else if ((doorOrChest1p || !hookQuietNow) && (stickActive || (s_lastStickMs != 0 && nowHook - s_lastStickMs < 250ull)
+        } else if ((doorOrChest1p || !hookQuietNow) && (stickActive || (s_lastStickMs != 0 && nowHook - s_lastStickMs < 750ull)
             || isAttacked || isTraversal || recentVertMove
             || (actName[0] != '\0' && !isIdleWait && !inPickup))) {
             g_rsWorldX += gameMovedX;
