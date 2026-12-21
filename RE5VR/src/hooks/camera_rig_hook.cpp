@@ -5492,12 +5492,14 @@ void UpdateRoomscaleCapsuleImpl(unsigned char* character)
     const bool isLadder = IsLadderActionName(actName);
     const bool normalRecoverable = IsNormalRecoverableActionName(actName);
     const bool doorOrChest1p = IsDoorOrChestActionName(actName) && !g_tpDoorsAndChests.load(std::memory_order_relaxed);
-    if ((isLadder || isTraversal || isTp || isAttacked) && !doorOrChest1p) {
+    const bool pickup1p = IsPickupActionName(actName) && !g_tpPickups.load(std::memory_order_relaxed);
+    const bool stayInBody1p = doorOrChest1p || pickup1p;
+    if ((isLadder || isTraversal || isTp || isAttacked) && !stayInBody1p) {
         const unsigned long long until = nowHook + 150ull;
         if (until > s_postTraversalUntil)
             s_postTraversalUntil = until;
-    } else if (normalRecoverable || doorOrChest1p) {
-        // Resume 6DOF roomscale immediately once back in a normal stance or opening a 1P door/chest.
+    } else if (normalRecoverable || stayInBody1p) {
+        // Resume 6DOF roomscale immediately once back in a normal stance or during 1P doors/chests/pickups.
         s_postTraversalUntil = 0;
     }
 
@@ -5507,7 +5509,7 @@ void UpdateRoomscaleCapsuleImpl(unsigned char* character)
         || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying()
         || CameraRigHook_IsDeathSequenceActive();
     const bool vehicleTurretNow = g_enabled && g_vrActive.load(std::memory_order_relaxed)
-        && !inNonPlayOverlay && !isAttacked && !doorOrChest1p
+        && !inNonPlayOverlay && !isAttacked && !stayInBody1p
         && (isVehicleAct || (hookQuietNow && StereoTest_IsHudVisible() && !isTraversal && !isTp && !normalRecoverable));
     {
         static bool s_wasVehicleTurret = false;
@@ -5518,10 +5520,10 @@ void UpdateRoomscaleCapsuleImpl(unsigned char* character)
                 vehicleTurretNow ? "ACTIVE" : "inactive", actName[0] ? actName : "none", hookQuietNow ? 1 : 0);
         }
     }
-    const bool inCutscene = StereoTest_IsInPauseScreen()
+    const bool inCutscene = (StereoTest_IsInPauseScreen() && !pickup1p)
         || !g_keepCameraOnHead.load(std::memory_order_relaxed)
         || vehicleTurretNow || isVehicleAct
-        || (hookQuietNow && !doorOrChest1p && !ArmIk_IsPlayerSkeletonActive(60ull))
+        || (hookQuietNow && !stayInBody1p && !ArmIk_IsPlayerSkeletonActive(60ull))
         || isTraversal || isTp || isAttacked || (nowHook < s_postTraversalUntil)
         || CameraRigHook_IsDeathSequenceActive()
         || StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();

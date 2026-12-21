@@ -375,6 +375,7 @@ float g_lastClavShare[kArmSlots] = {};
 float g_trackedClavDir[kArmSlots][3] = {};
 bool g_haveTrackedClav[kArmSlots] = {};
 float g_trackedClavWeight[kArmSlots] = {};
+float g_clavGlideCm[2][2] = {}; // [side][0=upCm, 1=fwdCm], 0 at rest, dynamic forward/up reach glide
 // The torso untwist is a world-matrix pass that carries the arms with it, so it
 // must run exactly once per frame and BEFORE the arm solve - otherwise it drags
 // already-solved hands off the controllers. Reset at the top of ArmIk_SetBody.
@@ -6651,6 +6652,19 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                     g_trackedClavDir[slot][i] = right[i] * clLocal[0] + up[i] * clLocal[1] + forward[i] * clLocal[2];
                 g_haveTrackedClav[slot] = Normalise3(g_trackedClavDir[slot]);
                 g_trackedClavWeight[slot] = ub.hardwareTracked ? 0.90f : 0.80f;
+            }
+            if (hand >= 0 && hand < 2) {
+                // Dynamic scapular translation: 0 at rest, smoothly glides forward/up when pushing
+                // hands forward or raising them overhead so shoulders follow reach naturally.
+                const float fwdFromReach = std::clamp((local[2] - 0.22f) * 14.0f, 0.0f, 4.5f);
+                const float upFromReach = std::clamp((local[1] + 0.10f) * 6.5f, 0.0f, 2.5f);
+                const float fwdFromUp = std::clamp((local[1] + 0.10f) * 5.0f, 0.0f, 2.0f);
+                const float targetUp = upFromReach;
+                const float targetFwd = (std::min)(4.5f, fwdFromReach + fwdFromUp);
+                g_clavGlideCm[hand][0] += (targetUp - g_clavGlideCm[hand][0]) * 0.25f;
+                g_clavGlideCm[hand][1] += (targetFwd - g_clavGlideCm[hand][1]) * 0.25f;
+                if (targetUp == 0.0f && g_clavGlideCm[hand][0] < 0.05f) g_clavGlideCm[hand][0] = 0.0f;
+                if (targetFwd == 0.0f && g_clavGlideCm[hand][1] < 0.05f) g_clavGlideCm[hand][1] = 0.0f;
             }
             const XrTrackerRole elbowRole = (hand == 0) ? kTrackerLeftElbow : kTrackerRightElbow;
             XrHandPose rawElTp = {};
@@ -18103,7 +18117,31 @@ void ArmIk_UntwistTorso()
                         g_solvingBody = kPlayerBody;
                         g_solvingJoints = g_body.joints;
                         WriteLocalRotation(g_body.joints, cJoint, wantCW, cParW);
-                        ReleaseJointPos(g_body.joints, cJoint);
+                        const float glideUp = g_clavGlideCm[h][0];
+                        const float glideFwd = g_clavGlideCm[h][1];
+                        if (glideUp > 0.05f || glideFwd > 0.05f) {
+                            const float glideW[3] = {
+                                charForward[0] * glideFwd,
+                                glideUp,
+                                charForward[2] * glideFwd
+                            };
+                            float bindPos[3] = {};
+                            if (TryRead(bindPos, g_body.joints + cJoint * kJointStride + kOffJointBindOffset, sizeof(bindPos))
+                                && std::isfinite(bindPos[0]) && std::isfinite(bindPos[1]) && std::isfinite(bindPos[2])) {
+                                const float shiftedLocalPos[3] = {
+                                    bindPos[0] + (glideW[0] * cParW[0] + glideW[1] * cParW[1] + glideW[2] * cParW[2]),
+                                    bindPos[1] + (glideW[0] * cParW[3] + glideW[1] * cParW[4] + glideW[2] * cParW[5]),
+                                    bindPos[2] + (glideW[0] * cParW[6] + glideW[1] * cParW[7] + glideW[2] * cParW[8])
+                                };
+                                WriteLocalPos(g_body.joints, cJoint, shiftedLocalPos);
+                            }
+                            static int s_clavSub[kMaxJoints];
+                            const int nSub = Subtree(s_parent, count, cJoint, s_clavSub);
+                            for (int i = 0; i < nSub; ++i)
+                                TranslateJointWorld(g_body.joints, s_clavSub[i], glideW);
+                        } else {
+                            ReleaseJointPos(g_body.joints, cJoint);
+                        }
                         g_solvingBody = prevSolvingBody;
                         g_solvingJoints = prevSolvingJoints;
                     }
