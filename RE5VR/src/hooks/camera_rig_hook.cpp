@@ -8261,8 +8261,10 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
         // actually in hand.
         const XrInputSettings motion = XrInput_GetSettings();
         float gunYaw = 0.0f, gunPitch = 0.0f;
+        const bool headAimOwnsView = g_scopedSniperAiming.load(std::memory_order_relaxed)
+            || g_inVehicleTurret.load(std::memory_order_relaxed);
         g_pointToAimActive.store(
-            vrActive && motion.enabled && motion.pointToAim && XrInput_GetGunAim(&gunYaw, &gunPitch),
+            vrActive && motion.enabled && motion.pointToAim && !headAimOwnsView && XrInput_GetGunAim(&gunYaw, &gunPitch),
             std::memory_order_relaxed);
     }
 
