@@ -5376,8 +5376,9 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     }
 
     if (drawMirror) {
-        // Anchor a full-length mirror plane 185 cm in front of Chris when enabled/reset
-        // (or if he moves > 6 m away), so you can walk up, squat, turn, and inspect every joint.
+        // Anchor a full-length mirror plane 46 cm in front of Chris when enabled/reset
+        // so the reflected copy stands ~92 cm (~3 ft) in front of you
+        // (re-anchors if he moves > 6 m away), letting you inspect every joint up close.
         static bool s_haveMirrorAnchor = false;
         static float s_mirrorOrigin[3] = {};
         static float s_mirrorNormal[3] = { 0.0f, 0.0f, -1.0f };
@@ -5390,9 +5391,9 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
             } else {
                 fwd[0] = 0.0f; fwd[2] = 1.0f;
             }
-            s_mirrorOrigin[0] = mirrorPose.charPos[0] + fwd[0] * 185.0f;
+            s_mirrorOrigin[0] = mirrorPose.charPos[0] + fwd[0] * 46.0f;
             s_mirrorOrigin[1] = mirrorPose.charPos[1];
-            s_mirrorOrigin[2] = mirrorPose.charPos[2] + fwd[2] * 185.0f;
+            s_mirrorOrigin[2] = mirrorPose.charPos[2] + fwd[2] * 46.0f;
             s_mirrorNormal[0] = -fwd[0];
             s_mirrorNormal[1] = 0.0f;
             s_mirrorNormal[2] = -fwd[2];
