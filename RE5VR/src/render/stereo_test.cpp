@@ -1470,16 +1470,31 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             g_lastScopeZoom.store(s_frameMaxScopeZoom, std::memory_order_relaxed);
         }
     }
-    // Move VR camera forward along the exact aiming ray instead of zooming FOV:
-    // ~1.5 m at initial scope (scaleY ~3.4), scaling smoothly up to 18 m at max zoom.
+    // Move VR camera forward along the initial sightline proportional to scope magnification:
+    // ~5.5 m at initial PSG-1 zoom (baseScaleY ~3.22), scaling up to 35 m at max zoom.
+    // Anchor pos+fwd on scope entry so turning your head pivots IN PLACE at the zoomed position
+    // with ZERO sideways boom-arm strafing or nausea.
     static unsigned s_scopeAdvFrame = ~0u;
     static float s_smoothScopeAdvanceCm = 0.0f;
+    static bool s_haveScopeAnchor = false;
+    static float s_scopeAnchorPos[3] = {};
+    static float s_scopeAnchorFwd[3] = { 0.0f, 0.0f, 1.0f };
     if (!scopedSniper) {
         s_smoothScopeAdvanceCm = 0.0f;
-    } else if (scopePassActive && g_presentCount != s_scopeAdvFrame) {
-        s_scopeAdvFrame = g_presentCount;
-        const float targetAdvanceCm = std::clamp((scopeZoom - 1.0f) * 220.0f, 0.0f, 1800.0f);
-        s_smoothScopeAdvanceCm += (targetAdvanceCm - s_smoothScopeAdvanceCm) * 0.35f;
+        s_haveScopeAnchor = false;
+    } else if (scopePassActive) {
+        if (!s_haveScopeAnchor) {
+            std::memcpy(s_scopeAnchorPos, origScopeBasis.camPos, sizeof(s_scopeAnchorPos));
+            std::memcpy(s_scopeAnchorFwd, origScopeBasis.forward, sizeof(s_scopeAnchorFwd));
+            s_haveScopeAnchor = true;
+        }
+        if (g_presentCount != s_scopeAdvFrame) {
+            s_scopeAdvFrame = g_presentCount;
+            const float targetAdvanceCm = std::clamp((baseBasis.scaleY - 2.0f) * 450.0f, 0.0f, 3500.0f);
+            s_smoothScopeAdvanceCm += (targetAdvanceCm - s_smoothScopeAdvanceCm) * 0.35f;
+        }
+    } else {
+        s_haveScopeAnchor = false;
     }
     const float scopeAdvanceCm = scopePassActive ? s_smoothScopeAdvanceCm : 0.0f;
     {
@@ -1500,13 +1515,12 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
 
     auto buildEyeBasis = [&](const XRBridgeEyeView& view, bool leftEye) {
         if (scopePassActive) {
-            // Lock to RE5's exact scope bullet-ray basis and advance the VR camera
-            // smoothly forward along origScopeBasis.forward at true 1:1 native VR FOV
-            // and true 1:1 IPD (never shrink separation — shrinking IPD enlarges world scale).
+            // Pivot IN PLACE at the anchored zoomed point along the sightline (zero strafing),
+            // keeping true 1:1 native VR FOV and true 1:1 IPD (zero enlarged world scale).
             CameraBasis basis = origScopeBasis;
             const float offset = leftEye ? -g_halfSeparation : g_halfSeparation;
             for (int i = 0; i < 3; ++i)
-                basis.camPos[i] += basis.forward[i] * scopeAdvanceCm + basis.right[i] * offset;
+                basis.camPos[i] = s_scopeAnchorPos[i] + s_scopeAnchorFwd[i] * scopeAdvanceCm + basis.right[i] * offset;
             const float tanL = std::tan(view.angleLeft);
             const float tanR = std::tan(view.angleRight);
             const float tanU = std::tan(view.angleUp);

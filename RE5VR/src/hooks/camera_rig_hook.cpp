@@ -7245,7 +7245,7 @@ void UpdateScopedSniperHeadAim(const unsigned char* controller)
 
     unsigned char* aimStruct = g_aimStruct.load(std::memory_order_relaxed);
     const ULONGLONG aimMs = g_aimStructMs.load(std::memory_order_relaxed);
-    const bool wroteAimStruct = (aimStruct && (nowMs - aimMs) <= 2000ull);
+    const bool wroteAimStruct = (aimStruct != nullptr);
     if (wroteAimStruct)
         TryWrite(aimStruct + 0x4B8, &pitchVal, sizeof(pitchVal));
 
