@@ -1781,6 +1781,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // The d-pad. Whichever stick is standing in for it stops being a stick
     // while it does, so the game never gets a direction and a push at once.
     // Steam Frame controllers have a native physical d-pad and skip stick emulation.
+    const bool inVehicleTurret = CameraRigHook_IsInVehicleTurret();
     bool dpadFromLook = false, dpadFromMove = false;
     if (!isFrameController) {
         switch (static_cast<XrDpadMethod>(settings.dpadMethod)) {
@@ -1806,6 +1807,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         }
     }
 
+    if (inVehicleTurret)
+        dpadFromLook = false;
     if (dpadFromLook) {
         pad.wButtons |= DpadFrom(lookX, lookY);
         lookX = lookY = 0.0f;
@@ -1832,7 +1835,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // that looking around cannot be read as a d-pad direction, and added to
     // your thumb rather than replacing it.
     const bool bodyFollows = CameraRigHook_BodyFollowActive();
-    if (settings.headTurn && !bodyFollows) {
+    if (settings.headTurn && !bodyFollows && !inVehicleTurret) {
         XRBridgeEyeView htL, htR;
         if (VRBridge_GetEyeViews(htL, htR)) {
             const float* look = &htL.rotationDelta[6];
@@ -1861,7 +1864,6 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // than the game's camera - the game would turn the body, and the body is
     // the head's now - so it goes to the playspace heading and the game sees
     // none of it. Aiming gives it straight back.
-    const bool inVehicleTurret = CameraRigHook_IsInVehicleTurret();
     CameraRigHook_SetLookTurn((bodyFollows && !inVehicleTurret) ? lookX : 0.0f);
     pad.sThumbRX = (bodyFollows && !inVehicleTurret) ? 0 : ToAxis(lookX);
     // In Gamepad Mode (VR Third-Person) or mounted vehicle turrets, right-stick Y drives vertical aim/turret exclusively.

@@ -827,6 +827,8 @@ struct ArmIkLeg {
     float standingYawRad = 0.0f;
     float standingAnkleLocal[9] = {};
     bool haveStandingAnkleLocal = false;
+    float standingToeRel[9] = {};
+    bool haveStandingToeRel = false;
     bool haveStandingFoot = false;
     bool valid = false;
 };
@@ -4423,6 +4425,14 @@ void UpdateStandingFeetCapture(const ArmIkBody& body, const float right[3], cons
         }
     }
 
+    static unsigned char* s_capAnkJoints = nullptr;
+    static int s_capStableFrames = 0;
+    if (body.joints != s_capAnkJoints) {
+        s_capAnkJoints = body.joints;
+        s_capStableFrames = 0;
+    }
+    ++s_capStableFrames;
+
     for (int s = 0; s < 2; ++s) {
         ArmIkLeg& dst = *mutLegs[s];
         const float above = std::clamp(capUp[s], 8.0f, 22.0f);
@@ -4438,7 +4448,7 @@ void UpdateStandingFeetCapture(const ArmIkBody& body, const float right[3], cons
             dst.standingYawRad += (capYaw[s] - dst.standingYawRad) * 0.15f;
             dst.ankleAboveFloor += (above - dst.ankleAboveFloor) * 0.15f;
         }
-        if (!dst.haveStandingAnkleLocal) {
+        if (!dst.haveStandingAnkleLocal || s_capStableFrames == 15) {
             float ankW[9] = {};
             if (WorldRot(body.joints, dst.ankle, ankW)) {
                 const float cy = std::cos(capYaw[s]), sy = std::sin(capYaw[s]);
@@ -4451,6 +4461,15 @@ void UpdateStandingFeetCapture(const ArmIkBody& body, const float right[3], cons
                 Transpose3(footFrame, footFrameT);
                 Mul3(ankW, footFrameT, dst.standingAnkleLocal);
                 dst.haveStandingAnkleLocal = true;
+                if (dst.toe >= 0) {
+                    float toeW[9] = {};
+                    if (WorldRot(body.joints, dst.toe, toeW)) {
+                        float ankWT[9] = {};
+                        Transpose3(ankW, ankWT);
+                        Mul3(toeW, ankWT, dst.standingToeRel);
+                        dst.haveStandingToeRel = true;
+                    }
+                }
             }
         }
     }
@@ -4503,6 +4522,8 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                 ReleaseJointPose(body.joints, legs[s]->thigh);
                 ReleaseJointPose(body.joints, legs[s]->knee);
                 ReleaseJointPose(body.joints, legs[s]->ankle);
+                if (legs[s]->toe >= 0)
+                    ReleaseJointPose(body.joints, legs[s]->toe);
             }
             g_lowerBodyDriven = false;
         }
@@ -4856,9 +4877,9 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                     + fbtAnkleRot[2 * 3 + i] * fL[2];
             }
         }
-        const float basePoleYaw = std::clamp(targetYaw[side], -0.50f, 0.50f);
+        const float basePoleYaw = std::clamp(targetYaw[side], -0.35f, 0.35f);
         const float bpc = std::cos(basePoleYaw), bps = std::sin(basePoleYaw);
-        const float kneeOutBias = fbtCalib ? 0.0f : (0.15f * (1.0f - s_walkStrideWeight));
+        const float kneeOutBias = 0.0f;
         float basePole[3] = {};
         for (int i = 0; i < 3; ++i)
             basePole[i] = forward[i] * bpc + right[i] * (bps + sideOutward * kneeOutBias);
@@ -5050,6 +5071,11 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         WriteLocalRotation(body.joints, leg.thigh, wantThigh, wantPelvis);
         WriteLocalRotation(body.joints, leg.knee, wantKnee, wantThigh);
         WriteLocalRotation(body.joints, leg.ankle, wantAnkle, wantKnee);
+        if (!fbtMode && !fbtCalib && leg.toe >= 0 && leg.haveStandingToeRel) {
+            float wantToe[9] = {};
+            Mul3(leg.standingToeRel, wantAnkle, wantToe);
+            WriteLocalRotation(body.joints, leg.toe, wantToe, wantAnkle);
+        }
 
         WriteJointWorldBasisPos(body.joints, leg.thigh, wantThigh, hipPos);
         WriteJointWorldBasisPos(body.joints, leg.knee, wantKnee, kneePos);
@@ -10318,11 +10344,12 @@ void ArmIk_SetBody(const ArmIkBody& body)
     // register goes to the partner - which until today got none at all.
     const bool attacked = body.character && CameraRigHook_IsPlayerAttacked(body.character);
     const bool tpAction = body.character && CameraRigHook_IsThirdPersonAction(body.character);
+    const bool inVehicleTurret = CameraRigHook_IsInVehicleTurret();
     const bool scripted = IsTrueCutsceneYield();
     const bool deathSeq = CameraRigHook_IsDeathSequenceActive();
     const bool wasAttacked = g_playerAttacked.exchange(attacked, std::memory_order_relaxed);
-    const bool wasTpAction = g_playerTpAction.exchange(tpAction || scripted || deathSeq, std::memory_order_relaxed);
-    const bool yieldAnim = attacked || tpAction || scripted || deathSeq || !CameraRigHook_IsEnabled() || !settings.armIk;
+    const bool wasTpAction = g_playerTpAction.exchange(tpAction || inVehicleTurret || scripted || deathSeq, std::memory_order_relaxed);
+    const bool yieldAnim = attacked || tpAction || inVehicleTurret || scripted || deathSeq || !CameraRigHook_IsEnabled() || !settings.armIk;
     if (yieldAnim) {
         ClearVrHandAttachState();
         ResetGunRecoil();
@@ -16727,6 +16754,8 @@ bool ArmIk_BodyHide(ArmIkBodyHide& out)
 
 void ArmIk_SteadyGun()
 {
+    if (CameraRigHook_IsInVehicleTurret())
+        return;
     SteadyGunNow();
     HideTheBody(XrInput_GetSettings());
     MoveTheMagazine(XrInput_GetSettings());
@@ -17368,6 +17397,7 @@ void ArmIk_UntwistTorso()
         return;
     if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed)
         || IsTrueCutsceneYield()
+        || CameraRigHook_IsInVehicleTurret()
         || CameraRigHook_IsDeathSequenceActive()
         || CameraRigHook_IsPlayerAttacked(g_body.character)
         || CameraRigHook_IsThirdPersonAction(g_body.character)) {
@@ -18583,6 +18613,7 @@ void ArmIk_LeanSpine()
         return;
     if (g_playerAttacked.load(std::memory_order_relaxed) || g_playerTpAction.load(std::memory_order_relaxed)
         || IsTrueCutsceneYield()
+        || CameraRigHook_IsInVehicleTurret()
         || CameraRigHook_IsDeathSequenceActive()
         || (g_body.character && (CameraRigHook_IsPlayerAttacked(g_body.character)
             || CameraRigHook_IsThirdPersonAction(g_body.character))))

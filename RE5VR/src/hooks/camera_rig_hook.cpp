@@ -2246,7 +2246,6 @@ bool IsVehicleTurretActionName(const char* actName)
     if (!actName || !actName[0])
         return false;
     return ContainsCaseInsensitive(actName, "gunemp_")
-        || ContainsCaseInsensitive(actName, "boatair")
         || ContainsCaseInsensitive(actName, "jeep")
         || ContainsCaseInsensitive(actName, "humvee")
         || ContainsCaseInsensitive(actName, "turret")
@@ -5402,6 +5401,7 @@ float WrapDeg180(float a)
 }
 
 void UpdateRoomscaleCapsuleImpl(unsigned char* character);
+void UpdateVehicleTurretState(const unsigned char* controller, unsigned char* character, int heldWid);
 
 void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
 {
@@ -5780,21 +5780,8 @@ void UpdateRoomscaleCapsuleImpl(unsigned char* character)
 
     const bool hookQuietNow = (g_lastPlayerHeadMs != 0 && (nowHook - g_lastPlayerHeadMs >= kHookQuietMs));
     const bool isVehicleAct = IsVehicleTurretActionName(actName);
-    const bool inNonPlayOverlay = StereoTest_IsInPauseScreen() || StereoTest_IsInTheatre()
-        || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying()
-        || CameraRigHook_IsDeathSequenceActive();
-    const bool vehicleTurretNow = g_enabled && g_vrActive.load(std::memory_order_relaxed)
-        && !inNonPlayOverlay && (!isAttacked || isVehicleAct) && !stayInBody1p
-        && (isVehicleAct || (hookQuietNow && StereoTest_IsHudVisible() && !isTraversal && !isTp && !normalRecoverable));
-    {
-        static bool s_wasVehicleTurret = false;
-        g_inVehicleTurret.store(vehicleTurretNow, std::memory_order_release);
-        if (vehicleTurretNow != s_wasVehicleTurret) {
-            s_wasVehicleTurret = vehicleTurretNow;
-            Log_Printf("VehicleTurret: %s (act=%s, hookQuiet=%d)",
-                vehicleTurretNow ? "ACTIVE" : "inactive", actName[0] ? actName : "none", hookQuietNow ? 1 : 0);
-        }
-    }
+    UpdateVehicleTurretState(g_playerController, character, -1);
+    const bool vehicleTurretNow = g_inVehicleTurret.load(std::memory_order_acquire);
     const bool inCutscene = (StereoTest_IsInPauseScreen() && !pickup1p)
         || !g_keepCameraOnHead.load(std::memory_order_relaxed)
         || vehicleTurretNow || isVehicleAct
@@ -7155,11 +7142,43 @@ int ReadCharacterEquippedWeaponId(const unsigned char* character)
     return -1;
 }
 
+bool IsVehicleTurretWeaponId(int wid)
+{
+    return wid == 0x2D || wid == 0x2E || wid == 0x2F;
+}
+
+void UpdateVehicleTurretState(const unsigned char* controller, unsigned char* character, int heldWid)
+{
+    static bool s_wasVehicleTurret = false;
+    const bool inNonPlayOverlay = StereoTest_IsInPauseScreen() || StereoTest_IsInTheatre()
+        || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying()
+        || CameraRigHook_IsDeathSequenceActive();
+    bool vehicleTurretNow = false;
+    char actName[96] = {};
+    if (controller && character && g_enabled && g_vrActive.load(std::memory_order_relaxed) && !inNonPlayOverlay) {
+        ReadPlayerActionName(character, actName, sizeof(actName));
+        if (heldWid < 0)
+            heldWid = ReadCharacterEquippedWeaponId(character);
+        const bool isVehicleWid = IsVehicleTurretWeaponId(heldWid);
+        const bool isVehicleAct = IsVehicleTurretActionName(actName);
+        vehicleTurretNow = isVehicleWid || isVehicleAct;
+    }
+    g_inVehicleTurret.store(vehicleTurretNow, std::memory_order_release);
+    if (vehicleTurretNow != s_wasVehicleTurret) {
+        s_wasVehicleTurret = vehicleTurretNow;
+        Log_Printf("VehicleTurret: %s (wid=0x%02X, act=%s)",
+            vehicleTurretNow ? "ACTIVE" : "inactive",
+            heldWid >= 0 ? heldWid : 0xFF,
+            actName[0] ? actName : "none");
+    }
+}
+
 void UpdateScopedSniperHeadAim(const unsigned char* controller)
 {
     static int s_wasScoped = -1;
     if (!controller) {
         g_scopedSniperAiming.store(false, std::memory_order_release);
+        UpdateVehicleTurretState(nullptr, nullptr, -1);
         if (s_wasScoped == 1) {
             s_wasScoped = 0;
             Log_Printf("SniperScope: inactive (no controller)");
@@ -7172,6 +7191,8 @@ void UpdateScopedSniperHeadAim(const unsigned char* controller)
     int heldWid = ArmIk_GetWeaponGripInfo().weaponId;
     if (heldWid < 0 && tpChar)
         heldWid = ReadCharacterEquippedWeaponId(tpChar);
+
+    UpdateVehicleTurretState(controller, tpChar, heldWid);
 
     const bool inSceneOrTheatre = StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
     unsigned char aimFlagHead = 0;
@@ -9567,7 +9588,8 @@ bool BuildHeadLockedView(void* self, float* out)
                 // this replaces - mouse movement, the servo, movement keys,
                 // hold expiry - existed only because we could not tell.
                 const bool gameDriving = GameIsDrivingTheCamera()
-                    && !g_scopedSniperAiming.load(std::memory_order_relaxed);
+                    && !g_scopedSniperAiming.load(std::memory_order_relaxed)
+                    && !g_inVehicleTurret.load(std::memory_order_relaxed);
                 // Says when the flag flips, so "the melee cam was not being
                 // stopped" can be told apart from "the flag never said melee".
                 // Those want completely different work and the log can settle
@@ -11346,6 +11368,7 @@ bool CheckPlayerActiveInUnitPlayer()
         g_playerSkeletonSeenMs = 0;
         std::memset(g_heads, 0, sizeof(g_heads));
         ArmIk_ForgetSkeleton();
+        UpdateVehicleTurretState(nullptr, nullptr, -1);
         s_noPlayerSinceMs = 0;
         Log_Printf("CameraRigHook: player controller no longer matches sUnitPlayer - clearing player state");
     }

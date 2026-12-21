@@ -86,6 +86,7 @@ constexpr unsigned long long kRigTrackSampleEveryMs = 100;
 constexpr float kDefaultHalfSeparation = 2.75f;
 float g_halfSeparation = kDefaultHalfSeparation;
 static SRWLOCK s_leanLock = SRWLOCK_INIT;
+static std::atomic<bool> s_resetTpEntryYaw{ false };
 static float g_leanRoomDx = 0.0f;
 static float g_leanRoomDz = 0.0f;
 static float g_leanRight[3] = {};
@@ -964,6 +965,10 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         static bool s_wasInThirdPerson = false;
         static Mat3 s_tpEntryInvYaw = Mat3Identity();
         const bool inThirdPerson = tpNow;
+        if (s_resetTpEntryYaw.exchange(false, std::memory_order_acquire)) {
+            s_tpEntryInvYaw = Mat3Identity();
+            s_wasInThirdPerson = false;
+        }
         if (g_presentCount != s_headingFrameCount) {
             s_headingFrameCount = g_presentCount;
             s_haveFrameHeading = CameraRigHook_GetPlayspaceYawDeg(&s_frameHeadingDeg);
@@ -1906,8 +1911,13 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                     float relDy = (dy - g_pausedLeanRefDy)
                         + ((fbtCalibNow && !tpActionShift && !inVehicleTurret && !inCutscene) ? floorAlignCm : 0.0f);
                     float relDz = dz - g_pausedLeanRefDz;
-                    if (inVehicleTurret || inCutscene) {
-                        // Keep player anchored inside the jeep/vehicle cutscene instead of drifting outside.
+                    if (inVehicleTurret) {
+                        // Keep player tightly anchored inside the jeep turret instead of drifting outside.
+                        relDx = std::clamp(relDx, -30.0f, 30.0f);
+                        relDy = std::clamp(relDy, -20.0f, 20.0f);
+                        relDz = std::clamp(relDz, -30.0f, 30.0f);
+                    } else if (inCutscene) {
+                        // Keep player anchored inside the vehicle cutscene instead of drifting outside.
                         relDx = std::clamp(relDx, -45.0f, 45.0f);
                         relDy = std::clamp(relDy, -30.0f, 30.0f);
                         relDz = std::clamp(relDz, -45.0f, 45.0f);
@@ -4353,6 +4363,7 @@ void StereoTest_RecentreLean()
     g_leanReferenceSet = false;
     g_haveLeanWorld = false;
     g_pausedLeanAnchorSet = false;
+    s_resetTpEntryYaw.store(true, std::memory_order_release);
     g_resetFloorAlign.store(true, std::memory_order_release);
     std::memset(g_eyeShiftWorld, 0, sizeof(g_eyeShiftWorld));
     ReleaseSRWLockExclusive(&s_leanLock);
