@@ -1490,8 +1490,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 && (nowScope - s_lastScopeLogMs) >= 500ull))) {
             s_lastLoggedScaleY = baseBasis.scaleY;
             s_lastScopeLogMs = nowScope;
-            Log_Printf("StereoTest: sniper scope advance %.0f cm (zoom=%.2fx, baseScaleY=%.2f)",
-                scopeAdvanceCm, scopeZoom, baseBasis.scaleY);
+            Log_Printf("StereoTest: sniper scope advance %.0f cm (zoom=%.2fx, baseScaleY=%.2f, halfSep=%.2f)",
+                scopeAdvanceCm, scopeZoom, baseBasis.scaleY, g_halfSeparation);
         }
         s_wasScopedSniper = scopedSniper;
     }
@@ -1500,9 +1500,9 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         if (scopePassActive) {
             // Lock to RE5's exact scope bullet-ray basis and advance the VR camera
             // smoothly forward along origScopeBasis.forward at true 1:1 native VR FOV
-            // (no FOV zoom-scale distortion or hyper-sensitive head motion).
+            // and true 1:1 IPD (never shrink separation — shrinking IPD enlarges world scale).
             CameraBasis basis = origScopeBasis;
-            const float offset = (leftEye ? -g_halfSeparation : g_halfSeparation) * 0.35f;
+            const float offset = leftEye ? -g_halfSeparation : g_halfSeparation;
             for (int i = 0; i < 3; ++i)
                 basis.camPos[i] += basis.forward[i] * scopeAdvanceCm + basis.right[i] * offset;
             const float tanL = std::tan(view.angleLeft);
