@@ -7204,8 +7204,23 @@ void UpdateScopedSniperHeadAim(const unsigned char* controller)
 
     unsigned char* aimStruct = g_aimStruct.load(std::memory_order_relaxed);
     const ULONGLONG aimMs = g_aimStructMs.load(std::memory_order_relaxed);
-    if (aimStruct && (nowMs - aimMs) <= 2000ull)
+    const bool wroteAimStruct = (aimStruct && (nowMs - aimMs) <= 2000ull);
+    if (wroteAimStruct)
         TryWrite(aimStruct + 0x4B8, &pitchVal, sizeof(pitchVal));
+
+    {
+        static ULONGLONG s_lastSniperDiagMs = 0;
+        if (nowMs - s_lastSniperDiagMs >= 1000ull) {
+            s_lastSniperDiagMs = nowMs;
+            float readPitch = 0.0f;
+            if (aimStruct)
+                TryRead(&readPitch, aimStruct + 0x4B8, sizeof(readPitch));
+            Log_Printf("SniperDiag: wid=0x%02X aimFlag=%d xrAim=%d headPitch=%.1f pitchVal=%.3f readPitch=%.3f aimStruct=%p ageMs=%llu wrote=%d",
+                heldWid, aimFlagOn ? 1 : 0, XrInput_IsAimHeld() ? 1 : 0,
+                headPitchDeg, pitchVal, readPitch, aimStruct,
+                aimMs ? static_cast<unsigned long long>(nowMs - aimMs) : 0ull, wroteAimStruct ? 1 : 0);
+        }
+    }
 
     const float fx = hl.rotationDelta[6] + hr.rotationDelta[6];
     const float fz = hl.rotationDelta[8] + hr.rotationDelta[8];
