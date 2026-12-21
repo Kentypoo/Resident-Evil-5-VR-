@@ -1815,6 +1815,12 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 g_haveTpLean.store(false, std::memory_order_release);
             } else if (tpActionShift || inVehicleTurret || inCutscene || fbtCalibNow || (!capsuleLive && CameraRigHook_InScriptedCamera())) {
                 g_haveTpLean.store(false, std::memory_order_release);
+                static bool s_prevInVehicleTurret = false;
+                static bool s_prevInCutsceneLean = false;
+                if ((inVehicleTurret && !s_prevInVehicleTurret) || (inCutscene && !s_prevInCutsceneLean))
+                    g_pausedLeanAnchorSet = false;
+                s_prevInVehicleTurret = inVehicleTurret;
+                s_prevInCutsceneLean = inCutscene;
                 if (CameraRigHook_IsCurrentPlayerAttacked()) {
                     // Preserve 6DOF freeze when grabbed, attacked, or knocked down so the
                     // camera stays locked to Capcom's dramatic reaction animation cleanly.
@@ -1826,10 +1832,16 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                         g_pausedLeanRefDz = dz;
                         g_pausedLeanAnchorSet = true;
                     }
-                    const float relDx = dx - g_pausedLeanRefDx;
-                    const float relDy = (dy - g_pausedLeanRefDy)
+                    float relDx = dx - g_pausedLeanRefDx;
+                    float relDy = (dy - g_pausedLeanRefDy)
                         + ((fbtCalibNow && !tpActionShift && !inVehicleTurret && !inCutscene) ? floorAlignCm : 0.0f);
-                    const float relDz = dz - g_pausedLeanRefDz;
+                    float relDz = dz - g_pausedLeanRefDz;
+                    if (inVehicleTurret || inCutscene) {
+                        // Keep player anchored inside the jeep/vehicle cutscene instead of drifting outside.
+                        relDx = std::clamp(relDx, -45.0f, 45.0f);
+                        relDy = std::clamp(relDy, -30.0f, 30.0f);
+                        relDz = std::clamp(relDz, -45.0f, 45.0f);
+                    }
                     for (int i = 0; i < 3; ++i) {
                         eyeShiftWorld[i] = baseBasis.right[i] * relDx
                             + baseBasis.up[i] * relDy
