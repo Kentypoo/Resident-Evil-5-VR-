@@ -3012,7 +3012,12 @@ void SetHidden(unsigned char* character, unsigned char* joints, int jointCount, 
 
     g_headIdx.store(headIdx, std::memory_order_relaxed);
     g_hideModel.store(character, std::memory_order_release);
-    g_hideActive.store(true, std::memory_order_release);
+    const bool prevActive = g_hideActive.exchange(true, std::memory_order_release);
+    if (!prevActive) {
+        Log_Printf("HeadShadow: hiding head (char=%p headIdx=%d joints=%d inCutscene=%d)",
+            character, headIdx, jointCount,
+            (StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying()) ? 1 : 0);
+    }
 }
 
 bool TrySetupDrawHideCtx(void* model, void* renderCtx, DrawHideCtx& ctx)
