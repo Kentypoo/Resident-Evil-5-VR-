@@ -803,6 +803,7 @@ float g_clampedCharWorldXZ[2] = {};
 bool g_haveClampedCharWorldXZ = false;
 bool g_lowerBodyLocomoting = false;
 bool g_roomscaleWalkingNow = false;
+bool g_moveStickActiveNow = false;
 float g_lowerBodyMoveDist = 0.0f;
 float g_lowerBodySpeedCmS = 0.0f;
 float g_lowerBodyVelWorldX = 0.0f;
@@ -4437,13 +4438,16 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     const bool inPickupAct = body.character && CameraRigHook_IsPlayerInPickupAction(body.character);
     const bool gripHeld = XrInput_GripHeld(0) || XrInput_GripHeld(1) || XrInput_IsAimHeld();
     const bool inWeaponActNow = g_inWeaponActNow.load(std::memory_order_relaxed);
-    // Half-body mode: keep RE5's smooth default idle pose when standing completely still with gun down,
-    // and drive our centered upright legs with smooth directional procedural walking strides whenever
-    // moving (aiming OR not aiming, joystick OR roomscale), plus while aiming/knife/grip.
-    // Full-body tracking mode (FBT) remains 100% pure trackers with zero procedural walk overrides.
-    const bool holdStandLegs = !fbtMode && !fbtCalib
+    // Half-body mode:
+    // - Pushing joystick (aiming OR not aiming): use Capcom's real walk immediately (zero delay).
+    // - Roomscale walking (no joystick, moving physically): smooth directional procedural strides.
+    // - Stationary gun-down: RE5's smooth default idle pose (legs under Chris, zero lean-back).
+    // - Stationary aiming/knife/grip: centered upright standing legs (no crouched aim drop).
+    // - Full-body tracking (FBT): 100% pure trackers with zero procedural overrides.
+    const bool stickWalking = g_moveStickActiveNow;
+    const bool holdStandLegs = !fbtMode && !fbtCalib && !stickWalking
         && g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot
-        && (g_lowerBodyLocomoting || body.aiming || inWeaponActNow || gripHeld);
+        && (g_roomscaleWalkingNow || body.aiming || inWeaponActNow || gripHeld);
     const bool wantLowerBody = fbtMode || fbtCalib || duckDrop > 0.5f || inPickupAct || g_roomscaleDetached || holdStandLegs;
 
     if (!wantLowerBody) {
@@ -17377,8 +17381,8 @@ void ArmIk_UntwistTorso()
         s_lastWeaponOrAimUntwistMs = nowMs;
     const bool inAim = g_body.aiming || inWeaponAct || inPickupAct
         || (s_lastWeaponOrAimUntwistMs != 0 && (nowMs - s_lastWeaponOrAimUntwistMs <= 900ull));
-    g_inWeaponActNow.store(inWeaponAct || (s_lastWeaponOrAimUntwistMs != 0 && (nowMs - s_lastWeaponOrAimUntwistMs <= 900ull)),
-        std::memory_order_relaxed);
+    // No 900 ms tail on leg override so releasing aim switches instantly to Capcom's walk.
+    g_inWeaponActNow.store(inWeaponAct, std::memory_order_relaxed);
 
     constexpr float kMaxDuckCm = 95.0f;
     constexpr float kDuckEngageCm = 7.0f;
@@ -17714,6 +17718,7 @@ void ArmIk_UntwistTorso()
                 s_isLocomoting = false;
         }
         g_lowerBodyLocomoting = s_isLocomoting;
+        g_moveStickActiveNow = moveStickActive;
         g_roomscaleWalkingNow = s_isLocomoting && !stickRecentlyActive;
         g_lowerBodySpeedCmS = speedCmS;
         g_lowerBodyVelWorldX = s_smoothVelX;
