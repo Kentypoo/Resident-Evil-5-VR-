@@ -32,6 +32,11 @@ std::atomic<bool> g_recenterRoomscale{ false };
 std::atomic<bool> g_recenterHeading{ false };
 std::atomic<bool> g_resetStandingRig{ false };
 std::atomic<bool> g_mirrorResetAnchor{ true };
+std::atomic<uintptr_t> g_mirrorPalRingLo{ 0 };
+std::atomic<uintptr_t> g_mirrorPalRingHi{ 0 };
+std::atomic<const bool*> g_mirrorPalFlags{ nullptr };
+std::atomic<size_t> g_mirrorPalSlotBytes{ 0 };
+thread_local bool t_lastBonePaletteMirror = false;
 
 void CameraRigHook_RecenterRoomscale()
 {
@@ -43,6 +48,31 @@ void CameraRigHook_RecenterRoomscale()
 void CameraRigHook_ResetIkMirrorAnchor()
 {
     g_mirrorResetAnchor.store(true, std::memory_order_release);
+}
+
+bool CameraRigHook_IsMirrorPalettePtr(const void* ptr)
+{
+    const uintptr_t lo = g_mirrorPalRingLo.load(std::memory_order_acquire);
+    const uintptr_t hi = g_mirrorPalRingHi.load(std::memory_order_acquire);
+    const bool* flags = g_mirrorPalFlags.load(std::memory_order_acquire);
+    const size_t slotBytes = g_mirrorPalSlotBytes.load(std::memory_order_acquire);
+    if (!lo || !hi || !flags || !slotBytes || !ptr)
+        return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    if (addr < lo || addr >= hi)
+        return false;
+    const size_t slot = (addr - lo) / slotBytes;
+    return flags[slot];
+}
+
+void CameraRigHook_SetLastBonePaletteMirror(bool isMirror)
+{
+    t_lastBonePaletteMirror = isMirror;
+}
+
+bool CameraRigHook_IsLastBonePaletteMirror()
+{
+    return t_lastBonePaletteMirror;
 }
 
 extern "C" volatile uintptr_t g_poseFastLo0 = 0;
@@ -2957,12 +2987,17 @@ thread_local DrawHideCtx t_ctx = {};
 struct MirrorDrawCtx {
     bool active;
     float pivot[3];
+    float normal[2]; // unit horizontal plane normal (nx, nz)
+    float planeD;    // dot(normal, pivot.xz)
     uint32_t numEnv;
     uint32_t handles[64];
 };
 thread_local MirrorDrawCtx t_mirrorCtx = {};
 bool g_haveMirrorAnchor = false;
 float g_mirrorPivot[3] = {};
+float g_mirrorNormal[2] = { 0.0f, -1.0f };
+float g_mirrorPlaneD = 0.0f;
+bool g_palIsMirror[kPalRingSlots] = {};
 
 bool IsReady()
 {
@@ -3101,7 +3136,7 @@ void MaybeRebuildDirtyCpuMorph(void* self)
     }
 }
 
-bool TryUpdateMirrorPivot(void* model, float outPivot[3])
+bool TryUpdateMirrorPivot(void* model, float outPivot[3], float outNormal[2], float* outPlaneD)
 {
     if (!model)
         return false;
@@ -3118,6 +3153,8 @@ bool TryUpdateMirrorPivot(void* model, float outPivot[3])
         const float dz = charPos[2] - g_mirrorPivot[2];
         if (dx * dx + dz * dz <= 600.0f * 600.0f) {
             std::memcpy(outPivot, g_mirrorPivot, sizeof(g_mirrorPivot));
+            std::memcpy(outNormal, g_mirrorNormal, sizeof(g_mirrorNormal));
+            *outPlaneD = g_mirrorPlaneD;
             return true;
         }
     }
@@ -3131,14 +3168,19 @@ bool TryUpdateMirrorPivot(void* model, float outPivot[3])
             fwdZ = row2[2] / fl;
         }
     }
-    // Pivot sits 46 cm (~1.5 ft) in front of Chris; 180-deg Y-axis rotation around
-    // this pivot places the full real 3D Chris copy ~92 cm (~3 ft) in front, facing you
-    // with det = +1 (zero backface culling / inverted normal glitches).
+    // Vertical optical mirror plane 46 cm (~1.5 ft) in front of Chris so his true
+    // reflected image stands ~92 cm (~3 ft) ahead: left hand stays on your left
+    // side (mirror Chris's right hand). Cull mode is flipped CW<->CCW per draw.
     g_mirrorPivot[0] = charPos[0] + fwdX * 46.0f;
     g_mirrorPivot[1] = charPos[1];
     g_mirrorPivot[2] = charPos[2] + fwdZ * 46.0f;
+    g_mirrorNormal[0] = -fwdX;
+    g_mirrorNormal[1] = -fwdZ;
+    g_mirrorPlaneD = g_mirrorNormal[0] * g_mirrorPivot[0] + g_mirrorNormal[1] * g_mirrorPivot[2];
     g_haveMirrorAnchor = true;
     std::memcpy(outPivot, g_mirrorPivot, sizeof(g_mirrorPivot));
+    std::memcpy(outNormal, g_mirrorNormal, sizeof(g_mirrorNormal));
+    *outPlaneD = g_mirrorPlaneD;
     return true;
 }
 
@@ -3155,7 +3197,7 @@ bool TrySetupMirrorCtx(void* model, void* renderCtx, MirrorDrawCtx& mctx)
         const uint32_t viewType = *reinterpret_cast<const uint32_t*>(rv + 0x1FC) & 0xFFu;
         if (viewType != 0x01u && viewType != 0x04u)
             return false;
-        if (!TryUpdateMirrorPivot(model, mctx.pivot))
+        if (!TryUpdateMirrorPivot(model, mctx.pivot, mctx.normal, &mctx.planeD))
             return false;
         const unsigned char* m = static_cast<const unsigned char*>(model);
         uint32_t numEnv = *reinterpret_cast<const uint32_t*>(m + 0x294);
@@ -3344,14 +3386,34 @@ void TransformPaletteMirrorSafe(uint32_t* cmd, const MirrorDrawCtx& mctx)
         std::memcpy(dst, src, copyFloats * sizeof(float));
 
         const uint32_t cmdBones = copyFloats / kPalFloatsPerBone;
-        const float sx2 = 2.0f * mctx.pivot[0];
-        const float sz2 = 2.0f * mctx.pivot[2];
+        const float nx = mctx.normal[0];
+        const float nz = mctx.normal[1];
+        const float r00 = 1.0f - 2.0f * nx * nx;
+        const float r02 = -2.0f * nx * nz;
+        const float r22 = 1.0f - 2.0f * nz * nz;
+        const float tx = 2.0f * mctx.planeD * nx;
+        const float tz = 2.0f * mctx.planeD * nz;
         for (uint32_t k = 0; k < cmdBones; ++k) {
             float* m = dst + k * kPalFloatsPerBone;
-            // 180-deg Y-axis rotation around (pivot.x, *, pivot.z): det = +1.
-            m[0] = -m[0]; m[1] = -m[1]; m[2] = -m[2]; m[3] = sx2 - m[3];
-            // Row 1 (Y) unchanged so Chris stands upright at exact floor height.
-            m[8] = -m[8]; m[9] = -m[9]; m[10] = -m[10]; m[11] = sz2 - m[11];
+            // True optical Householder reflection across vertical plane (pivot, normal):
+            // det = -1 so left hand stays on your left side (his right hand raises).
+            for (int c = 0; c < 3; ++c) {
+                const float x0 = m[c];
+                const float z0 = m[8 + c];
+                m[c] = r00 * x0 + r02 * z0;
+                m[8 + c] = r02 * x0 + r22 * z0;
+            }
+            const float xt = m[3];
+            const float zt = m[11];
+            m[3] = r00 * xt + r02 * zt + tx;
+            m[11] = r02 * xt + r22 * zt + tz;
+        }
+        g_palIsMirror[slot] = true;
+        if (!g_mirrorPalRingLo.load(std::memory_order_relaxed)) {
+            g_mirrorPalSlotBytes.store(sizeof(g_palRing[0]), std::memory_order_release);
+            g_mirrorPalFlags.store(g_palIsMirror, std::memory_order_release);
+            g_mirrorPalRingLo.store(reinterpret_cast<uintptr_t>(g_palRing), std::memory_order_release);
+            g_mirrorPalRingHi.store(reinterpret_cast<uintptr_t>(g_palRing) + sizeof(g_palRing), std::memory_order_release);
         }
         cmd[1] = reinterpret_cast<uint32_t>(dst);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -3389,6 +3451,7 @@ void PatchPaletteSlotSafe(uint32_t* cmd, const uint8_t* envBoneIds, uint32_t env
                 m[8] = 0.0f; m[9] = 0.0f; m[10] = 0.0f; m[11] = hz;
             }
         }
+        g_palIsMirror[slot] = false;
         cmd[1] = reinterpret_cast<uint32_t>(dst);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }

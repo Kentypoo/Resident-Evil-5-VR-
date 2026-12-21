@@ -3405,10 +3405,9 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                                 for (int i = 0; i < 3; ++i)
                                     clavDir[i] = baseClavDir[i] + (toward[i] - baseClavDir[i]) * clavShare;
                                 if (Normalise3(clavDir)) {
-                                    // Anatomical cone clamp around bindDir (max 48 deg) so neither shoulder
-                                    // can ever swing backwards or get stuck sideways during extreme reaches,
-                                    // while allowing full overhead elevation when raising hands to the sky.
-                                    constexpr float kMaxClavSwingRad = 48.0f * (3.1415926535f / 180.0f);
+                                    // Anatomical cone clamp around bindDir (max 40 deg) so neither shoulder
+                                    // can ever swing backwards, get stuck sideways, or overshoot overhead.
+                                    constexpr float kMaxClavSwingRad = 40.0f * (3.1415926535f / 180.0f);
                                     const float kMinClavCos = std::cos(kMaxClavSwingRad);
                                     const float dBind = Dot3(clavDir, bindDir);
                                     if (dBind < kMinClavCos) {
@@ -6642,7 +6641,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 const float handRelZ = local[2];
                 const float handCross = -local[0] * outward;
                 if (handRelY > -0.05f)
-                    clLocal[1] += std::clamp((handRelY + 0.05f) * 0.30f, 0.0f, 0.22f);
+                    clLocal[1] += std::clamp((handRelY + 0.05f) * 0.22f, 0.0f, 0.13f);
                 if (handRelZ > 0.15f || handCross > -0.05f) {
                     const float pro = std::clamp((handRelZ - 0.15f) * 0.18f + (std::max)(0.0f, handCross + 0.05f) * 0.22f, 0.0f, 0.105f);
                     clLocal[2] += pro;
@@ -6658,7 +6657,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 // Dynamic scapular translation: 0 at rest, smoothly glides forward/up when pushing
                 // hands forward or raising them overhead so shoulders follow reach naturally.
                 const float fwdFromReach = std::clamp((local[2] - 0.22f) * 14.0f, 0.0f, 4.5f);
-                const float upFromReach = std::clamp((local[1] + 0.10f) * 12.5f, 0.0f, 7.0f);
+                const float upFromReach = std::clamp((local[1] + 0.10f) * 8.5f, 0.0f, 4.0f);
                 const float fwdFromUp = std::clamp((local[1] + 0.10f) * 5.0f, 0.0f, 2.0f);
                 const float targetUp = upFromReach;
                 const float targetFwd = (std::min)(4.5f, fwdFromReach + fwdFromUp);

@@ -1,6 +1,8 @@
+#include <cmath>
+#include "camera_rig_hook.h"
+#include "arm_ik.h"
 #include "constant_probe.h"
 #include "d3d9_hooks.h"
-#include "camera_rig_hook.h"
 #include "fade_probe.h"
 #include "../render/stereo_test.h"
 #include "../render/bone_palette.h"
@@ -223,6 +225,35 @@ void NoteBigUpload(UINT start, UINT count)
 HRESULT WINAPI hkSetVertexShaderConstantF(IDirect3DDevice9* This, UINT StartRegister, const float* pConstantData, UINT Vector4fCount)
 {
     FadeProbe_OnSetVertexShaderConstantF(StartRegister, pConstantData, Vector4fCount);
+
+    if (pConstantData && Vector4fCount >= 3) {
+        if (ArmIk_IsIkMirrorEnabled()) {
+            const bool ptrMatch = CameraRigHook_IsMirrorPalettePtr(pConstantData);
+            bool isMirroredBone = ptrMatch;
+            if (!isMirroredBone && StartRegister == 23 && (Vector4fCount % 3u) == 0u) {
+                // Fallback if RE5 copied the palette before uploading: reflected matrices have det ~ -1.
+                const float* m = pConstantData;
+                const float det = m[0] * (m[5] * m[10] - m[6] * m[9])
+                    - m[1] * (m[4] * m[10] - m[6] * m[8])
+                    + m[2] * (m[4] * m[9] - m[5] * m[8]);
+                if (std::isfinite(det) && det < -0.5f)
+                    isMirroredBone = true;
+            }
+            if (isMirroredBone || StartRegister == 23) {
+                CameraRigHook_SetLastBonePaletteMirror(isMirroredBone);
+                if (isMirroredBone) {
+                    static bool s_loggedMirrorUpload = false;
+                    if (!s_loggedMirrorUpload) {
+                        s_loggedMirrorUpload = true;
+                        Log_Printf("IkMirror: detected mirrored bone palette upload (reg=%u count=%u ptrMatch=%d)",
+                            StartRegister, Vector4fCount, ptrMatch ? 1 : 0);
+                    }
+                }
+            }
+        } else if (StartRegister == 23) {
+            CameraRigHook_SetLastBonePaletteMirror(false);
+        }
+    }
 
 #if RE5VR_DIAGNOSTICS
     if (StartRegister == 23 && pConstantData && Vector4fCount >= 3 && Vector4fCount % 3 == 0) {

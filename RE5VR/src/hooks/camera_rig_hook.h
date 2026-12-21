@@ -361,3 +361,6 @@ void CameraRigHook_GetStatus(CameraRigStatus& out);
 void CameraRigHook_StartGunMeleeFirstPerson(unsigned long long holdMs);
 bool CameraRigHook_IsGunMeleeFirstPersonActive();
 void CameraRigHook_ResetIkMirrorAnchor();
+bool CameraRigHook_IsMirrorPalettePtr(const void* ptr);
+void CameraRigHook_SetLastBonePaletteMirror(bool isMirror);
+bool CameraRigHook_IsLastBonePaletteMirror();

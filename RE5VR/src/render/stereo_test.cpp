@@ -3008,8 +3008,21 @@ HRESULT WINAPI hkDrawIndexedPrimitive(IDirect3DDevice9* This, D3DPRIMITIVETYPE T
 #if RE5VR_DIAGNOSTICS
     HudProbe_OnDraw(This, 1, Type, primCount, g_stereoPath);
 #endif
+    const bool flipMirrorCull = ArmIk_IsIkMirrorEnabled() && CameraRigHook_IsLastBonePaletteMirror();
+    DWORD savedMirrorCull = D3DCULL_CCW;
+    if (flipMirrorCull) {
+        This->GetRenderState(D3DRS_CULLMODE, &savedMirrorCull);
+        if (savedMirrorCull == D3DCULL_CCW)
+            This->SetRenderState(D3DRS_CULLMODE, D3DCULL_CW);
+        else if (savedMirrorCull == D3DCULL_CW)
+            This->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+    }
+
     if (!stereo) {
-        return oDrawIndexedPrimitive(This, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
+        HRESULT hr = oDrawIndexedPrimitive(This, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
+        if (flipMirrorCull)
+            This->SetRenderState(D3DRS_CULLMODE, savedMirrorCull);
+        return hr;
     }
 
     SetEyeState(This, ctx, true);
@@ -3019,6 +3032,8 @@ HRESULT WINAPI hkDrawIndexedPrimitive(IDirect3DDevice9* This, D3DPRIMITIVETYPE T
     oDrawIndexedPrimitive(This, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
 
     EndStereoDraw(This, ctx);
+    if (flipMirrorCull)
+        This->SetRenderState(D3DRS_CULLMODE, savedMirrorCull);
     return hr;
 }
 
