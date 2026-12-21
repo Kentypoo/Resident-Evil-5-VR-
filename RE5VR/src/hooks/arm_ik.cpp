@@ -4895,8 +4895,35 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             }
             g_fbtLiveRawPelvisY = pelvisWorldPos[1];
             pelvisWorldPos[1] = std::clamp(pelvisWorldPos[1] + g_rigidPelvisLiftY, charPos[1] + 22.0f, charPos[1] + 150.0f);
-            if (haveWRot)
+            if (haveWRot) {
                 FbtApplyBoneCalibRot(g_fbtCal.waist, wRotW, wantPelvis);
+                // Smooth 6-deg upright roll deadzone around pelvis forward axis to eliminate
+                // side-mounted waist-strap sag while preserving full yaw, pitch, and larger tilts.
+                const float* pZ = wantPelvis + 6;
+                const float uprightW = std::clamp((0.70f - std::fabs(pZ[1])) / 0.25f, 0.0f, 1.0f);
+                if (uprightW > 0.001f) {
+                    float levelY[3] = { -pZ[0] * pZ[1], 1.0f - pZ[1] * pZ[1], -pZ[2] * pZ[1] };
+                    if (Normalise3(levelY)) {
+                        const float rollRad = std::atan2(Dot3(wantPelvis, levelY), Dot3(wantPelvis + 3, levelY));
+                        constexpr float kRollDeadzoneRad = 6.0f * (3.1415926535f / 180.0f);
+                        const float absRoll = std::fabs(rollRad);
+                        const float targetRoll = (absRoll <= kRollDeadzoneRad)
+                            ? 0.0f
+                            : ((rollRad > 0.0f ? 1.0f : -1.0f) * (absRoll - kRollDeadzoneRad));
+                        const float corr = (targetRoll - rollRad) * uprightW;
+                        if (std::fabs(corr) > 1e-4f) {
+                            const float cc = std::cos(corr), sc = std::sin(corr);
+                            float newX[3], newY[3];
+                            for (int i = 0; i < 3; ++i) {
+                                newX[i] = wantPelvis[i] * cc + wantPelvis[3 + i] * sc;
+                                newY[i] = -wantPelvis[i] * sc + wantPelvis[3 + i] * cc;
+                            }
+                            std::memcpy(wantPelvis, newX, sizeof(newX));
+                            std::memcpy(wantPelvis + 3, newY, sizeof(newY));
+                        }
+                    }
+                }
+            }
             std::memcpy(g_fbtLivePelvisPos, pelvisWorldPos, sizeof(g_fbtLivePelvisPos));
             std::memcpy(g_fbtLivePelvisRot, wantPelvis, sizeof(g_fbtLivePelvisRot));
             g_fbtLivePelvisMs = GetTickCount64();
@@ -5029,6 +5056,9 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                 gotTrackedFoot = true;
             }
         }
+        const float symAnkleUp = (g_lowerBody.left.valid && g_lowerBody.right.valid)
+            ? (std::min)(g_lowerBody.left.ankleAboveFloor, g_lowerBody.right.ankleAboveFloor)
+            : leg.ankleAboveFloor;
         float liftY = 0.0f;
         if (!gotTrackedFoot) {
             float strideR = 0.0f;
@@ -5050,7 +5080,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             }
             const float footRight = targetRight[side] + strideR;
             const float footFwd = targetFwd[side] * staggerFade + strideF;
-            const float footUp = leg.ankleAboveFloor + liftY;
+            const float footUp = (fbtCalib ? symAnkleUp : leg.ankleAboveFloor) + liftY;
             ankleTarget[0] = pelvisBaseX + right[0] * footRight + forward[0] * footFwd;
             ankleTarget[1] = charPos[1] + footUp;
             ankleTarget[2] = pelvisBaseZ + right[2] * footRight + forward[2] * footFwd;
@@ -5253,7 +5283,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             // or lifted-leg ankle pitch/roll (rising > 1.5..4.5 cm above standing ankle height unlocks 100% 3DOF).
             if (g_fbtCal.haveFootAxes[side]) {
                 const float ankleAboveChar = ankleTarget[1] - charPos[1];
-                const float floorRef = (leg.ankleAboveFloor > 5.0f) ? leg.ankleAboveFloor : 10.0f;
+                const float floorRef = (symAnkleUp > 5.0f) ? symAnkleUp : 10.0f;
                 footFlatBlend = 1.0f - std::clamp((ankleAboveChar - (floorRef + 1.5f)) / 3.0f, 0.0f, 1.0f);
                 if (footFlatBlend > 0.001f) {
                     const float* uL = g_fbtCal.footUpLocal[side];
@@ -8000,20 +8030,20 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                         g_fbtCal.fbtUpm = newUpm;
 
                         auto capRole = [&](XrTrackerRole role, bool haveBone, const float bPos[3], const float bRot[9],
-                            FbtCalibBone& outCal) {
+                            FbtCalibBone& outCal, float maxLeverU = 18.0f) {
                             if (!haveBone)
                                 return;
                             float tPosW[3] = {}, tRotW[9] = {};
                             bool haveTRot = false;
                             if (FbtGetLiveTrackerWorld(role, snapFrame, snapHeadXr, sCosY, sSinY,
                                     right, up, forward, g_fbtTPoseSnap.eyePos, newUpm, tPosW, tRotW, &haveTRot)) {
-                                FbtCaptureBoneCalib(bPos, bRot, tPosW, tRotW, haveTRot, right, up, forward, 18.0f, outCal);
+                                FbtCaptureBoneCalib(bPos, bRot, tPosW, tRotW, haveTRot, right, up, forward, maxLeverU, outCal);
                                 g_fbtCal.trackerMask |= (1u << static_cast<unsigned>(role));
                                 ++g_fbtCal.trackerCount;
                             }
                         };
 
-                        capRole(kTrackerWaist, g_fbtTPoseSnap.havePelvis, g_fbtTPoseSnap.pelvisPos, g_fbtTPoseSnap.pelvisRot, g_fbtCal.waist);
+                        capRole(kTrackerWaist, g_fbtTPoseSnap.havePelvis, g_fbtTPoseSnap.pelvisPos, g_fbtTPoseSnap.pelvisRot, g_fbtCal.waist, 34.0f);
                         capRole(kTrackerChest, g_fbtTPoseSnap.haveChest, g_fbtTPoseSnap.chestPos, g_fbtTPoseSnap.chestRot, g_fbtCal.chest);
                         capRole(kTrackerLeftFoot, g_fbtTPoseSnap.haveAnkle[0], g_fbtTPoseSnap.anklePos[0], g_fbtTPoseSnap.ankleRot[0], g_fbtCal.foot[0]);
                         capRole(kTrackerRightFoot, g_fbtTPoseSnap.haveAnkle[1], g_fbtTPoseSnap.anklePos[1], g_fbtTPoseSnap.ankleRot[1], g_fbtCal.foot[1]);

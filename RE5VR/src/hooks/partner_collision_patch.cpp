@@ -363,6 +363,16 @@ static bool IsPhysicsPropUnit(void* unit)
         || UnitInheritsFromDtiNamePtr(unit, kOffUOmBreakDtiNamePtr);
 }
 
+static bool IsUOmPileUnit(void* unit)
+{
+    if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
+        return false;
+    const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
+    if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000)
+        return false;
+    return vtbl[65] == (g_moduleBase + kOffUOmPileHit);
+}
+
 static UOmBreakHit_t GetPileOrRollHitFn(void* unit, bool requireUnexposed)
 {
     if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
@@ -371,11 +381,63 @@ static UOmBreakHit_t GetPileOrRollHitFn(void* unit, bool requireUnexposed)
     if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000)
         return nullptr;
     const uintptr_t fn65 = vtbl[65];
-    if (fn65 != (g_moduleBase + kOffUOmPileHit) && fn65 != (g_moduleBase + kOffUOmRollHit))
+    const bool isPile = (fn65 == (g_moduleBase + kOffUOmPileHit));
+    const bool isRoll = (fn65 == (g_moduleBase + kOffUOmRollHit));
+    if (!isPile && !isRoll)
         return nullptr;
-    if (requireUnexposed && *reinterpret_cast<const uint8_t*>(static_cast<const unsigned char*>(unit) + 0x19E0) != 0)
+    // Only check +0x19E0 exposed flag on uOmPile (on uOmRoll, +0x19E0 is a cVector vtable pointer).
+    if (isPile && requireUnexposed
+        && *reinterpret_cast<const uint8_t*>(static_cast<const unsigned char*>(unit) + 0x19E0) != 0)
         return nullptr;
     return reinterpret_cast<UOmBreakHit_t>(fn65);
+}
+
+static int DropAttachedSkullGems(void* unit)
+{
+    int dropped = 0;
+    __try {
+        if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
+            return 0;
+        const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
+        if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000
+            || !IsValidHavokCodePtr(vtbl[4])
+            || vtbl[65] != (g_moduleBase + kOffUOmRollHit))
+            return 0;
+        const unsigned char* dti = reinterpret_cast<MtObjGetDti_t>(vtbl[4])(unit, nullptr);
+        if (!dti || reinterpret_cast<uintptr_t>(dti) < 0x10000)
+            return 0;
+        if (*reinterpret_cast<const uint8_t*>(dti + 0x20) != 0x15u) // uOm087e (skulls holding gems)
+            return 0;
+
+        const unsigned char* u = static_cast<const unsigned char*>(unit);
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(u + 0x19E4);
+        unsigned char* const* items = *reinterpret_cast<unsigned char* const* const*>(u + 0x19F0);
+        if (count == 0u || count > 16u || !items || reinterpret_cast<uintptr_t>(items) < 0x10000)
+            return 0;
+
+        for (uint32_t i = 0; i < count; ++i) {
+            unsigned char* gem = items[i];
+            if (!gem || reinterpret_cast<uintptr_t>(gem) < 0x10000)
+                continue;
+            const uint32_t st = *reinterpret_cast<const uint32_t*>(gem + 4) & 7u;
+            if (st != 1u && st != 2u)
+                continue;
+            if (gem[0x1B48] == 0u) // already dropped / pickable
+                continue;
+            const uintptr_t* gemVtbl = *reinterpret_cast<const uintptr_t* const*>(gem);
+            if (!gemVtbl || reinterpret_cast<uintptr_t>(gemVtbl) < 0x10000
+                || !IsValidHavokCodePtr(gemVtbl[91]))
+                continue;
+            gem[0x1B49] = 1u;
+            gem[0x1B48] = 0u;
+            gem[0x1B4A] = 1u;
+            reinterpret_cast<void(__fastcall*)(void*, void*)>(gemVtbl[91])(gem, nullptr);
+            ++dropped;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return dropped;
+    }
+    return dropped;
 }
 
 alignas(16) static const float kIdentityHkTransform[16] = {
@@ -936,11 +998,15 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
                     }
 
                     if (best.dvMag > 0.0f) {
-                        // Always trigger uOmPile/uOmRoll item-drop/reveal slot65 when pushing or waking
-                        // a skull/fruit/pile prop — even on a gentle accidental bump — so gems/items
-                        // never get left behind or unreachable when physics wakes the prop first.
+                        // Reveal uOmPile fruit piles on any gentle push, but only shatter uOmRoll
+                        // skulls on a hard weapon/physics strike (gentle bumps move skulls intact
+                        // and drop attached gems afterward outside the Havok world lock).
                         if (attacker && userData) {
-                            best.specialHitFn = GetPileOrRollHitFn(userData, !isWakeableProp);
+                            if (IsUOmPileUnit(userData)) {
+                                best.specialHitFn = GetPileOrRollHitFn(userData, !isWakeableProp);
+                            } else if ((best.isWeapon && best.pusherSpeed >= 1.35f) || best.dvMag >= 1.45f) {
+                                best.specialHitFn = GetPileOrRollHitFn(userData, false);
+                            }
                         }
                         hits[hitCount++] = best;
                     }
@@ -1560,14 +1626,16 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
         float candGrabPt[3] = { palmM[0], palmM[1], palmM[2] };
         float candBodyBasis[3][3] = {};
         bool haveBodyBasis = false;
+        void* skullDropUnit = nullptr;
         g_worldLock(world, nullptr);
         const bool found = FindNearestGrabbableRbLocked(world, attacker, palmM, &candRb, &mtype, &userData, candCom,
             &candAabb, candGrabPt, candBodyBasis, &haveBodyBasis);
         if (found) {
+            skullDropUnit = userData;
             if ((mtype == 6 || mtype == 7) && attacker && g_havokBaseHit && IsPushableUOmHavok(userData)) {
                 alignas(16) float wakeImp[4] = { 0.0f, 0.25f, 0.0f, 0.0f };
                 alignas(16) float hitPt[4] = { candCom[0], candCom[1], candCom[2], 0.0f };
-                UOmBreakHit_t hitFn = GetPileOrRollHitFn(userData, false);
+                UOmBreakHit_t hitFn = IsUOmPileUnit(userData) ? GetPileOrRollHitFn(userData, false) : nullptr;
                 if (!hitFn)
                     hitFn = g_havokBaseHit;
                 hitFn(userData, nullptr, candRb, wakeImp, hitPt, attacker, 1);
@@ -1576,6 +1644,14 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
             }
         }
         g_worldUnlock(world, nullptr);
+
+        if (skullDropUnit) {
+            const int dropped = DropAttachedSkullGems(skullDropUnit);
+            if (dropped > 0) {
+                Log_Printf("HandPhysics: dropped %d gem(s) from grabbed skull %p (%s)",
+                    dropped, skullDropUnit, GetUnitDtiName(skullDropUnit));
+            }
+        }
 
         if (found) {
             float off[3] = { candCom[0] - candGrabPt[0], candCom[1] - candGrabPt[1], candCom[2] - candGrabPt[2] };
@@ -1638,19 +1714,22 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
     }
 
     bool stillValid = true;
+    void* skullDropUnit = nullptr;
     g_worldLock(world, nullptr);
     uint8_t mtype = 0;
     void* userData = nullptr;
     if (!FindRigidBodyInWorldLocked(world, g_heldProp.rb, &mtype, &userData)) {
         stillValid = false;
-    } else if ((mtype == 6 || mtype == 7) && attacker && g_havokBaseHit && IsPushableUOmHavok(userData)) {
-        alignas(16) float wakeImp[4] = { 0.0f, 0.25f, 0.0f, 0.0f };
-        alignas(16) float wakePt[4] = { palmM[0], palmM[1], palmM[2], 0.0f };
-        UOmBreakHit_t hitFn = GetPileOrRollHitFn(userData, false);
-        if (!hitFn)
-            hitFn = g_havokBaseHit;
-        hitFn(userData, nullptr, g_heldProp.rb, wakeImp, wakePt, attacker, 1);
-    } else if ((mtype >= 1 && mtype <= 5) || mtype == 8) {
+    } else {
+        skullDropUnit = userData;
+        if ((mtype == 6 || mtype == 7) && attacker && g_havokBaseHit && IsPushableUOmHavok(userData)) {
+            alignas(16) float wakeImp[4] = { 0.0f, 0.25f, 0.0f, 0.0f };
+            alignas(16) float wakePt[4] = { palmM[0], palmM[1], palmM[2], 0.0f };
+            UOmBreakHit_t hitFn = IsUOmPileUnit(userData) ? GetPileOrRollHitFn(userData, false) : nullptr;
+            if (!hitFn)
+                hitFn = g_havokBaseHit;
+            hitFn(userData, nullptr, g_heldProp.rb, wakeImp, wakePt, attacker, 1);
+        } else if ((mtype >= 1 && mtype <= 5) || mtype == 8) {
         __try {
             unsigned char* rb = static_cast<unsigned char*>(g_heldProp.rb);
             const float* com = reinterpret_cast<const float*>(rb + 0x130);
@@ -1836,7 +1915,16 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
     } else {
         stillValid = false;
     }
+    }
     g_worldUnlock(world, nullptr);
+
+    if (stillValid && skullDropUnit) {
+        const int dropped = DropAttachedSkullGems(skullDropUnit);
+        if (dropped > 0) {
+            Log_Printf("HandPhysics: dropped %d gem(s) from held skull %p (%s)",
+                dropped, skullDropUnit, GetUnitDtiName(skullDropUnit));
+        }
+    }
 
     if (!stillValid)
         ClearOffHandHeldProp();
@@ -1961,6 +2049,13 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
         static int s_logCount = 0;
         const ULONGLONG now = GetTickCount64();
         for (int i = 0; i < applied; ++i) {
+            if (hits[i].userData && !hits[i].specialHitFn) {
+                const int dropped = DropAttachedSkullGems(hits[i].userData);
+                if (dropped > 0) {
+                    Log_Printf("HandPhysics: dropped %d gem(s) from moved skull %p (%s)",
+                        dropped, hits[i].userData, hits[i].dtiName ? hits[i].dtiName : "uOm087e");
+                }
+            }
             const int c = hits[i].ctrlIdx;
             if (c >= 0 && c <= 1 && hits[i].dvMag > outPulse[c])
                 outPulse[c] = hits[i].dvMag;
