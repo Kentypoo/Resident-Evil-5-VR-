@@ -352,6 +352,8 @@ void CountOffscreenTarget(UINT w, UINT h)
             t.w = w;
             t.h = h;
             t.n = 1;
+            Log_Printf("StereoTest: offscreen RT %ux%u (bb=%ux%u, monoSmall=%d)",
+                w, h, g_backBufferWidth, g_backBufferHeight, g_monoSmallTargets.load(std::memory_order_relaxed) ? 1 : 0);
             return;
         }
     }
