@@ -18752,6 +18752,17 @@ bool ArmIk_TransformLaserRayEx(const void* character, const float inOrig[3], con
     if (!character || !outOrig || !outDir || !outBackStart)
         return false;
 
+    // Scoped snipers and vehicle turrets aim from the scoped camera / head / turret stick,
+    // NEVER from the VR hand controller's weapon barrel!
+    if (CameraRigHook_IsScopedSniperAiming() || CameraRigHook_IsInVehicleTurret()) {
+        static bool s_loggedYield = false;
+        if (!s_loggedYield) {
+            s_loggedYield = true;
+            Log_Printf("ArmIk: yielding bullet/laser raycast to scoped sniper head-aim (hand barrel disabled while scoped)");
+        }
+        return false;
+    }
+
     // Only override when VR Arm IK is actively driving this character's hands:
     VrHandAttachSnap snap = {};
     if (!GetVrHandAttachSnap(snap) || snap.character != character)
