@@ -569,14 +569,22 @@ bool MotionPadIsTheActiveDevice();
 
 DWORD WINAPI hkXInputGetCapabilities(DWORD index, DWORD flags, XINPUT_CAPABILITIES* caps)
 {
+    if (index >= 1 && index < XUSER_MAX_COUNT && !MouseAimMode()
+        && StereoTest_IsEnabled() && XrInput_GetSettings().enabled) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
     const DWORD r = oXInputGetCapabilities(index, flags, caps);
     // Same as above: in mouse mode there is no pad as far as the game is
     // concerned, or it will not stay in keyboard and mouse mode.
     if (r == ERROR_SUCCESS || !caps || index != 0 || MouseAimMode())
         return r;
 
+    // In VR mode, keep slot 0 persistently reported as a gamepad (even if OpenXR momentarily
+    // reports unfocused while the dashboard is open) so RE5 never drops Player 1 to KBM and
+    // treats the next Start press as a Player 2 split-screen join.
+    const bool vrPadPinned = StereoTest_IsEnabled() && XrInput_GetSettings().enabled;
     XINPUT_GAMEPAD probe = {};
-    if (!XrInput_GetPad(&probe))
+    if (!vrPadPinned && !XrInput_GetPad(&probe))
         return r;
     // And no pad at all while the keyboard and mouse are the ones being used:
     // claiming one here is what pins the game in controller mode.
@@ -839,6 +847,11 @@ DWORD WINAPI hkXInputGetState(DWORD index, XINPUT_STATE* state)
     if (MouseAimMode())
         return r;
 
+    // In VR single-player, keep slots 1..3 disconnected so a secondary virtual pad
+    // (Steam Input / dashboard) can never hijack Start and launch split-screen Player 2.
+    if (index >= 1 && index < XUSER_MAX_COUNT && StereoTest_IsEnabled() && XrInput_GetSettings().enabled)
+        return ERROR_DEVICE_NOT_CONNECTED;
+
     // No pad plugged in, but motion controllers in hand: the game is told
     // slot 0 has a pad, which is how RE5 comes to believe in them at all.
     if (r != ERROR_SUCCESS && state && index == 0) {
@@ -847,7 +860,9 @@ DWORD WINAPI hkXInputGetState(DWORD index, XINPUT_STATE* state)
         // skip it. With no pad plugged in this is the only path, so aiming by
         // pointing asked for full stick and the game never saw a thing.
         XINPUT_STATE vr = {};
-        if (MergeMotionPad(vr.Gamepad)) {
+        const bool merged = MergeMotionPad(vr.Gamepad);
+        const bool vrPadPinned = StereoTest_IsEnabled() && XrInput_GetSettings().enabled && MotionPadIsTheActiveDevice();
+        if (merged || vrPadPinned) {
             static DWORD s_packet = 0;
             vr.dwPacketNumber = ++s_packet;
             *state = vr;
