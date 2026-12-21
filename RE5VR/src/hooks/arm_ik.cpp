@@ -17585,7 +17585,7 @@ void ArmIk_UntwistTorso()
         } else {
             s_stillFrames++;
             s_movingFrames = 0;
-            if (s_stillFrames >= 5)
+            if (s_stillFrames >= 12)
                 s_isLocomoting = false;
         }
         g_lowerBodyLocomoting = s_isLocomoting;
@@ -17781,9 +17781,10 @@ void ArmIk_UntwistTorso()
                 }
             }
 
-            const bool applyVrShoulderLift = !fbtMode && !fbtCalib && IsVrFirstPersonArmSpanAllowed();
-            const float vrWaistLiftCm = applyVrShoulderLift ? 1.5f : 0.0f;
-            const float vrChestExtraLiftCm = applyVrShoulderLift ? 2.5f : 0.0f;
+            // Keep natural anatomical spine height (0 cm extra offset) so waist & chest never
+            // stretch/bounce up and down whenever s_lockWeight blends during walking/turns.
+            const float vrWaistLiftCm = 0.0f;
+            const float vrChestExtraLiftCm = 0.0f;
             if ((s_haveStandingWaist || useFbtPelvis) && s_lockWeight > 0.001f) {
                 float lockedWaistPos[3];
                 float waistBasis[9];
@@ -17986,8 +17987,9 @@ void ArmIk_UntwistTorso()
         float targetPivotPos[3];
         std::memcpy(targetPivotPos, pivotPos, sizeof(targetPivotPos));
         if ((s_haveStandingChestRel || (fbtMode && !fbtCalib && haveFbtNeckTarget)) && s_lockWeight > 0.001f) {
-            const float vrWaistLiftCm = applyVrShoulderAlign ? 1.5f : 0.0f;
-            const float vrChestExtraLiftCm = applyVrShoulderAlign ? 2.5f : 0.0f;
+            // Keep natural anatomical spine height matching the waist above (zero +4 cm jump on s_lockWeight blend).
+            const float vrWaistLiftCm = 0.0f;
+            const float vrChestExtraLiftCm = 0.0f;
             const float torsoLen = s_standingChestRel[1] - s_standingWaistLocal[1] + vrChestExtraLiftCm;
             const float chestUp[3] = { chestWantBasis[3], chestWantBasis[4], chestWantBasis[5] };
             float lockedPivot[3];
