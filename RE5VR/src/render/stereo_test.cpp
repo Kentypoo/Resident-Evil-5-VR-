@@ -1488,17 +1488,19 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     }();
     static unsigned s_scopeAdvFrame = ~0u;
     static float s_smoothScopeAdvanceCm = 0.0f;
+    static float s_lockedRayDistCm = -1.0f;
     static bool s_haveScopeAnchor = false;
     static float s_scopeAnchorPos[3] = {};
     static float s_scopeAnchorFwd[3] = { 0.0f, 0.0f, 1.0f };
     if (!scopedSniper) {
         s_smoothScopeAdvanceCm = 0.0f;
+        s_lockedRayDistCm = -1.0f;
         s_haveScopeAnchor = false;
         AcquireSRWLockExclusive(&g_sniperRayLock);
         g_sniperAnchorValid = false;
         ReleaseSRWLockExclusive(&g_sniperRayLock);
     } else if (scopePassActive) {
-        if (!s_haveScopeAnchor && (haveBodyEye || origNearBody)) {
+        if (!s_haveScopeAnchor && origNearBody) {
             CameraBasis entryBasis = baseBasis;
             Mat3 centerDelta{};
             for (int k = 0; k < 9; ++k)
@@ -1517,6 +1519,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             std::memcpy(s_scopeAnchorPos, haveBodyEye ? bodyEye : origScopeBasis.camPos, sizeof(s_scopeAnchorPos));
             std::memcpy(s_scopeAnchorFwd, entryBasis.forward, sizeof(s_scopeAnchorFwd));
             s_haveScopeAnchor = true;
+            s_lockedRayDistCm = -1.0f;
             AcquireSRWLockExclusive(&g_sniperRayLock);
             std::memcpy(g_sniperAnchorOrigin, s_scopeAnchorPos, sizeof(g_sniperAnchorOrigin));
             std::memcpy(g_sniperAnchorDir, s_scopeAnchorFwd, sizeof(g_sniperAnchorDir));
@@ -1527,21 +1530,18 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             s_scopeAdvFrame = g_presentCount;
             const float mag = (std::max)(1.0f, baseBasis.scaleY / 0.70f);
             const float rayDistCm = PartnerCollisionPatch_GetSniperRayDistCm();
+            if (s_lockedRayDistCm < 0.0f && rayDistCm > 200.0f)
+                s_lockedRayDistCm = rayDistCm;
             float targetAdvanceCm = 0.0f;
-            if (rayDistCm > 200.0f) {
-                const float idealAdv = rayDistCm * (1.0f - 1.0f / mag);
-                const float safeMax = (std::min)(rayDistCm - 200.0f, 12000.0f);
+            if (s_lockedRayDistCm > 200.0f) {
+                const float idealAdv = s_lockedRayDistCm * (1.0f - 1.0f / mag);
+                const float safeMax = (std::min)(s_lockedRayDistCm - 200.0f, 12000.0f);
                 targetAdvanceCm = std::clamp(idealAdv, 0.0f, safeMax);
             } else {
                 targetAdvanceCm = std::clamp((baseBasis.scaleY - 2.0f) * 900.0f, 0.0f, 9500.0f);
             }
             s_smoothScopeAdvanceCm += (targetAdvanceCm - s_smoothScopeAdvanceCm) * 0.30f;
         }
-    } else {
-        s_haveScopeAnchor = false;
-        AcquireSRWLockExclusive(&g_sniperRayLock);
-        g_sniperAnchorValid = false;
-        ReleaseSRWLockExclusive(&g_sniperRayLock);
     }
     const bool useScopeCamera = scopePassActive && s_haveScopeAnchor;
     const float scopeAdvanceCm = useScopeCamera ? s_smoothScopeAdvanceCm : 0.0f;
@@ -1555,9 +1555,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 || (nowScope - s_lastScopeLogMs) >= 1000ull)))) {
             s_lastLoggedScaleY = baseBasis.scaleY;
             s_lastScopeLogMs = nowScope;
-            const float rayCm = PartnerCollisionPatch_GetSniperRayDistCm();
-            Log_Printf("StereoTest: sniper scope adv=%.0f cm ray=%.0f cm zoom=%.2fx scaleY=%.2f halfSep=%.2f near=%d anchorFwd=(%.2f,%.2f,%.2f)",
-                scopeAdvanceCm, rayCm, scopeZoom, baseBasis.scaleY, g_halfSeparation, origNearBody ? 1 : 0,
+            Log_Printf("StereoTest: sniper scope adv=%.0f cm lockedRay=%.0f cm zoom=%.2fx scaleY=%.2f halfSep=%.2f near=%d anchorFwd=(%.2f,%.2f,%.2f)",
+                scopeAdvanceCm, s_lockedRayDistCm, scopeZoom, baseBasis.scaleY, g_halfSeparation, origNearBody ? 1 : 0,
                 s_scopeAnchorFwd[0], s_scopeAnchorFwd[1], s_scopeAnchorFwd[2]);
         }
         s_wasScopedSniper = scopedSniper;
