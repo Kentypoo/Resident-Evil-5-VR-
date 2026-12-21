@@ -794,6 +794,8 @@ int g_liveSlideWid = -1;
 unsigned long long g_liveSlideMs = 0;
 float g_currentHipDrop = 0.0f;
 float g_currentHipBack = 0.0f;
+float g_smoothFloorShiftY = 0.0f;
+float g_rigidPelvisLiftY = 0.0f;
 float g_currentTorsoPitchRad = 0.0f;
 bool g_lowerBodyDriven = false;
 bool g_roomscaleDetached = false;
@@ -4522,11 +4524,15 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     float cosY = 1.0f, sinY = 0.0f;
     const bool haveRoomXform = FbtComputeRoomBasis(forward, frame, headXr, &cosY, &sinY);
 
+    // Apply the whole-skeleton terrain-bump Y smoother uniformly to lower body (pelvis + ankles)
+    // so terrain micro-bumps never pop the legs or stretch/squash the waist against the torso.
+    charPos[1] += g_smoothFloorShiftY;
+
     // Keep pelvis horizontally centered on the same X=0, Z=0 plumb line as ArmIk_UntwistTorso's
     // s_standingWaistLocal and s_standingChestRel in non-FBT modes so stopping never pushes
     // the pelvis forward under the chest (causing a backward lean).
     const float rootRx = (!fbtMode && !fbtCalib) ? 0.0f : g_lowerBody.standingRootX;
-    const float rootRy = g_lowerBody.standingRootY - (fbtCalib ? 0.0f : g_currentHipDrop);
+    const float rootRy = g_lowerBody.standingRootY - (fbtCalib ? 0.0f : g_currentHipDrop) + g_rigidPelvisLiftY;
     const float rootRz = ((!fbtMode && !fbtCalib) ? 0.0f : g_lowerBody.standingRootZ) - (fbtCalib ? 0.0f : g_currentHipBack);
     float pelvisWorldPos[3] = {
         charPos[0] + across[0] * rootRx + up[0] * rootRy + forward[0] * rootRz,
@@ -4563,7 +4569,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                 pelvisWorldPos[0] = charPos[0] + dx * sc;
                 pelvisWorldPos[2] = charPos[2] + dz * sc;
             }
-            pelvisWorldPos[1] = std::clamp(pelvisWorldPos[1], charPos[1] + 22.0f, charPos[1] + 135.0f);
+            pelvisWorldPos[1] = std::clamp(pelvisWorldPos[1] + g_rigidPelvisLiftY, charPos[1] + 22.0f, charPos[1] + 150.0f);
             if (haveWRot)
                 FbtApplyBoneCalibRot(g_fbtCal.waist, wRotW, wantPelvis);
             std::memcpy(g_fbtLivePelvisPos, pelvisWorldPos, sizeof(g_fbtLivePelvisPos));
@@ -10269,6 +10275,8 @@ void ArmIk_SetBody(const ArmIkBody& body)
         g_currentTorsoPitchRad = 0.0f;
         g_lowerBodyDriven = false;
         g_roomscaleDetached = false;
+        g_smoothFloorShiftY = 0.0f;
+        g_rigidPelvisLiftY = 0.0f;
         g_suppressFootAdjust.store(false, std::memory_order_relaxed);
         g_detachRootActive = false;
         g_haveClampedCharWorldXZ = false;
@@ -17300,6 +17308,8 @@ void ArmIk_UntwistTorso()
         ReleaseJointPose(g_body.joints, 1);
         RestoreWrittenLocalPosToBind(g_body.joints, g_body.jointCount);
         g_roomscaleDetached = false;
+        g_smoothFloorShiftY = 0.0f;
+        g_rigidPelvisLiftY = 0.0f;
         g_suppressFootAdjust.store(false, std::memory_order_relaxed);
         g_detachRootActive = false;
         g_haveClampedCharWorldXZ = false;
@@ -17741,8 +17751,9 @@ void ArmIk_UntwistTorso()
         g_lowerBodyVelWorldZ = s_smoothVelZ;
         g_lowerBodyMoveDist = speedCmS * (1.0f / 60.0f);
 
-        // Virtual ground Y filter: ignores tiny <2 cm terrain bumps, smoothly glides slopes/steps,
-        // and snaps instantaneously on drops/teleports >25 cm so the torso never bounces over rocks/planks.
+        // Virtual ground Y filter for the ENTIRE rendered skeleton (leaving the Havok capsule
+        // 100% responsive to ramps/stairs): ignores tiny <2.5 cm terrain bumps, smoothly glides
+        // slopes/steps, and snaps instantaneously on drops/teleports >25 cm.
         static float s_smoothFloorY = 0.0f;
         static bool s_haveSmoothFloorY = false;
         static unsigned char* s_lastFloorChar = nullptr;
@@ -17753,11 +17764,13 @@ void ArmIk_UntwistTorso()
             s_haveSmoothFloorY = true;
         } else {
             const float dyFloor = charPos[1] - s_smoothFloorY;
-            if (std::fabs(dyFloor) > 2.0f) {
-                const float targetY = charPos[1] - (dyFloor > 0.0f ? 2.0f : -2.0f);
-                s_smoothFloorY += (targetY - s_smoothFloorY) * 0.18f;
+            if (std::fabs(dyFloor) > 2.5f) {
+                const float targetY = charPos[1] - (dyFloor > 0.0f ? 2.5f : -2.5f);
+                s_smoothFloorY += (targetY - s_smoothFloorY) * 0.16f;
             }
         }
+        const float floorShiftY = s_smoothFloorY - charPos[1];
+        g_smoothFloorShiftY = floorShiftY;
         const float torsoCharPos[3] = { charPos[0], s_smoothFloorY, charPos[2] };
 
         // In FBT mode or during FBT T-pose calibration, keep 100% locked upright/tracked pose with zero 1P animation bleed.
@@ -17860,12 +17873,13 @@ void ArmIk_UntwistTorso()
 
         const bool wantDuckRoot = (duckDrop > 0.5f || inPickupAct) && g_lowerBody.valid && g_lowerBody.haveStandingRoot;
         const bool wantDetachRoot = (detachLen > 0.5f) && g_lowerBody.haveStandingRoot;
+        const bool wantFloorSmoothRoot = (std::fabs(floorShiftY) > 0.05f || std::fabs(g_rigidPelvisLiftY) > 0.05f) && g_lowerBody.haveStandingRoot;
         g_detachRootActive = wantDetachRoot;
         g_suppressFootAdjust.store(roomscaleDetached || wantDuckRoot || g_lowerBodyDriven, std::memory_order_relaxed);
-        if (wantDuckRoot || wantDetachRoot) {
+        if (wantDuckRoot || wantDetachRoot || wantFloorSmoothRoot) {
             const float hipBackUse = wantDuckRoot ? effHipBack : 0.0f;
-            const float rootY = wantDuckRoot ? (g_lowerBody.standingRootY - effHipDrop)
-                : (haveCurRootL ? curRootL[1] : g_lowerBody.standingRootY);
+            const float rootY = (wantDuckRoot ? (g_lowerBody.standingRootY - effHipDrop)
+                : (haveCurRootL ? curRootL[1] : g_lowerBody.standingRootY)) + floorShiftY + g_rigidPelvisLiftY;
             const float rootLpos[3] = {
                 g_lowerBody.standingRootX + detachLocalX,
                 rootY,
@@ -17880,8 +17894,8 @@ void ArmIk_UntwistTorso()
             g_solvingJoints = prevSolvingJoints;
 
             // Shift this frame's already-built joint world positions (pelvis, legs, waist,
-            // spine, chest, arms) horizontally together so even the first blocked frame
-            // has zero lag and zero belt stretch.
+            // spine, chest, arms) horizontally AND vertically together so terrain bumps smooth
+            // the whole skeleton cleanly with zero belt/waist stretch or squash.
             const float targetJ0X = charPos[0]
                 + charRight[0] * g_lowerBody.standingRootX
                 + charForward[0] * (g_lowerBody.standingRootZ - hipBackUse);
@@ -17890,12 +17904,14 @@ void ArmIk_UntwistTorso()
                 + charForward[2] * (g_lowerBody.standingRootZ - hipBackUse);
             if (haveCurJ0) {
                 const float shiftX = targetJ0X - curJ0Pos[0];
+                const float shiftY = floorShiftY + g_rigidPelvisLiftY;
                 const float shiftZ = targetJ0Z - curJ0Pos[2];
-                if (std::fabs(shiftX) > 0.05f || std::fabs(shiftZ) > 0.05f) {
-                    const float delta[3] = { shiftX, 0.0f, shiftZ };
+                if (std::fabs(shiftX) > 0.05f || std::fabs(shiftY) > 0.05f || std::fabs(shiftZ) > 0.05f) {
+                    const float delta[3] = { shiftX, shiftY, shiftZ };
                     for (int i = 0; i < count; ++i)
                         TranslateJointWorld(g_body.joints, i, delta);
                     pivotPos[0] += shiftX;
+                    pivotPos[1] += shiftY;
                     pivotPos[2] += shiftZ;
                 }
             }
@@ -17962,10 +17978,11 @@ void ArmIk_UntwistTorso()
                     std::memcpy(lockedWaistPos, g_fbtLivePelvisPos, sizeof(lockedWaistPos));
                     std::memcpy(waistBasis, g_fbtLivePelvisRot, sizeof(waistBasis));
                 } else {
+                    const float waistBaseY = g_lowerBody.haveStandingRoot ? g_lowerBody.standingRootY : s_standingWaistLocal[1];
                     for (int k = 0; k < 3; ++k) {
                         lockedWaistPos[k] = torsoCharPos[k]
                             + charRight[k] * s_standingWaistLocal[0]
-                            + charUp[k] * (s_standingWaistLocal[1] + vrWaistLiftCm - hipDrop)
+                            + charUp[k] * (waistBaseY + vrWaistLiftCm - hipDrop)
                             + charForward[k] * (s_standingWaistLocal[2] - hipBack);
                     }
                 }
@@ -18152,9 +18169,9 @@ void ArmIk_UntwistTorso()
         }
 
         const float relPiv[3] = {
-            pivotPos[0] - charPos[0],
-            pivotPos[1] - charPos[1],
-            pivotPos[2] - charPos[2]
+            pivotPos[0] - torsoCharPos[0],
+            pivotPos[1] - torsoCharPos[1],
+            pivotPos[2] - torsoCharPos[2]
         };
         const float curLocal[3] = {
             Dot3(relPiv, charRight),
@@ -18173,35 +18190,52 @@ void ArmIk_UntwistTorso()
 
         float targetPivotPos[3];
         std::memcpy(targetPivotPos, pivotPos, sizeof(targetPivotPos));
+        float nextRigidPelvisLiftY = 0.0f;
         if ((s_haveStandingChestRel || (fbtMode && !fbtCalib && haveFbtNeckTarget)) && s_lockWeight > 0.001f) {
-            // Keep natural anatomical spine height matching the waist above (zero +4 cm jump on s_lockWeight blend).
-            const float vrWaistLiftCm = 0.0f;
-            const float vrChestExtraLiftCm = 0.0f;
-            const float torsoLen = s_standingChestRel[1] - s_standingWaistLocal[1] + vrChestExtraLiftCm;
+            // Preserve Chris's exact anatomical torso length (zero waist stretch or squash):
+            // if the head/neck demands a higher or lower chest than the pelvis allows, lift or
+            // lower the entire lower body via g_rigidPelvisLiftY instead of stretching the waist.
+            const float rawTorsoLen = s_standingChestRel[1] - s_standingWaistLocal[1];
+            const float torsoLen = (s_haveStandingWaist && s_haveStandingChestRel && rawTorsoLen > 15.0f && rawTorsoLen < 65.0f)
+                ? rawTorsoLen : 36.0f;
             const float chestUp[3] = { chestWantBasis[3], chestWantBasis[4], chestWantBasis[5] };
             float lockedPivot[3];
             if (fbtMode && !fbtCalib && haveFbtNeckTarget) {
                 // Anchor the top of the chest directly beneath the player's real headset neck base
-                // so the neck can NEVER detach from the head or push Chris's headless body forward
-                // in front of you when bringing the pelvis forward or bending over to touch your toes.
+                // AND shift the pelvis/lower body to keep exact anatomical torsoLen (no long/short torso!).
                 for (int k = 0; k < 3; ++k)
                     lockedPivot[k] = fbtNeckTargetW[k] - chestUp[k] * fbtNeckToChestLen;
-            } else if (useFbtPelvis && haveActiveWaistPos && torsoLen > 10.0f && torsoLen < 80.0f) {
+                if (haveActiveWaistPos) {
+                    const float rigidWaistY = lockedPivot[1] - chestUp[1] * torsoLen;
+                    const float rawPelvisY = activeWaistPos[1] - g_rigidPelvisLiftY;
+                    nextRigidPelvisLiftY = std::clamp(rigidWaistY - rawPelvisY, -25.0f, 35.0f);
+                }
+            } else if (useFbtPelvis && haveActiveWaistPos) {
                 for (int k = 0; k < 3; ++k)
                     lockedPivot[k] = activeWaistPos[k] + chestUp[k] * torsoLen;
-            } else if (s_haveStandingWaist && torsoLen > 10.0f && torsoLen < 80.0f) {
+            } else if (s_haveStandingWaist) {
+                // Always lock chest at exact anatomical torsoLen above the waist so the torso
+                // NEVER stretches or compresses relative to the pelvis/lower body.
+                const float waistBaseY = g_lowerBody.haveStandingRoot ? g_lowerBody.standingRootY : s_standingWaistLocal[1];
                 for (int k = 0; k < 3; ++k) {
                     lockedPivot[k] = torsoCharPos[k]
                         + charRight[k] * s_standingWaistLocal[0]
-                        + charUp[k] * (s_standingWaistLocal[1] + vrWaistLiftCm - hipDrop)
+                        + charUp[k] * (waistBaseY - hipDrop)
                         + charForward[k] * (s_standingWaistLocal[2] - hipBack)
                         + chestUp[k] * torsoLen;
+                }
+                if (haveActiveWaistPos) {
+                    const float deltaW = (torsoCharPos[1] + waistBaseY - hipDrop) - activeWaistPos[1];
+                    if (std::fabs(deltaW) > 0.05f) {
+                        activeWaistPos[1] += deltaW;
+                        TryWrite(g_body.joints + 1 * kJointStride + kOffJointWorldPos, activeWaistPos, sizeof(activeWaistPos));
+                    }
                 }
             } else {
                 for (int k = 0; k < 3; ++k) {
                     lockedPivot[k] = torsoCharPos[k]
                         + charRight[k] * s_standingChestRel[0]
-                        + charUp[k] * (s_standingChestRel[1] + vrWaistLiftCm + vrChestExtraLiftCm - duckDrop)
+                        + charUp[k] * (s_standingChestRel[1] - duckDrop)
                         + charForward[k] * s_standingChestRel[2];
                 }
             }
@@ -18209,6 +18243,9 @@ void ArmIk_UntwistTorso()
                 targetPivotPos[k] = pivotPos[k] * (1.0f - s_lockWeight) + lockedPivot[k] * s_lockWeight;
             }
         }
+        g_rigidPelvisLiftY += (nextRigidPelvisLiftY - g_rigidPelvisLiftY) * 0.35f;
+        if (std::fabs(g_rigidPelvisLiftY) < 0.05f && nextRigidPelvisLiftY == 0.0f)
+            g_rigidPelvisLiftY = 0.0f;
 
         float curChestT[9];
         Transpose3(curChestWorld, curChestT);
