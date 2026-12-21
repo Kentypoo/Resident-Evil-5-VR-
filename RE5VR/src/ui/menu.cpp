@@ -328,6 +328,7 @@ void ApplySettings(const AllSettings& in)
             /*xrEnabled=*/keepVrSessionForFrame && norm.xrInput.enabled));
         InputBlock_SetDisableGameMouse(false);
         ArmIk_SetReachAllowance(norm.xrInput.armIkReachAllowanceM);
+        ArmIk_SetIkMirrorEnabled(false);
         IkSync_SetSettings(norm.ikSync);
         IkSync_Update();
         if (FilterPatch_IsAvailable())
@@ -377,6 +378,7 @@ void ApplySettings(const AllSettings& in)
     XrInput_SetSettings(xrToApply);
     InputBlock_SetDisableGameMouse(norm.xrInput.disableGameMouse);
     ArmIk_SetReachAllowance(norm.xrInput.armIkReachAllowanceM);
+    ArmIk_SetIkMirrorEnabled(norm.xrInput.ikMirror && norm.menu.playMode == 0);
     IkSync_SetSettings(norm.ikSync);
     IkSync_Update();
     if (FilterPatch_IsAvailable())
@@ -512,6 +514,7 @@ void ApplySettings(const AllSettings& in)
     X("VR", "GunMelee", xrInput.gunMelee)                            \
     X("VR", "HandPushObjects", xrInput.handPushObjects)              \
     X("VR", "GunBashEnemies", xrInput.gunBashEnemies)                \
+    X("VR", "IkMirror", xrInput.ikMirror)                            \
     X("VR", "ReachAllowance", xrInput.armIkReachAllowanceM)          \
     X("VR", "CharacterLeftHanded", xrInput.characterLeftHanded)      \
     X("VR", "StickPitch", xrInput.stickPitch)                        \
@@ -1857,6 +1860,18 @@ void DrawVrTab(AllSettings& s, bool& changed)
             ImGui::SameLine();
             if (ImGui::Button("Exit FBT Mode"))
                 ArmIk_DisableFbt();
+        }
+        bool mirrorOn = s.xrInput.ikMirror;
+        if (ImGui::Checkbox("IK Mirror (copy of Chris's body)", &mirrorOn)) {
+            s.xrInput.ikMirror = mirrorOn;
+            changed = true;
+            if (mirrorOn)
+                StereoTest_ResetIkMirrorAnchor();
+        }
+        if (s.xrInput.ikMirror) {
+            ImGui::SameLine();
+            if (ImGui::Button("Reset Mirror"))
+                StereoTest_ResetIkMirrorAnchor();
         }
         HelpMarker("Puts Chris into a T-pose. When FBT trackers are connected, step inside Chris's body with arms "
                    "spread wide and pull both triggers to align full-body tracking and arm span. When no trackers "

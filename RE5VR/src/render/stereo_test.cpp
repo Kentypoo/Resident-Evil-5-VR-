@@ -4976,11 +4976,21 @@ void StereoTest_SpawnEjectedRound(const float pos[3], const float vel[3], const 
     ReleaseSRWLockExclusive(&g_ejectedRoundLock);
 }
 
+namespace {
+std::atomic<bool> g_resetIkMirrorAnchor{ true };
+}
+
+void StereoTest_ResetIkMirrorAnchor()
+{
+    g_resetIkMirrorAnchor.store(true, std::memory_order_release);
+}
+
 void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
 {
     if (!dev || !g_enabled || g_inTheatre || g_suppressed || !g_stereoCacheValid)
         return;
 
+    const bool wantIkMirror = ArmIk_IsIkMirrorEnabled();
     const bool hasHeldShell = XrInput_ShellInHand();
     const ULONGLONG nowMs = GetTickCount64();
     EjectedRoundState drawRounds[kMaxEjectedRounds + 1] = {};
@@ -5074,7 +5084,9 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     }
     ReleaseSRWLockExclusive(&g_ejectedRoundLock);
 
-    if (roundCount == 0)
+    ArmIkMirrorPose mirrorPose = {};
+    const bool drawMirror = wantIkMirror && ArmIk_GetIkMirrorPose(mirrorPose);
+    if (roundCount == 0 && !drawMirror)
         return;
 
     if (!IsPlausibleCameraMatrix(g_stereoCacheBaseMatrix))
@@ -5091,7 +5103,7 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         sinA[i] = std::sin(a);
     }
 
-    constexpr int kMaxOverlayTris = 1024;
+    constexpr int kMaxOverlayTris = 4096;
     struct WorldTri {
         float p[3][3];
         float n[3];
@@ -5363,6 +5375,240 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         }
     }
 
+    if (drawMirror) {
+        // Anchor a full-length mirror plane 185 cm in front of Chris when enabled/reset
+        // (or if he moves > 6 m away), so you can walk up, squat, turn, and inspect every joint.
+        static bool s_haveMirrorAnchor = false;
+        static float s_mirrorOrigin[3] = {};
+        static float s_mirrorNormal[3] = { 0.0f, 0.0f, -1.0f };
+        static float s_mirrorRight[3] = { 1.0f, 0.0f, 0.0f };
+        const auto placeMirror = [&]() {
+            float fwd[3] = { mirrorPose.forward[0], 0.0f, mirrorPose.forward[2] };
+            const float fl = Length3(fwd);
+            if (fl > 1e-4f) {
+                fwd[0] /= fl; fwd[2] /= fl;
+            } else {
+                fwd[0] = 0.0f; fwd[2] = 1.0f;
+            }
+            s_mirrorOrigin[0] = mirrorPose.charPos[0] + fwd[0] * 185.0f;
+            s_mirrorOrigin[1] = mirrorPose.charPos[1];
+            s_mirrorOrigin[2] = mirrorPose.charPos[2] + fwd[2] * 185.0f;
+            s_mirrorNormal[0] = -fwd[0];
+            s_mirrorNormal[1] = 0.0f;
+            s_mirrorNormal[2] = -fwd[2];
+            s_mirrorRight[0] = -fwd[2];
+            s_mirrorRight[1] = 0.0f;
+            s_mirrorRight[2] = fwd[0];
+            s_haveMirrorAnchor = true;
+        };
+        if (g_resetIkMirrorAnchor.exchange(false, std::memory_order_acq_rel) || !s_haveMirrorAnchor) {
+            placeMirror();
+        } else {
+            const float dx = mirrorPose.charPos[0] - s_mirrorOrigin[0];
+            const float dz = mirrorPose.charPos[2] - s_mirrorOrigin[2];
+            if (dx * dx + dz * dz > 600.0f * 600.0f)
+                placeMirror();
+        }
+
+        const auto reflectPt = [&](const float p[3], float out[3]) {
+            const float d = (p[0] - s_mirrorOrigin[0]) * s_mirrorNormal[0]
+                + (p[1] - s_mirrorOrigin[1]) * s_mirrorNormal[1]
+                + (p[2] - s_mirrorOrigin[2]) * s_mirrorNormal[2];
+            out[0] = p[0] - 2.0f * d * s_mirrorNormal[0];
+            out[1] = p[1] - 2.0f * d * s_mirrorNormal[1];
+            out[2] = p[2] - 2.0f * d * s_mirrorNormal[2];
+        };
+
+        auto pushMirrorSeg = [&](const float p0[3], const float p1[3], float r0, float r1,
+            float cr, float cg, float cb, int segs = 8) {
+            float ax[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
+            const float len = Length3(ax);
+            if (len < 0.05f)
+                return;
+            ax[0] /= len; ax[1] /= len; ax[2] /= len;
+            const float hint[3] = { std::fabs(ax[1]) < 0.9f ? 0.0f : 1.0f,
+                std::fabs(ax[1]) < 0.9f ? 1.0f : 0.0f, 0.0f };
+            float u[3] = {
+                ax[1] * hint[2] - ax[2] * hint[1],
+                ax[2] * hint[0] - ax[0] * hint[2],
+                ax[0] * hint[1] - ax[1] * hint[0]
+            };
+            const float ul = Length3(u);
+            if (ul < 1e-4f)
+                return;
+            u[0] /= ul; u[1] /= ul; u[2] /= ul;
+            float v[3] = {
+                ax[1] * u[2] - ax[2] * u[1],
+                ax[2] * u[0] - ax[0] * u[2],
+                ax[0] * u[1] - ax[1] * u[0]
+            };
+            for (int i = 0; i < segs; ++i) {
+                const int j = (i + 1) % segs;
+                const float a0 = kTwoPi * static_cast<float>(i) / static_cast<float>(segs);
+                const float a1 = kTwoPi * static_cast<float>(j) / static_cast<float>(segs);
+                const float aM = kTwoPi * (static_cast<float>(i) + 0.5f) / static_cast<float>(segs);
+                const float c0 = std::cos(a0), s0 = std::sin(a0);
+                const float c1 = std::cos(a1), s1 = std::sin(a1);
+                const float cM = std::cos(aM), sM = std::sin(aM);
+                float q00[3], q10[3], q01[3], q11[3], n[3];
+                for (int k = 0; k < 3; ++k) {
+                    const float d0 = u[k] * c0 + v[k] * s0;
+                    const float d1 = u[k] * c1 + v[k] * s1;
+                    q00[k] = p0[k] + d0 * r0;
+                    q10[k] = p0[k] + d1 * r0;
+                    q01[k] = p1[k] + d0 * r1;
+                    q11[k] = p1[k] + d1 * r1;
+                    n[k] = u[k] * cM + v[k] * sM;
+                }
+                pushTri(q00, q10, q11, n, cr, cg, cb, false, -1);
+                pushTri(q00, q11, q01, n, cr, cg, cb, false, -1);
+            }
+        };
+
+        auto pushMirrorBall = [&](const float ctr[3], float rad, float cr, float cg, float cb) {
+            constexpr int kB = 6;
+            const float a[3] = { ctr[0], ctr[1] - rad * 0.72f, ctr[2] };
+            const float b[3] = { ctr[0], ctr[1] + rad * 0.72f, ctr[2] };
+            const float top[3] = { ctr[0], ctr[1] + rad * 1.15f, ctr[2] };
+            const float bot[3] = { ctr[0], ctr[1] - rad * 1.15f, ctr[2] };
+            pushMirrorSeg(bot, a, rad * 0.25f, rad, cr, cg, cb, kB);
+            pushMirrorSeg(a, b, rad, rad, cr, cg, cb, kB);
+            pushMirrorSeg(b, top, rad, rad * 0.25f, cr, cg, cb, kB);
+        };
+
+        auto pushMirrorBone = [&](const float w0[3], const float w1[3], float r0, float r1,
+            float cr, float cg, float cb, int segs = 8) {
+            float m0[3], m1[3];
+            reflectPt(w0, m0);
+            reflectPt(w1, m1);
+            pushMirrorSeg(m0, m1, r0, r1, cr, cg, cb, segs);
+        };
+
+        auto pushMirrorJoint = [&](const float wCtr[3], float rad, float cr, float cg, float cb) {
+            float mCtr[3];
+            reflectPt(wCtr, mCtr);
+            pushMirrorBall(mCtr, rad, cr, cg, cb);
+        };
+
+        // Subtle mirror frame border (standing vertical on the floor, 136 cm wide x 210 cm tall)
+        {
+            const float hw = 68.0f, hTop = 210.0f;
+            float bl[3], br[3], tl[3], tr[3];
+            for (int k = 0; k < 3; ++k) {
+                bl[k] = s_mirrorOrigin[k] - s_mirrorRight[k] * hw;
+                br[k] = s_mirrorOrigin[k] + s_mirrorRight[k] * hw;
+                tl[k] = bl[k]; tr[k] = br[k];
+            }
+            tl[1] += hTop;
+            tr[1] += hTop;
+            pushMirrorSeg(bl, br, 1.3f, 1.3f, 120.0f, 215.0f, 245.0f, 6);
+            pushMirrorSeg(tl, tr, 1.3f, 1.3f, 120.0f, 215.0f, 245.0f, 6);
+            pushMirrorSeg(bl, tl, 1.3f, 1.3f, 120.0f, 215.0f, 245.0f, 6);
+            pushMirrorSeg(br, tr, 1.3f, 1.3f, 120.0f, 215.0f, 245.0f, 6);
+        }
+
+        // Spine chain (green)
+        for (int i = 0; i + 1 < mirrorPose.spineCount; ++i) {
+            const float rA = (i == 0) ? 10.5f : 11.5f;
+            const float rB = (i + 2 == mirrorPose.spineCount) ? 13.5f : 11.5f;
+            pushMirrorBone(mirrorPose.spinePts[i], mirrorPose.spinePts[i + 1], rA, rB, 85.0f, 215.0f, 115.0f, 8);
+        }
+        // Pelvis ball + white waist forward arrow
+        if (mirrorPose.havePelvis) {
+            pushMirrorJoint(mirrorPose.pelvis, 9.5f, 70.0f, 195.0f, 95.0f);
+            float pf[3] = { mirrorPose.pelvisFwd[0], 0.0f, mirrorPose.pelvisFwd[2] };
+            const float pl = Length3(pf);
+            if (pl > 1e-4f) {
+                pf[0] /= pl; pf[2] /= pl;
+                float pTip[3] = { mirrorPose.pelvis[0] + pf[0] * 26.0f, mirrorPose.pelvis[1], mirrorPose.pelvis[2] + pf[2] * 26.0f };
+                pushMirrorBone(mirrorPose.pelvis, pTip, 2.2f, 0.5f, 245.0f, 245.0f, 245.0f, 6);
+            }
+        }
+        // Chest ball + mint chest forward arrow
+        if (mirrorPose.haveChest) {
+            pushMirrorJoint(mirrorPose.chest, 9.0f, 100.0f, 235.0f, 150.0f);
+            float cf[3] = { mirrorPose.chestFwd[0], 0.0f, mirrorPose.chestFwd[2] };
+            const float cl = Length3(cf);
+            if (cl > 1e-4f) {
+                cf[0] /= cl; cf[2] /= cl;
+                float cTip[3] = { mirrorPose.chest[0] + cf[0] * 28.0f, mirrorPose.chest[1], mirrorPose.chest[2] + cf[2] * 28.0f };
+                pushMirrorBone(mirrorPose.chest, cTip, 2.2f, 0.5f, 150.0f, 255.0f, 200.0f, 6);
+            }
+        }
+        // Neck & full head + cyan nose/visor arrow
+        if (mirrorPose.haveChest && mirrorPose.haveNeck)
+            pushMirrorBone(mirrorPose.chest, mirrorPose.neck, 6.2f, 5.5f, 225.0f, 200.0f, 175.0f, 8);
+        if (mirrorPose.haveNeck && mirrorPose.haveHead)
+            pushMirrorBone(mirrorPose.neck, mirrorPose.head, 5.5f, 5.0f, 225.0f, 200.0f, 175.0f, 8);
+        else if (mirrorPose.haveChest && mirrorPose.haveHead)
+            pushMirrorBone(mirrorPose.chest, mirrorPose.head, 6.0f, 5.0f, 225.0f, 200.0f, 175.0f, 8);
+        if (mirrorPose.haveHead) {
+            pushMirrorJoint(mirrorPose.head, 10.5f, 235.0f, 208.0f, 180.0f);
+            float hf[3] = { mirrorPose.headFwd[0], mirrorPose.headFwd[1], mirrorPose.headFwd[2] };
+            const float hl = Length3(hf);
+            if (hl > 1e-4f) {
+                hf[0] /= hl; hf[1] /= hl; hf[2] /= hl;
+                float noseStart[3] = { mirrorPose.head[0] + hf[0] * 7.0f, mirrorPose.head[1] + hf[1] * 7.0f, mirrorPose.head[2] + hf[2] * 7.0f };
+                float noseTip[3] = { mirrorPose.head[0] + hf[0] * 22.0f, mirrorPose.head[1] + hf[1] * 22.0f, mirrorPose.head[2] + hf[2] * 22.0f };
+                pushMirrorBone(noseStart, noseTip, 3.0f, 0.7f, 60.0f, 230.0f, 255.0f, 6);
+            }
+        }
+
+        // Arms: Left = Cyan/Blue, Right = Orange/Coral, Clavicles = Gold
+        for (int s = 0; s < 2; ++s) {
+            if (!mirrorPose.haveArm[s])
+                continue;
+            const float cr = (s == 0) ? 75.0f : 245.0f;
+            const float cg = (s == 0) ? 195.0f : 130.0f;
+            const float cb = (s == 0) ? 255.0f : 65.0f;
+            if (mirrorPose.haveClav[s]) {
+                if (mirrorPose.haveChest)
+                    pushMirrorBone(mirrorPose.chest, mirrorPose.clav[s], 4.5f, 4.5f, 240.0f, 205.0f, 70.0f, 6);
+                pushMirrorBone(mirrorPose.clav[s], mirrorPose.shoulder[s], 4.5f, 5.0f, 245.0f, 215.0f, 80.0f, 8);
+                pushMirrorJoint(mirrorPose.clav[s], 4.2f, 250.0f, 220.0f, 90.0f);
+            } else if (mirrorPose.haveChest) {
+                pushMirrorBone(mirrorPose.chest, mirrorPose.shoulder[s], 4.5f, 5.0f, 245.0f, 215.0f, 80.0f, 8);
+            }
+            pushMirrorJoint(mirrorPose.shoulder[s], 6.4f, 245.0f, 210.0f, 75.0f);
+            pushMirrorBone(mirrorPose.shoulder[s], mirrorPose.elbow[s], 6.0f, 4.8f, cr, cg, cb, 8);
+            pushMirrorJoint(mirrorPose.elbow[s], 4.8f, cr * 0.9f, cg * 0.9f, cb * 0.9f);
+            pushMirrorBone(mirrorPose.elbow[s], mirrorPose.wrist[s], 4.8f, 3.6f, cr, cg, cb, 8);
+            pushMirrorJoint(mirrorPose.wrist[s], 3.8f, 240.0f, 240.0f, 240.0f);
+            float wTip[3] = {
+                mirrorPose.wrist[s][0] + mirrorPose.wristFwd[s][0] * 14.0f,
+                mirrorPose.wrist[s][1] + mirrorPose.wristFwd[s][1] * 14.0f,
+                mirrorPose.wrist[s][2] + mirrorPose.wristFwd[s][2] * 14.0f
+            };
+            pushMirrorBone(mirrorPose.wrist[s], wTip, 2.8f, 1.4f, 245.0f, 245.0f, 245.0f, 6);
+        }
+
+        // Legs: Left = Cyan/Blue, Right = Orange/Coral, bright knee pole spike + boot heel->toe wedge
+        for (int s = 0; s < 2; ++s) {
+            if (!mirrorPose.haveLeg[s])
+                continue;
+            const float cr = (s == 0) ? 75.0f : 245.0f;
+            const float cg = (s == 0) ? 185.0f : 120.0f;
+            const float cb = (s == 0) ? 245.0f : 65.0f;
+            if (mirrorPose.havePelvis)
+                pushMirrorBone(mirrorPose.pelvis, mirrorPose.hip[s], 6.0f, 6.5f, 80.0f, 200.0f, 105.0f, 6);
+            pushMirrorJoint(mirrorPose.hip[s], 6.8f, cr * 0.85f, cg * 0.85f, cb * 0.85f);
+            pushMirrorBone(mirrorPose.hip[s], mirrorPose.knee[s], 7.4f, 5.4f, cr, cg, cb, 8);
+            pushMirrorJoint(mirrorPose.knee[s], 5.6f, 250.0f, 240.0f, 110.0f);
+            float kTip[3] = {
+                mirrorPose.knee[s][0] + mirrorPose.kneeFwd[s][0] * 16.0f,
+                mirrorPose.knee[s][1] + mirrorPose.kneeFwd[s][1] * 16.0f,
+                mirrorPose.knee[s][2] + mirrorPose.kneeFwd[s][2] * 16.0f
+            };
+            pushMirrorBone(mirrorPose.knee[s], kTip, 2.2f, 0.5f, 255.0f, 255.0f, 120.0f, 6);
+            pushMirrorBone(mirrorPose.knee[s], mirrorPose.ankle[s], 5.2f, 3.8f, cr, cg, cb, 8);
+            pushMirrorJoint(mirrorPose.ankle[s], 4.2f, cr * 0.9f, cg * 0.9f, cb * 0.9f);
+            if (mirrorPose.haveToe[s]) {
+                pushMirrorBone(mirrorPose.ankle[s], mirrorPose.toe[s], 4.6f, 3.6f, 240.0f, 240.0f, 245.0f, 8);
+                pushMirrorJoint(mirrorPose.toe[s], 3.4f, 255.0f, 100.0f, 230.0f);
+            }
+        }
+    }
+
     IDirect3DSurface9* bb = nullptr;
     if (FAILED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb)
         return;
@@ -5538,13 +5784,20 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
             int runEnd = runStart + 1;
             while (runEnd < visCount && tris[order[runEnd].idx].texKind == runTexKind)
                 ++runEnd;
-            if (useCapcomShell) {
+            if (runTexKind < 0) {
+                dev->SetTexture(0, nullptr);
+                dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+                dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+            } else if (useCapcomShell) {
                 IDirect3DTexture9* tex = g_capcomBrassTex;
                 if (runTexKind == 2 && g_capcomBulletTex)
                     tex = g_capcomBulletTex;
                 else if (runTexKind == 1 && g_capcomShotgunTex)
                     tex = g_capcomShotgunTex;
                 dev->SetTexture(0, tex);
+                dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+                dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+                dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
             }
             dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(runEnd - runStart),
                 &drawBuf[runStart * 3], sizeof(ShellVertex));

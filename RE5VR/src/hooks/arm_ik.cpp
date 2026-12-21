@@ -19562,3 +19562,167 @@ bool ArmIk_CheckGunMeleeHit(bool gunIsLeft, float* outDistCm, int* outMesId)
 
     return false;
 }
+
+namespace {
+std::atomic<bool> g_ikMirrorEnabled{ false };
+}
+
+void ArmIk_SetIkMirrorEnabled(bool enabled)
+{
+    g_ikMirrorEnabled.store(enabled, std::memory_order_release);
+}
+
+bool ArmIk_IsIkMirrorEnabled()
+{
+    return g_ikMirrorEnabled.load(std::memory_order_acquire);
+}
+
+bool ArmIk_GetIkMirrorPose(ArmIkMirrorPose& out)
+{
+    out = {};
+    if (!g_ikMirrorEnabled.load(std::memory_order_acquire))
+        return false;
+    if (!g_haveBody || !g_body.character || !g_body.joints || g_body.jointCount <= 0)
+        return false;
+    if (!ArmIk_IsPlayerSkeletonActive(500ull))
+        return false;
+
+    const unsigned char* joints = g_body.joints;
+    const int count = (std::min)(g_body.jointCount, kMaxJoints);
+    float charPos4[4] = {};
+    if (!TryRead(charPos4, g_body.character + kOffBodyTransform + 0x30, sizeof(charPos4)))
+        return false;
+    out.charPos[0] = charPos4[0];
+    out.charPos[1] = charPos4[1];
+    out.charPos[2] = charPos4[2];
+    std::memcpy(out.right, g_charRight, sizeof(out.right));
+    std::memcpy(out.up, g_charUp, sizeof(out.up));
+    std::memcpy(out.forward, g_charForward, sizeof(out.forward));
+
+    const auto readPos = [&](int idx, float dst[3]) -> bool {
+        return idx >= 0 && idx < count && JointWorldPos(joints, idx, dst)
+            && std::isfinite(dst[0]) && std::isfinite(dst[1]) && std::isfinite(dst[2]);
+    };
+    const auto readParent = [&](int idx) -> int {
+        if (idx < 0 || idx >= count)
+            return -1;
+        unsigned char links[4] = {};
+        if (!TryRead(links, joints + idx * kJointStride + kOffJointLinks, sizeof(links)))
+            return -1;
+        return static_cast<int>(links[1]);
+    };
+    const auto readBasis = [&](int idx, float fwd[3], float upV[3], float rgtV[3]) -> bool {
+        float rot[9] = {};
+        if (idx < 0 || idx >= count || !WorldRot(joints, idx, rot))
+            return false;
+        if (rgtV) { rgtV[0] = rot[0]; rgtV[1] = rot[1]; rgtV[2] = rot[2]; }
+        if (upV)  { upV[0] = rot[3];  upV[1] = rot[4];  upV[2] = rot[5]; }
+        if (fwd)  { fwd[0] = rot[6];  fwd[1] = rot[7];  fwd[2] = rot[8]; }
+        return true;
+    };
+
+    const int pelvisIdx = (g_lowerBody.pelvis >= 0 && g_lowerBody.pelvis < count) ? g_lowerBody.pelvis : 1;
+    out.havePelvis = readPos(pelvisIdx, out.pelvis);
+    if (out.havePelvis) {
+        if (!readBasis(pelvisIdx, out.pelvisFwd, nullptr, nullptr))
+            std::memcpy(out.pelvisFwd, out.forward, sizeof(out.pelvisFwd));
+    }
+
+    const int chestIdx = (g_fbtChestPivot >= 0 && g_fbtChestPivot < count) ? g_fbtChestPivot : -1;
+    if (chestIdx >= 0) {
+        out.haveChest = readPos(chestIdx, out.chest);
+        if (out.haveChest) {
+            if (!readBasis(chestIdx, out.chestFwd, nullptr, out.chestRight)) {
+                std::memcpy(out.chestFwd, out.forward, sizeof(out.chestFwd));
+                std::memcpy(out.chestRight, out.right, sizeof(out.chestRight));
+            }
+        }
+    }
+
+    if (g_body.head >= 0 && g_body.head < count) {
+        out.haveHead = readPos(g_body.head, out.head);
+        if (out.haveHead) {
+            if (!readBasis(g_body.head, out.headFwd, out.headUp, out.headRight)) {
+                std::memcpy(out.headFwd, out.forward, sizeof(out.headFwd));
+                std::memcpy(out.headUp, out.up, sizeof(out.headUp));
+                std::memcpy(out.headRight, out.right, sizeof(out.headRight));
+            }
+        }
+        const int neckIdx = readParent(g_body.head);
+        if (neckIdx >= 0 && neckIdx != chestIdx && neckIdx != g_body.head)
+            out.haveNeck = readPos(neckIdx, out.neck);
+    }
+
+    // Walk spine chain from chest back down to pelvis for smooth bend visualization.
+    if (out.haveChest && out.havePelvis) {
+        int chain[6] = {};
+        int n = 0;
+        int cur = chestIdx;
+        for (int hop = 0; hop < 6 && cur >= 0 && cur < count; ++hop) {
+            chain[n++] = cur;
+            if (cur == pelvisIdx)
+                break;
+            const int p = readParent(cur);
+            if (p < 0 || p == cur || p == 0)
+                break;
+            cur = p;
+        }
+        out.spineCount = 0;
+        for (int k = n - 1; k >= 0; --k) {
+            if (readPos(chain[k], out.spinePts[out.spineCount]))
+                ++out.spineCount;
+        }
+    }
+
+    const ArmIkArm* arms[2] = { &g_body.left, &g_body.right };
+    for (int s = 0; s < 2; ++s) {
+        if (!arms[s]->valid)
+            continue;
+        const bool okSh = readPos(arms[s]->shoulder, out.shoulder[s]);
+        const bool okEl = readPos(arms[s]->elbow, out.elbow[s]);
+        const bool okWr = readPos(arms[s]->wrist, out.wrist[s]);
+        if (okSh && okEl && okWr) {
+            out.haveArm[s] = true;
+            const int cIdx = readParent(arms[s]->shoulder);
+            if (cIdx >= 0 && cIdx != chestIdx && cIdx != arms[s]->shoulder)
+                out.haveClav[s] = readPos(cIdx, out.clav[s]);
+            if (!readBasis(arms[s]->wrist, out.wristFwd[s], out.wristUp[s], nullptr)) {
+                Sub3(out.wrist[s], out.elbow[s], out.wristFwd[s]);
+                Normalise3(out.wristFwd[s]);
+                std::memcpy(out.wristUp[s], out.up, sizeof(out.wristUp[s]));
+            }
+        }
+    }
+
+    const ArmIkLeg* legs[2] = { &g_lowerBody.left, &g_lowerBody.right };
+    for (int s = 0; s < 2; ++s) {
+        if (!legs[s]->valid)
+            continue;
+        const bool okHip = readPos(legs[s]->thigh, out.hip[s]);
+        const bool okKn = readPos(legs[s]->knee, out.knee[s]);
+        const bool okAnk = readPos(legs[s]->ankle, out.ankle[s]);
+        if (okHip && okKn && okAnk) {
+            out.haveLeg[s] = true;
+            if (legs[s]->toe >= 0)
+                out.haveToe[s] = readPos(legs[s]->toe, out.toe[s]);
+            // Derive actual solved knee forward normal in the thigh-shin bend plane.
+            float u[3], v[3], hMid[3];
+            Sub3(out.hip[s], out.knee[s], u);
+            Sub3(out.ankle[s], out.knee[s], v);
+            if (Normalise3(u) && Normalise3(v)) {
+                hMid[0] = -(u[0] + v[0]);
+                hMid[1] = -(u[1] + v[1]);
+                hMid[2] = -(u[2] + v[2]);
+                if (Normalise3(hMid))
+                    std::memcpy(out.kneeFwd[s], hMid, sizeof(out.kneeFwd[s]));
+                else
+                    std::memcpy(out.kneeFwd[s], out.forward, sizeof(out.kneeFwd[s]));
+            } else {
+                std::memcpy(out.kneeFwd[s], out.forward, sizeof(out.kneeFwd[s]));
+            }
+        }
+    }
+
+    out.valid = out.havePelvis || out.haveChest || out.haveHead || out.haveArm[0] || out.haveArm[1];
+    return out.valid;
+}

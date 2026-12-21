@@ -391,3 +391,53 @@ void ArmIk_NotifyEjectedRound(int wid, bool isShotgunShell, bool isLiveBullet);
 // physically colliding with that stunned enemy in 3D world space. Read-only.
 bool ArmIk_CheckGunMeleeHit(bool gunIsLeft, float* outDistCm = nullptr, int* outMesId = nullptr);
 
+struct ArmIkMirrorPose {
+    bool valid = false;
+    float charPos[3] = {};
+    float right[3] = { 1, 0, 0 };
+    float up[3] = { 0, 1, 0 };
+    float forward[3] = { 0, 0, 1 };
+
+    bool havePelvis = false;
+    float pelvis[3] = {};
+    float pelvisFwd[3] = { 0, 0, 1 };
+
+    int spineCount = 0;
+    float spinePts[6][3] = {};
+
+    bool haveChest = false;
+    float chest[3] = {};
+    float chestFwd[3] = { 0, 0, 1 };
+    float chestRight[3] = { 1, 0, 0 };
+
+    bool haveNeck = false;
+    float neck[3] = {};
+
+    bool haveHead = false;
+    float head[3] = {};
+    float headFwd[3] = { 0, 0, 1 };
+    float headUp[3] = { 0, 1, 0 };
+    float headRight[3] = { 1, 0, 0 };
+
+    bool haveArm[2] = {};
+    bool haveClav[2] = {};
+    float clav[2][3] = {};
+    float shoulder[2][3] = {};
+    float elbow[2][3] = {};
+    float wrist[2][3] = {};
+    float wristFwd[2][3] = {};
+    float wristUp[2][3] = {};
+
+    bool haveLeg[2] = {};
+    bool haveToe[2] = {};
+    float hip[2][3] = {};
+    float knee[2][3] = {};
+    float ankle[2][3] = {};
+    float toe[2][3] = {};
+    float kneeFwd[2][3] = {};
+};
+
+void ArmIk_SetIkMirrorEnabled(bool enabled);
+bool ArmIk_IsIkMirrorEnabled();
+bool ArmIk_GetIkMirrorPose(ArmIkMirrorPose& out);
+

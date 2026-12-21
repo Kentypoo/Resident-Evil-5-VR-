@@ -202,6 +202,9 @@ struct XrInputSettings {
     // Freeform gun melee on NPCs (uEnemy): physically striking an enemy with an
     // equipped firearm dispatches RE5's native networked hit capsule (sHit/sNet).
     bool gunBashEnemies = true;
+    // Full-body 3D IK Mirror: renders a live mirrored copy of Chris's solved skeleton
+    // in front of you so you can inspect arms, shoulders, spine, neck, knees, and toes.
+    bool ikMirror = false;
     // Holsters (2026-09-19). Reach to a place on your body and squeeze the gun
     // hand's grip, and that place is a weapon: over the left shoulder is the
     // knife, the two hips and the right shoulder and the lower back are the
