@@ -4433,12 +4433,12 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     const bool inPickupAct = body.character && CameraRigHook_IsPlayerInPickupAction(body.character);
     const bool gripHeld = XrInput_GripHeld(0) || XrInput_GripHeld(1) || XrInput_IsAimHeld();
     const bool inWeaponActNow = g_inWeaponActNow.load(std::memory_order_relaxed);
-    // Keep Chris's normal standing leg stance & upright hips whenever holding grip, aiming a weapon,
-    // or readying the knife — including while pushing forward on the stick (procedural upright
-    // stride steps from his standing stance instead of dropping into RE5's wide crouched aim stance).
+    // Keep Chris's hips squared and normal standing leg stance whenever stationary (eliminates
+    // stretched/twisted waist while holding P226/weapons idle) OR while holding grip, aiming
+    // a weapon, or readying the knife (even when moving). Normal gun-down walk/run stays vanilla.
     const bool holdStandLegs = !fbtMode && !fbtCalib
         && g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot
-        && (body.aiming || inWeaponActNow || gripHeld);
+        && (!g_lowerBodyLocomoting || body.aiming || inWeaponActNow || gripHeld);
     const bool wantLowerBody = fbtMode || fbtCalib || duckDrop > 0.5f || inPickupAct || g_roomscaleDetached || holdStandLegs;
 
     if (!wantLowerBody) {
