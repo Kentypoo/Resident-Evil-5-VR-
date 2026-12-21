@@ -2470,8 +2470,11 @@ bool IsPlayerAttackedImpl(const unsigned char* character)
     const bool partnerItem1p = af.valid && af.partnerItem;
     const bool pickup1p = af.valid && af.pickup && !g_tpPickups.load(std::memory_order_relaxed);
     const bool doorOrChest1p = af.valid && af.doorOrChest && !g_tpDoorsAndChests.load(std::memory_order_relaxed);
+    char atkActName[96] = {};
+    ReadPlayerActionName(character, atkActName, sizeof(atkActName));
+    const bool isVehicleActAtk = IsVehicleTurretActionName(atkActName);
     const bool scriptedAction = !gunMelee1p && !partnerHeal1p && !partnerItem1p && !pickup1p && !doorOrChest1p
-        && !normalAction && (actionCamFlag != 0 && CameraRigHook_InScriptedCamera());
+        && !normalAction && !isVehicleActAtk && (actionCamFlag != 0 && CameraRigHook_InScriptedCamera());
     const bool attackedNow = actionAttacked || hpCritical || scriptedAction;
 
     AcquireSRWLockExclusive(&s_attackLock);
@@ -5781,7 +5784,7 @@ void UpdateRoomscaleCapsuleImpl(unsigned char* character)
         || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying()
         || CameraRigHook_IsDeathSequenceActive();
     const bool vehicleTurretNow = g_enabled && g_vrActive.load(std::memory_order_relaxed)
-        && !inNonPlayOverlay && !isAttacked && !stayInBody1p
+        && !inNonPlayOverlay && (!isAttacked || isVehicleAct) && !stayInBody1p
         && (isVehicleAct || (hookQuietNow && StereoTest_IsHudVisible() && !isTraversal && !isTp && !normalRecoverable));
     {
         static bool s_wasVehicleTurret = false;
