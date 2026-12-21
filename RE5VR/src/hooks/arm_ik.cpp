@@ -17930,6 +17930,14 @@ void ArmIk_UntwistTorso()
                     haveFbtChestTrackerRot = true;
                 }
             }
+            static float s_smoothFbtChestTwist = 0.0f;
+            static ULONGLONG s_prevChestTwistMs = 0;
+            static unsigned char* s_prevChestTwistChar = nullptr;
+            if (!fbtMode || fbtCalib || g_body.character != s_prevChestTwistChar) {
+                s_prevChestTwistChar = g_body.character;
+                s_smoothFbtChestTwist = 0.0f;
+                s_prevChestTwistMs = 0;
+            }
             // Without a dedicated chest tracker, anchor chest/shoulders yaw to the calibrated waist tracker
             // plus a gentle bias toward the hands' midpoint, ignoring head glances up to +/-40 deg.
             if (!haveFbtChestTrackerRot && haveRoomB && g_fbtLivePelvisMs && (nowMs - g_fbtLivePelvisMs <= 120ull)) {
@@ -17943,9 +17951,10 @@ void ArmIk_UntwistTorso()
                     };
                     float twistRad = 0.0f;
 
-                    // Gentle hand-midpoint twist (up to +-25 deg relative to waist) so shoulders stay with hands:
-                    float hAvgX = 0.0f, hAvgZ = 0.0f;
-                    int hCnt = 0;
+                    // Gentle hand-midpoint twist (up to +-25 deg relative to waist), smoothly faded
+                    // overhead and near the neck axis to eliminate midpoint singularity jitter and
+                    // back-knife spasms when raising arms above your head.
+                    float hAvgX = 0.0f, hAvgZ = 0.0f, hWsum = 0.0f;
                     for (int hh = 0; hh < 2; ++hh) {
                         XrHandPose hpF = {};
                         if (!XrInput_GetHandPose(hh, hpF))
@@ -17955,18 +17964,25 @@ void ArmIk_UntwistTorso()
                             fbtRight, charUp, charForward, fbtAnchorEye, chestUpm, hPosW);
                         const float dx = hPosW[0] - fbtNeckTargetW[0];
                         const float dz = hPosW[2] - fbtNeckTargetW[2];
-                        if (dx * dx + dz * dz > 16.0f * 16.0f) {
-                            hAvgX += dx;
-                            hAvgZ += dz;
-                            ++hCnt;
-                        }
+                        const float hRad = std::sqrt(dx * dx + dz * dz);
+                        const float hAbove = hPosW[1] - fbtNeckTargetW[1];
+                        const float elevW = 1.0f - std::clamp((hAbove - 10.0f) / 22.0f, 0.0f, 1.0f);
+                        const float radW = std::clamp((hRad - 12.0f) / 16.0f, 0.0f, 1.0f);
+                        const float w = elevW * radW;
+                        hAvgX += dx * w;
+                        hAvgZ += dz * w;
+                        hWsum += w;
                     }
-                    if (hCnt > 0) {
-                        float hDir[3] = { hAvgX, 0.0f, hAvgZ };
-                        if (Normalise3(hDir)) {
+                    if (hWsum > 0.05f) {
+                        const float mx = hAvgX / hWsum;
+                        const float mz = hAvgZ / hWsum;
+                        const float midLen = std::sqrt(mx * mx + mz * mz);
+                        const float midW = std::clamp((midLen - 14.0f) / 18.0f, 0.0f, 1.0f);
+                        if (midW > 0.001f && midLen > 1e-4f) {
+                            float hDir[3] = { mx / midLen, 0.0f, mz / midLen };
                             const float hYaw = signedYaw(waistFwd, hDir);
-                            if (std::fabs(hYaw) < 1.35f)
-                                twistRad += std::clamp(hYaw * 0.45f, -0.44f, 0.44f);
+                            const float yawEdgeW = 1.0f - std::clamp((std::fabs(hYaw) - 1.00f) / 0.45f, 0.0f, 1.0f);
+                            twistRad += std::clamp(hYaw * 0.45f, -0.44f, 0.44f) * midW * yawEdgeW;
                         }
                     }
 
@@ -17999,7 +18015,14 @@ void ArmIk_UntwistTorso()
                         }
                     }
 
-                    const float ct = std::cos(twistRad), st = std::sin(twistRad);
+                    const float dtTwist = (s_prevChestTwistMs != 0 && nowMs > s_prevChestTwistMs)
+                        ? std::clamp(static_cast<float>(nowMs - s_prevChestTwistMs) * 0.001f, 0.002f, 0.050f)
+                        : 0.016f;
+                    s_prevChestTwistMs = nowMs;
+                    const float alphaTwist = 1.0f - std::exp(-12.0f * dtTwist);
+                    s_smoothFbtChestTwist += (twistRad - s_smoothFbtChestTwist) * alphaTwist;
+
+                    const float ct = std::cos(s_smoothFbtChestTwist), st = std::sin(s_smoothFbtChestTwist);
                     desiredFwd[0] = waistFwd[0] * ct - waistFwd[2] * st;
                     desiredFwd[2] = waistFwd[0] * st + waistFwd[2] * ct;
                     const float curFwd[3] = { charForward[0], 0.0f, charForward[2] };

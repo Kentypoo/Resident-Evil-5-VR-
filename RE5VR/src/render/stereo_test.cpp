@@ -1567,6 +1567,16 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         s_wasScopedSniper = scopedSniper;
     }
 
+    const bool fbtCalibFrame = ArmIk_IsFbtCalibrating();
+    static float s_fbtCalibCamOrigin[3] = {};
+    static bool s_haveFbtCalibCamOrigin = false;
+    if (!fbtCalibFrame) {
+        s_haveFbtCalibCamOrigin = false;
+    } else if (!s_haveFbtCalibCamOrigin) {
+        std::memcpy(s_fbtCalibCamOrigin, haveBodyEye ? bodyEye : baseBasis.camPos, sizeof(s_fbtCalibCamOrigin));
+        s_haveFbtCalibCamOrigin = true;
+    }
+
     auto buildEyeBasis = [&](const XRBridgeEyeView& view, bool leftEye) {
         if (useScopeCamera) {
             // Zero-latency predicted HMD orientation on top of playspace-aligned, horizon-leveled
@@ -1598,7 +1608,9 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             return basis;
         }
         CameraBasis basis = baseBasis;
-        if (haveBodyEye) {
+        if (fbtCalibFrame && s_haveFbtCalibCamOrigin) {
+            std::memcpy(basis.camPos, s_fbtCalibCamOrigin, sizeof(s_fbtCalibCamOrigin));
+        } else if (haveBodyEye) {
             std::memcpy(basis.camPos, bodyEye, sizeof(bodyEye));
         }
 
@@ -1842,6 +1854,22 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const bool capsuleLive = CameraRigHook_IsRoomscaleCapsuleActive();
             const bool tpActionShift = CameraRigHook_IsCurrentPlayerInThirdPersonAction() || tpMode;
             const bool roomscaleCapsuleActive = !tpActionShift && !inCutscene && !fbtCalibNow && haveBodyEye && XrInput_GetSettings().roomStep && capsuleLive;
+            static bool s_prevInVehicleTurret = false;
+            static bool s_prevInCutsceneLean = false;
+            static bool s_prevFbtCalibLean = false;
+            static bool s_prevPurePauseLean = false;
+            const bool inPausedBranch = !tpMode && (tpActionShift || inVehicleTurret || inCutscene || fbtCalibNow || (!capsuleLive && CameraRigHook_InScriptedCamera()));
+            const bool purePauseLean = inPausedBranch && !tpActionShift && !inVehicleTurret && !inCutscene && !fbtCalibNow;
+            if ((inVehicleTurret && !s_prevInVehicleTurret)
+                || (inCutscene && !s_prevInCutsceneLean)
+                || (fbtCalibNow && !s_prevFbtCalibLean)
+                || (purePauseLean && !s_prevPurePauseLean)) {
+                g_pausedLeanAnchorSet = false;
+            }
+            s_prevInVehicleTurret = inVehicleTurret;
+            s_prevInCutsceneLean = inCutscene;
+            s_prevFbtCalibLean = fbtCalibNow;
+            s_prevPurePauseLean = purePauseLean;
             float eyeShiftWorld[3] = { 0.0f, 0.0f, 0.0f };
             if (tpMode) {
                 g_pausedLeanAnchorSet = false;
@@ -1890,21 +1918,23 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 g_haveTpLean.store(false, std::memory_order_release);
             } else if (tpActionShift || inVehicleTurret || inCutscene || fbtCalibNow || (!capsuleLive && CameraRigHook_InScriptedCamera())) {
                 g_haveTpLean.store(false, std::memory_order_release);
-                static bool s_prevInVehicleTurret = false;
-                static bool s_prevInCutsceneLean = false;
-                if ((inVehicleTurret && !s_prevInVehicleTurret) || (inCutscene && !s_prevInCutsceneLean))
-                    g_pausedLeanAnchorSet = false;
-                s_prevInVehicleTurret = inVehicleTurret;
-                s_prevInCutsceneLean = inCutscene;
                 if (CameraRigHook_IsCurrentPlayerAttacked()) {
                     // Preserve 6DOF freeze when grabbed, attacked, or knocked down so the
                     // camera stays locked to Capcom's dramatic reaction animation cleanly.
                     g_pausedLeanAnchorSet = false;
                 } else {
                     if (!g_pausedLeanAnchorSet) {
-                        g_pausedLeanRefDx = dx;
-                        g_pausedLeanRefDy = dy;
-                        g_pausedLeanRefDz = dz;
+                        if (purePauseLean) {
+                            // Preserve exact eye-to-neck offset entering the pause screen so the
+                            // body never snaps forward into Chris's neck hole.
+                            g_pausedLeanRefDx = neckDx;
+                            g_pausedLeanRefDy = dy - eyeDy;
+                            g_pausedLeanRefDz = neckDz;
+                        } else {
+                            g_pausedLeanRefDx = dx;
+                            g_pausedLeanRefDy = dy;
+                            g_pausedLeanRefDz = dz;
+                        }
                         g_pausedLeanAnchorSet = true;
                     }
                     float relDx = dx - g_pausedLeanRefDx;
