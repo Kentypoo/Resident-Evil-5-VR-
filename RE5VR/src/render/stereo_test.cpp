@@ -2897,13 +2897,24 @@ HudDrawClass ClassifyHudDraw(IDirect3DDevice9* pDevice, UINT prims)
             return kNotHud;
         if (g_hidePauseMenu.load(std::memory_order_relaxed) && StereoTest_IsInPauseScreen())
             return kHudDrop;
-        if (IsLaserGlowSprite(pDevice, prims)) {
-            static bool logged = false;
-            if (!logged) {
-                logged = true;
-                Log_Printf("StereoTest: laser glow sprite (HUD shader, 64x64 additive) kept off the HUD panel");
+        if (HudShaders_IsLaserSpriteVs()) {
+            if (IsLaserGlowSprite(pDevice, prims)) {
+                static bool logged = false;
+                if (!logged) {
+                    logged = true;
+                    Log_Printf("StereoTest: laser glow sprite (HUD shader, 64x64 additive) kept off the HUD panel");
+                }
+                return kHudDrop;
             }
-            return kHudDrop;
+            DWORD zEnable = D3DZB_FALSE;
+            if (SUCCEEDED(pDevice->GetRenderState(D3DRS_ZENABLE, &zEnable)) && zEnable != D3DZB_FALSE) {
+                static bool loggedWorldSprite = false;
+                if (!loggedWorldSprite) {
+                    loggedWorldSprite = true;
+                    Log_Printf("StereoTest: depth-tested 0x1D73ACCB sprite (prims=%u) routed to 3D stereo instead of HUD panel", prims);
+                }
+                return kNotHud;
+            }
         }
         return kHudPanel;
     }
