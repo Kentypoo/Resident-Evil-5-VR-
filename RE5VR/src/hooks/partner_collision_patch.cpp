@@ -197,6 +197,7 @@ struct alignas(16) PushHitPod {
     float pusherSpeed;
     float mass;
     float radius;
+    uintptr_t fn65Rva;
     uint8_t mtype;
     bool useHavokBaseHit;
     bool isWeapon;
@@ -903,6 +904,12 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
                     best.mtype = mtype;
                     best.useHavokBaseHit = isWakeableProp;
                     best.dtiName = GetUnitDtiName(userData);
+                    best.fn65Rva = 0;
+                    if (userData && g_moduleBase != 0) {
+                        const uintptr_t* uVtbl = *reinterpret_cast<const uintptr_t* const*>(userData);
+                        if (uVtbl && reinterpret_cast<uintptr_t>(uVtbl) >= 0x10000 && uVtbl[65] >= g_moduleBase)
+                            best.fn65Rva = uVtbl[65] - g_moduleBase;
+                    }
 
                     for (int p = 0; p < primCount; ++p) {
                         bool gotHit = false;
@@ -928,13 +935,11 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
                     }
 
                     if (best.dvMag > 0.0f) {
+                        // Always trigger uOmPile/uOmRoll item-drop/reveal slot65 when pushing or waking
+                        // a skull/fruit/pile prop — even on a gentle accidental bump — so gems/items
+                        // never get left behind or unreachable when physics wakes the prop first.
                         if (attacker && userData) {
-                            if (isWakeableProp) {
-                                if ((best.isWeapon && best.pusherSpeed >= 1.35f) || best.dvMag >= 1.45f)
-                                    best.specialHitFn = GetPileOrRollHitFn(userData, false);
-                            } else if ((best.isWeapon && best.pusherSpeed >= 1.45f) || best.dvMag >= 1.55f) {
-                                best.specialHitFn = GetPileOrRollHitFn(userData, true);
-                            }
+                            best.specialHitFn = GetPileOrRollHitFn(userData, !isWakeableProp);
                         }
                         hits[hitCount++] = best;
                     }
@@ -1561,7 +1566,10 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
             if ((mtype == 6 || mtype == 7) && attacker && g_havokBaseHit && IsPushableUOmHavok(userData)) {
                 alignas(16) float wakeImp[4] = { 0.0f, 0.25f, 0.0f, 0.0f };
                 alignas(16) float hitPt[4] = { candCom[0], candCom[1], candCom[2], 0.0f };
-                g_havokBaseHit(userData, nullptr, candRb, wakeImp, hitPt, attacker, 1);
+                UOmBreakHit_t hitFn = GetPileOrRollHitFn(userData, false);
+                if (!hitFn)
+                    hitFn = g_havokBaseHit;
+                hitFn(userData, nullptr, candRb, wakeImp, hitPt, attacker, 1);
             } else {
                 g_entityActivate(candRb, nullptr);
             }
@@ -1637,7 +1645,10 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
     } else if ((mtype == 6 || mtype == 7) && attacker && g_havokBaseHit && IsPushableUOmHavok(userData)) {
         alignas(16) float wakeImp[4] = { 0.0f, 0.25f, 0.0f, 0.0f };
         alignas(16) float wakePt[4] = { palmM[0], palmM[1], palmM[2], 0.0f };
-        g_havokBaseHit(userData, nullptr, g_heldProp.rb, wakeImp, wakePt, attacker, 1);
+        UOmBreakHit_t hitFn = GetPileOrRollHitFn(userData, false);
+        if (!hitFn)
+            hitFn = g_havokBaseHit;
+        hitFn(userData, nullptr, g_heldProp.rb, wakeImp, wakePt, attacker, 1);
     } else if ((mtype >= 1 && mtype <= 5) || mtype == 8) {
         __try {
             unsigned char* rb = static_cast<unsigned char*>(g_heldProp.rb);
@@ -1952,12 +1963,15 @@ static void PushHavokObjectsWithHandsAndGun(void* world, const ArmIkPushGeometry
             const int c = hits[i].ctrlIdx;
             if (c >= 0 && c <= 1 && hits[i].dvMag > outPulse[c])
                 outPulse[c] = hits[i].dvMag;
-            if (s_logCount < 5 || (now - s_lastLogMs >= 3000ull)) {
+            if (s_logCount < 5 || hits[i].specialHitFn || (now - s_lastLogMs >= 3000ull)) {
                 ++s_logCount;
                 s_lastLogMs = now;
-                Log_Printf("HandPhysics: pushed rb=%p (%s%s) via %s (type=%u mass=%.1fkg r=%.2fm dv=%.2f m/s)",
+                Log_Printf("HandPhysics: pushed rb=%p (%s%s%s fn65=%X) via %s (type=%u mass=%.1fkg r=%.2fm dv=%.2f m/s)",
                     hits[i].rb, hits[i].dtiName ? hits[i].dtiName : "unknown",
-                    hits[i].useHavokBaseHit ? " wake" : "", hits[i].tag ? hits[i].tag : "hand",
+                    hits[i].useHavokBaseHit ? " wake" : "",
+                    hits[i].specialHitFn ? " itemHit" : "",
+                    static_cast<unsigned>(hits[i].fn65Rva),
+                    hits[i].tag ? hits[i].tag : "hand",
                     static_cast<unsigned>(hits[i].mtype), hits[i].mass, hits[i].radius, hits[i].dvMag);
             }
         }
