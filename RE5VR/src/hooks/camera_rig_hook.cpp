@@ -7191,38 +7191,22 @@ void UpdateScopedSniperHeadAim(const unsigned char* controller)
         if (g_inVehicleTurret.load(std::memory_order_relaxed) && g_enabled
             && g_vrActive.load(std::memory_order_relaxed) && StereoTest_IsEnabled()
             && !inSceneOrTheatre && !CameraRigHook_IsDeathSequenceActive()) {
-            XRBridgeEyeView hl = {}, hr = {};
-            if (VRBridge_GetEyeViews(hl, hr)) {
-                float fwdY = (hl.rotationDelta[7] + hr.rotationDelta[7]) * 0.5f;
-                if (fwdY > 1.0f) fwdY = 1.0f;
-                if (fwdY < -1.0f) fwdY = -1.0f;
-                const float headPitchDeg = std::asin(fwdY) * (180.0f / kPi);
-                float pitchVal = -headPitchDeg / kAimPitchDegPerUnit;
-                if (pitchVal > 1.0f) pitchVal = 1.0f;
-                if (pitchVal < -1.0f) pitchVal = -1.0f;
-                const ULONGLONG nowMs = GetTickCount64();
-                g_tpHeadAimPitchVal.store(pitchVal, std::memory_order_relaxed);
-                g_tpHeadAimPitchMs.store(nowMs, std::memory_order_relaxed);
-
+            // Right joystick drives vehicle turrets exclusively (both X and Y); log only for diagnostics.
+            const ULONGLONG nowMs = GetTickCount64();
+            static ULONGLONG s_lastTurretDiagMs = 0;
+            if (nowMs - s_lastTurretDiagMs >= 1000ull) {
+                s_lastTurretDiagMs = nowMs;
                 unsigned char* aimStruct = g_aimStruct.load(std::memory_order_relaxed);
                 const ULONGLONG aimMs = g_aimStructMs.load(std::memory_order_relaxed);
-                const bool wroteAim = (aimStruct && (nowMs - aimMs) <= 2000ull);
-                if (wroteAim)
-                    TryWrite(aimStruct + 0x4B8, &pitchVal, sizeof(pitchVal));
-
-                static ULONGLONG s_lastTurretDiagMs = 0;
-                if (nowMs - s_lastTurretDiagMs >= 1000ull) {
-                    s_lastTurretDiagMs = nowMs;
-                    float readPitch = 0.0f;
-                    if (aimStruct)
-                        TryRead(&readPitch, aimStruct + 0x4B8, sizeof(readPitch));
-                    char actBuf[96] = {};
-                    if (tpChar)
-                        CameraRigHook_GetPlayerActionName(tpChar, actBuf, sizeof(actBuf));
-                    Log_Printf("TurretDiag: act=%s headPitch=%.1f pitchVal=%.3f readPitch=%.3f aimStruct=%p ageMs=%llu wrote=%d",
-                        actBuf[0] ? actBuf : "none", headPitchDeg, pitchVal, readPitch, aimStruct,
-                        aimMs ? static_cast<unsigned long long>(nowMs - aimMs) : 0ull, wroteAim ? 1 : 0);
-                }
+                float readPitch = 0.0f;
+                if (aimStruct)
+                    TryRead(&readPitch, aimStruct + 0x4B8, sizeof(readPitch));
+                char actBuf[96] = {};
+                if (tpChar)
+                    CameraRigHook_GetPlayerActionName(tpChar, actBuf, sizeof(actBuf));
+                Log_Printf("TurretDiag: act=%s readPitch=%.3f aimStruct=%p ageMs=%llu (right-stick exclusive)",
+                    actBuf[0] ? actBuf : "none", readPitch, aimStruct,
+                    aimMs ? static_cast<unsigned long long>(nowMs - aimMs) : 0ull);
             }
         }
         return;
@@ -10741,8 +10725,7 @@ void AimAnglesWritten(unsigned char* aimStruct)
 
     const unsigned long long tpMs = g_tpHeadAimPitchMs.load(std::memory_order_relaxed);
     const bool scopedSniperNow = g_scopedSniperAiming.load(std::memory_order_relaxed);
-    const bool turretNow = g_inVehicleTurret.load(std::memory_order_relaxed);
-    if (tpMs && GetTickCount64() - tpMs <= 200 && (!g_enabled || scopedSniperNow || turretNow)
+    if (tpMs && GetTickCount64() - tpMs <= 200 && (!g_enabled || scopedSniperNow)
         && g_vrActive.load(std::memory_order_relaxed) && StereoTest_IsEnabled()) {
         const float v = g_tpHeadAimPitchVal.load(std::memory_order_relaxed);
         TryWrite(aimStruct + 0x4B8, &v, sizeof(v));

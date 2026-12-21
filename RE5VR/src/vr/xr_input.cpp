@@ -1864,9 +1864,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     const bool inVehicleTurret = CameraRigHook_IsInVehicleTurret();
     CameraRigHook_SetLookTurn((bodyFollows && !inVehicleTurret) ? lookX : 0.0f);
     pad.sThumbRX = (bodyFollows && !inVehicleTurret) ? 0 : ToAxis(lookX);
-    // In Gamepad Mode (VR Third-Person) only, allow right-stick vertical look/aim.
-    // On mounted vehicle turrets, head pitch drives aim vertically so right-stick Y never fights the view.
-    pad.sThumbRY = settings.gamepadMode ? ToAxis(lookY) : 0;
+    // In Gamepad Mode (VR Third-Person) or mounted vehicle turrets, right-stick Y drives vertical aim/turret exclusively.
+    pad.sThumbRY = (settings.gamepadMode || inVehicleTurret) ? ToAxis(lookY) : 0;
 
     // Where the gun hand points, for 3DOF aiming. Rotation only: the hand's
     // position in the room is deliberately ignored.
