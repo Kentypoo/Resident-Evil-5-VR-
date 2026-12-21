@@ -17624,7 +17624,7 @@ void ArmIk_UntwistTorso()
             // capsule) so adding detachLocal can never double-shift or feedback-oscillate.
             const float modelX = curJ0Pos[0] - (charRight[0] * curRootL[0] + charForward[0] * curRootL[2]);
             const float modelZ = curJ0Pos[2] - (charRight[2] * curRootL[0] + charForward[2] * curRootL[2]);
-            constexpr float kVrBodyForwardAlignCm = 3.8f; // restored from 7.6 cm (+3.0 in) back to +1.5 in
+            constexpr float kVrBodyForwardAlignCm = 6.3f; // +1.0 in (2.5 cm) forward from prior 3.8 cm
             static float s_smoothRunBackCm = 0.0f;
             const float runBackTarget = (!fbtMode && !fbtCalib && g_lowerBodyLocomoting)
                 ? std::clamp(g_lowerBodyMoveDist * 2.0f, 3.0f, 7.0f)
