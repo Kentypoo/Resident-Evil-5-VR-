@@ -802,7 +802,11 @@ bool g_detachRootActive = false;
 float g_clampedCharWorldXZ[2] = {};
 bool g_haveClampedCharWorldXZ = false;
 bool g_lowerBodyLocomoting = false;
+bool g_roomscaleWalkingNow = false;
 float g_lowerBodyMoveDist = 0.0f;
+float g_lowerBodySpeedCmS = 0.0f;
+float g_lowerBodyVelWorldX = 0.0f;
+float g_lowerBodyVelWorldZ = 0.0f;
 std::atomic<bool> g_inWeaponActNow{ false };
 
 struct ArmIkLeg {
@@ -4434,12 +4438,15 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     const bool gripHeld = XrInput_GripHeld(0) || XrInput_GripHeld(1) || XrInput_IsAimHeld();
     const bool inWeaponActNow = g_inWeaponActNow.load(std::memory_order_relaxed);
     // Keep Chris's hips squared and normal standing leg stance whenever stationary (eliminates
-    // stretched/twisted waist while holding P226/weapons idle) OR while holding grip, aiming
-    // a weapon, or readying the knife (even when moving). Normal gun-down walk/run stays vanilla.
+    // stretched/twisted waist while holding P226/weapons idle), while holding grip / aiming a
+    // weapon / readying the knife (even when moving), OR while physically roomscale-walking
+    // (drives smooth directional procedural strides instead of freezing in his idle pose).
+    // Normal gun-down joystick walk/run stays vanilla RE5.
+    const bool roomscaleWalk = !fbtMode && !fbtCalib && g_roomscaleWalkingNow;
     const bool holdStandLegs = !fbtMode && !fbtCalib
         && g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot
-        && (!g_lowerBodyLocomoting || body.aiming || inWeaponActNow || gripHeld);
-    const bool wantLowerBody = fbtMode || fbtCalib || duckDrop > 0.5f || inPickupAct || g_roomscaleDetached || holdStandLegs;
+        && (!g_lowerBodyLocomoting || body.aiming || inWeaponActNow || gripHeld || roomscaleWalk);
+    const bool wantLowerBody = fbtMode || fbtCalib || duckDrop > 0.5f || inPickupAct || g_roomscaleDetached || holdStandLegs || roomscaleWalk;
 
     if (!wantLowerBody) {
         const bool wasDriven = g_lowerBodyDriven;
@@ -4576,8 +4583,25 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     WriteJointWorldBasisPos(body.joints, g_lowerBody.pelvis, wantPelvis, pelvisWorldPos);
 
     static float s_walkPhase = 0.0f;
-    if (g_lowerBodyLocomoting && !fbtMode && !fbtCalib)
-        s_walkPhase += g_lowerBodyMoveDist * 0.055f;
+    static float s_walkStrideWeight = 0.0f;
+    static unsigned long long s_prevWalkStepMs = 0;
+    const unsigned long long nowWalkMs = GetTickCount64();
+    const float walkDt = (s_prevWalkStepMs != 0 && nowWalkMs > s_prevWalkStepMs)
+        ? std::clamp(static_cast<float>(nowWalkMs - s_prevWalkStepMs) * 0.001f, 0.004f, 0.080f)
+        : 0.016f;
+    s_prevWalkStepMs = nowWalkMs;
+    const bool doProcWalk = g_lowerBodyLocomoting && !fbtMode && !fbtCalib && g_lowerBodySpeedCmS > 10.0f;
+    const float targetWalkW = doProcWalk ? 1.0f : 0.0f;
+    const float walkBlendRate = doProcWalk ? 8.0f : 5.0f;
+    s_walkStrideWeight += (targetWalkW - s_walkStrideWeight) * std::clamp(walkDt * walkBlendRate, 0.0f, 1.0f);
+    if (!doProcWalk && s_walkStrideWeight < 0.01f)
+        s_walkStrideWeight = 0.0f;
+    if (doProcWalk) {
+        s_walkPhase += walkDt * g_lowerBodySpeedCmS * 0.062f;
+        constexpr float kTwoPi = 6.283185307f;
+        if (s_walkPhase >= kTwoPi)
+            s_walkPhase = std::fmod(s_walkPhase, kTwoPi);
+    }
 
     constexpr float kDefaultOutwardCm = 19.0f;
     constexpr float kDefaultHalfStaggerCm = 10.0f;
@@ -4664,19 +4688,44 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             }
         }
         if (!gotTrackedFoot) {
-            float strideFwd = 0.0f;
+            float strideR = 0.0f;
+            float strideF = 0.0f;
             float liftY = 0.0f;
+            float staggerFade = 1.0f;
             // In FBT mode or during FBT calibration, never play procedural walk strides or 1P leg animations.
-            if (g_lowerBodyLocomoting && !fbtMode && !fbtCalib) {
+            if (s_walkStrideWeight > 0.005f && !fbtMode && !fbtCalib) {
+                float dirR = 0.0f, dirF = 1.0f;
+                const float vLen = std::sqrt(g_lowerBodyVelWorldX * g_lowerBodyVelWorldX + g_lowerBodyVelWorldZ * g_lowerBodyVelWorldZ);
+                if (vLen > 1.0f) {
+                    const float inv = 1.0f / vLen;
+                    const float vx = g_lowerBodyVelWorldX * inv;
+                    const float vz = g_lowerBodyVelWorldZ * inv;
+                    dirR = vx * right[0] + vz * right[2];
+                    dirF = vx * forward[0] + vz * forward[2];
+                    const float dLen = std::sqrt(dirR * dirR + dirF * dirF);
+                    if (dLen > 1e-3f) {
+                        dirR /= dLen;
+                        dirF /= dLen;
+                    }
+                }
+                const float speedRef = (std::max)(g_lowerBodySpeedCmS, 20.0f);
+                const float strideAmpFwd = std::clamp((speedRef - 10.0f) * 0.28f, 0.0f, 22.0f);
+                const float strideAmpRight = std::clamp((speedRef - 10.0f) * 0.22f, 0.0f, 12.0f);
+                const float liftAmp = std::clamp((speedRef - 10.0f) * 0.14f, 0.0f, 11.0f);
                 const float phase = s_walkPhase + (side ? 3.14159265f : 0.0f);
-                strideFwd = std::sin(phase) * std::clamp(g_lowerBodyMoveDist * 2.5f, 0.0f, 18.0f);
-                liftY = (std::max)(0.0f, std::cos(phase)) * std::clamp(g_lowerBodyMoveDist * 1.4f, 0.0f, 10.0f);
+                const float sPh = std::sin(phase) * s_walkStrideWeight;
+                const float cPh = (std::max)(0.0f, std::cos(phase)) * s_walkStrideWeight;
+                strideR = dirR * sPh * strideAmpRight;
+                strideF = dirF * sPh * strideAmpFwd;
+                liftY = cPh * liftAmp;
+                staggerFade = 1.0f - s_walkStrideWeight * 0.85f;
             }
-            const float footFwd = targetFwd[side] + strideFwd;
+            const float footRight = targetRight[side] + strideR;
+            const float footFwd = targetFwd[side] * staggerFade + strideF;
             const float footUp = leg.ankleAboveFloor + liftY;
             for (int i = 0; i < 3; ++i) {
                 ankleTarget[i] = charPos[i]
-                    + right[i] * targetRight[side]
+                    + right[i] * footRight
                     + forward[i] * footFwd
                     + up[i] * footUp;
             }
@@ -17550,12 +17599,29 @@ void ArmIk_UntwistTorso()
         static unsigned char* s_lastChestJoints = nullptr;
         static float s_prevCharPos[3] = {};
         static bool s_havePrevCharPos = false;
+        static float s_velAccumX = 0.0f;
+        static float s_velAccumZ = 0.0f;
+        static float s_smoothVelX = 0.0f;
+        static float s_smoothVelZ = 0.0f;
+        static unsigned long long s_prevVelMs = 0;
+        static unsigned long long s_lastMoveStickMs = 0;
+        static unsigned long long s_movingSinceMs = 0;
+        static unsigned long long s_stillSinceMs = 0;
+        static bool s_isLocomoting = false;
 
         if (g_body.character != s_lastChestChar || g_body.joints != s_lastChestJoints) {
             s_lastChestChar = g_body.character;
             s_lastChestJoints = g_body.joints;
             s_haveStandingChestRel = false;
             s_havePrevCharPos = false;
+            s_velAccumX = 0.0f;
+            s_velAccumZ = 0.0f;
+            s_smoothVelX = 0.0f;
+            s_smoothVelZ = 0.0f;
+            s_prevVelMs = nowMs;
+            s_movingSinceMs = 0;
+            s_stillSinceMs = 0;
+            s_isLocomoting = false;
         }
 
         float moveDist = 0.0f;
@@ -17565,6 +17631,17 @@ void ArmIk_UntwistTorso()
                 const float dx = charPos[0] - s_prevCharPos[0];
                 const float dz = charPos[2] - s_prevCharPos[2];
                 moveDist = std::sqrt(dx * dx + dz * dz);
+                if (moveDist <= 120.0f) {
+                    s_velAccumX += dx;
+                    s_velAccumZ += dz;
+                } else {
+                    s_velAccumX = 0.0f;
+                    s_velAccumZ = 0.0f;
+                    s_smoothVelX = 0.0f;
+                    s_smoothVelZ = 0.0f;
+                }
+            } else {
+                s_prevVelMs = nowMs;
             }
             s_prevCharPos[0] = charPos[0];
             s_prevCharPos[1] = charPos[1];
@@ -17572,25 +17649,62 @@ void ArmIk_UntwistTorso()
             s_havePrevCharPos = true;
         }
 
-        // Hysteresis locomotion detection:
-        // Real walking in RE5 moves > 1.5 units/frame (at 60fps).
-        // Fidgets and idle stretches only shift root 0.01 - 0.20 units.
-        static int s_movingFrames = 0;
-        static int s_stillFrames = 0;
-        static bool s_isLocomoting = false;
-        if (moveDist > 0.8f) {
-            s_movingFrames++;
-            s_stillFrames = 0;
-            if (s_movingFrames >= 3)
+        // Frame-rate-independent velocity estimation (cm/s) over >=20 ms windows so
+        // 72/90/120 Hz headsets and render-vs-game tick beats never drop roomscale walking
+        // below the locomotion threshold.
+        if (s_prevVelMs != 0 && nowMs >= s_prevVelMs + 20ull) {
+            const float dtVel = std::clamp(static_cast<float>(nowMs - s_prevVelMs) * 0.001f, 0.020f, 0.250f);
+            const float instVx = s_velAccumX / dtVel;
+            const float instVz = s_velAccumZ / dtVel;
+            const float alpha = std::clamp(dtVel * 8.0f, 0.12f, 0.65f);
+            s_smoothVelX += (instVx - s_smoothVelX) * alpha;
+            s_smoothVelZ += (instVz - s_smoothVelZ) * alpha;
+            s_velAccumX = 0.0f;
+            s_velAccumZ = 0.0f;
+            s_prevVelMs = nowMs;
+        }
+        const float speedCmS = std::sqrt(s_smoothVelX * s_smoothVelX + s_smoothVelZ * s_smoothVelZ);
+
+        // Distinguish real roomscale walking (physical steps with no thumbstick pressed)
+        // from thumbstick locomotion so gun-down stick walk/run remains vanilla RE5.
+        bool moveStickActive = false;
+        XINPUT_GAMEPAD padNow = {};
+        if (XrInput_GetPad(&padNow)) {
+            const float lx = static_cast<float>(padNow.sThumbLX) / 32767.0f;
+            const float ly = static_cast<float>(padNow.sThumbLY) / 32767.0f;
+            if (lx * lx + ly * ly > 0.12f * 0.12f)
+                moveStickActive = true;
+        }
+        if (!moveStickActive) {
+            const auto keyHeld = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+            if ((keyHeld('W') != keyHeld('S')) || (keyHeld('D') != keyHeld('A')))
+                moveStickActive = true;
+        }
+        if (moveStickActive)
+            s_lastMoveStickMs = nowMs;
+        const bool stickRecentlyActive = moveStickActive || (s_lastMoveStickMs != 0 && (nowMs - s_lastMoveStickMs < 250ull));
+
+        // Time-based hysteresis locomotion detection:
+        // Careful roomscale walking is ~25-65 cm/s; headset tracking jitter cancels under ~5 cm/s.
+        if (speedCmS > 18.0f) {
+            if (s_movingSinceMs == 0)
+                s_movingSinceMs = nowMs;
+            s_stillSinceMs = 0;
+            if (nowMs - s_movingSinceMs >= 60ull)
                 s_isLocomoting = true;
-        } else {
-            s_stillFrames++;
-            s_movingFrames = 0;
-            if (s_stillFrames >= 18)
+        } else if (speedCmS < 10.0f) {
+            if (s_stillSinceMs == 0)
+                s_stillSinceMs = nowMs;
+            s_movingSinceMs = 0;
+            if (nowMs - s_stillSinceMs >= 220ull)
                 s_isLocomoting = false;
         }
         g_lowerBodyLocomoting = s_isLocomoting;
-        g_lowerBodyMoveDist = moveDist;
+        g_roomscaleWalkingNow = s_isLocomoting && !stickRecentlyActive;
+        g_lowerBodySpeedCmS = speedCmS;
+        g_lowerBodyVelWorldX = s_smoothVelX;
+        g_lowerBodyVelWorldZ = s_smoothVelZ;
+        g_lowerBodyMoveDist = speedCmS * (1.0f / 60.0f);
 
         // Virtual ground Y filter: ignores tiny <2 cm terrain bumps, smoothly glides slopes/steps,
         // and snaps instantaneously on drops/teleports >25 cm so the torso never bounces over rocks/planks.
@@ -17613,7 +17727,7 @@ void ArmIk_UntwistTorso()
 
         // In FBT mode or during FBT T-pose calibration, keep 100% locked upright/tracked pose with zero 1P animation bleed.
         static float s_lockWeight = 0.0f;
-        const bool wantLock = fbtMode || fbtCalib || inAim || inPickupAct || !s_isLocomoting || (duckDrop > 0.5f);
+        const bool wantLock = fbtMode || fbtCalib || inAim || inPickupAct || !s_isLocomoting || g_roomscaleWalkingNow || (duckDrop > 0.5f);
         if (fbtMode || fbtCalib || inPickupAct) {
             s_lockWeight = 1.0f;
         } else if (wantLock) {
@@ -17631,7 +17745,7 @@ void ArmIk_UntwistTorso()
         // Only capture standing reference when fully stationary, NOT aiming, gripping, or picking up,
         // and only if actually at standing height (never capture a crouch or dip!):
         const bool gripHeldNow = XrInput_GripHeld(0) || XrInput_GripHeld(1) || XrInput_IsAimHeld();
-        const bool canCapture = !inAim && !gripHeldNow && !inPickupAct && !s_isLocomoting && (s_stillFrames > 10) && duckDrop < 1.0f;
+        const bool canCapture = !inAim && !gripHeldNow && !inPickupAct && !s_isLocomoting && (s_stillSinceMs != 0 && (nowMs - s_stillSinceMs >= 200ull)) && duckDrop < 1.0f;
 
         // Costume swaps (e.g. Chapter 1-1 civilian -> BSAA gear) replace the skeleton
         // with different joint indices. Reset BOTH leg discovery (g_lowerBody.valid)
@@ -17671,8 +17785,8 @@ void ArmIk_UntwistTorso()
             const float modelZ = curJ0Pos[2] - (charRight[2] * curRootL[0] + charForward[2] * curRootL[2]);
             constexpr float kVrBodyForwardAlignCm = 6.3f; // +1.0 in (2.5 cm) forward from prior 3.8 cm
             static float s_smoothRunBackCm = 0.0f;
-            const float runBackTarget = (!fbtMode && !fbtCalib && g_lowerBodyLocomoting)
-                ? std::clamp(g_lowerBodyMoveDist * 2.0f, 3.0f, 7.0f)
+            const float runBackTarget = (!fbtMode && !fbtCalib && g_lowerBodyLocomoting && speedCmS > 110.0f)
+                ? std::clamp((speedCmS - 110.0f) * 0.04f, 0.0f, 7.0f)
                 : 0.0f;
             s_smoothRunBackCm += (runBackTarget - s_smoothRunBackCm) * 0.20f;
             if (runBackTarget == 0.0f && s_smoothRunBackCm < 0.05f)
