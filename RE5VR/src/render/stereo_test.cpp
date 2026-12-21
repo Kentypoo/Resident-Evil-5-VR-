@@ -3020,8 +3020,10 @@ HRESULT WINAPI hkDrawIndexedPrimitive(IDirect3DDevice9* This, D3DPRIMITIVETYPE T
 
     if (!stereo) {
         HRESULT hr = oDrawIndexedPrimitive(This, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
-        if (flipMirrorCull)
+        if (flipMirrorCull) {
             This->SetRenderState(D3DRS_CULLMODE, savedMirrorCull);
+            CameraRigHook_SetLastBonePaletteMirror(false);
+        }
         return hr;
     }
 
@@ -3032,8 +3034,10 @@ HRESULT WINAPI hkDrawIndexedPrimitive(IDirect3DDevice9* This, D3DPRIMITIVETYPE T
     oDrawIndexedPrimitive(This, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
 
     EndStereoDraw(This, ctx);
-    if (flipMirrorCull)
+    if (flipMirrorCull) {
         This->SetRenderState(D3DRS_CULLMODE, savedMirrorCull);
+        CameraRigHook_SetLastBonePaletteMirror(false);
+    }
     return hr;
 }
 

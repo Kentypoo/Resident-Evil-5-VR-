@@ -229,24 +229,14 @@ HRESULT WINAPI hkSetVertexShaderConstantF(IDirect3DDevice9* This, UINT StartRegi
     if (pConstantData && Vector4fCount >= 3) {
         if (ArmIk_IsIkMirrorEnabled()) {
             const bool ptrMatch = CameraRigHook_IsMirrorPalettePtr(pConstantData);
-            bool isMirroredBone = ptrMatch;
-            if (!isMirroredBone && StartRegister == 23 && (Vector4fCount % 3u) == 0u) {
-                // Fallback if RE5 copied the palette before uploading: reflected matrices have det ~ -1.
-                const float* m = pConstantData;
-                const float det = m[0] * (m[5] * m[10] - m[6] * m[9])
-                    - m[1] * (m[4] * m[10] - m[6] * m[8])
-                    + m[2] * (m[4] * m[9] - m[5] * m[8]);
-                if (std::isfinite(det) && det < -0.5f)
-                    isMirroredBone = true;
-            }
-            if (isMirroredBone || StartRegister == 23) {
-                CameraRigHook_SetLastBonePaletteMirror(isMirroredBone);
-                if (isMirroredBone) {
+            if (ptrMatch || StartRegister == 23) {
+                CameraRigHook_SetLastBonePaletteMirror(ptrMatch);
+                if (ptrMatch) {
                     static bool s_loggedMirrorUpload = false;
                     if (!s_loggedMirrorUpload) {
                         s_loggedMirrorUpload = true;
-                        Log_Printf("IkMirror: detected mirrored bone palette upload (reg=%u count=%u ptrMatch=%d)",
-                            StartRegister, Vector4fCount, ptrMatch ? 1 : 0);
+                        Log_Printf("IkMirror: detected mirrored bone palette upload (reg=%u count=%u ptrMatch=1)",
+                            StartRegister, Vector4fCount);
                     }
                 }
             }
