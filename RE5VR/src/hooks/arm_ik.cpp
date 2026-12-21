@@ -17902,13 +17902,14 @@ void ArmIk_UntwistTorso()
 
         // In FBT mode or during FBT T-pose calibration, keep 100% locked upright/tracked pose with zero 1P animation bleed.
         static float s_lockWeight = 0.0f;
-        const bool wantLock = fbtMode || fbtCalib || inAim || inPickupAct || !s_isLocomoting || g_roomscaleWalkingNow || (duckDrop > 0.5f);
+        const bool wantLock = fbtMode || fbtCalib || inAim || inPickupAct
+            || g_roomscaleWalkingNow || (!moveStickActive && !s_isLocomoting) || (duckDrop > 0.5f);
         if (fbtMode || fbtCalib || inPickupAct) {
             s_lockWeight = 1.0f;
         } else if (wantLock) {
-            s_lockWeight = (std::min)(1.0f, s_lockWeight + 0.1f); // smooth blend in over ~150ms
+            s_lockWeight = (std::min)(1.0f, s_lockWeight + 0.08f);
         } else {
-            s_lockWeight = (std::max)(0.0f, s_lockWeight - 0.1f); // smooth blend out over ~150ms
+            s_lockWeight = (std::max)(0.0f, s_lockWeight - 0.08f);
         }
 
         const float effHipDrop = hipDrop * s_lockWeight;
@@ -18003,19 +18004,22 @@ void ArmIk_UntwistTorso()
         const float detachLocalZ = detachWorldX * charForward[0] + detachWorldZ * charForward[2];
 
         const bool wantDuckRoot = (duckDrop > 0.5f || inPickupAct) && g_lowerBody.valid && g_lowerBody.haveStandingRoot;
-        const bool wantDetachRoot = (detachLen > 0.5f) && g_lowerBody.haveStandingRoot;
+        const bool wantCenterRoot = !fbtMode && !fbtCalib && g_lowerBody.haveStandingRoot;
+        const bool wantDetachRoot = (detachLen > 0.5f || wantCenterRoot) && g_lowerBody.haveStandingRoot;
         const bool wantFloorSmoothRoot = (std::fabs(floorShiftY) > 0.05f) && g_lowerBody.haveStandingRoot;
         g_detachRootActive = wantDetachRoot;
         g_suppressFootAdjust.store(roomscaleDetached || wantDuckRoot || g_lowerBodyDriven, std::memory_order_relaxed);
         if (wantDuckRoot || wantDetachRoot || wantFloorSmoothRoot) {
             const float hipBackUse = wantDuckRoot ? effHipBack : 0.0f;
+            const float baseRootX = (fbtMode || fbtCalib) ? g_lowerBody.standingRootX : 0.0f;
+            const float baseRootZ = (fbtMode || fbtCalib) ? g_lowerBody.standingRootZ : 0.0f;
             // Subtract previous frame's written shift so Joint 0 local Y never feedback-accumulates.
             const float rawRootY = haveCurRootL ? (curRootL[1] - g_prevWrittenRootShiftY) : g_lowerBody.standingRootY;
             const float rootY = (wantDuckRoot ? (g_lowerBody.standingRootY - effHipDrop) : rawRootY) + floorShiftY;
             const float rootLpos[3] = {
-                g_lowerBody.standingRootX + detachLocalX,
+                baseRootX + detachLocalX,
                 rootY,
-                g_lowerBody.standingRootZ - hipBackUse + detachLocalZ
+                baseRootZ - hipBackUse + detachLocalZ
             };
             const int prevSolvingBody = g_solvingBody;
             unsigned char* const prevSolvingJoints = g_solvingJoints;
@@ -18028,11 +18032,11 @@ void ArmIk_UntwistTorso()
             // Shift this frame's already-built joint world positions by ONLY the incremental
             // delta relative to last frame's written shift (avoids double-shifting Joint 0!).
             const float targetJ0X = charPos[0]
-                + charRight[0] * g_lowerBody.standingRootX
-                + charForward[0] * (g_lowerBody.standingRootZ - hipBackUse);
+                + charRight[0] * baseRootX
+                + charForward[0] * (baseRootZ - hipBackUse);
             const float targetJ0Z = charPos[2]
-                + charRight[2] * g_lowerBody.standingRootX
-                + charForward[2] * (g_lowerBody.standingRootZ - hipBackUse);
+                + charRight[2] * baseRootX
+                + charForward[2] * (baseRootZ - hipBackUse);
             const float shiftY = floorShiftY - g_prevWrittenRootShiftY;
             g_prevWrittenRootShiftY = floorShiftY;
             if (haveCurJ0) {
