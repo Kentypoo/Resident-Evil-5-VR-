@@ -375,6 +375,7 @@ float g_lastClavShare[kArmSlots] = {};
 float g_trackedClavDir[kArmSlots][3] = {};
 bool g_haveTrackedClav[kArmSlots] = {};
 float g_trackedClavWeight[kArmSlots] = {};
+bool g_clavLockedForAim[2] = {};
 // The torso untwist is a world-matrix pass that carries the arms with it, so it
 // must run exactly once per frame and BEFORE the arm solve - otherwise it drags
 // already-solved hands off the controllers. Reset at the top of ArmIk_SetBody.
@@ -3376,10 +3377,11 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                         }
                     }
                     const bool haveTrackedClav = (hand >= 0 && hand < kArmSlots) && g_haveTrackedClav[hand];
-                    // Unlocked: SolveArm is the sole writer of clav local rotation (ArmIk_UntwistTorso
-                    // skips locking clav rotation when armIk && armIkWriteLocal) so shoulders naturally
-                    // shrug, protract forward when reaching, and retract with zero fighting or flicker.
-                    if (haveClav && g_boneInRow >= 0) {
+                    // Unlocked whenever not aiming (or when real hardware elbow trackers are active).
+                    // While aiming without elbow trackers, ArmIk_UntwistTorso owns & locks clavicles to
+                    // standing rest so RE5's aiming animation cannot blade/lift the right shoulder.
+                    const bool clavLockedForAim = (hand >= 0 && hand < 2) && g_clavLockedForAim[hand];
+                    if (haveClav && !clavLockedForAim && g_boneInRow >= 0) {
                         const int rootJoint = RootJoint(parents, count, arm.shoulder);
                         float bindDir[3];
                         float clavPos[3];
@@ -18077,7 +18079,15 @@ void ArmIk_UntwistTorso()
                     float curCW[9], cPos[3];
                     if (!WorldRot(g_body.joints, cJoint, curCW) || !JointWorldPos(g_body.joints, cJoint, cPos))
                         continue;
-                    const bool solveArmOwnsClav = settings.armIk && settings.armIkWriteLocal;
+                    const XrTrackerRole elRole = (h == 0) ? kTrackerLeftElbow : kTrackerRightElbow;
+                    XrHandPose elTmp = {};
+                    XRBridgeUpperBodyPose ubClav = {};
+                    const bool haveUbClav = VRBridge_GetUpperBodyPose(ubClav) && ubClav.active;
+                    const bool hasRealElbow = XrInput_GetTrackerPose(elRole, elTmp)
+                        || (haveUbClav && ubClav.haveHardwareElbow[h]);
+                    const bool lockClavForAim = inAim && !hasRealElbow;
+                    g_clavLockedForAim[h] = lockClavForAim;
+                    const bool solveArmOwnsClav = settings.armIk && settings.armIkWriteLocal && !lockClavForAim;
                     float wantCW[9];
                     Mul3(s_standClavRel[h], chestWantBasis, wantCW);
                     if (!solveArmOwnsClav) {
