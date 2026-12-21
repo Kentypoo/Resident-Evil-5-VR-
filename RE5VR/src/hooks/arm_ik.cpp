@@ -1123,6 +1123,10 @@ struct FbtCalibration {
     float footFwdLocal[2][3] = { { 0,0,1 }, { 0,0,1 } };
     float footUpLocal[2][3] = { { 0,1,0 }, { 0,1,0 } };
     bool haveFootAxes[2] = {};
+    float tposeTorsoLen = 36.0f;
+    bool haveTposeTorsoLen = false;
+    float neckOffEyeM[3] = { 0.0f, -0.09f, -0.11f };
+    bool haveNeckOffEye = false;
     int trackerCount = 0;
     unsigned int trackerMask = 0;
 };
@@ -1140,6 +1144,8 @@ struct FbtTPoseSnapshot {
     bool havePelvis = false;
     float chestPos[3] = {}, chestRot[9] = {};
     bool haveChest = false;
+    float neckPos[3] = {};
+    bool haveNeck = false;
     float anklePos[2][3] = {}, ankleRot[2][9] = {};
     bool haveAnkle[2] = {};
     float kneePos[2][3] = {}, kneeRot[2][9] = {};
@@ -7871,6 +7877,12 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 g_fbtTPoseSnap.haveChest = JointWorldPos(body.joints, g_fbtChestPivot, g_fbtTPoseSnap.chestPos)
                     && WorldRot(body.joints, g_fbtChestPivot, g_fbtTPoseSnap.chestRot);
             }
+            if (body.head >= 0 && body.head < count) {
+                const int neckIdx = parents[body.head];
+                if (neckIdx >= 0 && neckIdx < count && neckIdx != body.head) {
+                    g_fbtTPoseSnap.haveNeck = JointWorldPos(body.joints, neckIdx, g_fbtTPoseSnap.neckPos);
+                }
+            }
             const ArmIkLeg* snapLegs[2] = { &g_lowerBody.left, &g_lowerBody.right };
             const ArmIkArm* snapArms[2] = { &body.left, &body.right };
             for (int s = 0; s < 2; ++s) {
@@ -8008,6 +8020,24 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                         capRole(kTrackerRightElbow, g_fbtTPoseSnap.haveElbow[1], g_fbtTPoseSnap.elbowPos[1], g_fbtTPoseSnap.elbowRot[1], g_fbtCal.elbow[1]);
                         capRole(kTrackerLeftShoulder, g_fbtTPoseSnap.haveShoulder[0], g_fbtTPoseSnap.shoulderPos[0], g_fbtTPoseSnap.shoulderRot[0], g_fbtCal.shoulder[0]);
                         capRole(kTrackerRightShoulder, g_fbtTPoseSnap.haveShoulder[1], g_fbtTPoseSnap.shoulderPos[1], g_fbtTPoseSnap.shoulderRot[1], g_fbtCal.shoulder[1]);
+
+                        if (g_fbtTPoseSnap.havePelvis && g_fbtTPoseSnap.haveChest) {
+                            float dT[3] = {};
+                            Sub3(g_fbtTPoseSnap.chestPos, g_fbtTPoseSnap.pelvisPos, dT);
+                            const float dTorso = Length3(dT);
+                            if (dTorso > 20.0f && dTorso < 55.0f) {
+                                g_fbtCal.tposeTorsoLen = dTorso;
+                                g_fbtCal.haveTposeTorsoLen = true;
+                            }
+                        }
+                        if (g_fbtTPoseSnap.haveNeck && newUpm > 10.0f) {
+                            float dN[3] = {};
+                            Sub3(g_fbtTPoseSnap.neckPos, g_fbtTPoseSnap.eyePos, dN);
+                            g_fbtCal.neckOffEyeM[0] = std::clamp(Dot3(dN, right) / newUpm, -0.06f, 0.06f);
+                            g_fbtCal.neckOffEyeM[1] = std::clamp(Dot3(dN, up) / newUpm, -0.16f, -0.04f);
+                            g_fbtCal.neckOffEyeM[2] = std::clamp(Dot3(dN, forward) / newUpm, -0.18f, -0.06f);
+                            g_fbtCal.haveNeckOffEye = true;
+                        }
 
                         calibrateArmSpan();
 
@@ -17860,7 +17890,9 @@ void ArmIk_UntwistTorso()
             float cFrame[9] = {}, cHeadXr[3] = {}, cCosY = 1.0f, cSinY = 0.0f;
             const bool haveRoomB = FbtComputeRoomBasis(charForward, cFrame, cHeadXr, &cCosY, &cSinY);
             XRBridgeEyeView lvN = {}, rvN = {};
-            float neckOffR = 0.0f, neckOffU = -0.14f, neckOffF = -0.09f;
+            const float calOffU = g_fbtCal.haveNeckOffEye ? g_fbtCal.neckOffEyeM[1] : -0.09f;
+            const float calOffF = g_fbtCal.haveNeckOffEye ? g_fbtCal.neckOffEyeM[2] : -0.11f;
+            float neckOffR = 0.0f, neckOffU = calOffU, neckOffF = calOffF;
             if (VRBridge_GetEyeViews(lvN, rvN)) {
                 const float huR = (lvN.rotationDelta[3] + rvN.rotationDelta[3]) * 0.5f;
                 const float huU = (lvN.rotationDelta[4] + rvN.rotationDelta[4]) * 0.5f;
@@ -17868,9 +17900,9 @@ void ArmIk_UntwistTorso()
                 const float hfR = (lvN.rotationDelta[6] + rvN.rotationDelta[6]) * 0.5f;
                 const float hfU = (lvN.rotationDelta[7] + rvN.rotationDelta[7]) * 0.5f;
                 const float hfF = (lvN.rotationDelta[8] + rvN.rotationDelta[8]) * 0.5f;
-                const float refOffR = -(hfR * 0.09f + huR * 0.14f);
-                const float refOffU = -(hfU * 0.09f + huU * 0.14f);
-                const float refOffF = -(hfF * 0.09f + huF * 0.14f);
+                const float refOffR = hfR * calOffF + huR * calOffU;
+                const float refOffU = hfU * calOffF + huU * calOffU;
+                const float refOffF = hfF * calOffF + huF * calOffU;
                 if (haveRoomB) {
                     neckOffR = refOffR * cCosY - refOffF * cSinY;
                     neckOffU = refOffU;
@@ -18662,19 +18694,23 @@ void ArmIk_UntwistTorso()
             // if the head/neck demands a higher or lower chest than the pelvis allows, lift or
             // lower the entire lower body via g_rigidPelvisLiftY instead of stretching the waist.
             const float rawTorsoLen = s_standingChestRel[1] - s_standingWaistLocal[1];
-            const float torsoLen = (s_haveStandingWaist && s_haveStandingChestRel && rawTorsoLen > 15.0f && rawTorsoLen < 65.0f)
+            const float standTorsoLen = (s_haveStandingWaist && s_haveStandingChestRel && rawTorsoLen > 15.0f && rawTorsoLen < 65.0f)
                 ? rawTorsoLen : 36.0f;
+            const float torsoLen = (fbtMode && !fbtCalib && g_fbtCal.haveTposeTorsoLen)
+                ? g_fbtCal.tposeTorsoLen : standTorsoLen;
             const float chestUp[3] = { chestWantBasis[3], chestWantBasis[4], chestWantBasis[5] };
             float lockedPivot[3];
-            if (fbtMode && !fbtCalib && haveFbtNeckTarget) {
-                // Anchor the top of the chest directly beneath the player's real headset neck base
-                // AND shift the pelvis/lower body to keep exact anatomical torsoLen (no long/short torso!).
+            if (fbtMode && !fbtCalib && useFbtPelvis && haveActiveWaistPos) {
+                // Anchor the chest at Chris's exact anatomical torsoLen above the tracked pelvis
+                // so the chest can never squash down over his belt like a caveman, and keep
+                // nextRigidPelvisLiftY at 0 so the tracked pelvis/feet never lift or bounce.
+                for (int k = 0; k < 3; ++k)
+                    lockedPivot[k] = activeWaistPos[k] + chestUp[k] * torsoLen;
+                nextRigidPelvisLiftY = 0.0f;
+            } else if (fbtMode && !fbtCalib && haveFbtNeckTarget) {
+                // Fallback when there is no live waist tracker: anchor below the calibrated neck target.
                 for (int k = 0; k < 3; ++k)
                     lockedPivot[k] = fbtNeckTargetW[k] - chestUp[k] * fbtNeckToChestLen;
-                if (haveActiveWaistPos && useFbtPelvis) {
-                    const float rigidWaistY = lockedPivot[1] - chestUp[1] * torsoLen;
-                    nextRigidPelvisLiftY = std::clamp(rigidWaistY - g_fbtLiveRawPelvisY, -5.0f, 5.0f);
-                }
             } else if (useFbtPelvis && haveActiveWaistPos) {
                 for (int k = 0; k < 3; ++k)
                     lockedPivot[k] = activeWaistPos[k] + chestUp[k] * torsoLen;
