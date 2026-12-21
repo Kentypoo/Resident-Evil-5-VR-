@@ -4520,14 +4520,26 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     float cosY = 1.0f, sinY = 0.0f;
     const bool haveRoomXform = FbtComputeRoomBasis(forward, frame, headXr, &cosY, &sinY);
 
-    const float rootRx = g_lowerBody.standingRootX;
+    // Keep pelvis horizontally centered on the same X=0, Z=0 plumb line as ArmIk_UntwistTorso's
+    // s_standingWaistLocal and s_standingChestRel in non-FBT modes so stopping never pushes
+    // the pelvis forward under the chest (causing a backward lean).
+    const float rootRx = (!fbtMode && !fbtCalib) ? 0.0f : g_lowerBody.standingRootX;
     const float rootRy = g_lowerBody.standingRootY - (fbtCalib ? 0.0f : g_currentHipDrop);
-    const float rootRz = g_lowerBody.standingRootZ - (fbtCalib ? 0.0f : g_currentHipBack);
+    const float rootRz = ((!fbtMode && !fbtCalib) ? 0.0f : g_lowerBody.standingRootZ) - (fbtCalib ? 0.0f : g_currentHipBack);
     float pelvisWorldPos[3] = {
         charPos[0] + across[0] * rootRx + up[0] * rootRy + forward[0] * rootRz,
         charPos[1] + across[1] * rootRx + up[1] * rootRy + forward[1] * rootRz,
         charPos[2] + across[2] * rootRx + up[2] * rootRy + forward[2] * rootRz
     };
+    {
+        static bool s_loggedStandCenter = false;
+        if (holdStandLegs && !s_loggedStandCenter) {
+            s_loggedStandCenter = true;
+            const float midF = 0.5f * (g_lowerBody.left.standingFwd + g_lowerBody.right.standingFwd);
+            Log_Printf("LowerBodyIk: centered pelvis XZ=0 (raw standingRoot=%.1f,%.1f,%.1f footMidFwd=%.1f)",
+                g_lowerBody.standingRootX, g_lowerBody.standingRootY, g_lowerBody.standingRootZ, midF);
+        }
+    }
 
     float wantPelvis[9] = {
         charBasis[0], charBasis[1], charBasis[2],
@@ -4617,7 +4629,11 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             (std::min)(g_lowerBody.left.standingRight, -6.0f),
             (std::max)(g_lowerBody.right.standingRight, 6.0f)
         };
-        const float baseFwd[2] = { g_lowerBody.left.standingFwd, g_lowerBody.right.standingFwd };
+        const float footMidFwd = 0.5f * (g_lowerBody.left.standingFwd + g_lowerBody.right.standingFwd);
+        const float baseFwd[2] = {
+            g_lowerBody.left.standingFwd - footMidFwd,
+            g_lowerBody.right.standingFwd - footMidFwd
+        };
         const float baseYaw[2] = { g_lowerBody.left.standingYawRad, g_lowerBody.right.standingYawRad };
 
         float wideRight[2] = {
