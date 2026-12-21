@@ -17342,6 +17342,7 @@ void ArmIk_UntwistTorso()
     const bool applyVrShoulderAlign = !fbtMode && !fbtCalib && IsVrFirstPersonArmSpanAllowed();
     float lookDownPitchRad = 0.0f;
     float lookDownBackCm = 0.0f;
+    float lookUpBackCm = 0.0f;
     if (applyVrShoulderAlign) {
         XRBridgeEyeView lvLook = {}, rvLook = {};
         if (VRBridge_GetEyeViews(lvLook, rvLook)) {
@@ -17352,6 +17353,12 @@ void ArmIk_UntwistTorso()
             // Pull the chest slightly back through the PoseGuard-held root offset as the
             // player looks down so the upper chest never moves forward into view.
             lookDownBackCm = lookDownT * 4.5f;
+
+            // Also pull back smoothly when looking UP so the chest stays anchored under the
+            // neck pivot instead of sliding forward relative to the backward-tilting eyes.
+            const float lookUpRaw = std::clamp((fwdYLook - 0.25f) / 0.55f, 0.0f, 1.0f);
+            const float lookUpT = lookUpRaw * lookUpRaw * (3.0f - 2.0f * lookUpRaw);
+            lookUpBackCm = lookUpT * 4.5f;
         }
     }
 
@@ -17617,8 +17624,15 @@ void ArmIk_UntwistTorso()
             // capsule) so adding detachLocal can never double-shift or feedback-oscillate.
             const float modelX = curJ0Pos[0] - (charRight[0] * curRootL[0] + charForward[0] * curRootL[2]);
             const float modelZ = curJ0Pos[2] - (charRight[2] * curRootL[0] + charForward[2] * curRootL[2]);
-            constexpr float kVrBodyForwardAlignCm = 7.6f; // +1.5 in (3.8 cm) forward from prior 3.8 cm
-            const float bodyAlignFwd = fbtMode ? 0.0f : (kVrBodyForwardAlignCm - lookDownBackCm);
+            constexpr float kVrBodyForwardAlignCm = 3.8f; // restored from 7.6 cm (+3.0 in) back to +1.5 in
+            static float s_smoothRunBackCm = 0.0f;
+            const float runBackTarget = (!fbtMode && !fbtCalib && g_lowerBodyLocomoting)
+                ? std::clamp(g_lowerBodyMoveDist * 2.0f, 3.0f, 7.0f)
+                : 0.0f;
+            s_smoothRunBackCm += (runBackTarget - s_smoothRunBackCm) * 0.20f;
+            if (runBackTarget == 0.0f && s_smoothRunBackCm < 0.05f)
+                s_smoothRunBackCm = 0.0f;
+            const float bodyAlignFwd = fbtMode ? 0.0f : (kVrBodyForwardAlignCm - lookDownBackCm - lookUpBackCm - s_smoothRunBackCm);
             // Compute pure Havok/wall roomscale separation WITHOUT bodyAlignFwd so the
             // permanent VR 1P chest forward offset never tricks SolveLowerBody into
             // thinking the player is detached and overriding normal walking legs!
