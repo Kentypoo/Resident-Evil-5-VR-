@@ -17651,10 +17651,20 @@ void ArmIk_UntwistTorso()
         static float s_smoothVelX = 0.0f;
         static float s_smoothVelZ = 0.0f;
         static unsigned long long s_prevVelMs = 0;
-        static unsigned long long s_lastMoveStickMs = 0;
         static unsigned long long s_movingSinceMs = 0;
         static unsigned long long s_stillSinceMs = 0;
         static bool s_isLocomoting = false;
+        static float s_prevRoomDx = 0.0f;
+        static float s_prevRoomDz = 0.0f;
+        static bool s_havePrevRoom = false;
+        static float s_roomAccumX = 0.0f;
+        static float s_roomAccumZ = 0.0f;
+        static float s_smoothRoomVelX = 0.0f;
+        static float s_smoothRoomVelZ = 0.0f;
+        static unsigned long long s_prevRoomVelMs = 0;
+        static unsigned long long s_roomMovingSinceMs = 0;
+        static unsigned long long s_roomStillSinceMs = 0;
+        static bool s_isRoomWalking = false;
 
         if (g_body.character != s_lastChestChar || g_body.joints != s_lastChestJoints) {
             s_lastChestChar = g_body.character;
@@ -17669,6 +17679,17 @@ void ArmIk_UntwistTorso()
             s_movingSinceMs = 0;
             s_stillSinceMs = 0;
             s_isLocomoting = false;
+            s_prevRoomDx = 0.0f;
+            s_prevRoomDz = 0.0f;
+            s_havePrevRoom = false;
+            s_roomAccumX = 0.0f;
+            s_roomAccumZ = 0.0f;
+            s_smoothRoomVelX = 0.0f;
+            s_smoothRoomVelZ = 0.0f;
+            s_prevRoomVelMs = nowMs;
+            s_roomMovingSinceMs = 0;
+            s_roomStillSinceMs = 0;
+            s_isRoomWalking = false;
         }
 
         float moveDist = 0.0f;
@@ -17727,9 +17748,66 @@ void ArmIk_UntwistTorso()
             if ((keyHeld('W') != keyHeld('S')) || (keyHeld('D') != keyHeld('A')))
                 moveStickActive = true;
         }
-        if (moveStickActive)
-            s_lastMoveStickMs = nowMs;
-        const bool stickRecentlyActive = moveStickActive || (s_lastMoveStickMs != 0 && (nowMs - s_lastMoveStickMs < 250ull));
+
+        // Measure genuine physical roomscale walking directly from headset roomspace displacement
+        // so joystick deceleration coasting can never falsely trigger roomscale walking (eliminates
+        // the hip double-snap ~250-550 ms after releasing the stick).
+        float roomDx = 0.0f, roomDz = 0.0f;
+        if (StereoTest_GetLeanData(nullptr, &roomDx, &roomDz, nullptr, nullptr)) {
+            if (s_havePrevRoom) {
+                const float drx = roomDx - s_prevRoomDx;
+                const float drz = roomDz - s_prevRoomDz;
+                const float rStep = std::sqrt(drx * drx + drz * drz);
+                if (rStep <= 40.0f) {
+                    s_roomAccumX += drx;
+                    s_roomAccumZ += drz;
+                } else {
+                    s_roomAccumX = 0.0f;
+                    s_roomAccumZ = 0.0f;
+                    s_smoothRoomVelX = 0.0f;
+                    s_smoothRoomVelZ = 0.0f;
+                }
+            } else {
+                s_prevRoomVelMs = nowMs;
+            }
+            s_prevRoomDx = roomDx;
+            s_prevRoomDz = roomDz;
+            s_havePrevRoom = true;
+            if (s_prevRoomVelMs != 0 && nowMs >= s_prevRoomVelMs + 20ull) {
+                const float dtR = std::clamp(static_cast<float>(nowMs - s_prevRoomVelMs) * 0.001f, 0.020f, 0.250f);
+                const float instRvx = s_roomAccumX / dtR;
+                const float instRvz = s_roomAccumZ / dtR;
+                const float alphaR = std::clamp(dtR * 8.0f, 0.12f, 0.65f);
+                s_smoothRoomVelX += (instRvx - s_smoothRoomVelX) * alphaR;
+                s_smoothRoomVelZ += (instRvz - s_smoothRoomVelZ) * alphaR;
+                s_roomAccumX = 0.0f;
+                s_roomAccumZ = 0.0f;
+                s_prevRoomVelMs = nowMs;
+            }
+        } else {
+            s_havePrevRoom = false;
+            s_roomAccumX = 0.0f;
+            s_roomAccumZ = 0.0f;
+            s_smoothRoomVelX = 0.0f;
+            s_smoothRoomVelZ = 0.0f;
+            s_roomMovingSinceMs = 0;
+            s_roomStillSinceMs = 0;
+            s_isRoomWalking = false;
+        }
+        const float roomSpeedCmS = std::sqrt(s_smoothRoomVelX * s_smoothRoomVelX + s_smoothRoomVelZ * s_smoothRoomVelZ);
+        if (roomSpeedCmS > 18.0f) {
+            if (s_roomMovingSinceMs == 0)
+                s_roomMovingSinceMs = nowMs;
+            s_roomStillSinceMs = 0;
+            if (nowMs - s_roomMovingSinceMs >= 60ull)
+                s_isRoomWalking = true;
+        } else if (roomSpeedCmS < 10.0f) {
+            if (s_roomStillSinceMs == 0)
+                s_roomStillSinceMs = nowMs;
+            s_roomMovingSinceMs = 0;
+            if (nowMs - s_roomStillSinceMs >= 220ull)
+                s_isRoomWalking = false;
+        }
 
         // Time-based hysteresis locomotion detection:
         // Careful roomscale walking is ~25-65 cm/s; headset tracking jitter cancels under ~5 cm/s.
@@ -17748,7 +17826,7 @@ void ArmIk_UntwistTorso()
         }
         g_lowerBodyLocomoting = s_isLocomoting;
         g_moveStickActiveNow = moveStickActive;
-        g_roomscaleWalkingNow = s_isLocomoting && !stickRecentlyActive;
+        g_roomscaleWalkingNow = s_isRoomWalking && !moveStickActive;
         g_lowerBodySpeedCmS = speedCmS;
         g_lowerBodyVelWorldX = s_smoothVelX;
         g_lowerBodyVelWorldZ = s_smoothVelZ;
