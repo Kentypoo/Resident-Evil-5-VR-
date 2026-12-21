@@ -5115,9 +5115,11 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             const float minYaw = (side == 0) ? -1.65f : -0.78f;
             const float maxYaw = (side == 0) ? 0.78f : 1.65f;
             const float clampedFootYaw = std::clamp(rawFootYaw, minYaw, maxYaw);
-            const float pitchFade = std::clamp((horizLen - 0.25f) / 0.30f, 0.0f, 1.0f);
+            const float dirBack = -Dot3(dir, poleRefFwd);
+            const float pitchFade = std::clamp((horizLen - 0.40f) / 0.30f, 0.0f, 1.0f);
             const float backFade = 1.0f - std::clamp((std::fabs(rawFootYaw) - 1.95f) / 0.45f, 0.0f, 1.0f);
-            const float yawWeight = pitchFade * backFade * 0.92f;
+            const float buttKickFade = 1.0f - std::clamp((dirBack - 0.25f) / 0.40f, 0.0f, 1.0f);
+            const float yawWeight = pitchFade * backFade * buttKickFade * 0.92f;
             if (yawWeight > 0.01f) {
                 const float fc = std::cos(clampedFootYaw), fs = std::sin(clampedFootYaw);
                 float footPole[3] = {};
@@ -5130,6 +5132,18 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                     std::memcpy(horizPole, fbtBasePole, sizeof(horizPole));
             } else {
                 std::memcpy(horizPole, fbtBasePole, sizeof(horizPole));
+            }
+            // When the heel swings up behind the hip (butt kicks), bias the pole downward so
+            // projecting out dir (nearly -poleRefFwd) points the knee straight down instead of
+            // magnifying slight foot roll into a wide outward flare.
+            const float buttKickDown = std::clamp((dirBack - 0.15f) / 0.55f, 0.0f, 1.0f);
+            if (buttKickDown > 0.001f) {
+                horizPole[1] -= buttKickDown * 1.15f;
+                if (!Normalise3(horizPole)) {
+                    horizPole[0] = 0.0f;
+                    horizPole[1] = -1.0f;
+                    horizPole[2] = 0.0f;
+                }
             }
         }
 
@@ -5197,6 +5211,16 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                 perp[0] = forward[0];
                 perp[1] = forward[1];
                 perp[2] = forward[2];
+            }
+        }
+        if (fbtMode && !fbtCalib && s_havePrevLegPerp[side]) {
+            const float* prev = s_prevLegPerp[side];
+            const float pAlong = Dot3(prev, dir);
+            float prevProj[3] = { prev[0] - dir[0] * pAlong, prev[1] - dir[1] * pAlong, prev[2] - dir[2] * pAlong };
+            if (Normalise3(prevProj) && Dot3(perp, prevProj) > 0.0f) {
+                for (int i = 0; i < 3; ++i)
+                    perp[i] = prevProj[i] * 0.45f + perp[i] * 0.55f;
+                Normalise3(perp);
             }
         }
         std::memcpy(s_prevLegPerp[side], perp, sizeof(perp));
