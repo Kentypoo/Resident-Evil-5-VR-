@@ -320,6 +320,7 @@ void KeepTheRigCollapsed()
     const unsigned char* playerCtrl = static_cast<const unsigned char*>(CameraRigHook_GetPlayerController());
     if (!g_enabled || !playerCtrl
         || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        || CameraRigHook_IsInVehicleTurret()
         || CameraRigHook_IsDeathSequenceActive()
         || StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying())
         return;
@@ -4197,7 +4198,9 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     // runs on a real measurement: an unmeasured frame (an odd pose failing
     // the plausibility check) is no evidence either way.
     if (controller == g_playerController && track->distance < 1e8f) {
-        if (track->distance <= kPlayerKeepDistance || !g_enabled || CameraRigHook_IsCurrentPlayerInThirdPersonAction())
+        if (track->distance <= kPlayerKeepDistance || !g_enabled
+            || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+            || g_inVehicleTurret.load(std::memory_order_acquire))
             g_playerFarSinceMs = 0;
         else if (!g_playerFarSinceMs)
             g_playerFarSinceMs = now;
@@ -4400,7 +4403,9 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     if (nearest) {
         unsigned char* headChar = nullptr;
         if (TryRead(&headChar, controller + kOffControllerCharacter, sizeof(headChar))
-            && headChar && (CameraRigHook_IsThirdPersonAction(headChar) || CameraRigHook_IsDeathSequenceActive())) {
+            && headChar && (CameraRigHook_IsThirdPersonAction(headChar)
+                || g_inVehicleTurret.load(std::memory_order_acquire)
+                || CameraRigHook_IsDeathSequenceActive())) {
             track->headShown = true;
             track->histDistance = track->distance;
             track->histMs = now;
@@ -7164,16 +7169,17 @@ bool IsVehicleTurretWeaponId(int wid)
 void UpdateVehicleTurretState(const unsigned char* controller, unsigned char* character, int heldWid)
 {
     static bool s_wasVehicleTurret = false;
-    const bool inNonPlayOverlay = StereoTest_IsInPauseScreen() || StereoTest_IsInTheatre()
+    const bool inNonPlayOverlay = StereoTest_IsInTheatre()
         || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying()
         || CameraRigHook_IsDeathSequenceActive();
     bool vehicleTurretNow = false;
+    int reportWid = heldWid;
     char actName[96] = {};
     if (controller && character && g_enabled && g_vrActive.load(std::memory_order_relaxed) && !inNonPlayOverlay) {
         ReadPlayerActionName(character, actName, sizeof(actName));
-        if (heldWid < 0)
-            heldWid = ReadCharacterEquippedWeaponId(character);
-        const bool isVehicleWid = IsVehicleTurretWeaponId(heldWid);
+        const int equippedWid = ReadCharacterEquippedWeaponId(character);
+        const bool isVehicleWid = IsVehicleTurretWeaponId(heldWid) || IsVehicleTurretWeaponId(equippedWid);
+        reportWid = IsVehicleTurretWeaponId(equippedWid) ? equippedWid : (heldWid >= 0 ? heldWid : equippedWid);
         const bool isVehicleAct = IsVehicleTurretActionName(actName);
         vehicleTurretNow = isVehicleWid || isVehicleAct;
     }
@@ -7182,7 +7188,7 @@ void UpdateVehicleTurretState(const unsigned char* controller, unsigned char* ch
         s_wasVehicleTurret = vehicleTurretNow;
         Log_Printf("VehicleTurret: %s (wid=0x%02X, act=%s)",
             vehicleTurretNow ? "ACTIVE" : "inactive",
-            heldWid >= 0 ? heldWid : 0xFF,
+            reportWid >= 0 ? reportWid : 0xFF,
             actName[0] ? actName : "none");
     }
 }
@@ -7214,6 +7220,7 @@ void UpdateScopedSniperHeadAim(const unsigned char* controller)
     const bool vrActive = g_vrActive.load(std::memory_order_relaxed);
     const bool isScopedSniper = g_enabled && vrActive && StereoTest_IsEnabled()
         && !inSceneOrTheatre && !CameraRigHook_IsDeathSequenceActive()
+        && !g_inVehicleTurret.load(std::memory_order_relaxed)
         && (aimFlagOn || XrInput_IsAimHeld()) && IsSniperWeaponId(heldWid);
 
     g_scopedSniperAiming.store(isScopedSniper, std::memory_order_release);
@@ -7640,6 +7647,13 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
     float eyeNormal[3] = { g_targetHorizontalDistance, g_targetVerticalDistance, g_targetDistance };
     float eyeAim[3] = { g_targetHorizontalDistance, g_targetVerticalDistance, g_targetDistance };
     const bool vrActive = g_vrActive.load(std::memory_order_relaxed);
+    if (controller) {
+        unsigned char* preChar = nullptr;
+        if (TryRead(&preChar, controller + kOffControllerCharacter, sizeof(preChar)) && preChar) {
+            if (controller == g_playerController || (!g_playerController && preChar == ReadSUnitPlayerSlot(0)))
+                UpdateVehicleTurretState(controller, preChar, -1);
+        }
+    }
     UpdateHead(controller, vrActive, eyeNormal, eyeAim);
     if (vrActive && g_vrStabiliseEye.load(std::memory_order_relaxed))
         StabiliseEye(controller, eyeNormal, eyeAim);
@@ -8112,7 +8126,8 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                 unsigned char aimEarly = 0;
                 const bool aimingEarly = TryRead(&aimEarly, controller + kOffControllerAimFlag, sizeof(aimEarly))
                     && aimEarly == 1;
-                if (!capChar || !CameraRigHook_IsThirdPersonAction(capChar))
+                if ((!capChar || !CameraRigHook_IsThirdPersonAction(capChar))
+                    && !g_inVehicleTurret.load(std::memory_order_acquire))
                     UpdateBodyFollowsHead(controller, aimingEarly);
             }
             if (haveBody && s_arms.valid && s_arms.head >= 0 && s_reported == character
@@ -8392,8 +8407,9 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
         }
     }
 
+    const bool vehicleTurretNow = g_inVehicleTurret.load(std::memory_order_acquire);
     if (controller == g_playerController && vrActive) {
-        if (aiming && !tpActionNow && !g_scopedSniperAiming.load(std::memory_order_relaxed)) {
+        if (aiming && !tpActionNow && !g_scopedSniperAiming.load(std::memory_order_relaxed) && !vehicleTurretNow) {
             AimFromController(controller);
         } else {
             // The gun being down is itself a reason for nothing happening,
@@ -8404,6 +8420,9 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
             g_aimStickY.store(0.0f, std::memory_order_relaxed);
             g_aimMouseDx.store(0, std::memory_order_relaxed);
             g_aimMouseDy.store(0, std::memory_order_relaxed);
+            g_aimWriteMs.store(0, std::memory_order_relaxed);
+            g_aimPointMs.store(0, std::memory_order_relaxed);
+            g_absoluteAimMs.store(0, std::memory_order_relaxed);
             g_aimYawDebtDeg = 0.0f;
             // The gun coming down is what re-ties absolute yaw: the next time
             // it goes up, wherever the hand is pointing becomes wherever the
@@ -8429,7 +8448,8 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
     // Picture turning 4 (compositor only) is the one mode where the camera must
     // NOT follow the head: the whole point is a single rotation source, so the
     // runtime's reprojection has nothing to disagree with. See g_pictureTurnMode.
-    const bool headWanted = vrActive && isPlayer && !tpActionNow && g_headFollow.load(std::memory_order_relaxed) &&
+    const bool headWanted = vrActive && isPlayer && !tpActionNow && !vehicleTurretNow
+        && g_headFollow.load(std::memory_order_relaxed) &&
         !CameraRigHook_BodyFollowActive() &&
         StereoTest_GetPictureTurnMode() != kPictureTurnModeCompositorOnly;
     const bool aimViewTest = false;
@@ -8508,6 +8528,8 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
 
     }
     for (int i = 0; i < 3; ++i) {
+        if (vehicleTurretNow)
+            continue;
         unsigned char* normalRig = controller + kOffNormalRigs + i * kRigStride;
         unsigned char* aimRig = controller + kOffAimRigs + i * kRigStride;
         if (tpActionNow) {
@@ -10231,6 +10253,7 @@ void ApplyShadowPoleGuards(float shadowDir[3], bool haveLight, const float light
 bool BuildShadowCascadeView(void* self, float* out)
 {
     if (!g_vrActive.load(std::memory_order_relaxed) || !self || !out
+        || g_inVehicleTurret.load(std::memory_order_acquire)
         || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying() || StereoTest_IsInTheatre())
         return false;
 
@@ -10657,6 +10680,8 @@ void LogViewCallers()
 // waiting for this exact character.
 void AimPitchWritten(unsigned char* character)
 {
+    if (g_inVehicleTurret.load(std::memory_order_relaxed))
+        return;
     if (!character || character != g_aimWriteCharacter.load(std::memory_order_relaxed))
         return;
     const unsigned long long when = g_aimWriteMs.load(std::memory_order_relaxed);
@@ -10674,6 +10699,8 @@ void AimPitchWritten(unsigned char* character)
 // to where the controller points without touching where it points across.
 void AimPointWritten(unsigned char* character)
 {
+    if (g_inVehicleTurret.load(std::memory_order_relaxed))
+        return;
     if (!character || character != g_aimPointCharacter.load(std::memory_order_relaxed))
         return;
     const unsigned long long when = g_aimPointMs.load(std::memory_order_relaxed);
@@ -10761,13 +10788,14 @@ void AimAnglesWritten(unsigned char* aimStruct)
 
     const unsigned long long tpMs = g_tpHeadAimPitchMs.load(std::memory_order_relaxed);
     const bool scopedSniperNow = g_scopedSniperAiming.load(std::memory_order_relaxed);
-    if (tpMs && GetTickCount64() - tpMs <= 200 && (!g_enabled || scopedSniperNow)
+    const bool vehicleTurretNow = g_inVehicleTurret.load(std::memory_order_relaxed);
+    if (!vehicleTurretNow && tpMs && GetTickCount64() - tpMs <= 200 && (!g_enabled || scopedSniperNow)
         && g_vrActive.load(std::memory_order_relaxed) && StereoTest_IsEnabled()) {
         const float v = g_tpHeadAimPitchVal.load(std::memory_order_relaxed);
         TryWrite(aimStruct + 0x4B8, &v, sizeof(v));
     }
 #if RE5VR_DIAGNOSTICS
-    if (g_enabled && !scopedSniperNow) {
+    if (g_enabled && !scopedSniperNow && !vehicleTurretNow) {
         // Absolute pitch (2026-09-17). The run paired the stored value against the
         // angle it produces: it is linear and inverted, saturating at exactly
         // 1.0000 when the rig sits at -50.1 degrees, so a degree is a fiftieth of a
@@ -10989,7 +11017,9 @@ void HeadWatchdog_Tick()
         return;
     static unsigned long long s_awaySinceMs = 0;
     const unsigned long long now = GetTickCount64();
-    const bool forceTpVisible = CameraRigHook_IsCurrentPlayerInThirdPersonAction() || CameraRigHook_IsDeathSequenceActive();
+    const bool forceTpVisible = CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        || g_inVehicleTurret.load(std::memory_order_acquire)
+        || CameraRigHook_IsDeathSequenceActive();
     const bool vr1pLocked = !forceTpVisible && IsVrFirstPersonLocked();
     const bool hookQuiet = (now - g_lastPlayerHeadMs >= kHookQuietMs);
     if (!hookQuiet && !forceTpVisible && !(vr1pLocked && g_watchdogRestored)) {
@@ -11186,7 +11216,8 @@ void __fastcall SetLookAtHook(void* self, void* edx, const float* eye, const flo
     bool mine = false;
     float newEye[3] = {}, newTarget[3] = {}, asked[3] = {};
     if (ours && eye && target && g_enabled && g_holdViewInMelee.load(std::memory_order_relaxed)
-        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
+        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        && !g_inVehicleTurret.load(std::memory_order_acquire)) {
         __try {
             const float* was = reinterpret_cast<const float*>(static_cast<unsigned char*>(self) + 0x30);
             const float* wasAt = reinterpret_cast<const float*>(static_cast<unsigned char*>(self) + 0x50);
@@ -12012,7 +12043,8 @@ void __cdecl NoteMeleeBlend()
     // question left is whether the game is driving it, and this is the one
     // place and moment where asking is both cheap and exactly timed.
     const bool driving = g_refuseBlend != 0 && g_enabled && GameIsDrivingTheCamera()
-        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction();
+        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        && !g_inVehicleTurret.load(std::memory_order_acquire);
     g_refuseNow = driving ? 1u : 0u;
     if (driving) {
         g_refusedAtMs = now;
@@ -13916,6 +13948,7 @@ void CameraRigHook_OnEndScene()
     // (e.g., scripted enemy reveals), while leaving Pause Screen inspection free; then tick
     // the head watchdog.
     if (g_enabled && g_vrActive.load(std::memory_order_relaxed)
+        && !g_inVehicleTurret.load(std::memory_order_acquire)
         && !StereoTest_IsInPauseScreen()
         && !StereoTest_IsInTheatre() && !FilterPatch_IsCinemaScopeActive() && !FilterPatch_IsMoviePlaying()
         && !CameraRigHook_IsDeathSequenceActive()) {
@@ -14342,6 +14375,7 @@ void FindTheRotation(unsigned char* camera)
 void PinCameraToBody()
 {
     if (CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        || g_inVehicleTurret.load(std::memory_order_acquire)
         || g_scopedSniperAiming.load(std::memory_order_relaxed)) {
         g_killDelta = 0u;
         return;

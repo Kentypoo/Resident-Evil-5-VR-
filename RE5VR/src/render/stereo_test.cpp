@@ -1616,7 +1616,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
 
         Mat3 delta{};
         std::memcpy(delta.m, view.rotationDelta, sizeof(delta.m));
-        if (!tpNow && !inCutscene && !deathSeq && CameraRigHook_IsCurrentPlayerAttacked()) {
+        if (!tpNow && !inVehicleTurret && !inCutscene && !deathSeq && CameraRigHook_IsCurrentPlayerAttacked()) {
             // Gate yaw while grabbed or hit so the player can never turn 180-360 deg
             // around to see Chris's headless back, while keeping pitch/roll natural.
             constexpr float kMaxAttackedYawRad = 75.0f * 3.1415926535f / 180.0f;
@@ -1930,7 +1930,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 g_haveTpLean.store(false, std::memory_order_release);
             } else if (tpActionShift || inVehicleTurret || inCutscene || fbtCalibNow || (!capsuleLive && CameraRigHook_InScriptedCamera())) {
                 g_haveTpLean.store(false, std::memory_order_release);
-                if (CameraRigHook_IsCurrentPlayerAttacked()) {
+                if (!inVehicleTurret && CameraRigHook_IsCurrentPlayerAttacked()) {
                     // Preserve 6DOF freeze when grabbed, attacked, or knocked down so the
                     // camera stays locked to Capcom's dramatic reaction animation cleanly.
                     g_pausedLeanAnchorSet = false;
