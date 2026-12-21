@@ -8358,7 +8358,7 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
     }
 
     if (controller == g_playerController && vrActive) {
-        if (aiming && !tpActionNow) {
+        if (aiming && !tpActionNow && !g_scopedSniperAiming.load(std::memory_order_relaxed)) {
             AimFromController(controller);
         } else {
             // The gun being down is itself a reason for nothing happening,
