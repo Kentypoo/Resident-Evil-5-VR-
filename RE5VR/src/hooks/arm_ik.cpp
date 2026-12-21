@@ -17427,6 +17427,89 @@ void ArmIk_UntwistTorso()
                     haveFbtChestTrackerRot = true;
                 }
             }
+            // Without a dedicated chest tracker, anchor chest/shoulders yaw to the calibrated waist tracker
+            // plus a gentle bias toward the hands' midpoint, ignoring head glances up to +/-40 deg.
+            if (!haveFbtChestTrackerRot && haveRoomB && g_fbtLivePelvisMs && (nowMs - g_fbtLivePelvisMs <= 120ull)) {
+                float waistFwd[3] = { g_fbtLivePelvisRot[6], 0.0f, g_fbtLivePelvisRot[8] };
+                if (Normalise3(waistFwd)) {
+                    float desiredFwd[3] = { waistFwd[0], 0.0f, waistFwd[2] };
+                    const auto signedYaw = [](const float from[3], const float to[3]) -> float {
+                        const float d = std::clamp(from[0] * to[0] + from[2] * to[2], -1.0f, 1.0f);
+                        const float cr = from[0] * to[2] - from[2] * to[0];
+                        return std::atan2(cr, d);
+                    };
+                    float twistRad = 0.0f;
+
+                    // Gentle hand-midpoint twist (up to +-25 deg relative to waist) so shoulders stay with hands:
+                    float hAvgX = 0.0f, hAvgZ = 0.0f;
+                    int hCnt = 0;
+                    for (int hh = 0; hh < 2; ++hh) {
+                        XrHandPose hpF = {};
+                        if (!XrInput_GetHandPose(hh, hpF))
+                            continue;
+                        float hPosW[3] = {};
+                        FbtTransformPoint(hpF.posMeters, cHeadXr, cFrame, cCosY, cSinY,
+                            fbtRight, charUp, charForward, fbtAnchorEye, chestUpm, hPosW);
+                        const float dx = hPosW[0] - fbtNeckTargetW[0];
+                        const float dz = hPosW[2] - fbtNeckTargetW[2];
+                        if (dx * dx + dz * dz > 16.0f * 16.0f) {
+                            hAvgX += dx;
+                            hAvgZ += dz;
+                            ++hCnt;
+                        }
+                    }
+                    if (hCnt > 0) {
+                        float hDir[3] = { hAvgX, 0.0f, hAvgZ };
+                        if (Normalise3(hDir)) {
+                            const float hYaw = signedYaw(waistFwd, hDir);
+                            if (std::fabs(hYaw) < 1.35f)
+                                twistRad += std::clamp(hYaw * 0.45f, -0.44f, 0.44f);
+                        }
+                    }
+
+                    // Head-turn threshold (+/-40 deg from waist): glancing left/right does NOT turn chest/shoulders.
+                    XRBridgeEyeView hlC = {}, hrC = {};
+                    if (VRBridge_GetEyeViews(hlC, hrC)) {
+                        const float rfR = (hlC.rotationDelta[6] + hrC.rotationDelta[6]) * 0.5f;
+                        const float rfF = (hlC.rotationDelta[8] + hrC.rotationDelta[8]) * 0.5f;
+                        const float lfR = rfR * cCosY - rfF * cSinY;
+                        const float lfF = rfR * cSinY + rfF * cCosY;
+                        float headFwdW[3] = {
+                            fbtRight[0] * lfR + charForward[0] * lfF,
+                            0.0f,
+                            fbtRight[2] * lfR + charForward[2] * lfF
+                        };
+                        if (Normalise3(headFwdW)) {
+                            const float headYaw = signedYaw(waistFwd, headFwdW);
+                            constexpr float kNeckThreshRad = 40.0f * (3.1415926535f / 180.0f);
+                            constexpr float kMaxChestTwistRad = 65.0f * (3.1415926535f / 180.0f);
+                            if (std::fabs(headYaw) > kNeckThreshRad) {
+                                const float excess = (headYaw > 0.0f)
+                                    ? (headYaw - kNeckThreshRad)
+                                    : (headYaw + kNeckThreshRad);
+                                const float targetFromHead = std::clamp(excess, -kMaxChestTwistRad, kMaxChestTwistRad);
+                                if (std::fabs(targetFromHead) > std::fabs(twistRad)
+                                    || (targetFromHead * twistRad < 0.0f)) {
+                                    twistRad = targetFromHead;
+                                }
+                            }
+                        }
+                    }
+
+                    const float ct = std::cos(twistRad), st = std::sin(twistRad);
+                    desiredFwd[0] = waistFwd[0] * ct - waistFwd[2] * st;
+                    desiredFwd[2] = waistFwd[0] * st + waistFwd[2] * ct;
+                    const float curFwd[3] = { charForward[0], 0.0f, charForward[2] };
+                    const float rotAng = signedYaw(curFwd, desiredFwd);
+                    const float ca = std::cos(rotAng), sa = std::sin(rotAng);
+                    for (int r = 0; r < 3; ++r) {
+                        const float vx = chestWantBasis[r * 3 + 0];
+                        const float vz = chestWantBasis[r * 3 + 2];
+                        chestWantBasis[r * 3 + 0] = vx * ca - vz * sa;
+                        chestWantBasis[r * 3 + 2] = vx * sa + vz * ca;
+                    }
+                }
+            }
         }
 
         static float s_standingChestRel[3] = { 0.0f, 0.0f, 0.0f };

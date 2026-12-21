@@ -2688,16 +2688,48 @@ void XrSubmitOneFrame()
                         }
                     }
                     // 2) Upper-body torso alignment:
-                    // Maintain torso orientation independently from head turns (+/- 20 deg neck deadzone)
-                    // without assuming raw Vive tracker axes point forward (calibrated FBT handles tracker mount offsets).
+                    // Keep chest & shoulders anchored with hands/body during head glances (+/- 40 deg neck threshold).
+                    // Only head turns past 40 deg pull the torso along, while HMD locomotion steering in BodyFollow
+                    // bypasses this deadzone immediately when moving with the stick.
                     {
-                        // Neck deadzone (20 deg): Head glances do NOT immediately rotate the chest,
-                        // but deliberate head turns past 20 deg smoothly pull the chest along without sluggish delay.
-                        // Controllers NEVER steer the chest, ensuring hands move 100% independently from the torso.
+                        float hAvgX = 0.0f, hAvgZ = 0.0f;
+                        int hCount = 0;
+                        for (int h = 0; h < 2; ++h) {
+                            if (!haveHand[h])
+                                continue;
+                            const float dx = hp[h].posMeters[0] - nextUb.neckMeters[0];
+                            const float dz = hp[h].posMeters[2] - nextUb.neckMeters[2];
+                            const float dLen = std::sqrt(dx * dx + dz * dz);
+                            if (dLen > 0.16f) {
+                                hAvgX += dx;
+                                hAvgZ += dz;
+                                ++hCount;
+                            }
+                        }
+                        if (hCount > 0) {
+                            const float hLen = std::sqrt(hAvgX * hAvgX + hAvgZ * hAvgZ);
+                            if (hLen > 0.18f) {
+                                hAvgX /= hLen;
+                                hAvgZ /= hLen;
+                                const float dotHand = std::clamp(hAvgX * s_torsoFwd[0] + hAvgZ * s_torsoFwd[1], -1.0f, 1.0f);
+                                const float crossHand = hAvgX * s_torsoFwd[1] - hAvgZ * s_torsoFwd[0];
+                                // Only gently follow hands that are in front of the torso (not crossed behind back).
+                                if (dotHand > 0.25f) {
+                                    const float handAng = std::clamp(std::atan2(crossHand, dotHand), -0.45f, 0.45f);
+                                    const float step = handAng * 0.08f;
+                                    const float ce = std::cos(step), se = std::sin(step);
+                                    const float nx = s_torsoFwd[0] * ce + s_torsoFwd[1] * se;
+                                    const float nz = -s_torsoFwd[0] * se + s_torsoFwd[1] * ce;
+                                    s_torsoFwd[0] = nx;
+                                    s_torsoFwd[1] = nz;
+                                }
+                            }
+                        }
+
                         const float dotHT = std::clamp(flatFwd[0] * s_torsoFwd[0] + flatFwd[2] * s_torsoFwd[1], -1.0f, 1.0f);
                         const float crossHT = flatFwd[0] * s_torsoFwd[1] - flatFwd[2] * s_torsoFwd[0];
                         const float neckAngleRad = std::atan2(crossHT, dotHT);
-                        constexpr float kMaxNeckRad = 20.0f * 3.1415926535f / 180.0f;
+                        constexpr float kMaxNeckRad = 40.0f * 3.1415926535f / 180.0f;
                         if (std::fabs(neckAngleRad) > kMaxNeckRad) {
                             const float excess = (neckAngleRad > 0.0f) ? (neckAngleRad - kMaxNeckRad) : (neckAngleRad + kMaxNeckRad);
                             const float ce = std::cos(excess), se = std::sin(excess);
