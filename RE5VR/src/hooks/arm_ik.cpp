@@ -4437,16 +4437,14 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     const bool inPickupAct = body.character && CameraRigHook_IsPlayerInPickupAction(body.character);
     const bool gripHeld = XrInput_GripHeld(0) || XrInput_GripHeld(1) || XrInput_IsAimHeld();
     const bool inWeaponActNow = g_inWeaponActNow.load(std::memory_order_relaxed);
-    // Keep Chris's hips squared and normal standing leg stance whenever stationary (eliminates
-    // stretched/twisted waist while holding P226/weapons idle), while holding grip / aiming a
-    // weapon / readying the knife (even when moving), OR while physically roomscale-walking
-    // (drives smooth directional procedural strides instead of freezing in his idle pose).
-    // Normal gun-down joystick walk/run stays vanilla RE5.
-    const bool roomscaleWalk = !fbtMode && !fbtCalib && g_roomscaleWalkingNow;
+    // Use RE5's natural smooth default idle animation when standing still or roomscale walking
+    // with the gun down (keeps legs directly under Chris with smooth transitions and zero lean-back).
+    // Only override with centered upright standing legs (and smooth directional strides when moving)
+    // while aiming a weapon, readying the knife, or holding grip.
     const bool holdStandLegs = !fbtMode && !fbtCalib
         && g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot
-        && (!g_lowerBodyLocomoting || body.aiming || inWeaponActNow || gripHeld || roomscaleWalk);
-    const bool wantLowerBody = fbtMode || fbtCalib || duckDrop > 0.5f || inPickupAct || g_roomscaleDetached || holdStandLegs || roomscaleWalk;
+        && (body.aiming || inWeaponActNow || gripHeld);
+    const bool wantLowerBody = fbtMode || fbtCalib || duckDrop > 0.5f || inPickupAct || g_roomscaleDetached || holdStandLegs;
 
     if (!wantLowerBody) {
         const bool wasDriven = g_lowerBodyDriven;
@@ -17743,7 +17741,7 @@ void ArmIk_UntwistTorso()
 
         // In FBT mode or during FBT T-pose calibration, keep 100% locked upright/tracked pose with zero 1P animation bleed.
         static float s_lockWeight = 0.0f;
-        const bool wantLock = fbtMode || fbtCalib || inAim || inPickupAct || !s_isLocomoting || g_roomscaleWalkingNow || (duckDrop > 0.5f);
+        const bool wantLock = fbtMode || fbtCalib || inAim || inPickupAct || !s_isLocomoting || (duckDrop > 0.5f);
         if (fbtMode || fbtCalib || inPickupAct) {
             s_lockWeight = 1.0f;
         } else if (wantLock) {
