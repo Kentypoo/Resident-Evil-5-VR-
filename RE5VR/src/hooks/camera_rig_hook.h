@@ -360,3 +360,4 @@ void CameraRigHook_GetStatus(CameraRigStatus& out);
 
 void CameraRigHook_StartGunMeleeFirstPerson(unsigned long long holdMs);
 bool CameraRigHook_IsGunMeleeFirstPersonActive();
+void CameraRigHook_ResetIkMirrorAnchor();

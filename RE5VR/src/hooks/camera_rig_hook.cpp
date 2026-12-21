@@ -31,12 +31,18 @@
 std::atomic<bool> g_recenterRoomscale{ false };
 std::atomic<bool> g_recenterHeading{ false };
 std::atomic<bool> g_resetStandingRig{ false };
+std::atomic<bool> g_mirrorResetAnchor{ true };
 
 void CameraRigHook_RecenterRoomscale()
 {
     g_recenterRoomscale.store(true, std::memory_order_release);
     g_recenterHeading.store(true, std::memory_order_release);
     g_resetStandingRig.store(true, std::memory_order_release);
+}
+
+void CameraRigHook_ResetIkMirrorAnchor()
+{
+    g_mirrorResetAnchor.store(true, std::memory_order_release);
 }
 
 extern "C" volatile uintptr_t g_poseFastLo0 = 0;
@@ -2903,7 +2909,7 @@ constexpr DWORD kRvaBindBonePalette = 0x02C3E0;
 constexpr DWORD kRvaBuildCpuMorphVB = 0x199940;
 constexpr uintptr_t kOffSRenderCurPalSlot = 0xE342E0;
 constexpr uintptr_t kOffSRenderPrevPalSlot = 0xE3430C;
-constexpr int kPalRingSlots = 256;
+constexpr int kPalRingSlots = 1024;
 constexpr int kMaxPalBones = 32;
 constexpr int kPalFloatsPerBone = 12;
 
@@ -2947,6 +2953,16 @@ struct DrawHideCtx {
     unsigned char headMask[256];
 };
 thread_local DrawHideCtx t_ctx = {};
+
+struct MirrorDrawCtx {
+    bool active;
+    float pivot[3];
+    uint32_t numEnv;
+    uint32_t handles[64];
+};
+thread_local MirrorDrawCtx t_mirrorCtx = {};
+bool g_haveMirrorAnchor = false;
+float g_mirrorPivot[3] = {};
 
 bool IsReady()
 {
@@ -3085,8 +3101,85 @@ void MaybeRebuildDirtyCpuMorph(void* self)
     }
 }
 
+bool TryUpdateMirrorPivot(void* model, float outPivot[3])
+{
+    if (!model)
+        return false;
+    const unsigned char* m = static_cast<const unsigned char*>(model);
+    float charPos[4] = {};
+    if (!TryRead(charPos, m + kOffBodyTransform[0] + 0x30, sizeof(charPos)))
+        return false;
+    if (!std::isfinite(charPos[0]) || !std::isfinite(charPos[1]) || !std::isfinite(charPos[2]))
+        return false;
+
+    const bool needReset = g_mirrorResetAnchor.exchange(false, std::memory_order_acq_rel) || !g_haveMirrorAnchor;
+    if (!needReset) {
+        const float dx = charPos[0] - g_mirrorPivot[0];
+        const float dz = charPos[2] - g_mirrorPivot[2];
+        if (dx * dx + dz * dz <= 600.0f * 600.0f) {
+            std::memcpy(outPivot, g_mirrorPivot, sizeof(g_mirrorPivot));
+            return true;
+        }
+    }
+
+    float fwdX = 0.0f, fwdZ = 1.0f;
+    float row2[4] = {};
+    if (TryRead(row2, m + kOffBodyTransform[0] + 0x20, sizeof(row2))) {
+        const float fl = std::sqrt(row2[0] * row2[0] + row2[2] * row2[2]);
+        if (fl > 1e-3f) {
+            fwdX = row2[0] / fl;
+            fwdZ = row2[2] / fl;
+        }
+    }
+    // Pivot sits 46 cm (~1.5 ft) in front of Chris; 180-deg Y-axis rotation around
+    // this pivot places the full real 3D Chris copy ~92 cm (~3 ft) in front, facing you
+    // with det = +1 (zero backface culling / inverted normal glitches).
+    g_mirrorPivot[0] = charPos[0] + fwdX * 46.0f;
+    g_mirrorPivot[1] = charPos[1];
+    g_mirrorPivot[2] = charPos[2] + fwdZ * 46.0f;
+    g_haveMirrorAnchor = true;
+    std::memcpy(outPivot, g_mirrorPivot, sizeof(g_mirrorPivot));
+    return true;
+}
+
+bool TrySetupMirrorCtx(void* model, void* renderCtx, MirrorDrawCtx& mctx)
+{
+    mctx = {};
+    if (!ArmIk_IsIkMirrorEnabled() || !model || !renderCtx)
+        return false;
+    __try {
+        const unsigned char* rc = static_cast<const unsigned char*>(renderCtx);
+        const unsigned char* rv = *reinterpret_cast<const unsigned char* const*>(rc + 8);
+        if (!rv)
+            return false;
+        const uint32_t viewType = *reinterpret_cast<const uint32_t*>(rv + 0x1FC) & 0xFFu;
+        if (viewType != 0x01u && viewType != 0x04u)
+            return false;
+        if (!TryUpdateMirrorPivot(model, mctx.pivot))
+            return false;
+        const unsigned char* m = static_cast<const unsigned char*>(model);
+        uint32_t numEnv = *reinterpret_cast<const uint32_t*>(m + 0x294);
+        if (numEnv == 0)
+            return false;
+        if (numEnv > 64u)
+            numEnv = 64u;
+        mctx.numEnv = numEnv;
+        const uint32_t* handles = reinterpret_cast<const uint32_t*>(m + 0x194);
+        for (uint32_t i = 0; i < numEnv; ++i)
+            mctx.handles[i] = handles[i];
+        mctx.active = true;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 void __fastcall DrawModelHook(void* self, void* edxUnused, void* renderCtx)
 {
+    const bool mirrorOn = ArmIk_IsIkMirrorEnabled();
+    if (mirrorOn && self == g_hideModel.load(std::memory_order_relaxed))
+        MaybeRebuildDirtyCpuMorph(self);
+
     if (!g_hideActive.load(std::memory_order_acquire)
         || self != g_hideModel.load(std::memory_order_relaxed)
         || !g_origModelDraw) {
@@ -3112,10 +3205,32 @@ void __fastcall DrawModelHook(void* self, void* edxUnused, void* renderCtx)
     g_origModelDraw(self, edxUnused, renderCtx);
     InterlockedDecrement(&g_headShadowInDraw);
     t_ctx.active = prevActive;
+
+    static thread_local bool s_inMirrorModel = false;
+    if (mirrorOn && !s_inMirrorModel) {
+        MirrorDrawCtx mctx = {};
+        if (TrySetupMirrorCtx(self, renderCtx, mctx)) {
+            const MirrorDrawCtx prevMirror = t_mirrorCtx;
+            const bool savedHide = t_ctx.active;
+            t_ctx.active = false;
+            t_mirrorCtx = mctx;
+            s_inMirrorModel = true;
+            InterlockedIncrement(&g_headShadowInDraw);
+            g_origModelDraw(self, edxUnused, renderCtx);
+            InterlockedDecrement(&g_headShadowInDraw);
+            s_inMirrorModel = false;
+            t_mirrorCtx = prevMirror;
+            t_ctx.active = savedHide;
+        }
+    }
 }
 
 bool __fastcall DrawBioModelHook(void* self, void* edxUnused, void* renderCtx, void* drawParams)
 {
+    const bool mirrorOn = ArmIk_IsIkMirrorEnabled();
+    if (mirrorOn && self == g_hideModel.load(std::memory_order_relaxed))
+        MaybeRebuildDirtyCpuMorph(self);
+
     if (!g_hideActive.load(std::memory_order_acquire)
         || self != g_hideModel.load(std::memory_order_relaxed)
         || !g_origBioModelDraw) {
@@ -3137,6 +3252,24 @@ bool __fastcall DrawBioModelHook(void* self, void* edxUnused, void* renderCtx, v
     const bool res = g_origBioModelDraw(self, edxUnused, renderCtx, drawParams);
     InterlockedDecrement(&g_headShadowInDraw);
     t_ctx.active = prevActive;
+
+    static thread_local bool s_inMirrorBio = false;
+    if (mirrorOn && !s_inMirrorBio) {
+        MirrorDrawCtx mctx = {};
+        if (TrySetupMirrorCtx(self, renderCtx, mctx)) {
+            const MirrorDrawCtx prevMirror = t_mirrorCtx;
+            const bool savedHide = t_ctx.active;
+            t_ctx.active = false;
+            t_mirrorCtx = mctx;
+            s_inMirrorBio = true;
+            InterlockedIncrement(&g_headShadowInDraw);
+            g_origBioModelDraw(self, edxUnused, renderCtx, drawParams);
+            InterlockedDecrement(&g_headShadowInDraw);
+            s_inMirrorBio = false;
+            t_mirrorCtx = prevMirror;
+            t_ctx.active = savedHide;
+        }
+    }
     return res;
 }
 
@@ -3173,6 +3306,56 @@ void __stdcall DeferredAlphaDrawHook(void* drawCmd, void* renderCtx)
     g_origDeferredAlphaDraw(drawCmd, renderCtx);
     InterlockedDecrement(&g_headShadowInDraw);
     t_ctx.active = prevActive;
+
+    static thread_local bool s_inMirrorAlpha = false;
+    if (ArmIk_IsIkMirrorEnabled() && !s_inMirrorAlpha) {
+        MirrorDrawCtx mctx = {};
+        if (TrySetupMirrorCtx(model, renderCtx, mctx)) {
+            const MirrorDrawCtx prevMirror = t_mirrorCtx;
+            const bool savedHide = t_ctx.active;
+            t_ctx.active = false;
+            t_mirrorCtx = mctx;
+            s_inMirrorAlpha = true;
+            InterlockedIncrement(&g_headShadowInDraw);
+            g_origDeferredAlphaDraw(drawCmd, renderCtx);
+            InterlockedDecrement(&g_headShadowInDraw);
+            s_inMirrorAlpha = false;
+            t_mirrorCtx = prevMirror;
+            t_ctx.active = savedHide;
+        }
+    }
+}
+
+void TransformPaletteMirrorSafe(uint32_t* cmd, const MirrorDrawCtx& mctx)
+{
+    __try {
+        if (!cmd)
+            return;
+        const uint32_t regCount = cmd[0];
+        const float* src = reinterpret_cast<const float*>(cmd[1]);
+        if (!src || regCount < 3u)
+            return;
+        uint32_t copyFloats = regCount * 4u;
+        if (copyFloats > kMaxPalBones * kPalFloatsPerBone)
+            copyFloats = kMaxPalBones * kPalFloatsPerBone;
+        const LONG rawIdx = InterlockedIncrement(&g_palRingCursor) - 1;
+        const int slot = static_cast<int>(static_cast<unsigned long>(rawIdx) % kPalRingSlots);
+        float* dst = g_palRing[slot];
+        std::memcpy(dst, src, copyFloats * sizeof(float));
+
+        const uint32_t cmdBones = copyFloats / kPalFloatsPerBone;
+        const float sx2 = 2.0f * mctx.pivot[0];
+        const float sz2 = 2.0f * mctx.pivot[2];
+        for (uint32_t k = 0; k < cmdBones; ++k) {
+            float* m = dst + k * kPalFloatsPerBone;
+            // 180-deg Y-axis rotation around (pivot.x, *, pivot.z): det = +1.
+            m[0] = -m[0]; m[1] = -m[1]; m[2] = -m[2]; m[3] = sx2 - m[3];
+            // Row 1 (Y) unchanged so Chris stands upright at exact floor height.
+            m[8] = -m[8]; m[9] = -m[9]; m[10] = -m[10]; m[11] = sz2 - m[11];
+        }
+        cmd[1] = reinterpret_cast<uint32_t>(dst);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
 }
 
 void PatchPaletteSlotSafe(uint32_t* cmd, const uint8_t* envBoneIds, uint32_t envBoneCount, const DrawHideCtx& ctx)
@@ -3213,6 +3396,31 @@ void PatchPaletteSlotSafe(uint32_t* cmd, const uint8_t* envBoneIds, uint32_t env
 
 void OnBindBonePalettePostImpl(void* renderCtx, uint32_t handle)
 {
+    if (t_mirrorCtx.active && renderCtx && g_exeBase && handle != 0xFFFFFFFFu) {
+        bool matched = false;
+        for (uint32_t e = 0; e < t_mirrorCtx.numEnv; ++e) {
+            if (t_mirrorCtx.handles[e] == handle) {
+                matched = true;
+                break;
+            }
+        }
+        if (matched) {
+            __try {
+                unsigned char* rc = static_cast<unsigned char*>(renderCtx);
+                uint32_t* const* stateArr = *reinterpret_cast<uint32_t* const* const*>(rc + 0x0C);
+                if (stateArr) {
+                    const uint32_t curSlot = *reinterpret_cast<const uint32_t*>(g_exeBase + kOffSRenderCurPalSlot);
+                    const uint32_t prevSlot = *reinterpret_cast<const uint32_t*>(g_exeBase + kOffSRenderPrevPalSlot);
+                    TransformPaletteMirrorSafe(stateArr[curSlot], t_mirrorCtx);
+                    if (prevSlot != curSlot)
+                        TransformPaletteMirrorSafe(stateArr[prevSlot], t_mirrorCtx);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+        return;
+    }
+
     if (!t_ctx.active || !renderCtx || !g_exeBase || handle == 0xFFFFFFFFu)
         return;
 
@@ -3314,6 +3522,7 @@ void __stdcall BuildCpuMorphVBHook(void* model)
     const bool inCutscene = StereoTest_IsInTheatre() || FilterPatch_IsMoviePlaying()
         || (FilterPatch_IsCinemaScopeActive() && CameraRigHook_InScriptedCamera());
     if (inCutscene
+        || ArmIk_IsIkMirrorEnabled()
         || !g_hideActive.load(std::memory_order_acquire)
         || model != g_hideModel.load(std::memory_order_relaxed)
         || !g_origBuildCpuMorphVB) {
