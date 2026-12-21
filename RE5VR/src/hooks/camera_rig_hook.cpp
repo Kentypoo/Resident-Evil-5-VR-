@@ -4125,8 +4125,20 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
             track->headShown = (track->distance > 30.0f) || (calShiftDist > 18.0f);
             track->headNearSinceMs = 0;
         } else if (IsVrFirstPersonLocked()) {
-            track->headShown = false;
-            track->headNearSinceMs = 0;
+            const bool frozenOverlay = !CameraRigHook_IsRoomscaleCapsuleActive()
+                && !CameraRigHook_IsCurrentPlayerAttacked()
+                && (CameraRigHook_InScriptedCamera() || CameraRigHook_IsCurrentPlayerInPickupAction());
+            if (frozenOverlay) {
+                // When the body is frozen (e.g. picking up/inspecting the 3-1 tablet piece or paused),
+                // show Chris's head cleanly as soon as the player leans out of it (with hysteresis).
+                float shift[3] = {};
+                const float shiftDist = StereoTest_GetEyeShiftWorld(shift) ? Length3(shift) : 0.0f;
+                track->headShown = track->headShown ? (shiftDist > 11.0f) : (shiftDist > 16.0f);
+                track->headNearSinceMs = 0;
+            } else {
+                track->headShown = false;
+                track->headNearSinceMs = 0;
+            }
         }
         // The watchdog needs to know who to fall back to, and that this frame
         // happened at all - its whole job is noticing that these stop.
@@ -10663,13 +10675,14 @@ void HeadWatchdog_Tick()
     if (forceTpVisible) {
         wantVisible = true;
     } else if (vr1pLocked) {
-        if (CameraRigHook_InScriptedCamera() && !CameraRigHook_IsRoomscaleCapsuleActive()
+        if ((CameraRigHook_InScriptedCamera() || CameraRigHook_IsCurrentPlayerInPickupAction())
+            && !CameraRigHook_IsRoomscaleCapsuleActive()
             && !CameraRigHook_IsCurrentPlayerAttacked()) {
-            // While paused (hook quiet), let Chris's head appear as soon as the player's
+            // While paused or inspecting a pickup (hook quiet), let Chris's head appear as soon as the player's
             // 6DOF headset view moves away from inside his head, with hysteresis to prevent clipping.
             float shift[3] = {};
             const float shiftDist = StereoTest_GetEyeShiftWorld(shift) ? Length3(shift) : 0.0f;
-            wantVisible = g_watchdogRestored ? (shiftDist > 12.0f) : (shiftDist > 18.0f);
+            wantVisible = g_watchdogRestored ? (shiftDist > 11.0f) : (shiftDist > 16.0f);
         } else {
             wantVisible = false;
         }
