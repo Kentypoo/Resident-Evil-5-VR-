@@ -803,6 +803,7 @@ float g_clampedCharWorldXZ[2] = {};
 bool g_haveClampedCharWorldXZ = false;
 bool g_lowerBodyLocomoting = false;
 float g_lowerBodyMoveDist = 0.0f;
+std::atomic<bool> g_inWeaponActNow{ false };
 
 struct ArmIkLeg {
     int thigh = -1, knee = -1, ankle = -1, toe = -1;
@@ -4430,7 +4431,14 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     const bool fbtCalib = g_fbtCalibrating.load(std::memory_order_relaxed);
     const float duckDrop = g_currentDuckDrop.load(std::memory_order_relaxed);
     const bool inPickupAct = body.character && CameraRigHook_IsPlayerInPickupAction(body.character);
-    const bool wantLowerBody = fbtMode || fbtCalib || duckDrop > 0.5f || inPickupAct || g_roomscaleDetached;
+    const bool gripHeld = XrInput_GripHeld(0) || XrInput_GripHeld(1) || XrInput_IsAimHeld();
+    const bool inWeaponActNow = g_inWeaponActNow.load(std::memory_order_relaxed);
+    // Keep Chris's exact normal standing legs & hips whenever holding grip, aiming a weapon,
+    // or readying the knife while stationary (walk/run and physical crouching stay unchanged).
+    const bool holdStandLegs = !g_lowerBodyLocomoting && !fbtMode && !fbtCalib
+        && g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot
+        && (body.aiming || inWeaponActNow || gripHeld);
+    const bool wantLowerBody = fbtMode || fbtCalib || duckDrop > 0.5f || inPickupAct || g_roomscaleDetached || holdStandLegs;
 
     if (!wantLowerBody) {
         const bool wasDriven = g_lowerBodyDriven;
@@ -4448,7 +4456,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             g_lowerBodyDriven = false;
         }
         g_suppressFootAdjust.store(g_detachRootActive || g_roomscaleDetached, std::memory_order_relaxed);
-        if (!wasDriven && !g_lowerBodyLocomoting && !g_roomscaleDetached && duckDrop < 0.1f && !inPickupAct && !body.aiming)
+        if (!wasDriven && !g_lowerBodyLocomoting && !g_roomscaleDetached && duckDrop < 0.1f && !inPickupAct && !body.aiming && !inWeaponActNow && !gripHeld)
             UpdateStandingFeetCapture(body, right, up, forward);
         return;
     }
@@ -4549,7 +4557,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         && WorldRot(body.joints, pelvisParent, pelvisParentRot));
     const float* pelvisParentBasis = havePelvisParent ? pelvisParentRot : charBasis;
     WriteLocalRotation(body.joints, g_lowerBody.pelvis, wantPelvis, pelvisParentBasis);
-    if (wroteCalWaist && havePelvisParent && JointWorldPos(body.joints, pelvisParent, pelvisParentPos)) {
+    if ((wroteCalWaist || holdStandLegs) && havePelvisParent && JointWorldPos(body.joints, pelvisParent, pelvisParentPos)) {
         const float dp[3] = {
             pelvisWorldPos[0] - pelvisParentPos[0],
             pelvisWorldPos[1] - pelvisParentPos[1],
@@ -4561,7 +4569,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             Dot3(pelvisParentBasis + 6, dp)
         };
         WriteLocalPos(body.joints, g_lowerBody.pelvis, localPelvisPos);
-    } else if (!wroteCalWaist) {
+    } else if (!wroteCalWaist && !holdStandLegs) {
         ReleaseJointPos(body.joints, g_lowerBody.pelvis);
     }
     WriteJointWorldBasisPos(body.joints, g_lowerBody.pelvis, wantPelvis, pelvisWorldPos);
@@ -17305,6 +17313,8 @@ void ArmIk_UntwistTorso()
         s_lastWeaponOrAimUntwistMs = nowMs;
     const bool inAim = g_body.aiming || inWeaponAct || inPickupAct
         || (s_lastWeaponOrAimUntwistMs != 0 && (nowMs - s_lastWeaponOrAimUntwistMs <= 900ull));
+    g_inWeaponActNow.store(inWeaponAct || (s_lastWeaponOrAimUntwistMs != 0 && (nowMs - s_lastWeaponOrAimUntwistMs <= 900ull)),
+        std::memory_order_relaxed);
 
     constexpr float kMaxDuckCm = 95.0f;
     constexpr float kDuckEngageCm = 7.0f;
@@ -17598,9 +17608,10 @@ void ArmIk_UntwistTorso()
         g_currentHipBack = effHipBack;
         g_currentDuckDrop.store(duckDrop * s_lockWeight, std::memory_order_relaxed);
 
-        // Only capture standing reference when fully stationary, NOT aiming or picking up,
+        // Only capture standing reference when fully stationary, NOT aiming, gripping, or picking up,
         // and only if actually at standing height (never capture a crouch or dip!):
-        const bool canCapture = !inAim && !inPickupAct && !s_isLocomoting && (s_stillFrames > 10) && duckDrop < 1.0f;
+        const bool gripHeldNow = XrInput_GripHeld(0) || XrInput_GripHeld(1) || XrInput_IsAimHeld();
+        const bool canCapture = !inAim && !gripHeldNow && !inPickupAct && !s_isLocomoting && (s_stillFrames > 10) && duckDrop < 1.0f;
 
         // Costume swaps (e.g. Chapter 1-1 civilian -> BSAA gear) replace the skeleton
         // with different joint indices. Reset BOTH leg discovery (g_lowerBody.valid)
