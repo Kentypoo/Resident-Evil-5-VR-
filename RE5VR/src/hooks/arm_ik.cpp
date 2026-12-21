@@ -1040,6 +1040,7 @@ bool WorldRot(const unsigned char* joints, int index, float out[9])
 
 std::atomic<bool> g_fbtCalibrating{ false };
 std::atomic<bool> g_fbtActive{ false };
+std::atomic<bool> g_fbtCleanupPending{ false };
 std::atomic<bool> g_fbtSnapPending{ false };
 std::atomic<bool> g_fbtWaitTriggerRelease{ true };
 int g_fbtChestPivot = -1;
@@ -11760,6 +11761,14 @@ void ArmIk_DisableFbt()
     g_fbtActive.store(false, std::memory_order_release);
     g_fbtSnapPending.store(false, std::memory_order_release);
     g_fbtCal = {};
+    g_fbtLivePelvisMs = 0;
+    g_rigidPelvisLiftY = 0.0f;
+    g_prevWrittenRootShiftY = 0.0f;
+    g_currentDuckDrop.store(0.0f, std::memory_order_relaxed);
+    g_smoothDuckDrop = 0.0f;
+    g_currentHipDrop = 0.0f;
+    g_currentHipBack = 0.0f;
+    g_fbtCleanupPending.store(true, std::memory_order_release);
     Log_Printf("FBT: disabled (returned to normal VR body mode)");
 }
 
@@ -18040,6 +18049,38 @@ void ArmIk_UntwistTorso()
         charBasis[6] * cp - charBasis[3] * sp, charBasis[7] * cp - charBasis[4] * sp, charBasis[8] * cp - charBasis[5] * sp
     };
 
+    const bool fbtCleanReset = !fbtMode && !fbtCalib
+        && g_fbtCleanupPending.exchange(false, std::memory_order_acquire);
+    if (fbtCleanReset) {
+        RestoreWrittenLocalPosToBind(g_body.joints, count);
+        ReleaseJointPose(g_body.joints, 0);
+        ReleaseJointPose(g_body.joints, 1);
+        if (chestPivot >= 0 && chestPivot < count) {
+            ReleaseJointPose(g_body.joints, chestPivot);
+            for (int spIdx = s_parent[chestPivot]; spIdx > 1 && spIdx < count; spIdx = s_parent[spIdx])
+                ReleaseJointPose(g_body.joints, spIdx);
+        }
+        const int rClavL = s_parent[g_body.left.shoulder];
+        if (rClavL >= 0 && rClavL < count && rClavL != chestPivot)
+            ReleaseJointPose(g_body.joints, rClavL);
+        const int rClavR = s_parent[g_body.right.shoulder];
+        if (rClavR >= 0 && rClavR < count && rClavR != chestPivot)
+            ReleaseJointPose(g_body.joints, rClavR);
+        if (g_lowerBody.valid) {
+            ReleaseJointPose(g_body.joints, g_lowerBody.pelvis);
+            const ArmIkLeg* clrLegs[2] = { &g_lowerBody.left, &g_lowerBody.right };
+            for (int s = 0; s < 2; ++s) {
+                if (!clrLegs[s]->valid)
+                    continue;
+                ReleaseJointPose(g_body.joints, clrLegs[s]->thigh);
+                ReleaseJointPose(g_body.joints, clrLegs[s]->knee);
+                ReleaseJointPose(g_body.joints, clrLegs[s]->ankle);
+                if (clrLegs[s]->toe >= 0)
+                    ReleaseJointPose(g_body.joints, clrLegs[s]->toe);
+            }
+        }
+    }
+
     float pivotPos[3];
     if (JointWorldPos(g_body.joints, chestPivot, pivotPos)) {
         const float charRight[3] = { rDirX, 0.0f, rDirZ };
@@ -18633,7 +18674,7 @@ void ArmIk_UntwistTorso()
         static bool s_haveStandingWaist = false;
         static unsigned char* s_lastWaistChar = nullptr;
         static unsigned char* s_lastWaistJoints = nullptr;
-        if (g_body.character != s_lastWaistChar || g_body.joints != s_lastWaistJoints) {
+        if (fbtCleanReset || g_body.character != s_lastWaistChar || g_body.joints != s_lastWaistJoints) {
             s_lastWaistChar = g_body.character;
             s_lastWaistJoints = g_body.joints;
             s_haveStandingWaist = false;
@@ -18994,7 +19035,7 @@ void ArmIk_UntwistTorso()
     static bool s_haveStandClav = false;
     static unsigned char* s_lastClavChar = nullptr;
     static unsigned char* s_lastClavJoints = nullptr;
-    if (g_body.character != s_lastClavChar || g_body.joints != s_lastClavJoints) {
+    if (fbtCleanReset || g_body.character != s_lastClavChar || g_body.joints != s_lastClavJoints) {
         s_lastClavChar = g_body.character;
         s_lastClavJoints = g_body.joints;
         s_haveStandClav = false;

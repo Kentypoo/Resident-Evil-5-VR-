@@ -2573,9 +2573,13 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
     if (!fbtActive)
         pivotWorld[1] += duckDropNow;
 
-    if (controller != g_lastRigController || g_resetStandingRig.exchange(false, std::memory_order_acquire)) {
-        g_lastRigController = controller;
-        g_haveStandingRig = false;
+    const bool ctrlChanged = (controller != g_lastRigController);
+    const bool resetReq = g_resetStandingRig.exchange(false, std::memory_order_acquire);
+    if (ctrlChanged || resetReq) {
+        if (ctrlChanged)
+            g_lastRigController = controller;
+        if (ctrlChanged || !fbtActive || !g_haveStandingRig)
+            g_haveStandingRig = false;
         g_lastWeaponOrAimNeckMs = 0;
         s_lastLowOrAttackedMs = 0;
         s_lastDuckMs = 0;
@@ -2624,7 +2628,15 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         g_haveStandingRig = false;
 
     if (!g_haveStandingRig) {
-        if (settledUpright && !fbtActive) {
+        if (fbtActive) {
+            const float fallbackY = (g_standingRigNeck[1] >= 125.0f && g_standingRigNeck[1] <= 178.0f)
+                ? g_standingRigNeck[1]
+                : 155.0f;
+            rigNow[1] = fallbackY;
+            RigToWorld(controller, kOffNormalTransform, rigNow, pivotWorld);
+            return;
+        }
+        if (settledUpright) {
             std::memcpy(g_standingRigNeck, rigNow, sizeof(g_standingRigNeck));
             g_haveStandingRig = true;
         }

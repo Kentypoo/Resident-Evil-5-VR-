@@ -1699,13 +1699,23 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 std::memcpy(s_lastHead, headMeters, sizeof(s_lastHead));
                 s_haveLastHead = true;
             }
-            if (!g_leanReferenceSet && poseMeansSomething && s_stirred > 0.01f) {
+            const bool stageNow = VRBridge_IsStageSpace();
+            if (!g_leanReferenceSet && poseMeansSomething && s_stirred > 0.01f
+                && (!stageNow || headMeters[1] >= 0.85f)) {
                 std::memcpy(g_leanReference, headMeters, sizeof(g_leanReference));
                 g_leanRefHeadFwd[0] = hx;
                 g_leanRefHeadFwd[1] = hz;
                 g_leanReferenceSet = true;
                 Log_Printf("Lean: taking your standing height from here - the headset has moved, so somebody "
                            "is wearing it (ref head forward: %.2f, %.2f)", hx, hz);
+            }
+            if (g_leanReferenceSet && stageNow && g_leanReference[1] < 0.85f
+                && headMeters[1] >= 1.10f && poseMeansSomething) {
+                std::memcpy(g_leanReference, headMeters, sizeof(g_leanReference));
+                g_leanRefHeadFwd[0] = hx;
+                g_leanRefHeadFwd[1] = hz;
+                g_resetFloorAlign.store(true, std::memory_order_release);
+                Log_Printf("Lean: re-anchored standing reference from low wake pose (new Y=%.3f m)", headMeters[1]);
             }
             const bool tpMode = !CameraRigHook_IsEnabled();
             static bool s_wasTpMode = false;
@@ -1790,6 +1800,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 if (leftEye) {
                     if (g_resetFloorAlign.exchange(false, std::memory_order_acquire)) {
                         s_everStoodInStage = false;
+                        s_haveCharStandingEye = false;
                         s_cachedFloorAlignCm = 0.0f;
                     }
                     if (VRBridge_IsStageSpace()) {
@@ -1798,9 +1809,10 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                         float pPos[3] = {};
                         const bool tpModeNow = !CameraRigHook_IsEnabled();
                         const bool fbtCalibNowCheck = ArmIk_IsFbtCalibrating();
+                        const bool fbtActiveNowCheck = ArmIk_IsFbtActive();
                         const bool tpActCheck = CameraRigHook_IsCurrentPlayerInThirdPersonAction() || tpModeNow;
                         if (s_everStoodInStage && haveBodyEye && !tpModeNow && !tpActCheck && !inCutscene
-                            && CameraRigHook_GetPlayerWorldPos(pPos)) {
+                            && !fbtActiveNowCheck && CameraRigHook_GetPlayerWorldPos(pPos)) {
                             const float eyeAboveFloor = bodyEye[1] - pPos[1];
                             if (eyeAboveFloor >= 130.0f && eyeAboveFloor <= 210.0f) {
                                 if (!s_haveCharStandingEye) {
