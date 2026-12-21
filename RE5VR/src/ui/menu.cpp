@@ -1460,10 +1460,19 @@ void RenderToBackbuffer(IDirect3DDevice9* dev, const Layout& L)
             dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
             dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
             dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+            dev->SetRenderState(D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD);
             dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
             dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+            dev->SetRenderState(D3DRS_TWOSIDEDSTENCILMODE, FALSE);
             dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
             dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+            dev->SetRenderState(D3DRS_VERTEXBLEND, D3DVBF_DISABLE);
+            dev->SetRenderState(D3DRS_INDEXEDVERTEXBLENDENABLE, FALSE);
+            dev->SetRenderState(D3DRS_POINTSPRITEENABLE, FALSE);
+            dev->SetRenderState(D3DRS_DEPTHBIAS, 0);
+            dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, 0);
+            dev->SetRenderState(D3DRS_MULTISAMPLEANTIALIAS, FALSE);
             dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
             dev->SetRenderState(D3DRS_COLORWRITEENABLE,
                 D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE
@@ -1472,6 +1481,8 @@ void RenderToBackbuffer(IDirect3DDevice9* dev, const Layout& L)
             dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
             dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
             dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+            dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+            dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
             dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
             dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
             dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
@@ -1479,6 +1490,12 @@ void RenderToBackbuffer(IDirect3DDevice9* dev, const Layout& L)
             dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
             dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
             dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+            for (DWORD s = 1; s < 4; ++s) {
+                dev->SetTexture(s, nullptr);
+                dev->SetStreamSource(s, nullptr, 0, 0);
+            }
+            dev->SetStreamSourceFreq(0, 1);
+            dev->SetStreamSourceFreq(1, 1);
 
             const float fullW = L.bbW;
             const float fullH = L.bbH;
