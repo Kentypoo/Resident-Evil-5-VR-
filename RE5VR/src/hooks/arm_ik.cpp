@@ -1128,6 +1128,7 @@ struct FbtCalibration {
 };
 FbtCalibration g_fbtCal = {};
 float g_fbtLivePelvisPos[3] = {};
+float g_fbtLiveRawPelvisY = 0.0f;
 float g_fbtLivePelvisRot[9] = { 1,0,0, 0,1,0, 0,0,1 };
 ULONGLONG g_fbtLivePelvisMs = 0;
 
@@ -1285,78 +1286,178 @@ bool FbtGetLiveTrackerWorld(XrTrackerRole role, const float frame[9], const floa
 {
     if (outHaveRot)
         *outHaveRot = false;
+
+    float rawPos[3] = {};
+    float rawRot[9] = { 1,0,0, 0,1,0, 0,0,1 };
+    bool haveRaw = false;
+    bool hasRot = false;
+
     XrHandPose tp = {};
     if (XrInput_GetTrackerPose(role, tp)) {
-        FbtTransformPoint(tp.posMeters, headXr, frame, cosY, sinY, right, up, forward, eyeAnchor, upm, outPosW);
+        std::memcpy(rawPos, tp.posMeters, sizeof(rawPos));
         const float rSq = tp.rot[0] * tp.rot[0] + tp.rot[1] * tp.rot[1] + tp.rot[2] * tp.rot[2];
         if (rSq > 0.5f) {
-            FbtTransformRot(tp.rot, frame, cosY, sinY, right, up, forward, outRotW);
-            if (outHaveRot)
-                *outHaveRot = true;
-        } else {
-            const float ident[9] = { 1,0,0, 0,1,0, 0,0,1 };
-            std::memcpy(outRotW, ident, sizeof(ident));
+            std::memcpy(rawRot, tp.rot, sizeof(rawRot));
+            hasRot = true;
         }
-        return true;
-    }
-    XRBridgeUpperBodyPose ub = {};
-    if (VRBridge_GetUpperBodyPose(ub) && ub.active && ub.hardwareTracked) {
-        const float* pM = nullptr;
-        const float* rM = nullptr;
-        bool hasP = false, hasR = false;
-        switch (role) {
-        case kTrackerWaist:
-            hasP = ub.haveHips; pM = ub.hipsMeters;
-            hasR = ub.haveHipsRot; rM = ub.hipsRot;
-            break;
-        case kTrackerChest:
-            hasP = ub.haveChest; pM = ub.chestMeters;
-            break;
-        case kTrackerLeftShoulder:
-            hasP = ub.haveShoulder[0]; pM = ub.shoulderMeters[0];
-            break;
-        case kTrackerRightShoulder:
-            hasP = ub.haveShoulder[1]; pM = ub.shoulderMeters[1];
-            break;
-        case kTrackerLeftElbow:
-            hasP = ub.haveHardwareElbow[0]; pM = ub.elbowMeters[0];
-            break;
-        case kTrackerRightElbow:
-            hasP = ub.haveHardwareElbow[1]; pM = ub.elbowMeters[1];
-            break;
-        case kTrackerLeftFoot:
-            hasP = ub.haveFoot[0]; pM = ub.footMeters[0];
-            rM = ub.footRot[0];
-            hasR = (rM[0] * rM[0] + rM[1] * rM[1] + rM[2] * rM[2]) > 0.5f;
-            break;
-        case kTrackerRightFoot:
-            hasP = ub.haveFoot[1]; pM = ub.footMeters[1];
-            rM = ub.footRot[1];
-            hasR = (rM[0] * rM[0] + rM[1] * rM[1] + rM[2] * rM[2]) > 0.5f;
-            break;
-        case kTrackerLeftKnee:
-            hasP = ub.haveKnee[0]; pM = ub.kneeMeters[0];
-            break;
-        case kTrackerRightKnee:
-            hasP = ub.haveKnee[1]; pM = ub.kneeMeters[1];
-            break;
-        default:
-            break;
-        }
-        if (hasP && pM) {
-            FbtTransformPoint(pM, headXr, frame, cosY, sinY, right, up, forward, eyeAnchor, upm, outPosW);
-            if (hasR && rM) {
-                FbtTransformRot(rM, frame, cosY, sinY, right, up, forward, outRotW);
-                if (outHaveRot)
-                    *outHaveRot = true;
-            } else {
-                const float ident[9] = { 1,0,0, 0,1,0, 0,0,1 };
-                std::memcpy(outRotW, ident, sizeof(ident));
+        haveRaw = true;
+    } else {
+        XRBridgeUpperBodyPose ub = {};
+        if (VRBridge_GetUpperBodyPose(ub) && ub.active && ub.hardwareTracked) {
+            const float* pM = nullptr;
+            const float* rM = nullptr;
+            bool hasP = false, hasR = false;
+            switch (role) {
+            case kTrackerWaist:
+                hasP = ub.haveHips; pM = ub.hipsMeters;
+                hasR = ub.haveHipsRot; rM = ub.hipsRot;
+                break;
+            case kTrackerChest:
+                hasP = ub.haveChest; pM = ub.chestMeters;
+                break;
+            case kTrackerLeftShoulder:
+                hasP = ub.haveShoulder[0]; pM = ub.shoulderMeters[0];
+                break;
+            case kTrackerRightShoulder:
+                hasP = ub.haveShoulder[1]; pM = ub.shoulderMeters[1];
+                break;
+            case kTrackerLeftElbow:
+                hasP = ub.haveHardwareElbow[0]; pM = ub.elbowMeters[0];
+                break;
+            case kTrackerRightElbow:
+                hasP = ub.haveHardwareElbow[1]; pM = ub.elbowMeters[1];
+                break;
+            case kTrackerLeftFoot:
+                hasP = ub.haveFoot[0]; pM = ub.footMeters[0];
+                rM = ub.footRot[0];
+                hasR = (rM[0] * rM[0] + rM[1] * rM[1] + rM[2] * rM[2]) > 0.5f;
+                break;
+            case kTrackerRightFoot:
+                hasP = ub.haveFoot[1]; pM = ub.footMeters[1];
+                rM = ub.footRot[1];
+                hasR = (rM[0] * rM[0] + rM[1] * rM[1] + rM[2] * rM[2]) > 0.5f;
+                break;
+            case kTrackerLeftKnee:
+                hasP = ub.haveKnee[0]; pM = ub.kneeMeters[0];
+                break;
+            case kTrackerRightKnee:
+                hasP = ub.haveKnee[1]; pM = ub.kneeMeters[1];
+                break;
+            default:
+                break;
             }
-            return true;
+            if (hasP && pM) {
+                std::memcpy(rawPos, pM, sizeof(rawPos));
+                if (hasR && rM) {
+                    std::memcpy(rawRot, rM, sizeof(rawRot));
+                    hasRot = true;
+                }
+                haveRaw = true;
+            }
         }
     }
-    return false;
+    if (!haveRaw)
+        return false;
+
+    const float* usePos = rawPos;
+    const float* useRot = rawRot;
+    const int rIdx = static_cast<int>(role);
+    struct FbtTrackerSmoothState {
+        bool init = false;
+        ULONGLONG lastMs = 0;
+        float pos[3] = {};
+        float rot[9] = { 1,0,0, 0,1,0, 0,0,1 };
+    };
+    static FbtTrackerSmoothState s_fbtSmooth[kTrackerRoleCount] = {};
+
+    if (rIdx >= 0 && rIdx < kTrackerRoleCount) {
+        FbtTrackerSmoothState& st = s_fbtSmooth[rIdx];
+        if (g_fbtCalibrating.load(std::memory_order_relaxed)) {
+            st.init = false;
+        } else {
+            const ULONGLONG nowMs = GetTickCount64();
+            if (!st.init || nowMs < st.lastMs || (nowMs - st.lastMs) > 250ull) {
+                std::memcpy(st.pos, rawPos, sizeof(st.pos));
+                std::memcpy(st.rot, rawRot, sizeof(st.rot));
+                st.lastMs = nowMs;
+                st.init = true;
+            } else if (nowMs > st.lastMs) {
+                const float dt = std::clamp(static_cast<float>(nowMs - st.lastMs) * 0.001f, 0.002f, 0.050f);
+                const float dPos[3] = {
+                    rawPos[0] - st.pos[0],
+                    rawPos[1] - st.pos[1],
+                    rawPos[2] - st.pos[2]
+                };
+                const float stepM = Length3(dPos);
+                if (stepM > 0.45f) {
+                    std::memcpy(st.pos, rawPos, sizeof(st.pos));
+                } else {
+                    const float speedMps = stepM / dt;
+                    const float fcPos = 7.0f + std::clamp(speedMps * 14.0f, 0.0f, 22.0f);
+                    const float alphaPos = 1.0f - std::exp(-6.2831853f * fcPos * dt);
+                    for (int k = 0; k < 3; ++k)
+                        st.pos[k] += dPos[k] * alphaPos;
+                }
+                if (hasRot) {
+                    const float tr = Dot3(st.rot, rawRot) + Dot3(st.rot + 3, rawRot + 3) + Dot3(st.rot + 6, rawRot + 6);
+                    const float angRad = std::acos(std::clamp((tr - 1.0f) * 0.5f, -1.0f, 1.0f));
+                    if (angRad > 1.8f) {
+                        std::memcpy(st.rot, rawRot, sizeof(st.rot));
+                    } else {
+                        const float fcRot = 8.0f + std::clamp((angRad / dt) * 4.0f, 0.0f, 20.0f);
+                        const float alphaRot = 1.0f - std::exp(-6.2831853f * fcRot * dt);
+                        float b[9] = {};
+                        for (int k = 0; k < 9; ++k)
+                            b[k] = st.rot[k] + (rawRot[k] - st.rot[k]) * alphaRot;
+                        float x[3] = { b[0], b[1], b[2] };
+                        float y[3] = { b[3], b[4], b[5] };
+                        const float zRef[3] = { b[6], b[7], b[8] };
+                        bool ok = Normalise3(x);
+                        if (ok) {
+                            const float yx = Dot3(y, x);
+                            for (int k = 0; k < 3; ++k)
+                                y[k] -= x[k] * yx;
+                            ok = Normalise3(y);
+                        }
+                        if (ok) {
+                            float z[3] = {};
+                            Cross3(x, y, z);
+                            ok = Normalise3(z);
+                            if (ok) {
+                                if (Dot3(z, zRef) < 0.0f) {
+                                    z[0] = -z[0];
+                                    z[1] = -z[1];
+                                    z[2] = -z[2];
+                                }
+                                std::memcpy(st.rot, x, sizeof(x));
+                                std::memcpy(st.rot + 3, y, sizeof(y));
+                                std::memcpy(st.rot + 6, z, sizeof(z));
+                            }
+                        }
+                        if (!ok)
+                            std::memcpy(st.rot, rawRot, sizeof(st.rot));
+                    }
+                } else {
+                    const float ident[9] = { 1,0,0, 0,1,0, 0,0,1 };
+                    std::memcpy(st.rot, ident, sizeof(st.rot));
+                }
+                st.lastMs = nowMs;
+            }
+            usePos = st.pos;
+            useRot = st.rot;
+        }
+    }
+
+    FbtTransformPoint(usePos, headXr, frame, cosY, sinY, right, up, forward, eyeAnchor, upm, outPosW);
+    if (hasRot) {
+        FbtTransformRot(useRot, frame, cosY, sinY, right, up, forward, outRotW);
+        if (outHaveRot)
+            *outHaveRot = true;
+    } else {
+        const float ident[9] = { 1,0,0, 0,1,0, 0,0,1 };
+        std::memcpy(outRotW, ident, sizeof(ident));
+    }
+    return true;
 }
 
 // Once, on a joint whose local rotation, own world and parent's world are all
@@ -4786,6 +4887,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                 pelvisWorldPos[0] = charPos[0] + dx * sc;
                 pelvisWorldPos[2] = charPos[2] + dz * sc;
             }
+            g_fbtLiveRawPelvisY = pelvisWorldPos[1];
             pelvisWorldPos[1] = std::clamp(pelvisWorldPos[1] + g_rigidPelvisLiftY, charPos[1] + 22.0f, charPos[1] + 150.0f);
             if (haveWRot)
                 FbtApplyBoneCalibRot(g_fbtCal.waist, wRotW, wantPelvis);
@@ -4986,24 +5088,42 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
 
         float horizPole[3] = { basePole[0], basePole[1], basePole[2] };
         if (haveFbtAnkleRot && g_fbtCal.haveFootAxes[side]) {
-            // Project calibrated toe-forward strictly onto the horizontal plane and clamp yaw within +-55 deg
-            // of body forward. When pitching toes nearly straight up/down, fade foot-yaw influence to 0 so
-            // the knee stays pointing forward instead of snapping inward.
-            const float tFwd = Dot3(toeFwdW, forward);
-            const float tRgt = Dot3(toeFwdW, right);
+            // Measure foot yaw relative to the live FBT pelvis horizontal heading (NOT lagging
+            // capsule forward or Capcom's asymmetric idle stance), with 100% symmetric outward/
+            // inward anatomical limits and no 87-degree tFwd cutoff cliff.
+            float poleRefFwd[3] = { forward[0], 0.0f, forward[2] };
+            if (wroteCalWaist) {
+                float pFwd[3] = { wantPelvis[6], 0.0f, wantPelvis[8] };
+                if (Normalise3(pFwd))
+                    std::memcpy(poleRefFwd, pFwd, sizeof(poleRefFwd));
+            } else {
+                Normalise3(poleRefFwd);
+            }
+            const float poleRefRight[3] = { -poleRefFwd[2], 0.0f, poleRefFwd[0] };
+            const float fbtBasePole[3] = { poleRefFwd[0], poleRefFwd[1], poleRefFwd[2] };
+
+            const float tFwd = Dot3(toeFwdW, poleRefFwd);
+            const float tRgt = Dot3(toeFwdW, poleRefRight);
             const float horizLen = std::sqrt(tFwd * tFwd + tRgt * tRgt);
-            const float yawWeight = std::clamp((horizLen - 0.30f) / 0.35f, 0.0f, 1.0f) * 0.55f;
-            if (yawWeight > 0.01f && tFwd > 0.05f) {
-                const float clampedFootYaw = std::clamp(std::atan2(tRgt, tFwd), -0.96f, 0.96f);
+            const float rawFootYaw = std::atan2(tRgt, tFwd);
+            const float minYaw = (side == 0) ? -1.65f : -0.78f;
+            const float maxYaw = (side == 0) ? 0.78f : 1.65f;
+            const float clampedFootYaw = std::clamp(rawFootYaw, minYaw, maxYaw);
+            const float pitchFade = std::clamp((horizLen - 0.25f) / 0.30f, 0.0f, 1.0f);
+            const float backFade = 1.0f - std::clamp((std::fabs(rawFootYaw) - 1.95f) / 0.45f, 0.0f, 1.0f);
+            const float yawWeight = pitchFade * backFade * 0.92f;
+            if (yawWeight > 0.01f) {
                 const float fc = std::cos(clampedFootYaw), fs = std::sin(clampedFootYaw);
                 float footPole[3] = {};
                 for (int i = 0; i < 3; ++i)
-                    footPole[i] = forward[i] * fc + right[i] * (fs + sideOutward * 0.08f);
+                    footPole[i] = poleRefFwd[i] * fc + poleRefRight[i] * fs;
                 Normalise3(footPole);
                 for (int i = 0; i < 3; ++i)
-                    horizPole[i] = basePole[i] * (1.0f - yawWeight) + footPole[i] * yawWeight;
+                    horizPole[i] = fbtBasePole[i] * (1.0f - yawWeight) + footPole[i] * yawWeight;
                 if (!Normalise3(horizPole))
-                    std::memcpy(horizPole, basePole, sizeof(horizPole));
+                    std::memcpy(horizPole, fbtBasePole, sizeof(horizPole));
+            } else {
+                std::memcpy(horizPole, fbtBasePole, sizeof(horizPole));
             }
         }
 
@@ -17668,7 +17788,7 @@ void ArmIk_UntwistTorso()
     g_smoothDuckDrop += (targetDuck - g_smoothDuckDrop) * 0.38f;
     if (!g_duckEngaged && g_smoothDuckDrop < 0.05f)
         g_smoothDuckDrop = 0.0f;
-    const float rawDuckDrop = fbtCalib ? 0.0f : g_smoothDuckDrop;
+    const float rawDuckDrop = (fbtCalib || fbtMode) ? 0.0f : g_smoothDuckDrop;
     float hipBack = fbtCalib ? 0.0f : (std::min)(rawDuckDrop * 0.25f, 22.0f);
     float torsoPitchRad = fbtCalib ? 0.0f : std::asin(std::clamp(hipBack / 42.0f, 0.0f, 0.55f));
     const float spineDrop = 41.0f * (1.0f - std::cos(torsoPitchRad));
@@ -18323,7 +18443,6 @@ void ArmIk_UntwistTorso()
                 std::memcpy(waistBasis, chestWantBasis, sizeof(waistBasis));
                 if (useFbtPelvis) {
                     std::memcpy(lockedWaistPos, g_fbtLivePelvisPos, sizeof(lockedWaistPos));
-                    lockedWaistPos[1] += g_rigidPelvisLiftY;
                     std::memcpy(waistBasis, g_fbtLivePelvisRot, sizeof(waistBasis));
                 } else {
                     for (int k = 0; k < 3; ++k) {
@@ -18552,10 +18671,9 @@ void ArmIk_UntwistTorso()
                 // AND shift the pelvis/lower body to keep exact anatomical torsoLen (no long/short torso!).
                 for (int k = 0; k < 3; ++k)
                     lockedPivot[k] = fbtNeckTargetW[k] - chestUp[k] * fbtNeckToChestLen;
-                if (haveActiveWaistPos) {
+                if (haveActiveWaistPos && useFbtPelvis) {
                     const float rigidWaistY = lockedPivot[1] - chestUp[1] * torsoLen;
-                    const float rawPelvisY = activeWaistPos[1] - g_rigidPelvisLiftY;
-                    nextRigidPelvisLiftY = std::clamp(rigidWaistY - rawPelvisY, -20.0f, 30.0f);
+                    nextRigidPelvisLiftY = std::clamp(rigidWaistY - g_fbtLiveRawPelvisY, -5.0f, 5.0f);
                 }
             } else if (useFbtPelvis && haveActiveWaistPos) {
                 for (int k = 0; k < 3; ++k)

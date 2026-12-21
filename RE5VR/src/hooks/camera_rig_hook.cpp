@@ -2566,10 +2566,12 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         return;
     }
 
+    const bool fbtActive = ArmIk_IsFbtActive();
     const float duckDropNow = ArmIk_GetCurrentDuckDrop();
     if (duckDropNow > 0.05f)
         s_lastDuckMs = now;
-    pivotWorld[1] += duckDropNow;
+    if (!fbtActive)
+        pivotWorld[1] += duckDropNow;
 
     if (controller != g_lastRigController || g_resetStandingRig.exchange(false, std::memory_order_acquire)) {
         g_lastRigController = controller;
@@ -2622,7 +2624,7 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         g_haveStandingRig = false;
 
     if (!g_haveStandingRig) {
-        if (settledUpright) {
+        if (settledUpright && !fbtActive) {
             std::memcpy(g_standingRigNeck, rigNow, sizeof(g_standingRigNeck));
             g_haveStandingRig = true;
         }
@@ -2650,7 +2652,7 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         } else {
             s_stillWaitSinceMs = 0;
         }
-        if (settledUpright) {
+        if (settledUpright && !fbtActive) {
             if (stillWait && s_stillWaitSinceMs != 0 && (now - s_stillWaitSinceMs) >= 350ull
                 && std::fabs(rigNow[1] - g_standingRigNeck[1]) > 2.0f) {
                 g_standingRigNeck[1] += (rigNow[1] - g_standingRigNeck[1]) * 0.10f;
