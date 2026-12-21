@@ -17586,11 +17586,30 @@ void ArmIk_UntwistTorso()
         } else {
             s_stillFrames++;
             s_movingFrames = 0;
-            if (s_stillFrames >= 12)
+            if (s_stillFrames >= 18)
                 s_isLocomoting = false;
         }
         g_lowerBodyLocomoting = s_isLocomoting;
         g_lowerBodyMoveDist = moveDist;
+
+        // Virtual ground Y filter: ignores tiny <2 cm terrain bumps, smoothly glides slopes/steps,
+        // and snaps instantaneously on drops/teleports >25 cm so the torso never bounces over rocks/planks.
+        static float s_smoothFloorY = 0.0f;
+        static bool s_haveSmoothFloorY = false;
+        static unsigned char* s_lastFloorChar = nullptr;
+        if (g_body.character != s_lastFloorChar || !s_haveSmoothFloorY
+            || std::fabs(charPos[1] - s_smoothFloorY) > 25.0f) {
+            s_lastFloorChar = g_body.character;
+            s_smoothFloorY = charPos[1];
+            s_haveSmoothFloorY = true;
+        } else {
+            const float dyFloor = charPos[1] - s_smoothFloorY;
+            if (std::fabs(dyFloor) > 2.0f) {
+                const float targetY = charPos[1] - (dyFloor > 0.0f ? 2.0f : -2.0f);
+                s_smoothFloorY += (targetY - s_smoothFloorY) * 0.18f;
+            }
+        }
+        const float torsoCharPos[3] = { charPos[0], s_smoothFloorY, charPos[2] };
 
         // In FBT mode or during FBT T-pose calibration, keep 100% locked upright/tracked pose with zero 1P animation bleed.
         static float s_lockWeight = 0.0f;
@@ -17795,7 +17814,7 @@ void ArmIk_UntwistTorso()
                     std::memcpy(waistBasis, g_fbtLivePelvisRot, sizeof(waistBasis));
                 } else {
                     for (int k = 0; k < 3; ++k) {
-                        lockedWaistPos[k] = charPos[k]
+                        lockedWaistPos[k] = torsoCharPos[k]
                             + charRight[k] * s_standingWaistLocal[0]
                             + charUp[k] * (s_standingWaistLocal[1] + vrWaistLiftCm - hipDrop)
                             + charForward[k] * (s_standingWaistLocal[2] - hipBack);
@@ -17943,14 +17962,31 @@ void ArmIk_UntwistTorso()
                 }
                 std::memcpy(prevBasis, spBasis, sizeof(prevBasis));
             }
-        } else {
+        } else if (spineChainLen > 0) {
+            // Distribute rotation smoothly from the ACTUAL current pelvis orientation up to chestWantBasis
+            // instead of writing identity to every spine bone (which turned the torso into a stiff board
+            // that amplified every hip tilt into upper-body bouncing while walking/moving over bumps).
+            float pelvisCurW[9];
+            if (!WorldRot(g_body.joints, 1, pelvisCurW))
+                std::memcpy(pelvisCurW, chestWantBasis, sizeof(pelvisCurW));
+            float waistT[9], relSpine[9], spAxis[3] = {};
+            float spAngle = 0.0f;
+            Transpose3(pelvisCurW, waistT);
+            Mul3(waistT, chestWantBasis, relSpine);
+            HeadExtractAxisAngle(relSpine, spAxis, &spAngle);
+            float prevBasis[9];
+            std::memcpy(prevBasis, pelvisCurW, sizeof(prevBasis));
             for (int si = 0; si < spineChainLen; ++si) {
                 const int spIdx = spineChain[si];
+                const float frac = static_cast<float>(si + 1) / static_cast<float>(spineChainLen + 1);
+                float rFrac[9], spBasis[9];
+                HeadFromAxisAngle(spAxis, spAngle * frac, rFrac);
+                Mul3(pelvisCurW, rFrac, spBasis);
                 float spM[16];
                 if (TryRead(spM, g_body.joints + spIdx * kJointStride + kOffJointWorldMatrix, sizeof(spM))) {
-                    spM[0] = chestWantBasis[0]; spM[1] = chestWantBasis[1]; spM[2] = chestWantBasis[2];
-                    spM[4] = chestWantBasis[3]; spM[5] = chestWantBasis[4]; spM[6] = chestWantBasis[5];
-                    spM[8] = chestWantBasis[6]; spM[9] = chestWantBasis[7]; spM[10] = chestWantBasis[8];
+                    spM[0] = spBasis[0]; spM[1] = spBasis[1]; spM[2] = spBasis[2];
+                    spM[4] = spBasis[3]; spM[5] = spBasis[4]; spM[6] = spBasis[5];
+                    spM[8] = spBasis[6]; spM[9] = spBasis[7]; spM[10] = spBasis[8];
                     TryWrite(g_body.joints + spIdx * kJointStride + kOffJointWorldMatrix, spM, sizeof(spM));
                 }
                 if (settings.armIkWriteLocal) {
@@ -17958,10 +17994,11 @@ void ArmIk_UntwistTorso()
                     unsigned char* const prevSolvingJoints = g_solvingJoints;
                     g_solvingBody = kPlayerBody;
                     g_solvingJoints = g_body.joints;
-                    WriteLocalRotation(g_body.joints, spIdx, chestWantBasis, chestWantBasis);
+                    WriteLocalRotation(g_body.joints, spIdx, spBasis, prevBasis);
                     g_solvingBody = prevSolvingBody;
                     g_solvingJoints = prevSolvingJoints;
                 }
+                std::memcpy(prevBasis, spBasis, sizeof(prevBasis));
             }
         }
 
@@ -18005,7 +18042,7 @@ void ArmIk_UntwistTorso()
                     lockedPivot[k] = activeWaistPos[k] + chestUp[k] * torsoLen;
             } else if (s_haveStandingWaist && torsoLen > 10.0f && torsoLen < 80.0f) {
                 for (int k = 0; k < 3; ++k) {
-                    lockedPivot[k] = charPos[k]
+                    lockedPivot[k] = torsoCharPos[k]
                         + charRight[k] * s_standingWaistLocal[0]
                         + charUp[k] * (s_standingWaistLocal[1] + vrWaistLiftCm - hipDrop)
                         + charForward[k] * (s_standingWaistLocal[2] - hipBack)
@@ -18013,7 +18050,7 @@ void ArmIk_UntwistTorso()
                 }
             } else {
                 for (int k = 0; k < 3; ++k) {
-                    lockedPivot[k] = charPos[k]
+                    lockedPivot[k] = torsoCharPos[k]
                         + charRight[k] * s_standingChestRel[0]
                         + charUp[k] * (s_standingChestRel[1] + vrWaistLiftCm + vrChestExtraLiftCm - duckDrop)
                         + charForward[k] * s_standingChestRel[2];
