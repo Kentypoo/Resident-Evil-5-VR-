@@ -8175,20 +8175,24 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         // side (T-pose), or hanging down — matching human elbow flexion and keeping shoulder roll
         // continuous (near-zero twist parallel transport) when lowering arms from T-pose to sides.
         float palmDown = 0.0f;
+        float palmIn = 0.0f;
         if (!remote && g_haveCtrl[slot]) {
             const float palmDot = Dot3(g_ctrlWorld[slot], up) * outward;
-            palmDown = std::clamp((palmDot - 0.15f) / 0.75f, 0.0f, 1.0f);
+            palmDown = std::clamp((palmDot - 0.35f) / 0.55f, 0.0f, 1.0f);
+            const float palmInDot = Dot3(g_ctrlWorld[slot], right);
+            palmIn = std::clamp((palmInDot - 0.30f) / 0.55f, 0.0f, 1.0f);
         }
         const float chestHeight = std::clamp((handLocalY + 0.55f) / 0.20f, 0.0f, 1.0f);
         const float flare = palmDown * chestHeight;
         float poleDown = (std::max)(0.12f, 1.0f - 0.88f * flare);
-        float poleOut = 0.35f + 0.85f * flare;
+        float poleOut = (0.30f + 0.85f * flare) * (1.0f - 0.85f * palmIn);
         float poleFwd = -(0.25f + 0.20f * flare);
 
         // Arms hanging downward by sides: elbow hinge points backward & slightly outward
-        // (perpendicular to the hanging arm, zero collinearity, natural bicep-curl hinge).
+        // (tucked closer in when palms face each other).
+        const float downOut = 0.25f * (1.0f - 0.80f * palmIn);
         poleDown *= (1.0f - armDown);
-        poleOut = poleOut * (1.0f - armDown) + 0.25f * armDown;
+        poleOut = poleOut * (1.0f - armDown) + downOut * armDown;
         poleFwd = poleFwd * (1.0f - armDown) + (-0.97f) * armDown;
 
         // Arms extended straight out to sides (T-pose): elbow points backward & slightly down
@@ -8198,13 +8202,15 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         poleFwd = poleFwd * (1.0f - armOut) + (-0.97f) * armOut;
 
         // Arms raised overhead or reaching behind the head: sweep smoothly through downward into
-        // outward-and-forward so elbows NEVER point backward behind the head and never hit the
-        // overhead vertical collinearity singularity.
+        // forward (and tucked in when palms face each other, or outward when palms face forward/back)
+        // so elbows NEVER point backward behind the head and never chicken-wing when palms point in.
         const float midRaiseArc = (1.0f - std::fabs(2.0f * behindOrUp - 1.0f))
             * std::clamp((upDot - 0.05f) / 0.25f, 0.0f, 1.0f);
+        const float ohOut = 0.85f * (1.0f - 0.85f * palmIn);
+        const float ohFwd = 0.65f + 0.30f * palmIn;
         poleDown = poleDown * (1.0f - behindOrUp) + 0.45f * midRaiseArc;
-        poleOut = poleOut * (1.0f - behindOrUp) + 0.85f * behindOrUp;
-        poleFwd = poleFwd * (1.0f - behindOrUp) + 0.65f * behindOrUp;
+        poleOut = poleOut * (1.0f - behindOrUp) + ohOut * behindOrUp;
+        poleFwd = poleFwd * (1.0f - behindOrUp) + ohFwd * behindOrUp;
 
         float pole[3];
         if (!remote && g_fbtCalibrating.load(std::memory_order_relaxed)) {
@@ -8255,7 +8261,7 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                         * (1.0f - std::clamp((std::fabs(fwdDot) - 0.85f) / 0.13f, 0.0f, 1.0f));
                     for (int i = 0; i < 3; ++i) {
                         perpPole[i] += forward[i] * ((-pFwd + 0.25f) * noBackW)
-                            + right[i] * (outward * 0.45f * noBackW);
+                            + right[i] * (outward * 0.45f * (1.0f - 0.80f * palmIn) * noBackW);
                     }
                     const float reAlong = Dot3(perpPole, armVec);
                     for (int i = 0; i < 3; ++i)
