@@ -4433,6 +4433,20 @@ bool StereoTest_GetEyeShiftWorld(float out[3])
     return true;
 }
 
+bool StereoTest_GetStageStandingEyeCm(float* outCm)
+{
+    if (!outCm || !g_headPositionTracking || !VRBridge_IsStageSpace())
+        return false;
+    AcquireSRWLockShared(&s_leanLock);
+    const bool ok = g_leanReferenceSet && g_leanReference[1] >= 1.20f;
+    const float refY = g_leanReference[1];
+    ReleaseSRWLockShared(&s_leanLock);
+    if (!ok)
+        return false;
+    *outCm = refY * (100.0f * g_leanScale);
+    return true;
+}
+
 
 
 

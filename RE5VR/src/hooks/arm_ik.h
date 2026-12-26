@@ -202,6 +202,11 @@ unsigned long long ArmIk_GetPlayerSkeletonBuildGen();
 // ducking moves the rendered VR eye 1:1 instead of double-dropping.
 float ArmIk_GetCurrentDuckDrop();
 
+// Current upward rigid height lift (RE5 units >= 0) applied to Chris's half-body skeleton
+// to match the player's real standing VR eye height. Subtracted in ApplyStandingRigNeckLock
+// so lifting Chris's body never pushes the VR camera upward or creates a feedback loop.
+float ArmIk_GetCurrentBodyHeightLift();
+
 // After the arm is posed each frame: puts the weapon's attach transforms back
 // toward where they sit on the hand between shots, letting only the chosen
 // share of the firing kick through.

@@ -2569,10 +2569,11 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
 
     const bool fbtActive = ArmIk_IsFbtActive();
     const float duckDropNow = ArmIk_GetCurrentDuckDrop();
+    const float bodyLiftNow = ArmIk_GetCurrentBodyHeightLift();
     if (duckDropNow > 0.05f)
         s_lastDuckMs = now;
     if (!fbtActive)
-        pivotWorld[1] += duckDropNow;
+        pivotWorld[1] += duckDropNow - bodyLiftNow;
 
     const bool ctrlChanged = (controller != g_lastRigController);
     const bool resetReq = g_resetStandingRig.exchange(false, std::memory_order_acquire);
