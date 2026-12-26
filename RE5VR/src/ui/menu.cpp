@@ -2381,7 +2381,7 @@ void DrawVrTab(AllSettings& s, bool& changed)
     }
     changed |= ImGui::SliderFloat("World scale", &s.stereo.halfSeparation, 0.5f, 8.0f, "%.2f");
     HelpMarker("Eye separation in game units. Higher makes the world look smaller, lower makes it look bigger. "
-               "2.75 was measured to make Sheva, guns and doors feel life-size.");
+               "3.18 is true 1:1 scale (100 units/m: Sheva ~5'5\", Chris ~6'0\").");
     if (ResetButton("vrview")) {
         s.cam.vrEyeUp = g_defaults.cam.vrEyeUp;
         s.cam.vrEyeAhead = g_defaults.cam.vrEyeAhead;

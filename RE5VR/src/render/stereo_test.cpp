@@ -2219,9 +2219,11 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 dotU = -1.0f;
             const float convergeDeg = std::acos(dotF) * 57.2957795f;
             const float cantDeg = std::acos(dotU) * 57.2957795f;
+            const float checkUpm = g_lastStereoUpm.load(std::memory_order_relaxed);
+            const float sepMm = sep / (checkUpm > 1.0f ? checkUpm : 100.0f) * 1000.0f;
             Log_Printf("EyeCheck: %.2f units apart (%.1f mm), converging %.3f deg, canted %.3f deg, each %.1f "
                        "units off the game camera",
-                sep, sep / 85.8f * 1000.0f, convergeDeg, cantDeg, g_eyeOffThisFrame);
+                sep, sepMm, convergeDeg, cantDeg, g_eyeOffThisFrame);
             // AND THE PROJECTION, WHICH IS WHAT IS LEFT (2026-09-26, user: "64
             // is in fact my IPD").
             //
@@ -4484,6 +4486,14 @@ bool StereoTest_GetStageStandingEyeCm(float* outCm)
         return false;
     *outCm = refY * (g_lastStereoUpm.load(std::memory_order_relaxed) * g_leanScale);
     return true;
+}
+
+float StereoTest_GetUnitsPerMetre()
+{
+    const float upm = g_lastStereoUpm.load(std::memory_order_relaxed);
+    if (!std::isfinite(upm) || upm < 50.0f || upm > 180.0f)
+        return 100.0f;
+    return upm;
 }
 
 
