@@ -2588,7 +2588,7 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         s_stillWaitSinceMs = 0;
     }
 
-    const bool isAiming = CameraRigHook_IsPlayerAiming(controller);
+    const bool isAiming = CameraRigHook_IsPlayerAiming(controller) || XrInput_IsAimHeld();
     char actName[96] = {};
     const bool haveActName = character
         && ReadPlayerActionName(character, actName, sizeof(actName));

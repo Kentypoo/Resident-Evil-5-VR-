@@ -401,6 +401,7 @@ float g_lastClavShare[kArmSlots] = {};
 float g_trackedClavDir[kArmSlots][3] = {};
 bool g_haveTrackedClav[kArmSlots] = {};
 float g_trackedClavWeight[kArmSlots] = {};
+bool g_clavLockedForAim[2] = {};
 float g_clavGlideCm[2][2] = {}; // [side][0=upCm, 1=fwdCm], 0 at rest, dynamic forward/up reach glide
 // The torso untwist is a world-matrix pass that carries the arms with it, so it
 // must run exactly once per frame and BEFORE the arm solve - otherwise it drags
@@ -900,6 +901,7 @@ bool g_haveClampedCharWorldXZ = false;
 bool g_lowerBodyLocomoting = false;
 bool g_roomscaleWalkingNow = false;
 bool g_moveStickActiveNow = false;
+bool g_crouchStickWalkNow = false;
 bool g_stickCoastGraceNow = false;
 float g_roomscaleSpeedCmS = 0.0f;
 float g_roomscaleVelWorldX = 0.0f;
@@ -2964,11 +2966,14 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
     float shoulderBind[4] = {};
     if (haveClavBasis && arm.shoulder >= 0 && arm.shoulder < count
         && TryRead(shoulderBind, joints + arm.shoulder * kJointStride + kOffJointBindOffset, sizeof(shoulderBind))) {
+        const float clavScale = (!g_fbtActive.load(std::memory_order_relaxed) && g_halfBodyScaleReady)
+            ? g_halfBodyHeightScale
+            : 1.0f;
         for (int i = 0; i < 3; ++i) {
             const float wOff = (g_boneInRow != 0)
                 ? (shoulderBind[0] * clavRot[i] + shoulderBind[1] * clavRot[3 + i] + shoulderBind[2] * clavRot[6 + i])
                 : (shoulderBind[0] * clavRot[i * 3] + shoulderBind[1] * clavRot[i * 3 + 1] + shoulderBind[2] * clavRot[i * 3 + 2]);
-            baseShoulder[i] = clavPos[i] + wOff;
+            baseShoulder[i] = clavPos[i] + wOff * clavScale;
         }
     }
     float liveShoulder[3] = { baseShoulder[0], baseShoulder[1], baseShoulder[2] };
@@ -3622,7 +3627,8 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                     // Always unlocked for the player: ArmIk_UntwistTorso strips RE5's aiming/idle
                     // animation from the clavicles earlier in the frame, and SolveArm then drives
                     // them solely from the player's reach, hands, and trackers with zero animation bleed.
-                    if (haveClav && g_boneInRow >= 0) {
+                    const bool clavLockedForAim = (hand >= 0 && hand < 2) && g_clavLockedForAim[hand];
+                    if (haveClav && !clavLockedForAim && g_boneInRow >= 0) {
                         const int rootJoint = RootJoint(parents, count, arm.shoulder);
                         float bindDir[3];
                         float clavPos[3];
@@ -4848,9 +4854,9 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     // - Stationary aiming/knife/grip: centered upright standing legs (no crouched aim drop).
     // - Full-body tracking (FBT): 100% pure trackers with zero procedural overrides.
     const float bodyLift = g_currentBodyHeightLift.load(std::memory_order_relaxed);
-    const bool stickWalking = g_moveStickActiveNow;
+    const bool stickWalking = g_moveStickActiveNow && !g_crouchStickWalkNow;
     const bool halfBodyStickWalk = !fbtMode && !fbtCalib && stickWalking;
-    const bool halfBodyStickCoast = !fbtMode && !fbtCalib && g_stickCoastGraceNow && duckDrop < 10.0f;
+    const bool halfBodyStickCoast = !fbtMode && !fbtCalib && g_stickCoastGraceNow && !g_crouchStickWalkNow && duckDrop < 10.0f;
     const bool haveReadyStandingFeet = g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot
         && g_lowerBody.left.haveStandingAnkleLocal && g_lowerBody.right.haveStandingAnkleLocal;
     const bool holdStandLegs = !fbtMode && !fbtCalib && !stickWalking && !halfBodyStickCoast
@@ -4986,14 +4992,19 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         ? std::clamp(static_cast<float>(nowWalkMs - s_prevWalkStepMs) * 0.001f, 0.004f, 0.080f)
         : 0.016f;
     s_prevWalkStepMs = nowWalkMs;
-    const bool doProcWalk = g_roomscaleWalkingNow && !fbtMode && !fbtCalib && g_roomscaleSpeedCmS > 10.0f;
+    const bool procStickCrouch = g_crouchStickWalkNow && !fbtMode && !fbtCalib && g_lowerBodySpeedCmS > 10.0f;
+    const bool procRoomWalk = g_roomscaleWalkingNow && !fbtMode && !fbtCalib && g_roomscaleSpeedCmS > 10.0f;
+    const bool doProcWalk = procStickCrouch || procRoomWalk;
+    const float procVelX = procStickCrouch ? g_lowerBodyVelWorldX : g_roomscaleVelWorldX;
+    const float procVelZ = procStickCrouch ? g_lowerBodyVelWorldZ : g_roomscaleVelWorldZ;
+    const float procSpeedCmS = procStickCrouch ? g_lowerBodySpeedCmS : g_roomscaleSpeedCmS;
     float walkDirR = 0.0f, walkDirF = 1.0f;
     {
-        const float vLen = std::sqrt(g_roomscaleVelWorldX * g_roomscaleVelWorldX + g_roomscaleVelWorldZ * g_roomscaleVelWorldZ);
+        const float vLen = std::sqrt(procVelX * procVelX + procVelZ * procVelZ);
         if (vLen > 1.0f) {
             const float inv = 1.0f / vLen;
-            const float vx = g_roomscaleVelWorldX * inv;
-            const float vz = g_roomscaleVelWorldZ * inv;
+            const float vx = procVelX * inv;
+            const float vz = procVelZ * inv;
             walkDirR = vx * right[0] + vz * right[2];
             walkDirF = vx * forward[0] + vz * forward[2];
             const float dLen = std::sqrt(walkDirR * walkDirR + walkDirF * walkDirF);
@@ -5030,7 +5041,8 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     if (doProcWalk) {
         constexpr float kPi = 3.1415926535f;
         constexpr float kTwoPi = 6.283185307f;
-        const float velStep = walkDt * g_roomscaleSpeedCmS * 0.062f;
+        const float stepSpeedCmS = procStickCrouch ? std::clamp(procSpeedCmS, 20.0f, 175.0f) : procSpeedCmS;
+        const float velStep = walkDt * stepSpeedCmS * (procStickCrouch ? 0.052f : 0.062f);
         bool droveByArmSwing = false;
         float lWristW[3] = {}, rWristW[3] = {};
         if (haveLivePelvis
@@ -5048,7 +5060,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             s_prevArmDiff = armDiff;
             s_havePrevArmDiff = true;
 
-            const bool canArmSwing = !body.aiming && !inWeaponActNow && !XrInput_GetTwoHand(nullptr);
+            const bool canArmSwing = !procStickCrouch && !body.aiming && !inWeaponActNow && !XrInput_GetTwoHand(nullptr);
             if (canArmSwing && (std::fabs(s_armSwingVel) > 22.0f || std::fabs(armSwing) > 10.0f))
                 s_lastArmSwingMs = nowWalkMs;
             const bool swingingNow = canArmSwing && s_lastArmSwingMs != 0 && (nowWalkMs - s_lastArmSwingMs < 600ull);
@@ -5316,11 +5328,11 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     // looks natural and athletic like Capcom's instead of wide/bow-legged.
     if (!fbtMode && !fbtCalib && s_walkStrideWeight > 0.005f) {
         const float wWalk = s_walkStrideWeight;
-        constexpr float kWalkTrackCm = 10.5f;
+        const float walkTrackCm = procStickCrouch ? 11.5f : 10.5f;
         constexpr float kWalkToeOutRad = 0.08f; // ~4.5 deg
         for (int s = 0; s < 2; ++s) {
             const float signS = (s == 0) ? -1.0f : 1.0f;
-            const float walkR = signS * kWalkTrackCm;
+            const float walkR = signS * walkTrackCm;
             const float walkYaw = signS * kWalkToeOutRad;
             targetRight[s] = targetRight[s] + (walkR - targetRight[s]) * wWalk;
             targetYaw[s] = targetYaw[s] + (walkYaw - targetYaw[s]) * wWalk;
@@ -5387,10 +5399,10 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             float walkPushOffHeelLift = 0.0f;
             // In FBT mode or during FBT calibration, never play procedural walk strides or 1P leg animations.
             if (s_walkStrideWeight > 0.005f && !fbtMode && !fbtCalib) {
-                const float speedRef = (std::max)(g_roomscaleSpeedCmS, 20.0f);
-                const float strideAmpFwd = std::clamp((speedRef - 10.0f) * 0.24f, 0.0f, 15.0f);
+                const float speedRef = (std::max)(procSpeedCmS, 20.0f);
+                const float strideAmpFwd = std::clamp((speedRef - 10.0f) * 0.24f, 0.0f, procStickCrouch ? 17.5f : 15.0f);
                 const float strideAmpRight = std::clamp((speedRef - 10.0f) * 0.18f, 0.0f, 9.5f);
-                const float liftAmp = std::clamp((speedRef - 10.0f) * 0.085f, 0.0f, 5.0f);
+                const float liftAmp = std::clamp((speedRef - 10.0f) * 0.085f, 0.0f, procStickCrouch ? 6.0f : 5.0f);
                 const float phase = s_walkPhase + (side ? 3.14159265f : 0.0f);
                 const float sPh = std::sin(phase) * s_walkStrideWeight;
                 const float cPh = (std::max)(0.0f, std::cos(phase)) * s_walkStrideWeight;
@@ -7544,8 +7556,9 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 const float fwdFromReach = std::clamp((local[2] - 0.22f) * 14.0f, 0.0f, 4.5f);
                 const float upFromReach = std::clamp((local[1] + 0.10f) * 8.5f, 0.0f, 4.0f);
                 const float fwdFromUp = std::clamp((local[1] + 0.10f) * 5.0f, 0.0f, 2.0f);
-                const float targetUp = upFromReach;
-                const float targetFwd = (std::min)(4.5f, fwdFromReach + fwdFromUp);
+                const bool aimFreezeClav = body.aiming || g_inWeaponActNow.load(std::memory_order_relaxed) || XrInput_IsAimHeld();
+                const float targetUp = aimFreezeClav ? 0.0f : upFromReach;
+                const float targetFwd = aimFreezeClav ? 0.0f : (std::min)(4.5f, fwdFromReach + fwdFromUp);
                 g_clavGlideCm[hand][0] += (targetUp - g_clavGlideCm[hand][0]) * 0.25f;
                 g_clavGlideCm[hand][1] += (targetFwd - g_clavGlideCm[hand][1]) * 0.25f;
                 if (targetUp == 0.0f && g_clavGlideCm[hand][0] < 0.05f) g_clavGlideCm[hand][0] = 0.0f;
@@ -11229,6 +11242,8 @@ void ArmIk_SetBody(const ArmIkBody& body)
         g_detachRootActive = false;
         g_walkHeightLiftActive = false;
         ResetHalfBodyScaleState();
+        g_crouchStickWalkNow = false;
+        g_clavLockedForAim[0] = g_clavLockedForAim[1] = false;
         g_stickCoastGraceNow = false;
         g_haveClampedCharWorldXZ = false;
     } else if (wasAttacked || wasTpAction) {
@@ -12171,6 +12186,8 @@ void ArmIk_DisableFbt()
     g_prevWrittenRootShiftY = 0.0f;
     g_walkHeightLiftActive = false;
     ResetHalfBodyScaleState();
+    g_crouchStickWalkNow = false;
+    g_clavLockedForAim[0] = g_clavLockedForAim[1] = false;
     g_stickCoastGraceNow = false;
     g_currentDuckDrop.store(0.0f, std::memory_order_relaxed);
     g_currentBodyHeightLift.store(0.0f, std::memory_order_relaxed);
@@ -18288,6 +18305,8 @@ void ArmIk_UntwistTorso()
         g_detachRootActive = false;
         g_walkHeightLiftActive = false;
         ResetHalfBodyScaleState();
+        g_crouchStickWalkNow = false;
+        g_clavLockedForAim[0] = g_clavLockedForAim[1] = false;
         g_stickCoastGraceNow = false;
         g_haveClampedCharWorldXZ = false;
         return;
@@ -18826,10 +18845,6 @@ void ArmIk_UntwistTorso()
             if ((keyHeld('W') != keyHeld('S')) || (keyHeld('D') != keyHeld('A')))
                 moveStickActive = true;
         }
-        if (!fbtMode && !fbtCalib && aimActionNow) {
-            moveStickActive = false;
-            s_lastMoveStickMs = 0;
-        }
 
         if (moveStickActive)
             s_lastMoveStickMs = nowMs;
@@ -18963,8 +18978,22 @@ void ArmIk_UntwistTorso()
         // In FBT mode or during FBT T-pose calibration, keep 100% locked upright/tracked pose with zero 1P animation bleed.
         // Only lock Joint 1 (waist) for FBT, FBT calibration, 1P pickups, ducking, or stationary
         // aiming/knife so Capcom's natural walk & idle hips stay alive while chestPivot stays untwisted.
-        const bool halfBodyStickWalk = !fbtMode && !fbtCalib && moveStickActive;
-        const bool capcomWalkLegs = !fbtMode && !fbtCalib
+        static bool s_crouchWalkMode = false;
+        if (fbtMode || fbtCalib || fbtCleanReset) {
+            s_crouchWalkMode = false;
+        } else {
+            const float squatUpm = StereoTest_GetUnitsPerMetre();
+            const float squatMeters = (rawDuckDrop > 0.0f) ? ((rawDuckDrop + kDuckEngageCm) / squatUpm) : 0.0f;
+            if (!s_crouchWalkMode) {
+                if (squatMeters > 0.1524f) // > 6.0 inches
+                    s_crouchWalkMode = true;
+            } else if (squatMeters < 0.1270f) { // < 5.0 inches release hysteresis
+                s_crouchWalkMode = false;
+            }
+        }
+        g_crouchStickWalkNow = !fbtMode && !fbtCalib && moveStickActive && s_crouchWalkMode;
+        const bool halfBodyStickWalk = !fbtMode && !fbtCalib && moveStickActive && !s_crouchWalkMode;
+        const bool capcomWalkLegs = !fbtMode && !fbtCalib && !s_crouchWalkMode
             && (halfBodyStickWalk || (stickCoastGrace && duckDrop < 10.0f));
         const bool halfBodyHoldWaist = !fbtMode && !fbtCalib && !capcomWalkLegs
             && g_lowerBody.haveStandingRoot
@@ -19710,11 +19739,19 @@ void ArmIk_UntwistTorso()
             if (s_haveStandClav) {
                 const int clavJoints[2] = { leftClav, rightClav };
                 const int shoulderJoints[2] = { g_body.left.shoulder, g_body.right.shoulder };
+                XRBridgeUpperBodyPose ubClav = {};
+                const bool haveUbClav = VRBridge_GetUpperBodyPose(ubClav) && ubClav.active;
+                const bool clavGripHeld = XrInput_GripHeld(0) || XrInput_GripHeld(1) || XrInput_IsAimHeld();
                 for (int h = 0; h < 2; ++h) {
                     const int cJoint = clavJoints[h];
                     float curCW[9], cPos[3];
                     if (!WorldRot(g_body.joints, cJoint, curCW) || !JointWorldPos(g_body.joints, cJoint, cPos))
                         continue;
+                    const XrTrackerRole elRole = (h == 0) ? kTrackerLeftElbow : kTrackerRightElbow;
+                    XrHandPose elTmp = {};
+                    const bool hasRealElbow = XrInput_GetTrackerPose(elRole, elTmp)
+                        || (haveUbClav && ubClav.haveHardwareElbow[h]);
+                    g_clavLockedForAim[h] = (inAim || clavGripHeld) && !hasRealElbow;
                     // Always strip RE5's aiming/idle animation from clavicles to standing rest
                     // as the clean baseline; SolveArm runs right after and applies ONLY the
                     // player's own shoulder shrug, reach, and tracker movement on top.
@@ -19743,7 +19780,7 @@ void ArmIk_UntwistTorso()
                         WriteLocalRotation(g_body.joints, cJoint, wantCW, cParW);
                         const float glideUp = g_clavGlideCm[h][0];
                         const float glideFwd = g_clavGlideCm[h][1];
-                        if (glideUp > 0.05f || glideFwd > 0.05f) {
+                        if (!g_clavLockedForAim[h] && (glideUp > 0.05f || glideFwd > 0.05f)) {
                             const float glideW[3] = {
                                 charForward[0] * glideFwd,
                                 glideUp,
