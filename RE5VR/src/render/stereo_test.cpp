@@ -1738,7 +1738,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             }
             if (!g_leanReferenceSet && poseMeansSomething && s_stirred > 0.01f
                 && (!stageNow || headMeters[1] >= 0.85f)
-                && (s_calmRefFrames >= 15 || (s_firstStirMs != 0 && GetTickCount64() - s_firstStirMs >= 3000ull))) {
+                && ((s_calmRefFrames >= 15 && std::fabs(hfYRef) < 0.35f && huYRef > 0.85f)
+                    || (s_firstStirMs != 0 && GetTickCount64() - s_firstStirMs >= 2500ull))) {
                 std::memcpy(g_leanReference, headMeters, sizeof(g_leanReference));
                 g_leanRefHeadFwd[0] = hx;
                 g_leanRefHeadFwd[1] = hz;
@@ -1763,9 +1764,9 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                     && std::fabs(hfYRef) < 0.38f && huYRef > 0.80f && std::fabs(headMoveY) < 0.003f) {
                     ++s_gameplayCalmFrames;
                     if (s_gameplayCalmFrames >= 15) {
-                        if (g_leanReference[1] > headMeters[1] + 0.025f) {
+                        if (std::fabs(g_leanReference[1] - headMeters[1]) > 0.020f) {
                             g_leanReference[1] = headMeters[1];
-                            Log_Printf("Lean: adjusted high standing ref Y to %.3f m on gameplay entry", headMeters[1]);
+                            Log_Printf("Lean: adjusted standing ref Y to %.3f m on gameplay entry", headMeters[1]);
                         }
                         s_gameplayRefYChecked = true;
                     }
