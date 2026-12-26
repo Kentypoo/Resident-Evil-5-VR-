@@ -839,12 +839,6 @@ bool g_roomscaleDetached = false;
 std::atomic<bool> g_suppressFootAdjust{ false };
 bool g_detachRootActive = false;
 bool g_walkHeightLiftActive = false;
-std::atomic<bool> g_toeIkShiftActive{ false };
-std::atomic<int> g_toeIkLeftIdx{ -1 };
-std::atomic<int> g_toeIkRightIdx{ -1 };
-std::atomic<float> g_toeIkShiftX{ 0.0f };
-std::atomic<float> g_toeIkShiftY{ 0.0f };
-std::atomic<float> g_toeIkShiftZ{ 0.0f };
 float g_halfBodyHeightScale = 1.0f;
 float g_halfBodyScaleAnchor[3] = {};
 bool g_halfBodyScaleReady = false;
@@ -853,22 +847,40 @@ unsigned long long g_halfBodyScaledGen = 0;
 float g_halfBodyScaledVal = 1.0f;
 float g_halfBodyScaledAnchor[3] = {};
 bool g_halfBodyScaledMask[kMaxJoints] = {};
+unsigned char* g_walkShiftJoints = nullptr;
+unsigned long long g_walkShiftGen = 0;
+float g_walkShiftApplied[3] = {};
 
 void UnscaleHalfBodyIfNeeded(unsigned char* joints, int count)
 {
-    if (!joints || joints != g_halfBodyScaledJoints
-        || ArmIk_GetPlayerSkeletonBuildGen() != g_halfBodyScaledGen
-        || std::fabs(g_halfBodyScaledVal - 1.0f) <= 0.003f)
+    if (!joints)
         return;
-    const float inv = 1.0f / g_halfBodyScaledVal;
+    const unsigned long long curGen = ArmIk_GetPlayerSkeletonBuildGen();
     const int limit = count < kMaxJoints ? count : kMaxJoints;
-    for (int i = 0; i < limit; ++i) {
-        if (g_halfBodyScaledMask[i])
-            ScaleJointWorldAroundFloor(joints, i, g_halfBodyScaledAnchor, inv, false);
+    if (joints == g_halfBodyScaledJoints
+        && curGen == g_halfBodyScaledGen
+        && std::fabs(g_halfBodyScaledVal - 1.0f) > 0.003f) {
+        const float inv = 1.0f / g_halfBodyScaledVal;
+        for (int i = 0; i < limit; ++i) {
+            if (g_halfBodyScaledMask[i])
+                ScaleJointWorldAroundFloor(joints, i, g_halfBodyScaledAnchor, inv, false);
+        }
+        g_halfBodyScaledVal = 1.0f;
+        g_halfBodyScaledJoints = nullptr;
+        std::memset(g_halfBodyScaledMask, 0, sizeof(g_halfBodyScaledMask));
     }
-    g_halfBodyScaledVal = 1.0f;
-    g_halfBodyScaledJoints = nullptr;
-    std::memset(g_halfBodyScaledMask, 0, sizeof(g_halfBodyScaledMask));
+    if (joints == g_walkShiftJoints
+        && curGen == g_walkShiftGen
+        && (std::fabs(g_walkShiftApplied[0]) > 1e-4f
+            || std::fabs(g_walkShiftApplied[1]) > 1e-4f
+            || std::fabs(g_walkShiftApplied[2]) > 1e-4f)) {
+        const float negDelta[3] = { -g_walkShiftApplied[0], -g_walkShiftApplied[1], -g_walkShiftApplied[2] };
+        for (int i = 0; i < limit; ++i)
+            TranslateJointWorld(joints, i, negDelta);
+        g_walkShiftJoints = nullptr;
+        g_walkShiftGen = 0;
+        std::memset(g_walkShiftApplied, 0, sizeof(g_walkShiftApplied));
+    }
 }
 
 void ResetHalfBodyScaleState()
@@ -878,6 +890,9 @@ void ResetHalfBodyScaleState()
     g_halfBodyScaledVal = 1.0f;
     g_halfBodyScaledJoints = nullptr;
     std::memset(g_halfBodyScaledMask, 0, sizeof(g_halfBodyScaledMask));
+    g_walkShiftJoints = nullptr;
+    g_walkShiftGen = 0;
+    std::memset(g_walkShiftApplied, 0, sizeof(g_walkShiftApplied));
 }
 float g_clampedCharWorldXZ[2] = {};
 bool g_haveClampedCharWorldXZ = false;
@@ -11201,7 +11216,6 @@ void ArmIk_SetBody(const ArmIkBody& body)
         g_suppressFootAdjust.store(false, std::memory_order_relaxed);
         g_detachRootActive = false;
         g_walkHeightLiftActive = false;
-        g_toeIkShiftActive.store(false, std::memory_order_relaxed);
         ResetHalfBodyScaleState();
         g_stickCoastGraceNow = false;
         g_haveClampedCharWorldXZ = false;
@@ -11920,11 +11934,7 @@ void ArmIk_OnPoseComplete(unsigned char* joint)
         ++g_poseNotOurs;
         return;
     }
-    const bool isToeIkShiftJoint = (whose == kPlayerBody
-        && g_toeIkShiftActive.load(std::memory_order_relaxed)
-        && (index == g_toeIkLeftIdx.load(std::memory_order_relaxed)
-            || index == g_toeIkRightIdx.load(std::memory_order_relaxed)));
-    if (!g_poseQuatValid[whose][index] && !g_posePosValid[whose][index] && !isToeIkShiftJoint) {
+    if (!g_poseQuatValid[whose][index] && !g_posePosValid[whose][index]) {
         ++g_poseNoCache;
         return;
     }
@@ -12001,19 +12011,8 @@ void ArmIk_OnPoseComplete(unsigned char* joint)
     ++g_poseWrites;
     if (g_poseQuatValid[whose][index])
         TryWrite(joint + kOffJointLocalRot, g_poseQuat[whose][index], sizeof(g_poseQuat[whose][index]));
-    if (g_posePosValid[whose][index]) {
+    if (g_posePosValid[whose][index])
         TryWrite(joint + kOffJointLocalPos, g_posePos[whose][index], sizeof(g_posePos[whose][index]));
-    } else if (isToeIkShiftJoint) {
-        float curPos[3] = {};
-        if (TryRead(curPos, joint + kOffJointLocalPos, sizeof(curPos))
-            && std::isfinite(curPos[0]) && std::isfinite(curPos[1]) && std::isfinite(curPos[2])
-            && curPos[1] > -2.0f && curPos[1] < 120.0f) {
-            curPos[0] += g_toeIkShiftX.load(std::memory_order_relaxed);
-            curPos[1] += g_toeIkShiftY.load(std::memory_order_relaxed);
-            curPos[2] += g_toeIkShiftZ.load(std::memory_order_relaxed);
-            TryWrite(joint + kOffJointLocalPos, curPos, sizeof(curPos));
-        }
-    }
 }
 
 // The T-pose calibration is gone from the UI (2026-09-19, user's call). What is
@@ -12159,7 +12158,6 @@ void ArmIk_DisableFbt()
     g_rigidPelvisLiftY = 0.0f;
     g_prevWrittenRootShiftY = 0.0f;
     g_walkHeightLiftActive = false;
-    g_toeIkShiftActive.store(false, std::memory_order_relaxed);
     ResetHalfBodyScaleState();
     g_stickCoastGraceNow = false;
     g_currentDuckDrop.store(0.0f, std::memory_order_relaxed);
@@ -18275,7 +18273,6 @@ void ArmIk_UntwistTorso()
         g_suppressFootAdjust.store(false, std::memory_order_relaxed);
         g_detachRootActive = false;
         g_walkHeightLiftActive = false;
-        g_toeIkShiftActive.store(false, std::memory_order_relaxed);
         ResetHalfBodyScaleState();
         g_stickCoastGraceNow = false;
         g_haveClampedCharWorldXZ = false;
@@ -18999,12 +18996,21 @@ void ArmIk_UntwistTorso()
         float rsX = 0.0f, rsZ = 0.0f;
         const bool haveRs = CameraRigHook_GetRoomscaleWorldXZ(&rsX, &rsZ);
         float detachWorldX = 0.0f, detachWorldZ = 0.0f;
+        const float rawModelX = charPos[0];
+        const float rawModelZ = charPos[2];
+        const bool capcomWalkLegs = !fbtMode && !fbtCalib
+            && (halfBodyStickWalk || (stickCoastGrace && duckDrop < 10.0f));
         g_haveClampedCharWorldXZ = false;
         if (haveRs && haveCurJ0 && haveCurRootL && g_lowerBody.haveStandingRoot) {
             // Recover exact cModel root XZ that built Joint 0 this frame (the Havok-resolved
             // capsule) so adding detachLocal can never double-shift or feedback-oscillate.
-            const float modelX = curJ0Pos[0] - (charRight[0] * curRootL[0] + charForward[0] * curRootL[2]);
-            const float modelZ = curJ0Pos[2] - (charRight[2] * curRootL[0] + charForward[2] * curRootL[2]);
+            // During pure Capcom joystick walk, J0 is never held by WriteLocalPos so rawModelXZ is exact.
+            const float modelX = capcomWalkLegs
+                ? rawModelX
+                : (curJ0Pos[0] - (charRight[0] * curRootL[0] + charForward[0] * curRootL[2]));
+            const float modelZ = capcomWalkLegs
+                ? rawModelZ
+                : (curJ0Pos[2] - (charRight[2] * curRootL[0] + charForward[2] * curRootL[2]));
             constexpr float kVrBodyForwardAlignCm = 6.3f; // +1.0 in (2.5 cm) forward from prior 3.8 cm
             static float s_smoothRunBackCm = 0.0f;
             const float runBackTarget = (!fbtMode && !fbtCalib && g_lowerBodyLocomoting && speedCmS > 110.0f)
@@ -19063,20 +19069,11 @@ void ArmIk_UntwistTorso()
         const bool wantDuckRoot = !halfBodyStickWalk && (duckDrop > 0.5f || inPickupAct) && g_lowerBody.valid && g_lowerBody.haveStandingRoot;
         const bool wantAimStandRoot = !fbtMode && !fbtCalib && !moveStickActive
             && (g_body.aiming || inWeaponAct) && g_lowerBody.valid && g_lowerBody.haveStandingRoot;
-        const bool wantWalkHeightLift = !fbtMode && !fbtCalib
-            && (halfBodyStickWalk || (g_lowerBodyLocomoting && !g_roomscaleWalkingNow && !wantDuckRoot))
-            && g_lowerBody.haveStandingRoot;
-        g_walkHeightLiftActive = wantWalkHeightLift;
-        float targetWalkLiftY = 0.0f;
-        float preWaistPos[3] = {};
-        if (wantWalkHeightLift && s_haveStandingWaist && haveCurJ0 && JointWorldPos(g_body.joints, 1, preWaistPos)) {
-            const float standWaistAboveJ0 = s_standingWaistLocal[1] - g_lowerBody.standingRootY;
-            const float curWaistAboveJ0 = preWaistPos[1] - curJ0Pos[1];
-            targetWalkLiftY = std::clamp(standWaistAboveJ0 - curWaistAboveJ0, 0.0f, 18.0f);
-        }
-        s_smoothWalkLiftY += (targetWalkLiftY - s_smoothWalkLiftY) * 0.30f;
-        if (targetWalkLiftY == 0.0f && s_smoothWalkLiftY < 0.05f)
-            s_smoothWalkLiftY = 0.0f;
+        // Never force Joint 0 Y upward during Capcom joystick walking (doing so straightens
+        // both knees and stretches J115/J121 toes to the floor inside RE5's leg IK solver 0x5C2530).
+        const bool wantWalkHeightLift = false;
+        g_walkHeightLiftActive = false;
+        s_smoothWalkLiftY = 0.0f;
 
         if (canCapture && haveCurJ0 && !s_haveStandNeckAboveJ0) {
             const int liftNeckIdx = (g_body.head >= 0 && g_body.head < count) ? s_parent[g_body.head] : -1;
@@ -19113,9 +19110,11 @@ void ArmIk_UntwistTorso()
             targetBodyLiftY = (std::min)(targetBodyLiftY, maxGroundedLiftY);
 
             if (stageEyeCm > 120.0f) {
-                const float groundedEyeCm = rawStandEyeY + targetBodyLiftY;
-                if (groundedEyeCm > 120.0f)
-                    targetBodyScale = std::clamp(stageEyeCm / groundedEyeCm, 0.90f, 1.18f);
+                const float refEyeCm = capcomWalkLegs
+                    ? (rawStandEyeY + 2.5f)
+                    : (rawStandEyeY + targetBodyLiftY);
+                if (refEyeCm > 120.0f)
+                    targetBodyScale = std::clamp(stageEyeCm / refEyeCm, 0.90f, 1.18f);
             }
 
             static unsigned char* s_loggedLiftChar = nullptr;
@@ -19135,8 +19134,9 @@ void ArmIk_UntwistTorso()
             s_smoothBodyLiftY = 0.0f;
             s_smoothBodyScale = 1.0f;
         } else {
-            s_smoothBodyLiftY += (targetBodyLiftY - s_smoothBodyLiftY) * 0.18f;
-            if (targetBodyLiftY == 0.0f && s_smoothBodyLiftY < 0.05f)
+            const float liftGoalY = capcomWalkLegs ? 0.0f : targetBodyLiftY;
+            s_smoothBodyLiftY += (liftGoalY - s_smoothBodyLiftY) * 0.18f;
+            if (liftGoalY == 0.0f && s_smoothBodyLiftY < 0.05f)
                 s_smoothBodyLiftY = 0.0f;
             s_smoothBodyScale += (targetBodyScale - s_smoothBodyScale) * 0.14f;
             if (std::fabs(targetBodyScale - 1.0f) < 0.002f && std::fabs(s_smoothBodyScale - 1.0f) < 0.002f)
@@ -19149,125 +19149,135 @@ void ArmIk_UntwistTorso()
         g_halfBodyScaleReady = !fbtMode && !fbtCalib && std::fabs(g_halfBodyHeightScale - 1.0f) > 0.003f;
         const float invS = (!fbtMode && !fbtCalib && g_halfBodyHeightScale > 0.85f) ? (1.0f / g_halfBodyHeightScale) : 1.0f;
         const float appliedTiptoe = tiptoeRise * invS;
+        const float effectiveBodyLiftY = capcomWalkLegs ? 0.0f : s_smoothBodyLiftY;
         const float rawNeckAbove = g_lowerBody.standingRootY + s_standNeckAboveJ0;
         const float totalNeckLift = (!fbtMode && !fbtCalib)
-            ? ((g_halfBodyHeightScale * (rawNeckAbove + s_smoothBodyLiftY) - rawNeckAbove) + tiptoeRise)
+            ? ((g_halfBodyHeightScale * (rawNeckAbove + effectiveBodyLiftY) - rawNeckAbove) + tiptoeRise)
             : 0.0f;
         g_currentBodyHeightLift.store(totalNeckLift, std::memory_order_relaxed);
-        const bool wantBodyHeightLift = !fbtMode && !fbtCalib && (s_smoothBodyLiftY + tiptoeRise) > 0.05f && g_lowerBody.haveStandingRoot;
+        const bool wantBodyHeightLift = !fbtMode && !fbtCalib && !capcomWalkLegs
+            && (s_smoothBodyLiftY + tiptoeRise) > 0.05f && g_lowerBody.haveStandingRoot;
 
         const bool wantStandRootY = wantDuckRoot || wantAimStandRoot;
         const bool wantDetachRoot = (detachLen > 0.5f) && g_lowerBody.haveStandingRoot;
         const bool wantFloorSmoothRoot = (std::fabs(floorShiftY) > 0.05f) && g_lowerBody.haveStandingRoot;
         g_detachRootActive = wantDetachRoot;
-        g_suppressFootAdjust.store(roomscaleDetached || wantDuckRoot || g_lowerBodyDriven || wantWalkHeightLift || wantBodyHeightLift, std::memory_order_relaxed);
         const float appliedRootDrop = halfBodyStickWalk ? (walkDuckDrop * invS) : (wantDuckRoot ? (effHipDrop * invS) : 0.0f);
-        if (wantStandRootY || wantWalkHeightLift || wantBodyHeightLift || wantDetachRoot || wantFloorSmoothRoot) {
-            const float hipBackUse = wantDuckRoot ? effHipBack : 0.0f;
-            float rootY = 0.0f;
-            float shiftY = 0.0f;
-            if (!fbtMode && !fbtCalib) {
-                // In half-body, NEVER read back PoseGuard-held curRootL[1] (that froze lowered duck heights forever).
-                const float standTargetY = g_lowerBody.standingRootY + s_smoothBodyLiftY + appliedTiptoe - appliedRootDrop + s_smoothWalkLiftY;
-                rootY = standTargetY + floorShiftY;
-                shiftY = haveCurJ0 ? ((charPos[1] + rootY) - curJ0Pos[1]) : 0.0f;
-            } else {
-                // FBT: preserve tracked pelvis/feet and subtract previous frame's written shift so Joint 0 local Y never accumulates.
-                const float rawRootY = haveCurRootL ? (curRootL[1] - g_prevWrittenRootShiftY) : g_lowerBody.standingRootY;
-                const float standTargetY = g_lowerBody.standingRootY - (wantDuckRoot ? effHipDrop : 0.0f);
-                const float baseRootY = wantStandRootY ? (rawRootY * (1.0f - s_lockWeight) + standTargetY * s_lockWeight) : rawRootY;
-                rootY = baseRootY + floorShiftY;
-                shiftY = floorShiftY - g_prevWrittenRootShiftY;
-                if (wantStandRootY && haveCurJ0) {
-                    const float targetJ0Y = curJ0Pos[1] * (1.0f - s_lockWeight) + (charPos[1] + standTargetY + floorShiftY) * s_lockWeight;
-                    shiftY = targetJ0Y - curJ0Pos[1];
-                }
+        if (capcomWalkLegs) {
+            // Leave J0 and J115/J121 localPos 100% pure vanilla Capcom during joystick walking so
+            // RE5's leg IK solver keeps natural bent knees and flat unstretched boots. Apply only
+            // a rigid world-space shift (with undo state for idempotent multi-solve frames).
+            ReleaseJointPos(g_body.joints, 0);
+            if (g_lowerBody.valid) {
+                const int toeL = g_lowerBody.left.toe;
+                const int toeR = g_lowerBody.right.toe;
+                if (toeL >= 0 && toeL < count && g_posePosValid[kPlayerBody][toeL])
+                    ReleaseJointPos(g_body.joints, toeL);
+                if (toeR >= 0 && toeR < count && g_posePosValid[kPlayerBody][toeR])
+                    ReleaseJointPos(g_body.joints, toeR);
             }
-            const float rootLpos[3] = {
-                g_lowerBody.standingRootX + detachLocalX,
-                rootY,
-                g_lowerBody.standingRootZ - hipBackUse + detachLocalZ
-            };
-            const int prevSolvingBody = g_solvingBody;
-            unsigned char* const prevSolvingJoints = g_solvingJoints;
-            g_solvingBody = kPlayerBody;
-            g_solvingJoints = g_body.joints;
-            WriteLocalPos(g_body.joints, 0, rootLpos);
-            g_solvingBody = prevSolvingBody;
-            g_solvingJoints = prevSolvingJoints;
-
-            // Shift this frame's already-built joint world positions by ONLY the incremental
-            // delta relative to last frame's written shift (avoids double-shifting Joint 0!).
-            const float targetJ0X = charPos[0]
-                + charRight[0] * g_lowerBody.standingRootX
-                + charForward[0] * (g_lowerBody.standingRootZ - hipBackUse);
-            const float targetJ0Z = charPos[2]
-                + charRight[2] * g_lowerBody.standingRootX
-                + charForward[2] * (g_lowerBody.standingRootZ - hipBackUse);
-            g_prevWrittenRootShiftY = floorShiftY;
-            if (haveCurJ0) {
-                const float shiftX = targetJ0X - curJ0Pos[0];
-                const float shiftZ = targetJ0Z - curJ0Pos[2];
-                if (std::fabs(shiftX) > 0.05f || std::fabs(shiftY) > 0.05f || std::fabs(shiftZ) > 0.05f) {
-                    const float delta[3] = { shiftX, shiftY, shiftZ };
-                    for (int i = 0; i < count; ++i)
-                        TranslateJointWorld(g_body.joints, i, delta);
-                    pivotPos[0] += shiftX;
-                    pivotPos[1] += shiftY;
-                    pivotPos[2] += shiftZ;
-                }
-            }
-            if (wantDuckRoot) {
-                const float rootWorldPos[3] = {
-                    targetJ0X,
-                    charPos[1] + rootY,
-                    targetJ0Z
-                };
-                WriteJointWorldBasisPos(g_body.joints, 0, charBasis, rootWorldPos);
-            }
-        } else {
-            if (std::fabs(g_prevWrittenRootShiftY) > 0.05f && haveCurJ0) {
-                const float delta[3] = { 0.0f, -g_prevWrittenRootShiftY, 0.0f };
+            const float shiftX = charPos[0] - rawModelX;
+            const float shiftY = floorShiftY - (walkDuckDrop * invS);
+            const float shiftZ = charPos[2] - rawModelZ;
+            if (std::fabs(shiftX) > 0.05f || std::fabs(shiftY) > 0.05f || std::fabs(shiftZ) > 0.05f) {
+                const float delta[3] = { shiftX, shiftY, shiftZ };
                 for (int i = 0; i < count; ++i)
                     TranslateJointWorld(g_body.joints, i, delta);
-                pivotPos[1] -= g_prevWrittenRootShiftY;
+                pivotPos[0] += shiftX;
+                pivotPos[1] += shiftY;
+                pivotPos[2] += shiftZ;
+                g_walkShiftJoints = g_body.joints;
+                g_walkShiftGen = ArmIk_GetPlayerSkeletonBuildGen();
+                g_walkShiftApplied[0] = shiftX;
+                g_walkShiftApplied[1] = shiftY;
+                g_walkShiftApplied[2] = shiftZ;
             }
             g_prevWrittenRootShiftY = 0.0f;
-            ReleaseJointPos(g_body.joints, 0);
-        }
-
-        // In RE5, J115/J121 localPos (+0x40) are model-space IK foot targets read by RE5's 2-bone
-        // leg IK solver (0x005C2530). Never pin them to ankle-local bindOff (which collapses both
-        // feet to the same center point). Instead release any held pose on them and shift RE5's
-        // animated targets in ArmIk_OnPoseComplete by the exact rigid offset applied to Joint 0.
-        if (g_lowerBody.valid) {
-            const int toeL = g_lowerBody.left.toe;
-            const int toeR = g_lowerBody.right.toe;
-            if (toeL >= 0 && toeL < count && g_posePosValid[kPlayerBody][toeL])
-                ReleaseJointPos(g_body.joints, toeL);
-            if (toeR >= 0 && toeR < count && g_posePosValid[kPlayerBody][toeR])
-                ReleaseJointPos(g_body.joints, toeR);
-            const bool wantToeShift = !fbtMode && !fbtCalib && !g_lowerBodyDriven
-                && (wantStandRootY || wantWalkHeightLift || wantBodyHeightLift || wantDetachRoot || wantFloorSmoothRoot);
-            if (wantToeShift) {
-                const float toeShiftX = detachLocalX;
-                const float toeShiftY = (std::max)(0.0f, s_smoothBodyLiftY + appliedTiptoe + s_smoothWalkLiftY + floorShiftY - appliedRootDrop);
-                const float toeShiftZ = detachLocalZ;
-                if (std::fabs(toeShiftX) > 0.05f || std::fabs(toeShiftY) > 0.05f || std::fabs(toeShiftZ) > 0.05f) {
-                    g_toeIkLeftIdx.store(toeL, std::memory_order_relaxed);
-                    g_toeIkRightIdx.store(toeR, std::memory_order_relaxed);
-                    g_toeIkShiftX.store(toeShiftX, std::memory_order_relaxed);
-                    g_toeIkShiftY.store(toeShiftY, std::memory_order_relaxed);
-                    g_toeIkShiftZ.store(toeShiftZ, std::memory_order_relaxed);
-                    g_toeIkShiftActive.store(true, std::memory_order_relaxed);
+            g_suppressFootAdjust.store(detachLen > 0.5f || g_halfBodyScaleReady
+                || std::fabs(floorShiftY) > 0.05f || walkDuckDrop > 0.5f, std::memory_order_relaxed);
+        } else {
+            g_suppressFootAdjust.store(roomscaleDetached || wantDuckRoot || g_lowerBodyDriven || wantWalkHeightLift || wantBodyHeightLift, std::memory_order_relaxed);
+            if (wantStandRootY || wantWalkHeightLift || wantBodyHeightLift || wantDetachRoot || wantFloorSmoothRoot) {
+                const float hipBackUse = wantDuckRoot ? effHipBack : 0.0f;
+                float rootY = 0.0f;
+                float shiftY = 0.0f;
+                if (!fbtMode && !fbtCalib) {
+                    // In half-body, NEVER read back PoseGuard-held curRootL[1] (that froze lowered duck heights forever).
+                    const float standTargetY = g_lowerBody.standingRootY + s_smoothBodyLiftY + appliedTiptoe - appliedRootDrop + s_smoothWalkLiftY;
+                    rootY = standTargetY + floorShiftY;
+                    shiftY = haveCurJ0 ? ((charPos[1] + rootY) - curJ0Pos[1]) : 0.0f;
                 } else {
-                    g_toeIkShiftActive.store(false, std::memory_order_relaxed);
+                    // FBT: preserve tracked pelvis/feet and subtract previous frame's written shift so Joint 0 local Y never accumulates.
+                    const float rawRootY = haveCurRootL ? (curRootL[1] - g_prevWrittenRootShiftY) : g_lowerBody.standingRootY;
+                    const float standTargetY = g_lowerBody.standingRootY - (wantDuckRoot ? effHipDrop : 0.0f);
+                    const float baseRootY = wantStandRootY ? (rawRootY * (1.0f - s_lockWeight) + standTargetY * s_lockWeight) : rawRootY;
+                    rootY = baseRootY + floorShiftY;
+                    shiftY = floorShiftY - g_prevWrittenRootShiftY;
+                    if (wantStandRootY && haveCurJ0) {
+                        const float targetJ0Y = curJ0Pos[1] * (1.0f - s_lockWeight) + (charPos[1] + standTargetY + floorShiftY) * s_lockWeight;
+                        shiftY = targetJ0Y - curJ0Pos[1];
+                    }
+                }
+                const float rootLpos[3] = {
+                    g_lowerBody.standingRootX + detachLocalX,
+                    rootY,
+                    g_lowerBody.standingRootZ - hipBackUse + detachLocalZ
+                };
+                const int prevSolvingBody = g_solvingBody;
+                unsigned char* const prevSolvingJoints = g_solvingJoints;
+                g_solvingBody = kPlayerBody;
+                g_solvingJoints = g_body.joints;
+                WriteLocalPos(g_body.joints, 0, rootLpos);
+                g_solvingBody = prevSolvingBody;
+                g_solvingJoints = prevSolvingJoints;
+
+                // Shift this frame's already-built joint world positions by ONLY the incremental
+                // delta relative to last frame's written shift (avoids double-shifting Joint 0!).
+                const float targetJ0X = charPos[0]
+                    + charRight[0] * g_lowerBody.standingRootX
+                    + charForward[0] * (g_lowerBody.standingRootZ - hipBackUse);
+                const float targetJ0Z = charPos[2]
+                    + charRight[2] * g_lowerBody.standingRootX
+                    + charForward[2] * (g_lowerBody.standingRootZ - hipBackUse);
+                g_prevWrittenRootShiftY = floorShiftY;
+                if (haveCurJ0) {
+                    const float shiftX = targetJ0X - curJ0Pos[0];
+                    const float shiftZ = targetJ0Z - curJ0Pos[2];
+                    if (std::fabs(shiftX) > 0.05f || std::fabs(shiftY) > 0.05f || std::fabs(shiftZ) > 0.05f) {
+                        const float delta[3] = { shiftX, shiftY, shiftZ };
+                        for (int i = 0; i < count; ++i)
+                            TranslateJointWorld(g_body.joints, i, delta);
+                        pivotPos[0] += shiftX;
+                        pivotPos[1] += shiftY;
+                        pivotPos[2] += shiftZ;
+                    }
+                }
+                if (wantDuckRoot) {
+                    const float rootWorldPos[3] = {
+                        targetJ0X,
+                        charPos[1] + rootY,
+                        targetJ0Z
+                    };
+                    WriteJointWorldBasisPos(g_body.joints, 0, charBasis, rootWorldPos);
                 }
             } else {
-                g_toeIkShiftActive.store(false, std::memory_order_relaxed);
+                if (std::fabs(g_prevWrittenRootShiftY) > 0.05f && haveCurJ0) {
+                    const float delta[3] = { 0.0f, -g_prevWrittenRootShiftY, 0.0f };
+                    for (int i = 0; i < count; ++i)
+                        TranslateJointWorld(g_body.joints, i, delta);
+                    pivotPos[1] -= g_prevWrittenRootShiftY;
+                }
+                g_prevWrittenRootShiftY = 0.0f;
+                ReleaseJointPos(g_body.joints, 0);
             }
-        } else {
-            g_toeIkShiftActive.store(false, std::memory_order_relaxed);
+            if (g_lowerBody.valid) {
+                const int toeL = g_lowerBody.left.toe;
+                const int toeR = g_lowerBody.right.toe;
+                if (toeL >= 0 && toeL < count && g_posePosValid[kPlayerBody][toeL])
+                    ReleaseJointPos(g_body.joints, toeL);
+                if (toeR >= 0 && toeR < count && g_posePosValid[kPlayerBody][toeR])
+                    ReleaseJointPos(g_body.joints, toeR);
+            }
         }
 
         // Stabilize waist (Joint 1 / pelvis) height and horizontal centering:
@@ -20099,7 +20109,6 @@ void ArmIk_ForgetSkeleton()
     g_roomscaleVelWorldZ = 0.0f;
     g_suppressFootAdjust.store(false, std::memory_order_relaxed);
     g_detachRootActive = false;
-    g_toeIkShiftActive.store(false, std::memory_order_relaxed);
     ResetHalfBodyScaleState();
     g_haveClampedCharWorldXZ = false;
     std::memset(g_posePosValid, 0, sizeof(g_posePosValid));
