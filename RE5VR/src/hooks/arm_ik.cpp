@@ -5164,12 +5164,14 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         float basePoleYaw = std::clamp(targetYaw[side], -0.35f, 0.35f);
         float upPoleBias = 0.0f;
         if (!fbtMode && !fbtCalib) {
-            const float squatYawFade = std::clamp((duckDrop - 1.0f) / 10.0f, 0.0f, 1.0f);
+            constexpr float kSquatOutwardRad = 20.0f * (3.1415926535f / 180.0f);
+            const float squatOutBlend = std::clamp((duckDrop - 1.0f) / 12.0f, 0.0f, 1.0f);
+            const float targetSquatYaw = (side == 0) ? -kSquatOutwardRad : kSquatOutwardRad;
+            basePoleYaw = basePoleYaw * (1.0f - squatOutBlend) + targetSquatYaw * squatOutBlend;
             const float squatDepth = std::clamp((duckDrop - 15.0f) / 35.0f, 0.0f, 1.0f);
             const float fwdTilt = std::clamp((std::fabs(Dot3(dir, forward)) - 0.15f) / 0.55f, 0.0f, 1.0f);
             const float deepBlend = (std::max)(squatDepth, fwdTilt);
-            basePoleYaw *= (1.0f - (std::max)(squatYawFade, 0.85f * deepBlend));
-            upPoleBias = 0.85f * deepBlend;
+            upPoleBias = 0.55f * deepBlend;
         }
         const float bpc = std::cos(basePoleYaw), bps = std::sin(basePoleYaw);
         const float kneeOutBias = 0.0f;
