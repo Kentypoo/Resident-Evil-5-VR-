@@ -1785,7 +1785,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                     && std::fabs(hfYRef) < 0.38f && huYRef > 0.80f && std::fabs(headMoveY) < 0.003f) {
                     ++s_gameplayCalmFrames;
                     if (s_gameplayCalmFrames >= 15) {
-                        if (std::fabs(g_leanReference[1] - headMeters[1]) > 0.020f) {
+                        if (std::fabs(g_leanReference[1] - headMeters[1]) > 0.010f) {
                             g_leanReference[1] = headMeters[1];
                             Log_Printf("Lean: adjusted standing ref Y to %.3f m on gameplay entry", headMeters[1]);
                         }

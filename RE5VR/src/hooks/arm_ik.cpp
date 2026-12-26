@@ -5403,7 +5403,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             if (!fbtMode && !fbtCalib) {
                 const float invS = (g_halfBodyHeightScale > 0.85f) ? (1.0f / g_halfBodyHeightScale) : 1.0f;
                 const float effTiptoe = tiptoeRise * invS;
-                const float tiptoeHeelLift = ((effTiptoe > 0.4f) ? (effTiptoe - 0.4f) : 0.0f) * (1.0f - s_walkStrideWeight);
+                const float tiptoeHeelLift = (effTiptoe * 1.55f) * (1.0f - s_walkStrideWeight);
                 const float deepSquatRaw = std::clamp((duckDrop - 26.0f) / 26.0f, 0.0f, 1.0f);
                 const float deepSquatT = deepSquatRaw * deepSquatRaw * (3.0f - 2.0f * deepSquatRaw);
                 const float deepSquatHeelLift = deepSquatT * 5.6f * (1.0f - s_walkStrideWeight);
@@ -18376,7 +18376,7 @@ void ArmIk_UntwistTorso()
     constexpr float kMaxDuckCm = 95.0f;
     constexpr float kDuckEngageCm = 1.5f;
     constexpr float kDuckReleaseCm = 0.5f;
-    constexpr float kTiptoeEngageCm = 2.0f;
+    constexpr float kTiptoeEngageCm = 1.8f;
     constexpr float kMaxTiptoeCm = 12.0f;
     float targetDuck = 0.0f;
     float targetTiptoe = 0.0f;
@@ -18385,14 +18385,19 @@ void ArmIk_UntwistTorso()
         XRBridgeUpperBodyPose ubDuck = {};
         const bool haveUbDuck = VRBridge_GetUpperBodyPose(ubDuck) && ubDuck.active;
         float rawDy = leanW[1];
-        if (!(haveUbDuck && ubDuck.hardwareTracked && ubDuck.haveHips)) {
-            XRBridgeEyeView lvD = {}, rvD = {};
-            if (VRBridge_GetEyeViews(lvD, rvD)) {
-                const float hfY = (lvD.rotationDelta[7] + rvD.rotationDelta[7]) * 0.5f;
-                const float huY = (lvD.rotationDelta[4] + rvD.rotationDelta[4]) * 0.5f;
+        float tiptoeDy = leanW[1];
+        XRBridgeEyeView lvD = {}, rvD = {};
+        if (VRBridge_GetEyeViews(lvD, rvD)) {
+            const float hfY = (lvD.rotationDelta[7] + rvD.rotationDelta[7]) * 0.5f;
+            const float huY = (lvD.rotationDelta[4] + rvD.rotationDelta[4]) * 0.5f;
+            if (!(haveUbDuck && ubDuck.hardwareTracked && ubDuck.haveHips)) {
                 const float nodDeltaY = std::clamp((hfY * 0.09f + (huY - 1.0f) * 0.15f) * 100.0f, -18.0f, 6.0f);
                 rawDy -= nodDeltaY;
             }
+            const float tiptoeNodComp = (hfY < -0.15f)
+                ? std::clamp((-hfY - 0.15f) * 7.0f, 0.0f, 6.0f)
+                : 0.0f;
+            tiptoeDy = leanW[1] + tiptoeNodComp;
         }
         if (!g_duckEngaged) {
             if (rawDy < -kDuckEngageCm)
@@ -18402,8 +18407,8 @@ void ArmIk_UntwistTorso()
         }
         if (g_duckEngaged && rawDy < -kDuckEngageCm)
             targetDuck = (std::min)(kMaxDuckCm, -rawDy - kDuckEngageCm);
-        if (!fbtMode && !fbtCalib && !g_roomscaleWalkingNow && leanW[1] > kTiptoeEngageCm)
-            targetTiptoe = std::clamp(leanW[1] - kTiptoeEngageCm, 0.0f, kMaxTiptoeCm);
+        if (!fbtMode && !fbtCalib && !g_roomscaleWalkingNow && tiptoeDy > kTiptoeEngageCm)
+            targetTiptoe = std::clamp(tiptoeDy - kTiptoeEngageCm, 0.0f, kMaxTiptoeCm);
     } else {
         g_duckEngaged = false;
     }
@@ -19091,7 +19096,7 @@ void ArmIk_UntwistTorso()
         if (!fbtMode && !fbtCalib && g_lowerBody.haveStandingRoot
             && s_haveStandingWaist && s_haveStandingChestRel
             && g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot) {
-            constexpr float kAnatomicalEyeAboveNeckCm = 14.2f;
+            constexpr float kAnatomicalEyeAboveNeckCm = 18.2f;
             const float rawStandEyeY = g_lowerBody.standingRootY + s_standNeckAboveJ0 + kAnatomicalEyeAboveNeckCm;
             float stageEyeCm = 0.0f;
             if (StereoTest_GetStageStandingEyeCm(&stageEyeCm)) {
@@ -19111,7 +19116,7 @@ void ArmIk_UntwistTorso()
 
             if (stageEyeCm > 120.0f) {
                 const float refEyeCm = capcomWalkLegs
-                    ? (rawStandEyeY + 2.5f)
+                    ? (rawStandEyeY + 4.0f)
                     : (rawStandEyeY + targetBodyLiftY);
                 if (refEyeCm > 120.0f)
                     targetBodyScale = std::clamp(stageEyeCm / refEyeCm, 0.90f, 1.18f);
