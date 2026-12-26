@@ -5272,6 +5272,10 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     float targetRight[2] = { -kDefaultOutwardCm, kDefaultOutwardCm };
     float targetFwd[2] = { fbtCalib ? 0.0f : kDefaultHalfStaggerCm, fbtCalib ? 0.0f : -kDefaultHalfStaggerCm };
     float targetYaw[2] = { fbtCalib ? 0.0f : -kDefaultToeOutRad, fbtCalib ? 0.0f : kDefaultToeOutRad };
+    constexpr float kSquatOutwardRad = 27.0f * (3.1415926535f / 180.0f);
+    const float squatOutBlend = (!fbtMode && !fbtCalib)
+        ? std::clamp((duckDrop - 1.0f) / 12.0f, 0.0f, 1.0f)
+        : 0.0f;
     if (fbtCalib) {
         targetRight[0] = -12.0f;
         targetRight[1] = 12.0f;
@@ -5281,9 +5285,10 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         const float baseFwd[2] = { 0.0f, 0.0f };
         const float baseYaw[2] = { -0.07f, 0.07f }; // ~+-4 deg natural toe-out when standing
         for (int s = 0; s < 2; ++s) {
+            const float targetSquatYaw = (s == 0) ? -kSquatOutwardRad : kSquatOutwardRad;
             targetRight[s] = baseRight[s];
             targetFwd[s] = baseFwd[s];
-            targetYaw[s] = baseYaw[s];
+            targetYaw[s] = baseYaw[s] * (1.0f - squatOutBlend) + targetSquatYaw * squatOutBlend;
         }
     } else if (g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot) {
         const float baseRight[2] = {
@@ -5333,7 +5338,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         for (int s = 0; s < 2; ++s) {
             const float signS = (s == 0) ? -1.0f : 1.0f;
             const float walkR = signS * walkTrackCm;
-            const float walkYaw = signS * kWalkToeOutRad;
+            const float walkYaw = signS * (kWalkToeOutRad * (1.0f - squatOutBlend) + kSquatOutwardRad * squatOutBlend);
             targetRight[s] = targetRight[s] + (walkR - targetRight[s]) * wWalk;
             targetYaw[s] = targetYaw[s] + (walkYaw - targetYaw[s]) * wWalk;
         }
@@ -5423,7 +5428,10 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             if (!fbtMode && !fbtCalib) {
                 const float invS = (g_halfBodyHeightScale > 0.85f) ? (1.0f / g_halfBodyHeightScale) : 1.0f;
                 const float effTiptoe = tiptoeRise * invS;
-                const float tiptoeHeelLift = (effTiptoe * 1.55f) * (1.0f - s_walkStrideWeight);
+                const float rawTiptoeHeelLift = effTiptoe * (1.0f - s_walkStrideWeight);
+                const float straightAnkleY = (hipPos[1] - charPos[1]) - (leg.upperLen + leg.lowerLen - 0.10f);
+                const float maxStraightHeelLift = (std::max)(0.0f, straightAnkleY - leg.ankleAboveFloor);
+                const float tiptoeHeelLift = (std::min)(rawTiptoeHeelLift, maxStraightHeelLift);
                 const float deepSquatRaw = std::clamp((duckDrop - 26.0f) / 26.0f, 0.0f, 1.0f);
                 const float deepSquatT = deepSquatRaw * deepSquatRaw * (3.0f - 2.0f * deepSquatRaw);
                 const float deepSquatHeelLift = deepSquatT * 5.6f * (1.0f - s_walkStrideWeight);
@@ -5488,13 +5496,11 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                     + fbtAnkleRot[2 * 3 + i] * fL[2];
             }
         }
-        float basePoleYaw = std::clamp(targetYaw[side], -0.35f, 0.35f);
+        float basePoleYaw = (!fbtMode && !fbtCalib)
+            ? targetYaw[side]
+            : std::clamp(targetYaw[side], -0.35f, 0.35f);
         float upPoleBias = 0.0f;
         if (!fbtMode && !fbtCalib) {
-            constexpr float kSquatOutwardRad = 20.0f * (3.1415926535f / 180.0f);
-            const float squatOutBlend = std::clamp((duckDrop - 1.0f) / 12.0f, 0.0f, 1.0f);
-            const float targetSquatYaw = (side == 0) ? -kSquatOutwardRad : kSquatOutwardRad;
-            basePoleYaw = basePoleYaw * (1.0f - squatOutBlend) + targetSquatYaw * squatOutBlend;
             const float squatDepth = std::clamp((duckDrop - 15.0f) / 35.0f, 0.0f, 1.0f);
             const float fwdTilt = std::clamp((std::fabs(Dot3(dir, forward)) - 0.15f) / 0.55f, 0.0f, 1.0f);
             const float deepBlend = (std::max)(squatDepth, fwdTilt);
@@ -18409,7 +18415,7 @@ void ArmIk_UntwistTorso()
     constexpr float kMaxDuckCm = 95.0f;
     constexpr float kDuckEngageCm = 1.5f;
     constexpr float kDuckReleaseCm = 0.5f;
-    constexpr float kTiptoeEngageCm = 1.8f;
+    constexpr float kTiptoeEngageCm = 1.4f;
     constexpr float kMaxTiptoeCm = 12.0f;
     float targetDuck = 0.0f;
     float targetTiptoe = 0.0f;
