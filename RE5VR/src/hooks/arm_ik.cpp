@@ -4651,9 +4651,10 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     const bool stickWalking = g_moveStickActiveNow;
     const bool halfBodyStickWalk = !fbtMode && !fbtCalib && stickWalking;
     const bool halfBodyStickCoast = !fbtMode && !fbtCalib && g_stickCoastGraceNow && duckDrop < 10.0f;
+    const bool haveReadyStandingFeet = g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot
+        && g_lowerBody.left.haveStandingAnkleLocal && g_lowerBody.right.haveStandingAnkleLocal;
     const bool holdStandLegs = !fbtMode && !fbtCalib && !stickWalking && !halfBodyStickCoast
-        && g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot
-        && (g_roomscaleWalkingNow || body.aiming || inWeaponActNow || bodyLift > 0.5f);
+        && haveReadyStandingFeet;
     const bool wantLowerBody = fbtMode || fbtCalib
         || (!halfBodyStickWalk && !halfBodyStickCoast
             && (duckDrop > 0.5f || inPickupAct || g_roomscaleDetached || holdStandLegs));
@@ -4992,6 +4993,16 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     if (fbtCalib) {
         targetRight[0] = -12.0f;
         targetRight[1] = 12.0f;
+    } else if (!fbtMode && !fbtCalib) {
+        // Clean symmetrical upright standing & squat stance in half-body (replaces Capcom's wide 56 cm split combat stance).
+        const float baseRight[2] = { -11.5f, 11.5f };
+        const float baseFwd[2] = { 0.0f, 0.0f };
+        const float baseYaw[2] = { -0.07f, 0.07f }; // ~+-4 deg natural toe-out when standing
+        for (int s = 0; s < 2; ++s) {
+            targetRight[s] = baseRight[s];
+            targetFwd[s] = baseFwd[s];
+            targetYaw[s] = baseYaw[s];
+        }
     } else if (g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot) {
         const float baseRight[2] = {
             (std::min)(g_lowerBody.left.standingRight, -6.0f),
@@ -5153,10 +5164,11 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         float basePoleYaw = std::clamp(targetYaw[side], -0.35f, 0.35f);
         float upPoleBias = 0.0f;
         if (!fbtMode && !fbtCalib) {
+            const float squatYawFade = std::clamp((duckDrop - 1.0f) / 10.0f, 0.0f, 1.0f);
             const float squatDepth = std::clamp((duckDrop - 15.0f) / 35.0f, 0.0f, 1.0f);
             const float fwdTilt = std::clamp((std::fabs(Dot3(dir, forward)) - 0.15f) / 0.55f, 0.0f, 1.0f);
             const float deepBlend = (std::max)(squatDepth, fwdTilt);
-            basePoleYaw *= (1.0f - 0.85f * deepBlend);
+            basePoleYaw *= (1.0f - (std::max)(squatYawFade, 0.85f * deepBlend));
             upPoleBias = 0.85f * deepBlend;
         }
         const float bpc = std::cos(basePoleYaw), bps = std::sin(basePoleYaw);
@@ -5491,12 +5503,15 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                         locPos[1] - bindOff[1],
                         locPos[2] - bindOff[2]
                     };
-                    if ((fbtMode && !fbtCalib) || Length3(bd) > 2.5f) {
+                    if ((fbtMode && !fbtCalib) || isToeJoint || Length3(bd) > 2.5f) {
                         locPos[0] = bindOff[0];
                         locPos[1] = bindOff[1];
                         locPos[2] = bindOff[2];
-                        if (fbtMode && !fbtCalib)
+                        if (isToeJoint) {
+                            WriteLocalPos(body.joints, i, locPos);
+                        } else if (fbtMode && !fbtCalib) {
                             TryWrite(body.joints + i * kJointStride + kOffJointLocalPos, locPos, sizeof(locPos));
+                        }
                     }
                 }
             }
@@ -18693,7 +18708,7 @@ void ArmIk_UntwistTorso()
         if (!fbtMode && !fbtCalib && g_lowerBody.haveStandingRoot
             && s_haveStandingWaist && s_haveStandingChestRel
             && g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot) {
-            constexpr float kAnatomicalEyeAboveNeckCm = 11.5f;
+            constexpr float kAnatomicalEyeAboveNeckCm = 14.2f;
             const float rawStandEyeY = g_lowerBody.standingRootY + s_standNeckAboveJ0 + kAnatomicalEyeAboveNeckCm;
             float stageEyeCm = 0.0f;
             if (StereoTest_GetStageStandingEyeCm(&stageEyeCm)) {
@@ -18701,6 +18716,22 @@ void ArmIk_UntwistTorso()
             } else {
                 const float eyeAboveCfg = CameraRigHook_GetSettings().vrEyeAboveNeck;
                 targetBodyLiftY = std::clamp(eyeAboveCfg - kAnatomicalEyeAboveNeckCm, 0.0f, 14.0f);
+            }
+            const float symAnkleUp = (std::min)(g_lowerBody.left.ankleAboveFloor, g_lowerBody.right.ankleAboveFloor);
+            const float avgLegReach = 0.5f * ((g_lowerBody.left.upperLen + g_lowerBody.left.lowerLen)
+                + (g_lowerBody.right.upperLen + g_lowerBody.right.lowerLen)) - 0.8f;
+            const float avgBpY = 0.5f * (g_lowerBody.left.bindFromPelvis[1] + g_lowerBody.right.bindFromPelvis[1]);
+            const float standPelvisY = g_lowerBody.haveStandingPelvisY ? g_lowerBody.standingPelvisY : g_lowerBody.standingRootY;
+            const float maxGroundedPelvisY = symAnkleUp + avgLegReach - avgBpY;
+            const float maxGroundedLiftY = std::clamp(maxGroundedPelvisY - standPelvisY, 0.0f, 14.0f);
+            targetBodyLiftY = (std::min)(targetBodyLiftY, maxGroundedLiftY);
+
+            static unsigned char* s_loggedLiftChar = nullptr;
+            if (s_haveStandNeckAboveJ0 && g_body.character != s_loggedLiftChar) {
+                s_loggedLiftChar = g_body.character;
+                Log_Printf("BodyHeightLift: stageEye=%.1f rawEye=%.1f maxGrounded=%.1f applied=%.1f (rootY=%.1f neckAbove=%.1f bpY=%.1f)",
+                    stageEyeCm, rawStandEyeY, maxGroundedLiftY, targetBodyLiftY,
+                    g_lowerBody.standingRootY, s_standNeckAboveJ0, avgBpY);
             }
         }
         if (fbtMode || fbtCalib) {
@@ -18791,6 +18822,53 @@ void ArmIk_UntwistTorso()
             }
             g_prevWrittenRootShiftY = 0.0f;
             ReleaseJointPos(g_body.joints, 0);
+        }
+
+        // Prevent RE5 from stretching toe localPos (J115/J121) 17-21 cm straight down to stay
+        // pinned to the floor while the body is lifted during Capcom walk/run, standing, or ducking.
+        // Rotations are left 100% untouched here so Capcom's natural boot roll animates freely.
+        if (!fbtCalib && g_lowerBody.valid) {
+            const ArmIkLeg* toeLegs[2] = { &g_lowerBody.left, &g_lowerBody.right };
+            const bool lockToes = wantBodyHeightLift || wantWalkHeightLift || wantDuckRoot;
+            for (int s = 0; s < 2; ++s) {
+                const int toeIdx = toeLegs[s]->toe;
+                const int ankIdx = toeLegs[s]->ankle;
+                if (toeIdx < 0 || toeIdx >= count)
+                    continue;
+                if (lockToes) {
+                    float bindOff[4] = {};
+                    if (TryRead(bindOff, g_body.joints + toeIdx * kJointStride + kOffJointBindOffset, sizeof(bindOff))
+                        && std::isfinite(bindOff[0]) && std::isfinite(bindOff[1]) && std::isfinite(bindOff[2])) {
+                        const int prevSolvingBody = g_solvingBody;
+                        unsigned char* const prevSolvingJoints = g_solvingJoints;
+                        g_solvingBody = kPlayerBody;
+                        g_solvingJoints = g_body.joints;
+                        WriteLocalPos(g_body.joints, toeIdx, bindOff);
+                        g_solvingBody = prevSolvingBody;
+                        g_solvingJoints = prevSolvingJoints;
+
+                        if (ankIdx >= 0 && ankIdx < count) {
+                            float ankW[16] = {};
+                            float toeW[16] = {};
+                            if (TryRead(ankW, g_body.joints + ankIdx * kJointStride + kOffJointWorldMatrix, sizeof(ankW))
+                                && TryRead(toeW, g_body.joints + toeIdx * kJointStride + kOffJointWorldMatrix, sizeof(toeW))) {
+                                const float newToePos[3] = {
+                                    ankW[12] + ankW[0] * bindOff[0] + ankW[4] * bindOff[1] + ankW[8] * bindOff[2],
+                                    ankW[13] + ankW[1] * bindOff[0] + ankW[5] * bindOff[1] + ankW[9] * bindOff[2],
+                                    ankW[14] + ankW[2] * bindOff[0] + ankW[6] * bindOff[1] + ankW[10] * bindOff[2]
+                                };
+                                toeW[12] = newToePos[0];
+                                toeW[13] = newToePos[1];
+                                toeW[14] = newToePos[2];
+                                TryWrite(g_body.joints + toeIdx * kJointStride + kOffJointWorldMatrix, toeW, sizeof(toeW));
+                                TryWrite(g_body.joints + toeIdx * kJointStride + kOffJointWorldPos, newToePos, sizeof(newToePos));
+                            }
+                        }
+                    }
+                } else if (!fbtMode) {
+                    ReleaseJointPos(g_body.joints, toeIdx);
+                }
+            }
         }
 
         // Stabilize waist (Joint 1 / pelvis) height and horizontal centering:

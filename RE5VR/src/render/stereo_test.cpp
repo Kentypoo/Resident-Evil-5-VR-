@@ -85,6 +85,19 @@ constexpr unsigned long long kRigTrackSampleEveryMs = 100;
 
 constexpr float kDefaultHalfSeparation = 2.75f;
 float g_halfSeparation = kDefaultHalfSeparation;
+std::atomic<float> g_lastStereoUpm{ 100.0f };
+
+float ComputeStereoUnitsPerMetre(const XRBridgeEyeView& leftView, const XRBridgeEyeView& rightView)
+{
+    const float dx = rightView.positionMeters[0] - leftView.positionMeters[0];
+    const float dy = rightView.positionMeters[1] - leftView.positionMeters[1];
+    const float dz = rightView.positionMeters[2] - leftView.positionMeters[2];
+    float halfIpdM = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!std::isfinite(halfIpdM) || halfIpdM < 0.024f || halfIpdM > 0.042f)
+        halfIpdM = 0.0318f;
+    const float sep = (g_halfSeparation > 0.5f) ? g_halfSeparation : kDefaultHalfSeparation;
+    return std::clamp(sep / halfIpdM, 50.0f, 180.0f);
+}
 static SRWLOCK s_leanLock = SRWLOCK_INIT;
 static std::atomic<bool> s_resetTpEntryYaw{ false };
 static float g_leanRoomDx = 0.0f;
@@ -1774,9 +1787,11 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             if (g_leanReferenceSet) {
                 float ref[3];
             std::memcpy(ref, g_leanReference, sizeof(ref));
-            // RE5 world scale: 1 game unit = 1 cm, so 1 physical metre = 100.0 units.
-            // Using true 100.0f units per physical metre keeps roomscale 1:1 locked with Guardian floor.
-            const float unitsPerMetre = 100.0f;
+            // Match roomscale & floor-boundary units/metre directly to the live stereo world scale
+            // (g_halfSeparation / real headset half-IPD) so changing EyeSeparation never lifts or
+            // sinks the Guardian/chaperone floor off RE5's ground.
+            const float unitsPerMetre = ComputeStereoUnitsPerMetre(leftView, rightView);
+            g_lastStereoUpm.store(unitsPerMetre, std::memory_order_relaxed);
             const float scale = unitsPerMetre * g_leanScale;
             float trackFrame[9] = {};
             float relX = headMeters[0] - ref[0];
@@ -1869,7 +1884,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                             }
                         }
                         if (s_haveCharStandingEye && ref[1] >= 1.40f) {
-                            s_cachedFloorAlignCm = std::clamp(ref[1] * scale - s_charStandingEyeCm, -35.0f, 25.0f);
+                            s_cachedFloorAlignCm = std::clamp(ref[1] * scale - s_charStandingEyeCm, -55.0f, 45.0f);
                         } else {
                             s_cachedFloorAlignCm = 0.0f;
                         }
@@ -4234,7 +4249,9 @@ void StereoTest_OnPresent()
             (latchedViews[0].positionMeters[1] + latchedViews[1].positionMeters[1]) * 0.5f,
             (latchedViews[0].positionMeters[2] + latchedViews[1].positionMeters[2]) * 0.5f
         };
-        const float scale = 100.0f * g_leanScale;
+        const float upmNow = ComputeStereoUnitsPerMetre(latchedViews[0], latchedViews[1]);
+        g_lastStereoUpm.store(upmNow, std::memory_order_relaxed);
+        const float scale = upmNow * g_leanScale;
         float trackFrame[9] = {};
         float relX = headMeters[0] - g_leanReference[0];
         float relY = headMeters[1] - g_leanReference[1];
@@ -4443,7 +4460,7 @@ bool StereoTest_GetStageStandingEyeCm(float* outCm)
     ReleaseSRWLockShared(&s_leanLock);
     if (!ok)
         return false;
-    *outCm = refY * (100.0f * g_leanScale);
+    *outCm = refY * (g_lastStereoUpm.load(std::memory_order_relaxed) * g_leanScale);
     return true;
 }
 
