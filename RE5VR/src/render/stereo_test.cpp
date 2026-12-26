@@ -87,16 +87,35 @@ constexpr float kDefaultHalfSeparation = 2.75f;
 float g_halfSeparation = kDefaultHalfSeparation;
 std::atomic<float> g_lastStereoUpm{ 100.0f };
 
-float ComputeStereoUnitsPerMetre(const XRBridgeEyeView& leftView, const XRBridgeEyeView& rightView)
+constexpr float kNominalHalfIpdMeters = 0.0318f; // 63.6 mm nominal reference IPD
+
+float ComputeHeadsetHalfIpdMeters(const XRBridgeEyeView& leftView, const XRBridgeEyeView& rightView)
 {
     const float dx = rightView.positionMeters[0] - leftView.positionMeters[0];
     const float dy = rightView.positionMeters[1] - leftView.positionMeters[1];
     const float dz = rightView.positionMeters[2] - leftView.positionMeters[2];
-    float halfIpdM = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
+    const float halfIpdM = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
     if (!std::isfinite(halfIpdM) || halfIpdM < 0.024f || halfIpdM > 0.042f)
-        halfIpdM = 0.0318f;
+        return kNominalHalfIpdMeters;
+    return halfIpdM;
+}
+
+float ComputeStereoUnitsPerMetre(const XRBridgeEyeView& leftView, const XRBridgeEyeView& rightView)
+{
+    (void)leftView;
+    (void)rightView;
+    // World scale (RE5 units per real metre) depends ONLY on the user's VR scale setting
+    // (g_halfSeparation), never on the headset's physical IPD dial.
     const float sep = (g_halfSeparation > 0.5f) ? g_halfSeparation : kDefaultHalfSeparation;
-    return std::clamp(sep / halfIpdM, 50.0f, 180.0f);
+    return std::clamp(sep / kNominalHalfIpdMeters, 50.0f, 180.0f);
+}
+
+float ComputeEffectiveHalfSeparation(const XRBridgeEyeView& leftView, const XRBridgeEyeView& rightView)
+{
+    // Render stereo eye offset using the headset's real physical IPD * world scale
+    // so turning the headset IPD wheel keeps height, world scale, and Guardian floor
+    // alignment 100% locked while stereo parallax matches the lenses.
+    return ComputeHeadsetHalfIpdMeters(leftView, rightView) * ComputeStereoUnitsPerMetre(leftView, rightView);
 }
 static SRWLOCK s_leanLock = SRWLOCK_INIT;
 static std::atomic<bool> s_resetTpEntryYaw{ false };
@@ -1600,7 +1619,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             Mat3 delta{};
             std::memcpy(delta.m, view.rotationDelta, sizeof(delta.m));
             ApplyHeadRotation(basis, delta);
-            const float offset = leftEye ? -g_halfSeparation : g_halfSeparation;
+            const float eyeHalfSep = ComputeEffectiveHalfSeparation(leftView, rightView);
+            const float offset = leftEye ? -eyeHalfSep : eyeHalfSep;
             for (int i = 0; i < 3; ++i)
                 basis.camPos[i] = s_scopeAnchorPos[i] + s_scopeAnchorFwd[i] * scopeAdvanceCm + basis.right[i] * offset;
             const float tanL = std::tan(view.angleLeft);
@@ -1649,7 +1669,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         }
         ApplyHeadRotation(basis, delta);
 
-        const float offset = leftEye ? -g_halfSeparation : g_halfSeparation;
+        const float eyeHalfSep = ComputeEffectiveHalfSeparation(leftView, rightView);
+        const float offset = leftEye ? -eyeHalfSep : eyeHalfSep;
         for (int i = 0; i < 3; ++i)
             basis.camPos[i] += basis.right[i] * offset;
 
