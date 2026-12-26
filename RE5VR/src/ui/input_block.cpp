@@ -888,7 +888,7 @@ DWORD WINAPI hkXInputGetState(DWORD index, XINPUT_STATE* state)
             state->dwPacketNumber += s_mergePacket;
         }
     }
-    if (StereoTest_IsEnabled() && CameraRigHook_IsEnabled())
+    if (StereoTest_IsEnabled() && CameraRigHook_IsEnabled() && !CameraRigHook_IsInVehicleTurret())
         g.sThumbRY = 0;
     if (g_blocking.load(std::memory_order_relaxed)) {
         std::memset(&g, 0, sizeof(g));

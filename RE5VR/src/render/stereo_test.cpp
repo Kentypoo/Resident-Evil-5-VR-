@@ -1686,28 +1686,54 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             // headset ON somebody moves - breathing is enough - and one lying on
             // a surface does not. So wait for a centimetre of accumulated
             // movement before believing the pose is a person.
+            const bool tpMode = !CameraRigHook_IsEnabled();
             static float s_lastHead[3] = {};
             static bool s_haveLastHead = false;
             static float s_stirred = 0.0f;
-            if (poseMeansSomething) {
+            static int s_calmRefFrames = 0;
+            static ULONGLONG s_firstStirMs = 0;
+            static bool s_gameplayRefYChecked = false;
+            static int s_gameplayCalmFrames = 0;
+            static unsigned s_leanRefFrame = ~0u;
+            const bool refTick = (s_leanRefFrame != g_presentCount);
+            if (refTick)
+                s_leanRefFrame = g_presentCount;
+            const float hfYRef = (leftView.rotationDelta[7] + rightView.rotationDelta[7]) * 0.5f;
+            const float huYRef = (leftView.rotationDelta[4] + rightView.rotationDelta[4]) * 0.5f;
+            float headMoveY = 0.0f;
+            if (poseMeansSomething && refTick) {
                 if (s_haveLastHead) {
                     const float mx = headMeters[0] - s_lastHead[0];
                     const float my = headMeters[1] - s_lastHead[1];
                     const float mz = headMeters[2] - s_lastHead[2];
+                    headMoveY = my;
                     s_stirred += std::sqrt(mx * mx + my * my + mz * mz);
+                    if (s_stirred > 0.01f && s_firstStirMs == 0)
+                        s_firstStirMs = GetTickCount64();
+                    if (std::fabs(my) < 0.004f && std::fabs(hfYRef) < 0.50f && huYRef > 0.70f)
+                        ++s_calmRefFrames;
+                    else
+                        s_calmRefFrames = 0;
                 }
                 std::memcpy(s_lastHead, headMeters, sizeof(s_lastHead));
                 s_haveLastHead = true;
             }
             const bool stageNow = VRBridge_IsStageSpace();
+            if (!g_leanReferenceSet) {
+                s_gameplayRefYChecked = false;
+                s_gameplayCalmFrames = 0;
+            }
             if (!g_leanReferenceSet && poseMeansSomething && s_stirred > 0.01f
-                && (!stageNow || headMeters[1] >= 0.85f)) {
+                && (!stageNow || headMeters[1] >= 0.85f)
+                && (s_calmRefFrames >= 15 || (s_firstStirMs != 0 && GetTickCount64() - s_firstStirMs >= 3000ull))) {
                 std::memcpy(g_leanReference, headMeters, sizeof(g_leanReference));
                 g_leanRefHeadFwd[0] = hx;
                 g_leanRefHeadFwd[1] = hz;
                 g_leanReferenceSet = true;
+                s_gameplayRefYChecked = false;
+                s_gameplayCalmFrames = 0;
                 Log_Printf("Lean: taking your standing height from here - the headset has moved, so somebody "
-                           "is wearing it (ref head forward: %.2f, %.2f)", hx, hz);
+                           "is wearing it (ref head forward: %.2f, %.2f, Y=%.3f m)", hx, hz, headMeters[1]);
             }
             if (g_leanReferenceSet && stageNow && g_leanReference[1] < 0.85f
                 && headMeters[1] >= 1.10f && poseMeansSomething) {
@@ -1715,15 +1741,33 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 g_leanRefHeadFwd[0] = hx;
                 g_leanRefHeadFwd[1] = hz;
                 g_resetFloorAlign.store(true, std::memory_order_release);
+                s_gameplayRefYChecked = false;
+                s_gameplayCalmFrames = 0;
                 Log_Printf("Lean: re-anchored standing reference from low wake pose (new Y=%.3f m)", headMeters[1]);
             }
-            const bool tpMode = !CameraRigHook_IsEnabled();
+            if (refTick && g_leanReferenceSet && stageNow && !tpMode && haveBodyEye && !inCutscene && !s_gameplayRefYChecked) {
+                if (headMeters[1] >= 1.35f && headMeters[1] <= 2.15f
+                    && std::fabs(hfYRef) < 0.38f && huYRef > 0.80f && std::fabs(headMoveY) < 0.003f) {
+                    ++s_gameplayCalmFrames;
+                    if (s_gameplayCalmFrames >= 15) {
+                        if (g_leanReference[1] > headMeters[1] + 0.025f) {
+                            g_leanReference[1] = headMeters[1];
+                            Log_Printf("Lean: adjusted high standing ref Y to %.3f m on gameplay entry", headMeters[1]);
+                        }
+                        s_gameplayRefYChecked = true;
+                    }
+                } else {
+                    s_gameplayCalmFrames = 0;
+                }
+            }
             static bool s_wasTpMode = false;
             if (tpMode && !s_wasTpMode && poseMeansSomething) {
                 std::memcpy(g_leanReference, headMeters, sizeof(g_leanReference));
                 g_leanRefHeadFwd[0] = hx;
                 g_leanRefHeadFwd[1] = hz;
                 g_leanReferenceSet = true;
+                s_gameplayRefYChecked = false;
+                s_gameplayCalmFrames = 0;
             }
             s_wasTpMode = tpMode;
 
@@ -1812,7 +1856,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                         const bool fbtActiveNowCheck = ArmIk_IsFbtActive();
                         const bool tpActCheck = CameraRigHook_IsCurrentPlayerInThirdPersonAction() || tpModeNow;
                         if (s_everStoodInStage && haveBodyEye && !tpModeNow && !tpActCheck && !inCutscene
-                            && !fbtActiveNowCheck && CameraRigHook_GetPlayerWorldPos(pPos)) {
+                            && !fbtActiveNowCheck && ArmIk_GetCurrentDuckDrop() < 0.5f
+                            && CameraRigHook_GetPlayerWorldPos(pPos)) {
                             const float eyeAboveFloor = bodyEye[1] - pPos[1];
                             if (eyeAboveFloor >= 130.0f && eyeAboveFloor <= 210.0f) {
                                 if (!s_haveCharStandingEye) {
