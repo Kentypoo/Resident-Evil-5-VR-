@@ -745,6 +745,7 @@ std::atomic<float> g_currentDuckDrop{ 0.0f };
 std::atomic<float> g_currentBodyHeightLift{ 0.0f };
 bool g_duckEngaged = false;
 float g_smoothDuckDrop = 0.0f;
+float g_smoothTiptoeRise = 0.0f;
 std::atomic<bool> g_playerAttacked{ false };
 std::atomic<bool> g_playerTpAction{ false };
 SRWLOCK g_handWorldLock = SRWLOCK_INIT;
@@ -860,6 +861,7 @@ struct ArmIkLowerBody {
     float standingPelvisY = 0.0f;
     bool haveStandingPelvisY = false;
     bool haveLoggedStandingFeet = false;
+    bool standingFeetLocked = false;
     bool valid = false;
 };
 ArmIkLowerBody g_lowerBody = {};
@@ -4507,6 +4509,8 @@ void FindLowerBody(unsigned char* joints, unsigned char* character, const unsign
 
 void UpdateStandingFeetCapture(const ArmIkBody& body, const float right[3], const float up[3], const float forward[3])
 {
+    if (g_lowerBody.standingFeetLocked)
+        return;
     if (!body.character || !g_lowerBody.left.valid || !g_lowerBody.right.valid)
         return;
     float charPos[4] = {};
@@ -4532,7 +4536,7 @@ void UpdateStandingFeetCapture(const ArmIkBody& body, const float right[3], cons
         capR[s] = Dot3(dH, right);
         capF[s] = Dot3(dH, forward);
         capUp[s] = anklePosPtrs[s][1] - floorY;
-        if (capUp[s] < 6.0f || capUp[s] > 24.0f
+        if (capUp[s] < 10.5f || capUp[s] > 19.5f
             || std::fabs(capR[s]) > 45.0f || std::fabs(capF[s]) > 45.0f) {
             return;
         }
@@ -4574,7 +4578,7 @@ void UpdateStandingFeetCapture(const ArmIkBody& body, const float right[3], cons
 
     for (int s = 0; s < 2; ++s) {
         ArmIkLeg& dst = *mutLegs[s];
-        const float above = std::clamp(capUp[s], 8.0f, 22.0f);
+        const float above = std::clamp(capUp[s], 10.5f, 19.5f);
         if (!dst.haveStandingFoot) {
             dst.standingRight = capR[s];
             dst.standingFwd = capF[s];
@@ -4616,6 +4620,11 @@ void UpdateStandingFeetCapture(const ArmIkBody& body, const float right[3], cons
             }
         }
     }
+    if (g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot
+        && g_lowerBody.left.haveStandingAnkleLocal && g_lowerBody.right.haveStandingAnkleLocal
+        && g_lowerBody.haveStandingPelvisY && s_capStableFrames >= 15) {
+        g_lowerBody.standingFeetLocked = true;
+    }
     if (!g_lowerBody.haveLoggedStandingFeet) {
         g_lowerBody.haveLoggedStandingFeet = true;
         constexpr float kRadToDeg = 180.0f / 3.1415926535f;
@@ -4628,6 +4637,105 @@ void UpdateStandingFeetCapture(const ArmIkBody& body, const float right[3], cons
 
 void Mul4x4RowMajor(const float a[16], const float b[16], float out[16]);
 
+static void ExtractAxisAngle3(const float M[9], float axis[3], float* outAngle)
+{
+    const float trace = std::clamp(M[0] + M[4] + M[8], -1.0f, 3.0f);
+    const float angle = std::acos((trace - 1.0f) * 0.5f);
+    *outAngle = angle;
+
+    float ax = M[7] - M[5];
+    float ay = M[2] - M[6];
+    float az = M[3] - M[1];
+    const float len = std::sqrt(ax * ax + ay * ay + az * az);
+    if (len > 1e-4f) {
+        axis[0] = ax / len;
+        axis[1] = ay / len;
+        axis[2] = az / len;
+        return;
+    }
+    if (angle > 2.5f) {
+        if (M[0] >= M[4] && M[0] >= M[8]) {
+            const float s = std::sqrt((std::max)(0.0f, 1.0f + M[0] - M[4] - M[8])) * 2.0f;
+            if (s > 1e-4f) {
+                axis[0] = 0.25f * s;
+                axis[1] = (M[1] + M[3]) / s;
+                axis[2] = (M[2] + M[6]) / s;
+                Normalise3(axis);
+                return;
+            }
+        } else if (M[4] >= M[8]) {
+            const float s = std::sqrt((std::max)(0.0f, 1.0f + M[4] - M[0] - M[8])) * 2.0f;
+            if (s > 1e-4f) {
+                axis[0] = (M[1] + M[3]) / s;
+                axis[1] = 0.25f * s;
+                axis[2] = (M[5] + M[7]) / s;
+                Normalise3(axis);
+                return;
+            }
+        } else {
+            const float s = std::sqrt((std::max)(0.0f, 1.0f + M[8] - M[0] - M[4])) * 2.0f;
+            if (s > 1e-4f) {
+                axis[0] = (M[2] + M[6]) / s;
+                axis[1] = (M[5] + M[7]) / s;
+                axis[2] = 0.25f * s;
+                Normalise3(axis);
+                return;
+            }
+        }
+    }
+    axis[0] = 0.0f;
+    axis[1] = 1.0f;
+    axis[2] = 0.0f;
+}
+
+static void FromAxisAngle3(const float axis[3], float angle, float out[9])
+{
+    const float c = std::cos(angle);
+    const float s = std::sin(angle);
+    const float t = 1.0f - c;
+    const float ux = axis[0], uy = axis[1], uz = axis[2];
+    out[0] = ux * ux * t + c;      out[1] = ux * uy * t - uz * s; out[2] = ux * uz * t + uy * s;
+    out[3] = uy * ux * t + uz * s; out[4] = uy * uy * t + c;      out[5] = uy * uz * t - ux * s;
+    out[6] = uz * ux * t - uy * s; out[7] = uz * uy * t + ux * s; out[8] = uz * uz * t + c;
+}
+
+static void BlendBasis3(const float a[9], const float b[9], float t, float out[9])
+{
+    const float ct = std::clamp(t, 0.0f, 1.0f);
+    if (ct <= 1e-4f) {
+        std::memcpy(out, a, sizeof(float) * 9);
+        return;
+    }
+    if (ct >= 1.0f - 1e-4f) {
+        std::memcpy(out, b, sizeof(float) * 9);
+        return;
+    }
+    float aT[9] = {}, rel[9] = {}, axis[3] = {}, rFrac[9] = {};
+    float angle = 0.0f;
+    Transpose3(a, aT);
+    Mul3(aT, b, rel);
+    ExtractAxisAngle3(rel, axis, &angle);
+    FromAxisAngle3(axis, angle * ct, rFrac);
+    Mul3(a, rFrac, out);
+}
+
+static void RotateBasisAxis(float m[9], const float axis[3], float rad)
+{
+    if (std::fabs(rad) <= 1e-4f)
+        return;
+    const float cp = std::cos(rad);
+    const float sp = std::sin(rad);
+    const float oneMinusC = 1.0f - cp;
+    for (int r = 0; r < 3; ++r) {
+        float v[3] = { m[r * 3 + 0], m[r * 3 + 1], m[r * 3 + 2] };
+        const float kv = Dot3(axis, v);
+        float kxv[3];
+        Cross3(axis, v, kxv);
+        for (int i = 0; i < 3; ++i)
+            m[r * 3 + i] = v[i] * cp + kxv[i] * sp + axis[i] * kv * oneMinusC;
+    }
+}
+
 void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int count,
     const float right[3], const float up[3], const float forward[3],
     const float eyeAnchor[3], float upm)
@@ -4638,6 +4746,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     const bool fbtMode = g_fbtActive.load(std::memory_order_relaxed);
     const bool fbtCalib = g_fbtCalibrating.load(std::memory_order_relaxed);
     const float duckDrop = g_currentDuckDrop.load(std::memory_order_relaxed);
+    const float tiptoeRise = (!fbtMode && !fbtCalib) ? g_smoothTiptoeRise : 0.0f;
     const bool inPickupAct = body.character && CameraRigHook_IsPlayerInPickupAction(body.character);
     const bool gripHeld = XrInput_GripHeld(0) || XrInput_GripHeld(1) || XrInput_IsAimHeld();
     const bool inWeaponActNow = g_inWeaponActNow.load(std::memory_order_relaxed);
@@ -4657,7 +4766,23 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         && haveReadyStandingFeet;
     const bool wantLowerBody = fbtMode || fbtCalib
         || (!halfBodyStickWalk && !halfBodyStickCoast
-            && (duckDrop > 0.5f || inPickupAct || g_roomscaleDetached || holdStandLegs));
+            && (duckDrop > 0.5f || tiptoeRise > 0.05f || inPickupAct || g_roomscaleDetached || holdStandLegs));
+
+    static float s_standEntryBlend = 1.0f;
+    static bool s_standEntryActive = false;
+    static unsigned char* s_entryChar = nullptr;
+    static unsigned char* s_entryJoints = nullptr;
+    static float s_entryPelvisRel[9] = {};
+    static float s_entryAnkR[2] = {};
+    static float s_entryAnkF[2] = {};
+    static float s_entryAnkUp[2] = {};
+    static float s_entryAnkRel[2][9] = {};
+    if (body.character != s_entryChar || body.joints != s_entryJoints) {
+        s_entryChar = body.character;
+        s_entryJoints = body.joints;
+        s_standEntryBlend = 1.0f;
+        s_standEntryActive = false;
+    }
 
     if (!wantLowerBody) {
         const bool wasDriven = g_lowerBodyDriven;
@@ -4676,8 +4801,12 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             }
             g_lowerBodyDriven = false;
         }
+        s_standEntryBlend = 0.0f;
+        s_standEntryActive = false;
         g_suppressFootAdjust.store(g_detachRootActive || g_roomscaleDetached || g_walkHeightLiftActive || bodyLift > 0.5f, std::memory_order_relaxed);
-        if (!wasDriven && !g_lowerBodyLocomoting && !g_roomscaleDetached && duckDrop < 0.1f && !inPickupAct && !body.aiming && !inWeaponActNow && !gripHeld)
+        if (!g_lowerBody.standingFeetLocked && !wasDriven && !stickWalking && !halfBodyStickCoast
+            && !g_lowerBodyLocomoting && !g_roomscaleDetached && duckDrop < 0.1f && bodyLift < 0.5f
+            && std::fabs(g_smoothFloorShiftY) < 0.5f && !inPickupAct && !body.aiming && !inWeaponActNow && !gripHeld)
             UpdateStandingFeetCapture(body, right, up, forward);
         return;
     }
@@ -4717,6 +4846,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         }
     }
 
+    const bool wasLowerDriven = g_lowerBodyDriven;
     g_lowerBodyDriven = true;
     const float across[3] = { -right[0], -right[1], -right[2] };
     const float charBasis[9] = {
@@ -4883,11 +5013,57 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         }
     }
 
+    if (!fbtMode && !fbtCalib && !wasLowerDriven) {
+        float charBasisT[9] = {};
+        Transpose3(charBasis, charBasisT);
+        float pRotNow[9] = {};
+        if (WorldRot(body.joints, g_lowerBody.pelvis, pRotNow))
+            Mul3(pRotNow, charBasisT, s_entryPelvisRel);
+        else
+            s_entryPelvisRel[0] = s_entryPelvisRel[4] = s_entryPelvisRel[8] = 1.0f;
+        const float entryRefX = haveLivePelvis ? livePelvisPos[0] : pelvisBaseX;
+        const float entryRefZ = haveLivePelvis ? livePelvisPos[2] : pelvisBaseZ;
+        const ArmIkLeg* entryLegs[2] = { &g_lowerBody.left, &g_lowerBody.right };
+        bool gotEntryFeet = true;
+        for (int s = 0; s < 2; ++s) {
+            float aPos[3] = {}, aRot[9] = {};
+            if (entryLegs[s]->valid && JointWorldPos(body.joints, entryLegs[s]->ankle, aPos)
+                && WorldRot(body.joints, entryLegs[s]->ankle, aRot)) {
+                const float dx = aPos[0] - entryRefX;
+                const float dz = aPos[2] - entryRefZ;
+                s_entryAnkR[s] = std::clamp(dx * right[0] + dz * right[2], -45.0f, 45.0f);
+                s_entryAnkF[s] = std::clamp(dx * forward[0] + dz * forward[2], -45.0f, 45.0f);
+                s_entryAnkUp[s] = std::clamp(aPos[1] - charPos[1], entryLegs[s]->ankleAboveFloor - 1.0f, 38.0f);
+                Mul3(aRot, charBasisT, s_entryAnkRel[s]);
+            } else {
+                gotEntryFeet = false;
+            }
+        }
+        s_standEntryBlend = 0.0f;
+        s_standEntryActive = gotEntryFeet;
+    }
+    if (!fbtMode && !fbtCalib && s_standEntryActive) {
+        s_standEntryBlend = (std::min)(1.0f, s_standEntryBlend + walkDt / 0.28f);
+        if (s_standEntryBlend >= 1.0f)
+            s_standEntryActive = false;
+    } else if (fbtMode || fbtCalib) {
+        s_standEntryActive = false;
+        s_standEntryBlend = 1.0f;
+    }
+    const float entryT = s_standEntryActive
+        ? (s_standEntryBlend * s_standEntryBlend * (3.0f - 2.0f * s_standEntryBlend))
+        : 1.0f;
+
     float wantPelvis[9] = {
         charBasis[0], charBasis[1], charBasis[2],
         charBasis[3], charBasis[4], charBasis[5],
         charBasis[6], charBasis[7], charBasis[8]
     };
+    if (!fbtMode && !fbtCalib && s_standEntryActive && entryT < 0.999f) {
+        float entryPelvisW[9] = {};
+        Mul3(s_entryPelvisRel, charBasis, entryPelvisW);
+        BlendBasis3(entryPelvisW, wantPelvis, entryT, wantPelvis);
+    }
     if (!fbtMode && !fbtCalib && s_walkStrideWeight > 0.005f) {
         const float sway = std::sin(s_walkPhase) * s_walkStrideWeight;
         const float yawP = 0.12f * sway;   // ~+-7 deg natural hip counter-twist
@@ -5107,10 +5283,14 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             ? (std::min)(g_lowerBody.left.ankleAboveFloor, g_lowerBody.right.ankleAboveFloor)
             : leg.ankleAboveFloor;
         float liftY = 0.0f;
+        float totalHeelLift = 0.0f;
+        float walkHeelStrikePitchUp = 0.0f;
+        float plantarRad = 0.0f;
         if (!gotTrackedFoot) {
             float strideR = 0.0f;
             float strideF = 0.0f;
             float staggerFade = 1.0f;
+            float walkPushOffHeelLift = 0.0f;
             // In FBT mode or during FBT calibration, never play procedural walk strides or 1P leg animations.
             if (s_walkStrideWeight > 0.005f && !fbtMode && !fbtCalib) {
                 const float speedRef = (std::max)(g_roomscaleSpeedCmS, 20.0f);
@@ -5124,10 +5304,49 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                 strideF = walkDirF * sPh * strideAmpFwd;
                 liftY = cPh * liftAmp;
                 staggerFade = 1.0f - s_walkStrideWeight;
+
+                const float dirSign = (walkDirF >= -0.2f) ? 1.0f : -1.0f;
+                const float phaseSigned = std::sin(phase) * dirSign;
+                const float swingLift = (std::max)(0.0f, std::cos(phase));
+                const float pushOffT = std::clamp((-phaseSigned - 0.10f) / 0.85f, 0.0f, 1.0f) * (1.0f - 0.55f * swingLift) * s_walkStrideWeight;
+                walkPushOffHeelLift = pushOffT * 4.8f;
+                const float heelStrikeT = std::clamp((phaseSigned - 0.15f) / 0.85f, 0.0f, 1.0f) * s_walkStrideWeight;
+                walkHeelStrikePitchUp = heelStrikeT * (16.0f * (3.1415926535f / 180.0f));
             }
-            const float footRight = targetRight[side] + strideR;
-            const float footFwd = targetFwd[side] * staggerFade + strideF;
-            const float footUp = (fbtCalib ? symAnkleUp : leg.ankleAboveFloor) + liftY;
+            float pivotFwdShift = 0.0f;
+            if (!fbtMode && !fbtCalib) {
+                const float tiptoeHeelLift = (tiptoeRise > 0.4f) ? (tiptoeRise - 0.4f) : 0.0f;
+                const float deepSquatRaw = std::clamp((duckDrop - 26.0f) / 26.0f, 0.0f, 1.0f);
+                const float deepSquatT = deepSquatRaw * deepSquatRaw * (3.0f - 2.0f * deepSquatRaw);
+                const float deepSquatHeelLift = deepSquatT * 5.6f * (1.0f - s_walkStrideWeight);
+                totalHeelLift = (std::max)(tiptoeHeelLift, (std::max)(deepSquatHeelLift, walkPushOffHeelLift));
+                if (totalHeelLift > 0.02f) {
+                    const float toeDown = (std::max)(4.0f, std::fabs(leg.toeBindOffset[1]));
+                    const float toeFwdLen = (std::max)(8.0f, std::sqrt(leg.toeBindOffset[0] * leg.toeBindOffset[0] + leg.toeBindOffset[2] * leg.toeBindOffset[2]));
+                    const float toeR = std::sqrt(toeDown * toeDown + toeFwdLen * toeFwdLen);
+                    const float phi0 = std::atan2(toeFwdLen, toeDown);
+                    const float maxPivotLift = (std::max)(0.0f, toeR - toeDown - 0.05f);
+                    const float clampedPivotLift = std::clamp(totalHeelLift, 0.0f, maxPivotLift);
+                    if (clampedPivotLift > 0.02f) {
+                        plantarRad = (std::max)(0.0f, phi0 - std::acos(std::clamp((toeDown + clampedPivotLift) / toeR, -1.0f, 1.0f)));
+                        pivotFwdShift = 0.55f * (toeFwdLen - (toeFwdLen * std::cos(plantarRad) - toeDown * std::sin(plantarRad)));
+                    }
+                }
+            }
+            float footRight = targetRight[side] + strideR + pivotFwdShift * std::sin(targetYaw[side]);
+            float footFwd = targetFwd[side] * staggerFade + strideF + pivotFwdShift * std::cos(targetYaw[side]);
+            float footUp = (fbtCalib ? symAnkleUp : leg.ankleAboveFloor) + liftY + totalHeelLift;
+            if (!fbtMode && !fbtCalib && s_standEntryActive && entryT < 0.999f) {
+                const float dr = footRight - s_entryAnkR[side];
+                const float df = footFwd - s_entryAnkF[side];
+                const float stepDist = std::sqrt(dr * dr + df * df);
+                const float stepArcY = (stepDist > 10.0f)
+                    ? (std::min)(3.5f, (stepDist - 10.0f) * 0.14f) * std::sin(entryT * 3.1415926535f)
+                    : 0.0f;
+                footRight = s_entryAnkR[side] + dr * entryT;
+                footFwd = s_entryAnkF[side] + df * entryT;
+                footUp = s_entryAnkUp[side] + (footUp - s_entryAnkUp[side]) * entryT + stepArcY;
+            }
             ankleTarget[0] = pelvisBaseX + right[0] * footRight + forward[0] * footFwd;
             ankleTarget[1] = charPos[1] + footUp;
             ankleTarget[2] = pelvisBaseZ + right[2] * footRight + forward[2] * footFwd;
@@ -5142,7 +5361,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         const float L2 = leg.lowerLen;
         const float rawD = Length3(toAnkle);
         const float minD = std::fabs(L1 - L2) + 1.0f;
-        const float maxD = L1 + L2 - 0.5f;
+        const float maxD = (!fbtMode && !fbtCalib) ? (L1 + L2 - 0.05f) : (L1 + L2 - 0.5f);
         const float d = std::clamp(rawD, minD, maxD);
 
         const float a = (L1 * L1 - L2 * L2 + d * d) / (2.0f * d);
@@ -5332,6 +5551,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             continue;
 
         float wantThigh[9], wantKnee[9], wantAnkle[9];
+        float wantToeWorld[9] = {};
         BasisForBone(leg.upperAxis, leg.upperSign, thighDir, perp, nullptr, handed, wantThigh);
         BasisForBone(leg.lowerAxis, leg.lowerSign, shinDir, perp, nullptr, handed, wantKnee);
 
@@ -5403,33 +5623,45 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             } else {
                 std::memcpy(wantAnkle, wantFootFrame, sizeof(wantAnkle));
             }
-            // Prevent toes from ever dipping below the floor (or catching during swing):
-            // pitch the ankle upward around foot-right if the toe joint drops below standing height.
-            const float toeWorldY = solvedAnklePos[1]
-                + wantAnkle[1] * leg.toeBindOffset[0]
-                + wantAnkle[4] * leg.toeBindOffset[1]
-                + wantAnkle[7] * leg.toeBindOffset[2];
+            float pitchUpAxis[3] = { -wantFootFrame[0], -wantFootFrame[1], -wantFootFrame[2] };
+            const bool havePitchAxis = Normalise3(pitchUpAxis);
             const float minToeY = charPos[1] + (std::max)(leg.standingToeAboveFloor, 4.0f) + liftY;
             const float toeHoriz = (std::max)(8.0f, std::sqrt(leg.toeBindOffset[0] * leg.toeBindOffset[0] + leg.toeBindOffset[2] * leg.toeBindOffset[2]));
-            float pitchUpRad = (toeWorldY < minToeY)
-                ? std::asin(std::clamp((minToeY - toeWorldY) / toeHoriz, 0.0f, 0.70f))
-                : 0.0f;
-            pitchUpRad += 0.07f * std::clamp(liftY / 5.0f, 0.0f, 1.0f);
-            if (pitchUpRad > 1e-4f) {
-                float pitchUpAxis[3] = { -wantFootFrame[0], -wantFootFrame[1], -wantFootFrame[2] };
-                if (Normalise3(pitchUpAxis)) {
-                    const float cp = std::cos(pitchUpRad);
-                    const float sp = std::sin(pitchUpRad);
-                    const float oneMinusC = 1.0f - cp;
-                    for (int r = 0; r < 3; ++r) {
-                        float v[3] = { wantAnkle[r * 3 + 0], wantAnkle[r * 3 + 1], wantAnkle[r * 3 + 2] };
-                        const float kv = Dot3(pitchUpAxis, v);
-                        float kxv[3];
-                        Cross3(pitchUpAxis, v, kxv);
-                        for (int i = 0; i < 3; ++i)
-                            wantAnkle[r * 3 + i] = v[i] * cp + kxv[i] * sp + pitchUpAxis[i] * kv * oneMinusC;
-                    }
+            std::memcpy(wantToeWorld, wantAnkle, sizeof(wantToeWorld));
+            if (!fbtMode && !fbtCalib && plantarRad > 1e-4f && havePitchAxis) {
+                RotateBasisAxis(wantAnkle, pitchUpAxis, -plantarRad);
+                const float toeWorldY = solvedAnklePos[1]
+                    + wantAnkle[1] * leg.toeBindOffset[0]
+                    + wantAnkle[4] * leg.toeBindOffset[1]
+                    + wantAnkle[7] * leg.toeBindOffset[2];
+                float effPlantar = plantarRad;
+                if (toeWorldY < minToeY - 0.15f) {
+                    const float corrUp = std::asin(std::clamp((minToeY - toeWorldY) / toeHoriz, 0.0f, 0.70f));
+                    RotateBasisAxis(wantAnkle, pitchUpAxis, corrUp);
+                    effPlantar = (std::max)(0.0f, plantarRad - corrUp);
                 }
+                std::memcpy(wantToeWorld, wantAnkle, sizeof(wantToeWorld));
+                RotateBasisAxis(wantToeWorld, pitchUpAxis, (std::min)(effPlantar, 0.785f));
+            } else {
+                // Prevent toes from ever dipping below the floor (or catching during swing):
+                // pitch the ankle upward around foot-right if the toe joint drops below standing height.
+                const float toeWorldY = solvedAnklePos[1]
+                    + wantAnkle[1] * leg.toeBindOffset[0]
+                    + wantAnkle[4] * leg.toeBindOffset[1]
+                    + wantAnkle[7] * leg.toeBindOffset[2];
+                float pitchUpRad = (toeWorldY < minToeY)
+                    ? std::asin(std::clamp((minToeY - toeWorldY) / toeHoriz, 0.0f, 0.70f))
+                    : 0.0f;
+                pitchUpRad += walkHeelStrikePitchUp + 0.07f * std::clamp(liftY / 5.0f, 0.0f, 1.0f);
+                if (pitchUpRad > 1e-4f && havePitchAxis)
+                    RotateBasisAxis(wantAnkle, pitchUpAxis, pitchUpRad);
+                std::memcpy(wantToeWorld, wantAnkle, sizeof(wantToeWorld));
+            }
+            if (!fbtMode && !fbtCalib && s_standEntryActive && entryT < 0.999f) {
+                float entryAnkW[9] = {};
+                Mul3(s_entryAnkRel[side], charBasis, entryAnkW);
+                BlendBasis3(entryAnkW, wantAnkle, entryT, wantAnkle);
+                BlendBasis3(wantAnkle, wantToeWorld, entryT, wantToeWorld);
             }
         }
 
@@ -5437,7 +5669,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         WriteLocalRotation(body.joints, leg.knee, wantKnee, wantThigh);
         WriteLocalRotation(body.joints, leg.ankle, wantAnkle, wantKnee);
         if (!fbtMode && !fbtCalib && leg.toe >= 0) {
-            WriteLocalRotation(body.joints, leg.toe, wantAnkle, wantAnkle);
+            WriteLocalRotation(body.joints, leg.toe, wantToeWorld, wantAnkle);
         }
 
         WriteJointWorldBasisPos(body.joints, leg.thigh, wantThigh, hipPos);
@@ -5517,8 +5749,10 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                     }
                 }
             }
-            if (!fbtCalib && isToeJoint) {
-                // Keep toes rigidly flat/straight with the boot so idle/crouch animations never bend or dip them.
+            const bool isPrimaryToe = (i == g_lowerBody.left.toe || i == g_lowerBody.right.toe);
+            if (!fbtCalib && isToeJoint && (fbtMode || !isPrimaryToe)) {
+                // Keep non-primary toe child bones rigidly flat with the boot; primary toes J115/J121
+                // carry live plantarflexion/dorsiflexion bend in half-body mode.
                 q[0] = 0.0f; q[1] = 0.0f; q[2] = 0.0f; q[3] = 1.0f;
                 TryWrite(body.joints + i * kJointStride + kOffJointLocalRot, q, sizeof(q));
             }
@@ -10850,6 +11084,7 @@ void ArmIk_SetBody(const ArmIkBody& body)
         g_currentBodyHeightLift.store(0.0f, std::memory_order_relaxed);
         g_duckEngaged = false;
         g_smoothDuckDrop = 0.0f;
+        g_smoothTiptoeRise = 0.0f;
         g_currentHipDrop = 0.0f;
         g_currentHipBack = 0.0f;
         g_currentTorsoPitchRad = 0.0f;
@@ -11809,6 +12044,7 @@ void ArmIk_DisableFbt()
     g_currentDuckDrop.store(0.0f, std::memory_order_relaxed);
     g_currentBodyHeightLift.store(0.0f, std::memory_order_relaxed);
     g_smoothDuckDrop = 0.0f;
+    g_smoothTiptoeRise = 0.0f;
     g_currentHipDrop = 0.0f;
     g_currentHipBack = 0.0f;
     g_fbtCleanupPending.store(true, std::memory_order_release);
@@ -18020,7 +18256,10 @@ void ArmIk_UntwistTorso()
     constexpr float kMaxDuckCm = 95.0f;
     constexpr float kDuckEngageCm = 1.5f;
     constexpr float kDuckReleaseCm = 0.5f;
+    constexpr float kTiptoeEngageCm = 1.2f;
+    constexpr float kMaxTiptoeCm = 12.0f;
     float targetDuck = 0.0f;
+    float targetTiptoe = 0.0f;
     float leanW[3] = {};
     if (StereoTest_GetLeanWorld(leanW)) {
         XRBridgeUpperBodyPose ubDuck = {};
@@ -18043,12 +18282,18 @@ void ArmIk_UntwistTorso()
         }
         if (g_duckEngaged && rawDy < -kDuckEngageCm)
             targetDuck = (std::min)(kMaxDuckCm, -rawDy - kDuckEngageCm);
+        if (!fbtMode && !fbtCalib && rawDy > kTiptoeEngageCm)
+            targetTiptoe = std::clamp(rawDy - kTiptoeEngageCm, 0.0f, kMaxTiptoeCm);
     } else {
         g_duckEngaged = false;
     }
     g_smoothDuckDrop += (targetDuck - g_smoothDuckDrop) * 0.38f;
     if (!g_duckEngaged && g_smoothDuckDrop < 0.05f)
         g_smoothDuckDrop = 0.0f;
+    g_smoothTiptoeRise += (targetTiptoe - g_smoothTiptoeRise) * 0.38f;
+    if (targetTiptoe == 0.0f && g_smoothTiptoeRise < 0.05f)
+        g_smoothTiptoeRise = 0.0f;
+    const float tiptoeRise = (fbtCalib || fbtMode) ? 0.0f : g_smoothTiptoeRise;
     const float rawDuckDrop = (fbtCalib || fbtMode) ? 0.0f : g_smoothDuckDrop;
     float hipBack = fbtCalib ? 0.0f : (std::min)(rawDuckDrop * 0.25f, 22.0f);
     float torsoPitchRad = fbtCalib ? 0.0f : std::asin(std::clamp(hipBack / 42.0f, 0.0f, 0.55f));
@@ -18366,6 +18611,7 @@ void ArmIk_UntwistTorso()
             s_haveStandNeckAboveJ0 = false;
             g_walkHeightLiftActive = false;
             g_smoothDuckDrop = 0.0f;
+            g_smoothTiptoeRise = 0.0f;
             g_duckEngaged = false;
             g_currentHipDrop = 0.0f;
             g_currentHipBack = 0.0f;
@@ -18422,7 +18668,7 @@ void ArmIk_UntwistTorso()
         if (XrInput_GetPad(&padNow)) {
             const float lx = static_cast<float>(padNow.sThumbLX) / 32767.0f;
             const float ly = static_cast<float>(padNow.sThumbLY) / 32767.0f;
-            if (lx * lx + ly * ly > 0.12f * 0.12f)
+            if (lx * lx + ly * ly > 0.06f * 0.06f)
                 moveStickActive = true;
         }
         if (!moveStickActive) {
@@ -18433,7 +18679,9 @@ void ArmIk_UntwistTorso()
 
         if (moveStickActive)
             s_lastMoveStickMs = nowMs;
-        const bool stickCoastGrace = moveStickActive || (s_lastMoveStickMs != 0 && (nowMs - s_lastMoveStickMs < 750ull));
+        const bool stickCoastGrace = moveStickActive
+            || (s_lastMoveStickMs != 0 && ((nowMs - s_lastMoveStickMs < 300ull)
+                || (s_isLocomoting && !s_isRoomWalking && nowMs - s_lastMoveStickMs < 650ull)));
 
         // Measure genuine physical roomscale walking directly from headset roomspace displacement
         // so joystick deceleration coasting can never falsely trigger roomscale walking (eliminates
@@ -18545,9 +18793,14 @@ void ArmIk_UntwistTorso()
             g_prevWrittenRootShiftY = 0.0f;
         } else {
             const float dyFloor = charPos[1] - s_smoothFloorY;
-            if (std::fabs(dyFloor) > 2.5f) {
-                const float targetY = charPos[1] - (dyFloor > 0.0f ? 2.5f : -2.5f);
-                s_smoothFloorY += (targetY - s_smoothFloorY) * 0.16f;
+            const bool movingFloor = s_isLocomoting || moveStickActive || s_isRoomWalking;
+            if (!movingFloor) {
+                s_smoothFloorY += dyFloor * 0.25f;
+                if (std::fabs(charPos[1] - s_smoothFloorY) < 0.05f)
+                    s_smoothFloorY = charPos[1];
+            } else {
+                const float floorAlpha = (std::fabs(dyFloor) > 2.0f) ? 0.22f : 0.09f;
+                s_smoothFloorY += dyFloor * floorAlpha;
             }
         }
         const float floorShiftY = std::clamp(s_smoothFloorY - charPos[1], -15.0f, 15.0f);
@@ -18558,14 +18811,14 @@ void ArmIk_UntwistTorso()
         // aiming/knife so Capcom's natural walk & idle hips stay alive while chestPivot stays untwisted.
         const bool halfBodyStickWalk = !fbtMode && !fbtCalib && moveStickActive;
         const bool wantLock = fbtMode || fbtCalib || inPickupAct
-            || (!halfBodyStickWalk && ((duckDrop > 0.5f) || (!moveStickActive && (g_body.aiming || inWeaponAct))));
+            || (!halfBodyStickWalk && ((duckDrop > 0.5f) || (tiptoeRise > 0.05f) || (!moveStickActive && (g_body.aiming || inWeaponAct))));
         if (fbtMode || fbtCalib || inPickupAct) {
             s_lockWeight = 1.0f;
         } else if (halfBodyStickWalk) {
             // Hard rule: pushing joystick in half-body ALWAYS plays Capcom's walk/run legs & hips natively.
             s_lockWeight = 0.0f;
         } else if (wantLock) {
-            s_lockWeight = (std::min)(1.0f, s_lockWeight + (duckDrop > 0.5f ? 0.25f : 0.08f));
+            s_lockWeight = (std::min)(1.0f, s_lockWeight + ((duckDrop > 0.5f || tiptoeRise > 0.05f) ? 0.25f : 0.08f));
         } else {
             s_lockWeight = (std::max)(0.0f, s_lockWeight - 0.08f);
         }
@@ -18721,7 +18974,7 @@ void ArmIk_UntwistTorso()
             }
             const float symAnkleUp = (std::min)(g_lowerBody.left.ankleAboveFloor, g_lowerBody.right.ankleAboveFloor);
             const float avgLegReach = 0.5f * ((g_lowerBody.left.upperLen + g_lowerBody.left.lowerLen)
-                + (g_lowerBody.right.upperLen + g_lowerBody.right.lowerLen)) - 0.8f;
+                + (g_lowerBody.right.upperLen + g_lowerBody.right.lowerLen)) - 0.15f;
             const float avgBpY = 0.5f * (g_lowerBody.left.bindFromPelvis[1] + g_lowerBody.right.bindFromPelvis[1]);
             const float standPelvisY = g_lowerBody.haveStandingPelvisY ? g_lowerBody.standingPelvisY : g_lowerBody.standingRootY;
             const float maxGroundedPelvisY = symAnkleUp + avgLegReach - avgBpY;
@@ -18743,8 +18996,8 @@ void ArmIk_UntwistTorso()
             if (targetBodyLiftY == 0.0f && s_smoothBodyLiftY < 0.05f)
                 s_smoothBodyLiftY = 0.0f;
         }
-        g_currentBodyHeightLift.store(s_smoothBodyLiftY, std::memory_order_relaxed);
-        const bool wantBodyHeightLift = !fbtMode && !fbtCalib && s_smoothBodyLiftY > 0.05f && g_lowerBody.haveStandingRoot;
+        g_currentBodyHeightLift.store(s_smoothBodyLiftY + tiptoeRise, std::memory_order_relaxed);
+        const bool wantBodyHeightLift = !fbtMode && !fbtCalib && (s_smoothBodyLiftY + tiptoeRise) > 0.05f && g_lowerBody.haveStandingRoot;
 
         const bool wantStandRootY = wantDuckRoot || wantAimStandRoot;
         const bool wantDetachRoot = (detachLen > 0.5f) && g_lowerBody.haveStandingRoot;
@@ -18758,7 +19011,7 @@ void ArmIk_UntwistTorso()
             if (!fbtMode && !fbtCalib) {
                 // In half-body, NEVER read back PoseGuard-held curRootL[1] (that froze lowered duck heights forever).
                 const float appliedRootDrop = halfBodyStickWalk ? walkDuckDrop : (wantDuckRoot ? effHipDrop : 0.0f);
-                const float standTargetY = g_lowerBody.standingRootY + s_smoothBodyLiftY - appliedRootDrop + s_smoothWalkLiftY;
+                const float standTargetY = g_lowerBody.standingRootY + s_smoothBodyLiftY + tiptoeRise - appliedRootDrop + s_smoothWalkLiftY;
                 rootY = standTargetY + floorShiftY;
                 shiftY = haveCurJ0 ? ((charPos[1] + rootY) - curJ0Pos[1]) : 0.0f;
             } else {
@@ -18831,7 +19084,7 @@ void ArmIk_UntwistTorso()
         // Rotations are left 100% untouched here so Capcom's natural boot roll animates freely.
         if (!fbtCalib && g_lowerBody.valid) {
             const ArmIkLeg* toeLegs[2] = { &g_lowerBody.left, &g_lowerBody.right };
-            const bool lockToes = wantBodyHeightLift || wantWalkHeightLift || wantDuckRoot;
+            const bool lockToes = wantBodyHeightLift || wantWalkHeightLift || wantDuckRoot || halfBodyStickWalk;
             for (int s = 0; s < 2; ++s) {
                 const int toeIdx = toeLegs[s]->toe;
                 const int ankIdx = toeLegs[s]->ankle;
@@ -18917,7 +19170,7 @@ void ArmIk_UntwistTorso()
                     for (int k = 0; k < 3; ++k) {
                         lockedWaistPos[k] = torsoCharPos[k]
                             + charRight[k] * s_standingWaistLocal[0]
-                            + charUp[k] * (s_standingWaistLocal[1] + ((!fbtMode && !fbtCalib) ? s_smoothBodyLiftY : 0.0f) + vrWaistLiftCm - hipDrop)
+                            + charUp[k] * (s_standingWaistLocal[1] + ((!fbtMode && !fbtCalib) ? (s_smoothBodyLiftY + tiptoeRise) : 0.0f) + vrWaistLiftCm - hipDrop)
                             + charForward[k] * (s_standingWaistLocal[2] - hipBack);
                     }
                 }
@@ -19156,7 +19409,7 @@ void ArmIk_UntwistTorso()
                 for (int k = 0; k < 3; ++k) {
                     lockedPivot[k] = torsoCharPos[k]
                         + charRight[k] * s_standingWaistLocal[0]
-                        + charUp[k] * (s_standingWaistLocal[1] + ((!fbtMode && !fbtCalib) ? s_smoothBodyLiftY : 0.0f) - hipDrop)
+                        + charUp[k] * (s_standingWaistLocal[1] + ((!fbtMode && !fbtCalib) ? (s_smoothBodyLiftY + tiptoeRise) : 0.0f) - hipDrop)
                         + charForward[k] * (s_standingWaistLocal[2] - hipBack)
                         + chestUp[k] * torsoLen;
                 }
@@ -19164,7 +19417,7 @@ void ArmIk_UntwistTorso()
                 for (int k = 0; k < 3; ++k) {
                     lockedPivot[k] = torsoCharPos[k]
                         + charRight[k] * s_standingChestRel[0]
-                        + charUp[k] * (s_standingChestRel[1] + ((!fbtMode && !fbtCalib) ? s_smoothBodyLiftY : 0.0f) - duckDrop)
+                        + charUp[k] * (s_standingChestRel[1] + ((!fbtMode && !fbtCalib) ? (s_smoothBodyLiftY + tiptoeRise) : 0.0f) - duckDrop)
                         + charForward[k] * s_standingChestRel[2];
                 }
             }
@@ -19639,6 +19892,7 @@ void ArmIk_ForgetSkeleton()
     g_currentBodyHeightLift.store(0.0f, std::memory_order_relaxed);
     g_duckEngaged = false;
     g_smoothDuckDrop = 0.0f;
+    g_smoothTiptoeRise = 0.0f;
     g_currentHipDrop = 0.0f;
     g_currentHipBack = 0.0f;
     g_currentTorsoPitchRad = 0.0f;

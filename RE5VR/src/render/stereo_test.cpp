@@ -1878,7 +1878,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                                 if (!s_haveCharStandingEye) {
                                     s_charStandingEyeCm = eyeAboveFloor;
                                     s_haveCharStandingEye = true;
-                                } else if (std::fabs(dy) < 5.0f && !fbtCalibNowCheck) {
+                                } else if (std::fabs(dy) < 2.0f && !fbtCalibNowCheck) {
                                     s_charStandingEyeCm += (eyeAboveFloor - s_charStandingEyeCm) * 0.05f;
                                 }
                             }
