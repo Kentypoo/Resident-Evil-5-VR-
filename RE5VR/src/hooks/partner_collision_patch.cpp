@@ -1618,8 +1618,10 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
     const ULONGLONG now = GetTickCount64();
 
     if (!g_heldProp.active) {
+        if (!grabRising)
+            return;
         const float handSpd = std::sqrt(handVelM[0] * handVelM[0] + handVelM[1] * handVelM[1] + handVelM[2] * handVelM[2]);
-        if (handSpd >= 1.05f)
+        if (handSpd >= 1.25f)
             return;
         void* candRb = nullptr;
         uint8_t mtype = 0;
@@ -3279,19 +3281,7 @@ void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
                     UpdateOffHandHeldProp(hkpWorld, geom, settings.swapHands, settings.characterLeftHanded);
                     float pulse[2] = {};
                     bool breakPulse[2] = {};
-                    int skipHandArm = -1;
-                    if (g_heldProp.active) {
-                        skipHandArm = settings.characterLeftHanded ? 1 : 0;
-                    } else if (XrInput_IsOffHandWorldGrabHeld()) {
-                        const int offArm = settings.characterLeftHanded ? 1 : 0;
-                        if (geom.handValid[offArm] && IsFinite3(geom.handVel[offArm])) {
-                            const float vx = geom.handVel[offArm][0] * 0.01f;
-                            const float vy = geom.handVel[offArm][1] * 0.01f;
-                            const float vz = geom.handVel[offArm][2] * 0.01f;
-                            if (std::sqrt(vx * vx + vy * vy + vz * vz) < 1.05f)
-                                skipHandArm = offArm;
-                        }
-                    }
+                    const int skipHandArm = g_heldProp.active ? (settings.characterLeftHanded ? 1 : 0) : -1;
                     const ULONGLONG nowPush = GetTickCount64();
                     void* skipRb = g_heldProp.active
                         ? g_heldProp.rb
