@@ -515,6 +515,7 @@ void ApplySettings(const AllSettings& in)
     X("VR", "HandPushObjects", xrInput.handPushObjects)              \
     X("VR", "GunBashEnemies", xrInput.gunBashEnemies)                \
     X("VR", "IkMirror", xrInput.ikMirror)                            \
+    X("VR", "SteamFrameProTubeFingers", xrInput.steamFrameProTubeFingers) \
     X("VR", "ReachAllowance", xrInput.armIkReachAllowanceM)          \
     X("VR", "CharacterLeftHanded", xrInput.characterLeftHanded)      \
     X("VR", "StickPitch", xrInput.stickPitch)                        \
@@ -2033,6 +2034,9 @@ void DrawVrTab(AllSettings& s, bool& changed)
             changed |= ImGui::SliderFloat("Hand roll", &s.xrInput.handRollDeg, -90.0f, 90.0f, "%.0f deg");
             ImGui::TreePop();
         }
+        changed |= ImGui::Checkbox("Steam Frame ProTube cups finger boost", &s.xrInput.steamFrameProTubeFingers);
+        HelpMarker("Boosts ring and pinky finger curl sensitivity on Steam Frame controllers "
+                   "when using ProTube gunstock cups that partially shield the lower handle sensors.");
         changed |= ImGui::Checkbox("Holsters", &s.xrInput.holsters);
         HelpMarker("Reach to a spot on your body and squeeze the gun hand's grip to draw from it. Over your "
                    "left shoulder is the knife; right shoulder is d-pad up, right hip is d-pad right, left hip "

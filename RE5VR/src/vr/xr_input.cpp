@@ -4777,26 +4777,53 @@ bool XrInput_GetHandFingerCurls(int hand, float outCurls[5])
 
     bool ctrlValid = false;
     float ctrlCurls[5] = {};
+    bool proTubeBoost = true;
     AcquireSRWLockShared(&g_lock);
     ctrlValid = g_ctrlFingerValid[hand];
+    proTubeBoost = g_settings.steamFrameProTubeFingers;
     if (ctrlValid)
         std::memcpy(ctrlCurls, g_ctrlFingerCurls[hand], sizeof(ctrlCurls));
     ReleaseSRWLockShared(&g_lock);
 
+    const bool isSteamFrame = g_steamFrameActive.load(std::memory_order_acquire);
     const bool preferHandTracking = g_indexControllerActive.load(std::memory_order_acquire)
-        || g_steamFrameActive.load(std::memory_order_acquire)
+        || isSteamFrame
         || !ctrlValid;
+    bool gotCurls = false;
     if (preferHandTracking) {
         XRBridgeHandFingerCurls ht = {};
         if (VRBridge_GetHandFingerCurls(hand, ht)) {
             std::memcpy(outCurls, ht.curl, sizeof(float) * 5);
-            return true;
+            gotCurls = true;
         }
     }
-
-    if (ctrlValid) {
+    if (!gotCurls && ctrlValid) {
         std::memcpy(outCurls, ctrlCurls, sizeof(ctrlCurls));
-        return true;
+        gotCurls = true;
     }
-    return false;
+    if (!gotCurls)
+        return false;
+
+    if (isSteamFrame && proTubeBoost) {
+        // Steam Frame ProTube gunstock cups sit over the lower handle and attenuate ring/pinky sensors.
+        // Boost ring & pinky sensitivity while keeping open hand (0.0) and lifted pinky responsive.
+        const float rawRing = std::clamp(outCurls[3], 0.0f, 1.0f);
+        const float rawPinky = std::clamp(outCurls[4], 0.0f, 1.0f);
+        const float gripCue = ctrlValid ? std::clamp(ctrlCurls[3], 0.0f, 1.0f) : 0.0f;
+        const float midCue = std::clamp((outCurls[2] - 0.35f) / 0.55f, 0.0f, 1.0f);
+
+        float ringBoost = std::pow(std::clamp((rawRing - 0.06f) / 0.49f, 0.0f, 1.0f), 0.80f);
+        ringBoost = (std::max)(ringBoost, std::clamp(gripCue * 1.15f, 0.0f, 1.0f));
+        if (rawRing > 0.10f && midCue > 0.40f)
+            ringBoost = (std::max)(ringBoost, midCue * 0.90f);
+
+        float pinkyBoost = std::pow(std::clamp((rawPinky - 0.05f) / 0.40f, 0.0f, 1.0f), 0.78f);
+        pinkyBoost = (std::max)(pinkyBoost, std::clamp(gripCue * 1.15f, 0.0f, 1.0f));
+        if (rawPinky > 0.08f && ringBoost > 0.40f)
+            pinkyBoost = (std::max)(pinkyBoost, ringBoost * 0.92f);
+
+        outCurls[3] = std::clamp(ringBoost, 0.0f, 1.0f);
+        outCurls[4] = std::clamp(pinkyBoost, 0.0f, 1.0f);
+    }
+    return true;
 }

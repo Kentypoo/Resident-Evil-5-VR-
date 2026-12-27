@@ -205,6 +205,10 @@ struct XrInputSettings {
     // Full-body 3D IK Mirror: renders a live mirrored copy of Chris's solved skeleton
     // in front of you so you can inspect arms, shoulders, spine, neck, knees, and toes.
     bool ikMirror = false;
+    // Steam Frame ProTube VR gunstock cups partially shield the ring & pinky capacitive
+    // sensors on the controller handle. When enabled (default ON), boosts ring & pinky
+    // curl sensitivity on Steam Frame controllers so they curl easily into a full fist.
+    bool steamFrameProTubeFingers = true;
     // Holsters (2026-09-19). Reach to a place on your body and squeeze the gun
     // hand's grip, and that place is a weapon: over the left shoulder is the
     // knife, the two hips and the right shoulder and the lower back are the

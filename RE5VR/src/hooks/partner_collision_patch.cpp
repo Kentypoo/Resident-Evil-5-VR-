@@ -1618,6 +1618,9 @@ static void UpdateOffHandHeldProp(void* world, const ArmIkPushGeometry& geom, bo
     const ULONGLONG now = GetTickCount64();
 
     if (!g_heldProp.active) {
+        const float handSpd = std::sqrt(handVelM[0] * handVelM[0] + handVelM[1] * handVelM[1] + handVelM[2] * handVelM[2]);
+        if (handSpd >= 1.05f)
+            return;
         void* candRb = nullptr;
         uint8_t mtype = 0;
         void* userData = nullptr;
@@ -2474,6 +2477,58 @@ static void TryFootKickEnemies(const ArmIkPushGeometry& geom)
     }
 }
 
+static void TryHandPunchEnemies(const ArmIkPushGeometry& geom, bool swapHands, bool charLeftHanded)
+{
+    if (!g_gunBashReady || CameraRigHook_IsGunMeleeFirstPersonActive())
+        return;
+
+    void* player = nullptr;
+    void* weapon = nullptr;
+    int weaponId = -1;
+    if (!ArmIk_GetLocalPlayerAndWeapon(&player, &weapon, &weaponId))
+        return;
+
+    static GunBashCooldownEntry s_handEnemyCooldowns[2][16] = {};
+    const char* tags[2] = { "left hand", "right hand" };
+    const int offArm = charLeftHanded ? 1 : 0;
+    const int gunArm = 1 - offArm;
+    const bool offBusy = g_heldProp.active || XrInput_GetTwoHand(nullptr)
+        || XrInput_IsSlideRacking() || XrInput_ShellInHand() || (XrInput_MagazineHeld() == 2);
+    const ULONGLONG now = GetTickCount64();
+
+    for (int h = 0; h < 2; ++h) {
+        if (!geom.handValid[h] || !IsFinite3(geom.handPos[h]) || !IsFinite3(geom.handVel[h]))
+            continue;
+        if (h == gunArm && geom.gunValid)
+            continue;
+        if (h == offArm && offBusy)
+            continue;
+
+        float start[3] = { geom.handPos[h][0], geom.handPos[h][1], geom.handPos[h][2] };
+        float end[3] = { geom.handPos[h][0], geom.handPos[h][1], geom.handPos[h][2] };
+        const float vLen = std::sqrt(geom.handVel[h][0] * geom.handVel[h][0]
+            + geom.handVel[h][1] * geom.handVel[h][1] + geom.handVel[h][2] * geom.handVel[h][2]);
+        if (vLen > 1.0f) {
+            const float nx = geom.handVel[h][0] / vLen;
+            const float ny = geom.handVel[h][1] / vLen;
+            const float nz = geom.handVel[h][2] / vLen;
+            start[0] -= nx * 3.0f; start[1] -= ny * 3.0f; start[2] -= nz * 3.0f;
+            end[0] += nx * 3.0f;   end[1] += ny * 3.0f;   end[2] += nz * 3.0f;
+        }
+        GunBashHitPod hit = {};
+        const MeleeSegment seg = {
+            start, end, geom.handVel[h], geom.handVel[h],
+            11.5f, 1.50f, 0.65f, 2.05f, 25.0f
+        };
+        if (TryGunBashEnemiesLocked(player, weapon, seg, now, s_handEnemyCooldowns[h], 16, &hit)) {
+            const int ctrl = swapHands ? (1 - h) : h;
+            XrInput_Pulse(ctrl, 0.90f, 0.085f);
+            Log_Printf("HandPhysics: FIST PUNCH (%s) enemy=%p (hp=%d dmg=%d) at %.2f m/s",
+                tags[h], hit.enemy, hit.hp, hit.dmg, hit.speed);
+        }
+    }
+}
+
 static bool IsUObjModelUnit(void* unit)
 {
     return UnitInheritsFromDtiNamePtr(unit, kOffUObjModelDtiNamePtr);
@@ -2997,6 +3052,69 @@ static void TryFootKickBreakables(const ArmIkPushGeometry& geom)
     }
 }
 
+static void TryHandPunchBreakables(const ArmIkPushGeometry& geom, bool swapHands, bool charLeftHanded)
+{
+    if (!g_gunBashReady || CameraRigHook_IsGunMeleeFirstPersonActive())
+        return;
+
+    void* player = nullptr;
+    void* weapon = nullptr;
+    int weaponId = -1;
+    if (!ArmIk_GetLocalPlayerAndWeapon(&player, &weapon, &weaponId))
+        return;
+
+    static bool s_prevHandValid[2] = {};
+    static ULONGLONG s_prevHandMs[2] = {};
+    static float s_prevHandPos[2][3] = {};
+    static GunBashCooldownEntry s_handBreakCooldowns[32] = {};
+
+    const char* tags[2] = { "left hand", "right hand" };
+    const int offArm = charLeftHanded ? 1 : 0;
+    const int gunArm = 1 - offArm;
+    const bool offBusy = g_heldProp.active || XrInput_GetTwoHand(nullptr)
+        || XrInput_IsSlideRacking() || XrInput_ShellInHand() || (XrInput_MagazineHeld() == 2);
+    const ULONGLONG now = GetTickCount64();
+
+    for (int h = 0; h < 2; ++h) {
+        if (!geom.handValid[h] || !IsFinite3(geom.handPos[h]) || !IsFinite3(geom.handVel[h])
+            || (h == gunArm && geom.gunValid) || (h == offArm && offBusy)) {
+            s_prevHandValid[h] = false;
+            continue;
+        }
+        bool hasSweep = false;
+        float prevPos[3] = {};
+        if (s_prevHandValid[h] && (now - s_prevHandMs[h]) <= 120ull) {
+            std::memcpy(prevPos, s_prevHandPos[h], sizeof(prevPos));
+            const float dx = geom.handPos[h][0] - prevPos[0];
+            const float dy = geom.handPos[h][1] - prevPos[1];
+            const float dz = geom.handPos[h][2] - prevPos[2];
+            const float sweepLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+            hasSweep = (sweepLen >= 1.0f && sweepLen < 120.0f);
+        }
+        s_prevHandValid[h] = true;
+        s_prevHandMs[h] = now;
+        std::memcpy(s_prevHandPos[h], geom.handPos[h], sizeof(s_prevHandPos[h]));
+
+        constexpr int kMaxBreakableHits = 2;
+        BreakableHitPod hits[kMaxBreakableHits] = {};
+        const MeleeSegment seg = {
+            geom.handPos[h], geom.handPos[h], geom.handVel[h], geom.handVel[h],
+            5.5f, 1.45f, 0.0f, 1.45f, 0.0f
+        };
+        const int hitCount = TryGunBashBreakablesLocked(player, weapon, seg, hasSweep, prevPos, now,
+            s_handBreakCooldowns, 32, hits, kMaxBreakableHits);
+        if (hitCount > 0) {
+            const int ctrl = swapHands ? (1 - h) : h;
+            XrInput_Pulse(ctrl, 0.75f, 0.06f);
+            for (int i = 0; i < hitCount; ++i) {
+                Log_Printf("HandPhysics: FIST BREAK (%s) %s=%p (prim=%u) at %.2f m/s",
+                    tags[h], hits[i].dtiName ? hits[i].dtiName : "uObjModel", hits[i].unit,
+                    static_cast<unsigned>(hits[i].primType), hits[i].speed);
+            }
+        }
+    }
+}
+
 static void TryGunWorldImpact(const ArmIkPushGeometry& geom, bool swapHands)
 {
     if (!g_worldImpactReady || !geom.gunValid || CameraRigHook_IsGunMeleeFirstPersonActive())
@@ -3152,6 +3270,7 @@ void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
             if (settings.handPushObjects || settings.gunBashEnemies) {
                 TryGunBashBreakables(geom, settings.swapHands);
                 TryFootKickBreakables(geom);
+                TryHandPunchBreakables(geom, settings.swapHands, settings.characterLeftHanded);
             }
             if (g_worldLock && settings.handPushObjects) {
                 void* hkpWorld = nullptr;
@@ -3160,8 +3279,19 @@ void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
                     UpdateOffHandHeldProp(hkpWorld, geom, settings.swapHands, settings.characterLeftHanded);
                     float pulse[2] = {};
                     bool breakPulse[2] = {};
-                    const int skipHandArm = XrInput_IsOffHandWorldGrabHeld()
-                        ? (settings.characterLeftHanded ? 1 : 0) : -1;
+                    int skipHandArm = -1;
+                    if (g_heldProp.active) {
+                        skipHandArm = settings.characterLeftHanded ? 1 : 0;
+                    } else if (XrInput_IsOffHandWorldGrabHeld()) {
+                        const int offArm = settings.characterLeftHanded ? 1 : 0;
+                        if (geom.handValid[offArm] && IsFinite3(geom.handVel[offArm])) {
+                            const float vx = geom.handVel[offArm][0] * 0.01f;
+                            const float vy = geom.handVel[offArm][1] * 0.01f;
+                            const float vz = geom.handVel[offArm][2] * 0.01f;
+                            if (std::sqrt(vx * vx + vy * vy + vz * vz) < 1.05f)
+                                skipHandArm = offArm;
+                        }
+                    }
                     const ULONGLONG nowPush = GetTickCount64();
                     void* skipRb = g_heldProp.active
                         ? g_heldProp.rb
@@ -3193,6 +3323,7 @@ void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
             if (settings.gunBashEnemies) {
                 TryGunBashEnemies(geom, settings.swapHands);
                 TryFootKickEnemies(geom);
+                TryHandPunchEnemies(geom, settings.swapHands, settings.characterLeftHanded);
             }
         } else {
             ClearOffHandHeldProp();
