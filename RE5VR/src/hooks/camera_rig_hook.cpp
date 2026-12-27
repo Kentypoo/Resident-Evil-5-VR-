@@ -12527,6 +12527,134 @@ void Install(uintptr_t moduleBase, bool sayIt)
 
 } // namespace footadjust
 
+namespace roomscalewalk {
+
+constexpr DWORD kRvaAdvanceModelMotions = 0x1A1C00;
+constexpr DWORD kRvaFootstepEvent       = 0x84A680;
+constexpr DWORD kRvaSMatSePlayCore      = 0x3A4560;
+constexpr DWORD kRvaSMatSePlayMatSe     = 0x3A4680;
+constexpr DWORD kOffMotion0Speed        = 0x3A4;
+
+static const unsigned char kProAdvanceModelMotions[12] = {
+    0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x24, 0x8B, 0x45, 0x08
+};
+static const unsigned char kProFootstepEvent[12] = {
+    0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x81, 0xEC, 0xA4, 0x00, 0x00, 0x00
+};
+static const unsigned char kProSMatSePlayCore[12] = {
+    0xA1, 0x18, 0x78, 0x0E, 0x01, 0x8B, 0x0D, 0x60, 0x9C, 0x24, 0x01, 0x53
+};
+static const unsigned char kProSMatSePlayMatSe[12] = {
+    0x51, 0x53, 0x55, 0x8B, 0x6C, 0x24, 0x14, 0x8B, 0xD9, 0x56, 0x8D, 0x83
+};
+
+using AdvanceModelMotions_t = void(__stdcall*)(unsigned char* model);
+using FootstepEvent_t       = void(__fastcall*)(void* eventObj, void* edxUnused, unsigned char* actor);
+using SMatSePlayCore_t      = void(__stdcall*)(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5);
+using SMatSePlayMaterialSe_t = void(__fastcall*)(void* sMatSe, void* edxUnused, uint32_t matFlags, uint32_t seId, const float* hitPos);
+
+AdvanceModelMotions_t  g_origAdvanceModelMotions = nullptr;
+FootstepEvent_t        g_origFootstepEvent       = nullptr;
+SMatSePlayCore_t       g_origSMatSePlayCore      = nullptr;
+SMatSePlayMaterialSe_t g_origSMatSePlayMatSe     = nullptr;
+
+bool g_advHooked = false;
+bool g_stepHooked = false;
+bool g_seCoreHooked = false;
+bool g_seMatHooked = false;
+
+thread_local bool tl_suppressRoomscaleFootstepSe = false;
+
+void __stdcall hkAdvanceModelMotions(unsigned char* model)
+{
+    bool scaled = false;
+    float savedSpeed = 1.0f;
+    if (model && model == ArmIk_GetPlayerCharacter()) {
+        const float rate = ArmIk_GetRoomscaleWalkAnimRate();
+        if (rate > 0.05f && rate < 0.999f
+            && TryRead(&savedSpeed, model + kOffMotion0Speed, sizeof(savedSpeed))
+            && savedSpeed > 0.01f && savedSpeed < 5.0f) {
+            const float modSpeed = savedSpeed * rate;
+            if (TryWrite(model + kOffMotion0Speed, &modSpeed, sizeof(modSpeed)))
+                scaled = true;
+        }
+    }
+    if (g_origAdvanceModelMotions)
+        g_origAdvanceModelMotions(model);
+    if (scaled)
+        TryWrite(model + kOffMotion0Speed, &savedSpeed, sizeof(savedSpeed));
+}
+
+void __fastcall hkFootstepEvent(void* eventObj, void* edxUnused, unsigned char* actor)
+{
+    const bool suppress = actor && actor == ArmIk_GetPlayerCharacter() && ArmIk_IsRoomscaleAnimWalkActive();
+    const bool prev = tl_suppressRoomscaleFootstepSe;
+    if (suppress)
+        tl_suppressRoomscaleFootstepSe = true;
+    if (g_origFootstepEvent)
+        g_origFootstepEvent(eventObj, edxUnused, actor);
+    tl_suppressRoomscaleFootstepSe = prev;
+}
+
+void __stdcall hkSMatSePlayCore(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
+{
+    if (tl_suppressRoomscaleFootstepSe)
+        return;
+    if (g_origSMatSePlayCore)
+        g_origSMatSePlayCore(a1, a2, a3, a4, a5);
+}
+
+void __fastcall hkSMatSePlayMaterialSe(void* sMatSe, void* edxUnused, uint32_t matFlags, uint32_t seId, const float* hitPos)
+{
+    if (tl_suppressRoomscaleFootstepSe)
+        return;
+    if (g_origSMatSePlayMatSe)
+        g_origSMatSePlayMatSe(sMatSe, edxUnused, matFlags, seId, hitPos);
+}
+
+void Install(uintptr_t moduleBase, bool sayIt)
+{
+    if (!moduleBase)
+        return;
+    const auto enableHook = [](void* target) -> MH_STATUS {
+        return Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
+    };
+    const auto installOne = [&](bool& flag, DWORD rva, const unsigned char expected[12],
+                                void* detour, void** orig, const char* label) {
+        if (flag)
+            return;
+        unsigned char* at = reinterpret_cast<unsigned char*>(moduleBase + rva);
+        unsigned char sig[12] = {};
+        if (TryRead(sig, at, sizeof(sig)) && std::memcmp(sig, expected, 12) == 0) {
+            MH_STATUS st = MH_CreateHook(at, detour, orig);
+            if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+                st = enableHook(at);
+            flag = (st == MH_OK);
+            if (flag || sayIt)
+                Log_Printf("RoomscaleWalk: %s hook at exe+%lX -> %s (%d)",
+                    label, static_cast<unsigned long>(rva), flag ? "OK" : "FAILED", static_cast<int>(st));
+        } else if (sayIt) {
+            Log_Printf("RoomscaleWalk: %s prologue mismatch at exe+%lX",
+                label, static_cast<unsigned long>(rva));
+        }
+    };
+
+    installOne(g_advHooked, kRvaAdvanceModelMotions, kProAdvanceModelMotions,
+        reinterpret_cast<void*>(&hkAdvanceModelMotions),
+        reinterpret_cast<void**>(&g_origAdvanceModelMotions), "AdvanceModelMotions");
+    installOne(g_stepHooked, kRvaFootstepEvent, kProFootstepEvent,
+        reinterpret_cast<void*>(&hkFootstepEvent),
+        reinterpret_cast<void**>(&g_origFootstepEvent), "FootstepEvent");
+    installOne(g_seCoreHooked, kRvaSMatSePlayCore, kProSMatSePlayCore,
+        reinterpret_cast<void*>(&hkSMatSePlayCore),
+        reinterpret_cast<void**>(&g_origSMatSePlayCore), "sMatSe::playCore");
+    installOne(g_seMatHooked, kRvaSMatSePlayMatSe, kProSMatSePlayMatSe,
+        reinterpret_cast<void*>(&hkSMatSePlayMaterialSe),
+        reinterpret_cast<void**>(&g_origSMatSePlayMatSe), "sMatSe::playMaterialSe");
+}
+
+} // namespace roomscalewalk
+
 void CameraRigHook_Install()
 {
     MH_STATUS initSt = MH_Initialize();
@@ -12837,6 +12965,7 @@ void CameraRigHook_Install()
 
     headshadow::Install(moduleBase, sayIt);
     footadjust::Install(moduleBase, sayIt);
+    roomscalewalk::Install(moduleBase, sayIt);
 
     if (!kInstallLegacyWriteHooks)
         return;

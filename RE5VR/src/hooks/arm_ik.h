@@ -205,9 +205,15 @@ float ArmIk_GetCurrentDuckDrop();
 // Virtual left-stick direction (character-local right/forward in [-1..1]) while physically
 // roomscale-walking in half-body mode so RE5 plays Capcom's real walking animations.
 bool ArmIk_GetRoomscaleWalkStick(float* outStickX, float* outStickY);
-// True while virtual roomscale walk animation is active (plus a 450 ms stop-coast grace)
-// so UpdateRoomscaleCapsule does not double-add RE5's walk root-motion to g_rsWorldXZ.
+// True while virtual roomscale walk animation is active (plus a 240 ms stop-coast grace)
+// so UpdateRoomscaleCapsule does not double-add RE5's walk root-motion to g_rsWorldXZ
+// and footstep sounds stay muted during roomscale walking.
 bool ArmIk_IsRoomscaleAnimWalkActive();
+// Current local player uModel/character pointer (nullptr when inactive).
+unsigned char* ArmIk_GetPlayerCharacter();
+// Playback speed multiplier (0.22..1.00) applied to uModel::mMotion[0].mSpeed while
+// physically roomscale-walking so Capcom's walk cadence matches real physical steps.
+float ArmIk_GetRoomscaleWalkAnimRate();
 
 // Current upward rigid height lift (RE5 units >= 0) applied to Chris's half-body skeleton
 // to match the player's real standing VR eye height. Subtracted in ApplyStandingRigNeckLock
