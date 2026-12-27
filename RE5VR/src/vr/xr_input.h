@@ -665,6 +665,12 @@ struct XrHandPose {
 };
 bool XrInput_GetHandPose(int hand /* 0 left, 1 right */, XrHandPose& out);
 
+// Live normalized finger curls [0=thumb, 1=index, 2=middle, 3=ring, 4=pinky] in [0..1]
+// for physical controller hand (0=left, 1=right). Uses XR_EXT_hand_tracking on Valve Index,
+// Steam Frame, and bare-hand tracking; uses direct capacitive touch + analog trigger/grip
+// on Meta Quest Touch / Plus / Pro and as automatic fallback on all controllers.
+bool XrInput_GetHandFingerCurls(int hand /* 0 left, 1 right */, float outCurls[5]);
+
 enum XrTrackerRole {
     kTrackerChest = 0,
     kTrackerWaist = 1,

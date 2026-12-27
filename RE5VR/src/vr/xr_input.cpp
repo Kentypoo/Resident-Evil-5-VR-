@@ -163,6 +163,11 @@ XrAction g_menu = XR_NULL_HANDLE;       // bool
 XrAction g_indexTrackpadForce = XR_NULL_HANDLE; // float: Valve Index trackpad press (avoids float->bool binding mismatch)
 XrAction g_indexSqueezeForce = XR_NULL_HANDLE;  // float: Valve Index grip force sensor (requires actual squeeze, not cap-sense touch)
 XrAction g_thumbrest = XR_NULL_HANDLE;  // bool (touch), Touch controllers only
+XrAction g_triggerTouch = XR_NULL_HANDLE;   // bool (touch)
+XrAction g_stickTouch = XR_NULL_HANDLE;     // bool (touch)
+XrAction g_primaryTouch = XR_NULL_HANDLE;   // bool (touch)
+XrAction g_secondaryTouch = XR_NULL_HANDLE; // bool (touch)
+XrAction g_trackpadTouch = XR_NULL_HANDLE;  // bool (touch)
 XrAction g_aimPose = XR_NULL_HANDLE;    // pose: where the controller points
 XrAction g_haptic = XR_NULL_HANDLE;     // output: the only thing we send BACK
 XrSpace g_aimSpace[2] = { XR_NULL_HANDLE, XR_NULL_HANDLE };
@@ -197,6 +202,10 @@ SRWLOCK g_hapticLock = SRWLOCK_INIT;
 PendingHaptic g_pendingHaptic[2] = {};
 ULONGLONG g_hapticStopAtMs[2] = {};
 std::atomic<bool> g_questTouchActive{ false };
+std::atomic<bool> g_indexControllerActive{ false };
+std::atomic<bool> g_steamFrameActive{ false };
+float g_ctrlFingerCurls[2][5] = {};
+bool g_ctrlFingerValid[2] = { false, false };
 std::atomic<bool> g_menuBoundAny{ false };
 std::atomic<ULONGLONG> g_lastFocusedGripHeldMs{ 0 };
 std::atomic<ULONGLONG> g_lastDirectMenuMs{ 0 };
@@ -460,9 +469,9 @@ struct Binding {
 // default, not a decree.
 bool Suggest(const char* profile, const Binding* bindings, int count)
 {
-    XrActionSuggestedBinding list[48] = {};
+    XrActionSuggestedBinding list[64] = {};
     int n = 0;
-    for (int i = 0; i < count && n < 48; ++i) {
+    for (int i = 0; i < count && n < 64; ++i) {
         if (!bindings[i].action)
             continue;
         const XrPath p = Path(bindings[i].path);
@@ -487,7 +496,7 @@ bool Suggest(const char* profile, const Binding* bindings, int count)
 void SuggestEveryProfile()
 {
     {
-        const Binding bFull[] = {
+        const Binding bFullTouch[] = {
             { g_trigger, "/user/hand/left/input/trigger/value" },
             { g_trigger, "/user/hand/right/input/trigger/value" },
             { g_squeeze, "/user/hand/left/input/squeeze/value" },
@@ -506,6 +515,43 @@ void SuggestEveryProfile()
             { g_aimPose, "/user/hand/right/input/aim/pose" },
             { g_thumbrest, "/user/hand/left/input/thumbrest/touch" },
             { g_thumbrest, "/user/hand/right/input/thumbrest/touch" },
+            { g_triggerTouch, "/user/hand/left/input/trigger/touch" },
+            { g_triggerTouch, "/user/hand/right/input/trigger/touch" },
+            { g_stickTouch, "/user/hand/left/input/thumbstick/touch" },
+            { g_stickTouch, "/user/hand/right/input/thumbstick/touch" },
+            { g_primaryTouch, "/user/hand/left/input/x/touch" },
+            { g_primaryTouch, "/user/hand/right/input/a/touch" },
+            { g_secondaryTouch, "/user/hand/left/input/y/touch" },
+            { g_secondaryTouch, "/user/hand/right/input/b/touch" },
+            { g_haptic, "/user/hand/left/output/haptic" },
+            { g_haptic, "/user/hand/right/output/haptic" },
+        };
+        const Binding bFallbackTouch[] = {
+            { g_trigger, "/user/hand/left/input/trigger/value" },
+            { g_trigger, "/user/hand/right/input/trigger/value" },
+            { g_squeeze, "/user/hand/left/input/squeeze/value" },
+            { g_squeeze, "/user/hand/right/input/squeeze/value" },
+            { g_stick, "/user/hand/left/input/thumbstick" },
+            { g_stick, "/user/hand/right/input/thumbstick" },
+            { g_stickClick, "/user/hand/left/input/thumbstick/click" },
+            { g_stickClick, "/user/hand/right/input/thumbstick/click" },
+            { g_primary, "/user/hand/left/input/x/click" },
+            { g_primary, "/user/hand/right/input/a/click" },
+            { g_secondary, "/user/hand/left/input/y/click" },
+            { g_secondary, "/user/hand/right/input/b/click" },
+            { g_menu, "/user/hand/left/input/menu/click" },
+            { g_aimPose, "/user/hand/left/input/aim/pose" },
+            { g_aimPose, "/user/hand/right/input/aim/pose" },
+            { g_thumbrest, "/user/hand/left/input/thumbrest/touch" },
+            { g_thumbrest, "/user/hand/right/input/thumbrest/touch" },
+            { g_triggerTouch, "/user/hand/left/input/trigger/touch" },
+            { g_triggerTouch, "/user/hand/right/input/trigger/touch" },
+            { g_stickTouch, "/user/hand/left/input/thumbstick/touch" },
+            { g_stickTouch, "/user/hand/right/input/thumbstick/touch" },
+            { g_primaryTouch, "/user/hand/left/input/x/touch" },
+            { g_primaryTouch, "/user/hand/right/input/a/touch" },
+            { g_secondaryTouch, "/user/hand/left/input/y/touch" },
+            { g_secondaryTouch, "/user/hand/right/input/b/touch" },
             { g_haptic, "/user/hand/left/output/haptic" },
             { g_haptic, "/user/hand/right/output/haptic" },
         };
@@ -536,8 +582,10 @@ void SuggestEveryProfile()
             "/interaction_profiles/meta/touch_pro_controller",
         };
         for (const char* prof : kTouchProfiles) {
-            if (!Suggest(prof, bFull, _countof(bFull)))
-                Suggest(prof, bFallback, _countof(bFallback));
+            if (!Suggest(prof, bFullTouch, _countof(bFullTouch))) {
+                if (!Suggest(prof, bFallbackTouch, _countof(bFallbackTouch)))
+                    Suggest(prof, bFallback, _countof(bFallback));
+            }
         }
     }
     {
@@ -545,6 +593,40 @@ void SuggestEveryProfile()
         // belongs to SteamVR), so a firm press on either trackpad is Start.
         // Include a dedicated float action for trackpad/force plus a fallback
         // to the original 17 bindings so OpenXR runtimes never drop the profile.
+        const Binding bFullTouch[] = {
+            { g_trigger, "/user/hand/left/input/trigger/value" },
+            { g_trigger, "/user/hand/right/input/trigger/value" },
+            { g_squeeze, "/user/hand/left/input/squeeze/value" },
+            { g_squeeze, "/user/hand/right/input/squeeze/value" },
+            { g_indexSqueezeForce, "/user/hand/left/input/squeeze/force" },
+            { g_indexSqueezeForce, "/user/hand/right/input/squeeze/force" },
+            { g_stick, "/user/hand/left/input/thumbstick" },
+            { g_stick, "/user/hand/right/input/thumbstick" },
+            { g_stickClick, "/user/hand/left/input/thumbstick/click" },
+            { g_stickClick, "/user/hand/right/input/thumbstick/click" },
+            { g_primary, "/user/hand/left/input/a/click" },
+            { g_primary, "/user/hand/right/input/a/click" },
+            { g_secondary, "/user/hand/left/input/b/click" },
+            { g_secondary, "/user/hand/right/input/b/click" },
+            { g_menu, "/user/hand/left/input/trackpad/force" },
+            { g_menu, "/user/hand/right/input/trackpad/force" },
+            { g_indexTrackpadForce, "/user/hand/left/input/trackpad/force" },
+            { g_indexTrackpadForce, "/user/hand/right/input/trackpad/force" },
+            { g_triggerTouch, "/user/hand/left/input/trigger/touch" },
+            { g_triggerTouch, "/user/hand/right/input/trigger/touch" },
+            { g_stickTouch, "/user/hand/left/input/thumbstick/touch" },
+            { g_stickTouch, "/user/hand/right/input/thumbstick/touch" },
+            { g_primaryTouch, "/user/hand/left/input/a/touch" },
+            { g_primaryTouch, "/user/hand/right/input/a/touch" },
+            { g_secondaryTouch, "/user/hand/left/input/b/touch" },
+            { g_secondaryTouch, "/user/hand/right/input/b/touch" },
+            { g_trackpadTouch, "/user/hand/left/input/trackpad/touch" },
+            { g_trackpadTouch, "/user/hand/right/input/trackpad/touch" },
+            { g_aimPose, "/user/hand/left/input/aim/pose" },
+            { g_aimPose, "/user/hand/right/input/aim/pose" },
+            { g_haptic, "/user/hand/left/output/haptic" },
+            { g_haptic, "/user/hand/right/output/haptic" },
+        };
         const Binding bFull[] = {
             { g_trigger, "/user/hand/left/input/trigger/value" },
             { g_trigger, "/user/hand/right/input/trigger/value" },
@@ -588,11 +670,30 @@ void SuggestEveryProfile()
             { g_haptic, "/user/hand/left/output/haptic" },
             { g_haptic, "/user/hand/right/output/haptic" },
         };
-        if (!Suggest("/interaction_profiles/valve/index_controller", bFull, _countof(bFull)))
-            Suggest("/interaction_profiles/valve/index_controller", bFallback, _countof(bFallback));
+        if (!Suggest("/interaction_profiles/valve/index_controller", bFullTouch, _countof(bFullTouch))) {
+            if (!Suggest("/interaction_profiles/valve/index_controller", bFull, _countof(bFull)))
+                Suggest("/interaction_profiles/valve/index_controller", bFallback, _countof(bFallback));
+        }
     }
     {
         // Vive wands: a trackpad instead of a stick, and no face buttons.
+        const Binding bTouch[] = {
+            { g_trigger, "/user/hand/left/input/trigger/value" },
+            { g_trigger, "/user/hand/right/input/trigger/value" },
+            { g_squeeze, "/user/hand/left/input/squeeze/click" },
+            { g_squeeze, "/user/hand/right/input/squeeze/click" },
+            { g_stick, "/user/hand/left/input/trackpad" },
+            { g_stick, "/user/hand/right/input/trackpad" },
+            { g_stickClick, "/user/hand/left/input/trackpad/click" },
+            { g_stickClick, "/user/hand/right/input/trackpad/click" },
+            { g_trackpadTouch, "/user/hand/left/input/trackpad/touch" },
+            { g_trackpadTouch, "/user/hand/right/input/trackpad/touch" },
+            { g_menu, "/user/hand/left/input/menu/click" },
+            { g_aimPose, "/user/hand/left/input/aim/pose" },
+            { g_aimPose, "/user/hand/right/input/aim/pose" },
+            { g_haptic, "/user/hand/left/output/haptic" },
+            { g_haptic, "/user/hand/right/output/haptic" },
+        };
         const Binding b[] = {
             { g_trigger, "/user/hand/left/input/trigger/value" },
             { g_trigger, "/user/hand/right/input/trigger/value" },
@@ -608,10 +709,30 @@ void SuggestEveryProfile()
             { g_haptic, "/user/hand/left/output/haptic" },
             { g_haptic, "/user/hand/right/output/haptic" },
         };
-        Suggest("/interaction_profiles/htc/vive_controller", b, _countof(b));
+        if (!Suggest("/interaction_profiles/htc/vive_controller", bTouch, _countof(bTouch)))
+            Suggest("/interaction_profiles/htc/vive_controller", b, _countof(b));
     }
     {
         // Windows Mixed Reality: the trackpad click stands in for A and X.
+        const Binding bTouch[] = {
+            { g_trigger, "/user/hand/left/input/trigger/value" },
+            { g_trigger, "/user/hand/right/input/trigger/value" },
+            { g_squeeze, "/user/hand/left/input/squeeze/click" },
+            { g_squeeze, "/user/hand/right/input/squeeze/click" },
+            { g_stick, "/user/hand/left/input/thumbstick" },
+            { g_stick, "/user/hand/right/input/thumbstick" },
+            { g_stickClick, "/user/hand/left/input/thumbstick/click" },
+            { g_stickClick, "/user/hand/right/input/thumbstick/click" },
+            { g_primary, "/user/hand/left/input/trackpad/click" },
+            { g_primary, "/user/hand/right/input/trackpad/click" },
+            { g_trackpadTouch, "/user/hand/left/input/trackpad/touch" },
+            { g_trackpadTouch, "/user/hand/right/input/trackpad/touch" },
+            { g_menu, "/user/hand/left/input/menu/click" },
+            { g_aimPose, "/user/hand/left/input/aim/pose" },
+            { g_aimPose, "/user/hand/right/input/aim/pose" },
+            { g_haptic, "/user/hand/left/output/haptic" },
+            { g_haptic, "/user/hand/right/output/haptic" },
+        };
         const Binding b[] = {
             { g_trigger, "/user/hand/left/input/trigger/value" },
             { g_trigger, "/user/hand/right/input/trigger/value" },
@@ -629,7 +750,8 @@ void SuggestEveryProfile()
             { g_haptic, "/user/hand/left/output/haptic" },
             { g_haptic, "/user/hand/right/output/haptic" },
         };
-        Suggest("/interaction_profiles/microsoft/motion_controller", b, _countof(b));
+        if (!Suggest("/interaction_profiles/microsoft/motion_controller", bTouch, _countof(bTouch)))
+            Suggest("/interaction_profiles/microsoft/motion_controller", b, _countof(b));
     }
     {
         // The fallback every runtime must know: one button and a menu button.
@@ -645,6 +767,38 @@ void SuggestEveryProfile()
         Suggest("/interaction_profiles/khr/simple_controller", b, _countof(b));
     }
     if (g_frameControllerExt) {
+        const Binding bTouch[] = {
+            { g_trigger, "/user/hand/left/input/trigger/value" },
+            { g_trigger, "/user/hand/right/input/trigger/value" },
+            { g_squeeze, "/user/hand/left/input/squeeze/value" },
+            { g_squeeze, "/user/hand/right/input/squeeze/value" },
+            { g_stick, "/user/hand/left/input/thumbstick" },
+            { g_stick, "/user/hand/right/input/thumbstick" },
+            { g_stickClick, "/user/hand/left/input/thumbstick/click" },
+            { g_stickClick, "/user/hand/right/input/thumbstick/click" },
+            { g_primary, "/user/hand/right/input/a/click" },
+            { g_secondary, "/user/hand/right/input/b/click" },
+            { g_faceX, "/user/hand/right/input/x/click" },
+            { g_faceY, "/user/hand/right/input/y/click" },
+            { g_dpadUp, "/user/hand/left/input/dpad_up/click" },
+            { g_dpadDown, "/user/hand/left/input/dpad_down/click" },
+            { g_dpadLeft, "/user/hand/left/input/dpad_left/click" },
+            { g_dpadRight, "/user/hand/left/input/dpad_right/click" },
+            { g_bumper, "/user/hand/left/input/bumper/click" },
+            { g_bumper, "/user/hand/right/input/bumper/click" },
+            { g_view, "/user/hand/left/input/view/click" },
+            { g_menu, "/user/hand/right/input/menu/click" },
+            { g_triggerTouch, "/user/hand/left/input/trigger/touch" },
+            { g_triggerTouch, "/user/hand/right/input/trigger/touch" },
+            { g_stickTouch, "/user/hand/left/input/thumbstick/touch" },
+            { g_stickTouch, "/user/hand/right/input/thumbstick/touch" },
+            { g_primaryTouch, "/user/hand/right/input/a/touch" },
+            { g_secondaryTouch, "/user/hand/right/input/b/touch" },
+            { g_aimPose, "/user/hand/left/input/aim/pose" },
+            { g_aimPose, "/user/hand/right/input/aim/pose" },
+            { g_haptic, "/user/hand/left/output/haptic" },
+            { g_haptic, "/user/hand/right/output/haptic" },
+        };
         const Binding b[] = {
             { g_trigger, "/user/hand/left/input/trigger/value" },
             { g_trigger, "/user/hand/right/input/trigger/value" },
@@ -671,8 +825,10 @@ void SuggestEveryProfile()
             { g_haptic, "/user/hand/left/output/haptic" },
             { g_haptic, "/user/hand/right/output/haptic" },
         };
-        Suggest("/interaction_profiles/valve/frame_controller_valve", b, _countof(b));
-        Suggest("/interaction_profiles/valve/frame_controller", b, _countof(b));
+        if (!Suggest("/interaction_profiles/valve/frame_controller_valve", bTouch, _countof(bTouch)))
+            Suggest("/interaction_profiles/valve/frame_controller_valve", b, _countof(b));
+        if (!Suggest("/interaction_profiles/valve/frame_controller", bTouch, _countof(bTouch)))
+            Suggest("/interaction_profiles/valve/frame_controller", b, _countof(b));
     }
     if (g_viveTrackersEnabled && g_trackerPose != XR_NULL_HANDLE) {
         const Binding b[] = {
@@ -696,6 +852,7 @@ void SuggestEveryProfile()
 struct HandState {
     float trigger = 0.0f;
     float squeeze = 0.0f;
+    float rawSqueeze = 0.0f;
     float stickX = 0.0f, stickY = 0.0f;
     bool stickClick = false;
     bool primary = false;
@@ -703,6 +860,11 @@ struct HandState {
     bool menu = false;
     float trackpadForce = 0.0f;
     bool thumbrest = false;
+    bool triggerTouch = false;
+    bool stickTouch = false;
+    bool primaryTouch = false;
+    bool secondaryTouch = false;
+    bool trackpadTouch = false;
     bool faceX = false;
     bool faceY = false;
     bool bumper = false;
@@ -732,6 +894,11 @@ enum BoundBit {
     kBoundDpad = 1 << 10,
     kBoundView = 1 << 11,
     kBoundIndexSqueezeForce = 1 << 12,
+    kBoundTriggerTouch = 1 << 13,
+    kBoundStickTouch = 1 << 14,
+    kBoundPrimaryTouch = 1 << 15,
+    kBoundSecondaryTouch = 1 << 16,
+    kBoundTrackpadTouch = 1 << 17,
 };
 
 void DescribeBound(unsigned bound, char* out, size_t size)
@@ -1286,6 +1453,11 @@ void XrInput_OnInstanceCreated(XrInstance instance, bool viveTrackersSupported, 
     g_indexTrackpadForce = CreateAction(XR_ACTION_TYPE_FLOAT_INPUT, "index_trackpad_force", "Index trackpad press");
     g_indexSqueezeForce = CreateAction(XR_ACTION_TYPE_FLOAT_INPUT, "index_squeeze_force", "Index grip force");
     g_thumbrest = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "thumbrest", "Thumbrest touch");
+    g_triggerTouch = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "trigger_touch", "Trigger touch");
+    g_stickTouch = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "stick_touch", "Thumbstick touch");
+    g_primaryTouch = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "primary_touch", "Primary button touch");
+    g_secondaryTouch = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "secondary_touch", "Secondary button touch");
+    g_trackpadTouch = CreateAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "trackpad_touch", "Trackpad touch");
     g_aimPose = CreateAction(XR_ACTION_TYPE_POSE_INPUT, "aim_pose", "Where the controller points");
     g_haptic = CreateAction(XR_ACTION_TYPE_VIBRATION_OUTPUT, "haptic", "Vibration");
 
@@ -1443,6 +1615,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         const XrPath p = g_handPath[i];
         h.trigger = ReadFloat(g_trigger, p, &h, kBoundTrigger);
         h.squeeze = ReadFloat(g_squeeze, p, &h, kBoundSqueeze);
+        h.rawSqueeze = h.squeeze;
         float indexSqueezeForce = 0.0f;
         if (g_indexSqueezeForce != XR_NULL_HANDLE)
             indexSqueezeForce = ReadFloat(g_indexSqueezeForce, p, &h, kBoundIndexSqueezeForce);
@@ -1472,6 +1645,11 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         if (g_indexTrackpadForce != XR_NULL_HANDLE)
             h.trackpadForce = ReadFloat(g_indexTrackpadForce, p, &h, 0);
         h.thumbrest = ReadBool(g_thumbrest, p, &h, kBoundThumbrest);
+        h.triggerTouch = ReadBool(g_triggerTouch, p, &h, kBoundTriggerTouch);
+        h.stickTouch = ReadBool(g_stickTouch, p, &h, kBoundStickTouch);
+        h.primaryTouch = ReadBool(g_primaryTouch, p, &h, kBoundPrimaryTouch);
+        h.secondaryTouch = ReadBool(g_secondaryTouch, p, &h, kBoundSecondaryTouch);
+        h.trackpadTouch = ReadBool(g_trackpadTouch, p, &h, kBoundTrackpadTouch);
         if (g_frameControllerExt) {
             h.faceX = ReadBool(g_faceX, p, &h, kBoundFaceXY);
             h.faceY = ReadBool(g_faceY, p, &h, kBoundFaceXY);
@@ -1489,9 +1667,58 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     const bool isQuestTouch = !isFrameController && !isIndexController && IsActiveProfileQuestTouch();
     if (hand[kLeft].anyActive || hand[kRight].anyActive) {
         g_questTouchActive.store(isQuestTouch, std::memory_order_release);
+        g_indexControllerActive.store(isIndexController, std::memory_order_release);
+        g_steamFrameActive.store(isFrameController, std::memory_order_release);
         g_menuBoundAny.store(((hand[kLeft].bound | hand[kRight].bound) & kBoundMenu) != 0, std::memory_order_relaxed);
         if (hand[kLeft].squeeze > 0.5f || hand[kRight].squeeze > 0.5f)
             g_lastFocusedGripHeldMs.store(GetTickCount64(), std::memory_order_relaxed);
+    }
+    {
+        float curls[2][5] = {};
+        bool valid[2] = { false, false };
+        for (int i = 0; i < 2; ++i) {
+            const HandState& h = hand[i];
+            if (!h.anyActive)
+                continue;
+            const float trig = std::clamp(h.trigger, 0.0f, 1.0f);
+            const float grip = std::clamp(h.rawSqueeze, 0.0f, 1.0f);
+            const float stickTilt = std::hypot(h.stickX, h.stickY);
+
+            // Thumb
+            const bool thumbPressed = h.stickClick || h.primary || h.secondary || h.menu
+                || h.faceX || h.faceY || h.dpadUp || h.dpadDown || h.dpadLeft || h.dpadRight
+                || h.view || (h.trackpadForce > 0.25f);
+            const bool thumbTouched = h.thumbrest || h.stickTouch || h.primaryTouch
+                || h.secondaryTouch || h.trackpadTouch;
+            const bool haveThumbTouch = (h.bound & (kBoundThumbrest | kBoundStickTouch
+                | kBoundPrimaryTouch | kBoundSecondaryTouch | kBoundTrackpadTouch)) != 0;
+            if (thumbPressed)
+                curls[i][0] = 1.0f;
+            else if (haveThumbTouch)
+                curls[i][0] = (thumbTouched || stickTilt > 0.15f) ? (0.68f + 0.27f * (std::max)(grip, trig)) : 0.0f;
+            else
+                curls[i][0] = (stickTilt > 0.15f) ? 0.72f : (grip * 0.85f);
+
+            // Index
+            const bool haveTrigTouch = (h.bound & kBoundTriggerTouch) != 0;
+            if (haveTrigTouch)
+                curls[i][1] = (h.triggerTouch || trig > 0.05f) ? (0.25f + 0.75f * trig) : 0.0f;
+            else
+                curls[i][1] = trig;
+
+            // Middle, Ring, Pinky
+            curls[i][2] = std::clamp(grip * 1.05f, 0.0f, 1.0f);
+            curls[i][3] = std::clamp(grip * 1.00f, 0.0f, 1.0f);
+            curls[i][4] = std::clamp(grip * 0.95f, 0.0f, 1.0f);
+            valid[i] = true;
+        }
+        AcquireSRWLockExclusive(&g_lock);
+        for (int i = 0; i < 2; ++i) {
+            g_ctrlFingerValid[i] = valid[i];
+            if (valid[i])
+                std::memcpy(g_ctrlFingerCurls[i], curls[i], sizeof(curls[i]));
+        }
+        ReleaseSRWLockExclusive(&g_lock);
     }
     const bool inActiveGameplay = CameraRigHook_IsRoomscaleCapsuleActive();
     static int s_lastControllerKind = -1;
@@ -4426,6 +4653,10 @@ void XrInput_OnSessionEnding()
     g_lastDirectMenuMs.store(0, std::memory_order_release);
     g_dashboardStartUntilMs.store(0, std::memory_order_release);
     g_dashboardBackUntilMs.store(0, std::memory_order_release);
+    g_indexControllerActive.store(false, std::memory_order_release);
+    g_steamFrameActive.store(false, std::memory_order_release);
+    g_ctrlFingerValid[0] = false;
+    g_ctrlFingerValid[1] = false;
     strcpy_s(g_status, "VR off");
     ReleaseSRWLockExclusive(&g_lock);
 }
@@ -4436,6 +4667,7 @@ void XrInput_OnInstanceDestroyed()
     g_actionSet = XR_NULL_HANDLE;
     g_trigger = g_squeeze = g_stick = g_stickClick = XR_NULL_HANDLE;
     g_primary = g_secondary = g_menu = g_indexTrackpadForce = g_indexSqueezeForce = g_thumbrest = XR_NULL_HANDLE;
+    g_triggerTouch = g_stickTouch = g_primaryTouch = g_secondaryTouch = g_trackpadTouch = XR_NULL_HANDLE;
     g_faceX = g_faceY = g_bumper = XR_NULL_HANDLE;
     g_dpadUp = g_dpadDown = g_dpadLeft = g_dpadRight = g_view = XR_NULL_HANDLE;
     g_frameControllerExt = false;
@@ -4449,6 +4681,8 @@ void XrInput_OnInstanceDestroyed()
     g_lastDirectMenuMs.store(0, std::memory_order_release);
     g_dashboardStartUntilMs.store(0, std::memory_order_release);
     g_dashboardBackUntilMs.store(0, std::memory_order_release);
+    g_indexControllerActive.store(false, std::memory_order_release);
+    g_steamFrameActive.store(false, std::memory_order_release);
 }
 
 bool XrInput_IsSlideLockedBack()
@@ -4534,4 +4768,35 @@ bool XrInput_IsOffHandWorldGrabHeld()
 bool XrInput_IsQuestTouchActive()
 {
     return g_questTouchActive.load(std::memory_order_acquire);
+}
+
+bool XrInput_GetHandFingerCurls(int hand, float outCurls[5])
+{
+    if ((hand != 0 && hand != 1) || !outCurls)
+        return false;
+
+    bool ctrlValid = false;
+    float ctrlCurls[5] = {};
+    AcquireSRWLockShared(&g_lock);
+    ctrlValid = g_ctrlFingerValid[hand];
+    if (ctrlValid)
+        std::memcpy(ctrlCurls, g_ctrlFingerCurls[hand], sizeof(ctrlCurls));
+    ReleaseSRWLockShared(&g_lock);
+
+    const bool preferHandTracking = g_indexControllerActive.load(std::memory_order_acquire)
+        || g_steamFrameActive.load(std::memory_order_acquire)
+        || !ctrlValid;
+    if (preferHandTracking) {
+        XRBridgeHandFingerCurls ht = {};
+        if (VRBridge_GetHandFingerCurls(hand, ht)) {
+            std::memcpy(outCurls, ht.curl, sizeof(float) * 5);
+            return true;
+        }
+    }
+
+    if (ctrlValid) {
+        std::memcpy(outCurls, ctrlCurls, sizeof(ctrlCurls));
+        return true;
+    }
+    return false;
 }

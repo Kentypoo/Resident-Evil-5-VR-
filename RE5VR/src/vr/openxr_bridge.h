@@ -144,6 +144,14 @@ struct XRBridgeUpperBodyPose {
 };
 bool VRBridge_GetUpperBodyPose(XRBridgeUpperBodyPose& out);
 
+// Normalized per-finger curls [0=thumb, 1=index, 2=middle, 3=ring, 4=pinky] in [0..1]
+// extracted from XR_EXT_hand_tracking (Valve Index Knuckles, Steam Frame, optical hand tracking).
+struct XRBridgeHandFingerCurls {
+    bool valid = false;
+    float curl[5] = {};
+};
+bool VRBridge_GetHandFingerCurls(int hand /* 0=left, 1=right */, XRBridgeHandFingerCurls& out);
+
 // ---- Rendered-pose tracking (2026-09-12) -------------------------------
 // A tester reported VR being janky and twitchy while the desktop split view
 // was perfectly smooth. Cause: xrEndFrame was submitting the pose from the

@@ -5907,32 +5907,144 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
 
 bool IsSlideHandgunId(int wid);
 
+void SlerpQuat4(const float a[4], const float b[4], float t, float out[4])
+{
+    const float u = std::clamp(t, 0.0f, 1.0f);
+    float bx = b[0], by = b[1], bz = b[2], bw = b[3];
+    float dot = a[0] * bx + a[1] * by + a[2] * bz + a[3] * bw;
+    if (dot < 0.0f) {
+        bx = -bx; by = -by; bz = -bz; bw = -bw;
+        dot = -dot;
+    }
+    if (dot > 0.9995f) {
+        out[0] = a[0] + (bx - a[0]) * u;
+        out[1] = a[1] + (by - a[1]) * u;
+        out[2] = a[2] + (bz - a[2]) * u;
+        out[3] = a[3] + (bw - a[3]) * u;
+    } else {
+        const float theta = std::acos(std::clamp(dot, -1.0f, 1.0f));
+        const float sinTheta = std::sin(theta);
+        const float wA = std::sin((1.0f - u) * theta) / sinTheta;
+        const float wB = std::sin(u * theta) / sinTheta;
+        out[0] = a[0] * wA + bx * wB;
+        out[1] = a[1] * wA + by * wB;
+        out[2] = a[2] * wA + bz * wB;
+        out[3] = a[3] * wA + bw * wB;
+    }
+    const float len = std::sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]);
+    if (std::isfinite(len) && len > 1e-5f) {
+        out[0] /= len; out[1] /= len; out[2] /= len; out[3] /= len;
+    } else {
+        out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f; out[3] = 1.0f;
+    }
+}
+
+void MirrorLeftToRightFingerQuat(const float inQ[4], float outQ[4])
+{
+    outQ[0] = inQ[0];
+    outQ[1] = -inQ[1];
+    outQ[2] = -inQ[2];
+    outQ[3] = inQ[3];
+}
+
+// Verified left-hand RE5 finger quaternions (boneIds 40..55, index 0..15) under g_quatConvention == 0.
+// Right hand (boneIds 24..39) mirrors cleanly via MirrorLeftToRightFingerQuat (qx, -qy, -qz, qw).
+constexpr float kOpenHandQ[16][4] = {
+    { -0.180f, -0.300f, +0.040f, +0.936f }, // 0: 40 Thumb CMC
+    {  0.000f, -0.060f,  0.000f, +0.998f }, // 1: 41 Thumb MCP
+    {  0.000f, -0.040f,  0.000f, +0.999f }, // 2: 42 Thumb IP
+    {  0.000f, -0.050f, -0.040f, +0.998f }, // 3: 43 Index MCP
+    {  0.000f,  0.000f, -0.050f, +0.999f }, // 4: 44 Index PIP
+    {  0.000f,  0.000f, -0.040f, +0.999f }, // 5: 45 Index DIP
+    {  0.000f,  0.000f, -0.050f, +0.999f }, // 6: 46 Mid MCP
+    {  0.000f,  0.000f, -0.060f, +0.998f }, // 7: 47 Mid PIP
+    {  0.000f,  0.000f, -0.040f, +0.999f }, // 8: 48 Mid DIP
+    {  0.000f,  0.000f,  0.000f, +1.000f }, // 9: 49 Palm
+    {  0.000f, +0.040f, -0.050f, +0.998f }, // 10: 50 Ring MCP
+    {  0.000f,  0.000f, -0.060f, +0.998f }, // 11: 51 Ring PIP
+    {  0.000f,  0.000f, -0.040f, +0.999f }, // 12: 52 Ring DIP
+    {  0.000f, +0.090f, -0.050f, +0.995f }, // 13: 53 Pinky MCP
+    {  0.000f,  0.000f, -0.060f, +0.998f }, // 14: 54 Pinky PIP
+    {  0.000f,  0.000f, -0.040f, +0.999f }, // 15: 55 Pinky DIP
+};
+
+constexpr float kClosedHandQ[16][4] = {
+    { +0.200f, -0.220f, -0.340f, +0.893f }, // 0: 40 Thumb CMC
+    {  0.000f, +0.320f,  0.000f, +0.947f }, // 1: 41 Thumb MCP
+    {  0.000f, +0.340f,  0.000f, +0.940f }, // 2: 42 Thumb IP
+    { +0.040f, +0.020f, -0.580f, +0.813f }, // 3: 43 Index MCP
+    {  0.000f,  0.000f, -0.680f, +0.733f }, // 4: 44 Index PIP
+    {  0.000f,  0.000f, -0.550f, +0.835f }, // 5: 45 Index DIP
+    { -0.020f, +0.080f, -0.600f, +0.796f }, // 6: 46 Mid MCP
+    {  0.000f,  0.000f, -0.720f, +0.694f }, // 7: 47 Mid PIP
+    {  0.000f,  0.000f, -0.580f, +0.815f }, // 8: 48 Mid DIP
+    { -0.120f,  0.000f,  0.000f, +0.993f }, // 9: 49 Palm
+    { -0.080f, +0.140f, -0.600f, +0.784f }, // 10: 50 Ring MCP
+    {  0.000f,  0.000f, -0.700f, +0.714f }, // 11: 51 Ring PIP
+    {  0.000f,  0.000f, -0.580f, +0.815f }, // 12: 52 Ring DIP
+    { -0.120f, +0.170f, -0.620f, +0.757f }, // 13: 53 Pinky MCP
+    {  0.000f,  0.000f, -0.640f, +0.768f }, // 14: 54 Pinky PIP
+    {  0.000f,  0.000f, -0.560f, +0.828f }, // 15: 55 Pinky DIP
+};
+
+void BuildProceduralHandPose(const float curls[5], bool isRightHand, float outQ[16][4])
+{
+    for (int i = 0; i < 16; ++i) {
+        float c = 0.0f;
+        if (i <= 2)
+            c = curls[0];
+        else if (i <= 5)
+            c = curls[1];
+        else if (i <= 8)
+            c = curls[2];
+        else if (i == 9)
+            c = 0.5f * (curls[3] + curls[4]);
+        else if (i <= 12)
+            c = curls[3];
+        else
+            c = curls[4];
+
+        float qLeft[4] = {};
+        SlerpQuat4(kOpenHandQ[i], kClosedHandQ[i], std::clamp(c, 0.0f, 1.0f), qLeft);
+        if (isRightHand)
+            MirrorLeftToRightFingerQuat(qLeft, outQ[i]);
+        else
+            std::memcpy(outQ[i], qLeft, sizeof(qLeft));
+    }
+}
+
 void ApplyCockingHandFingerPose(const ArmIkBody& body, const unsigned char* parents, int count,
     const XrInputSettings& settings)
 {
-    static bool s_holding = false;
-    static unsigned char* s_heldJoints = nullptr;
-    static int s_heldIndices[32] = {};
-    static int s_heldCount = 0;
+    static bool s_holding[2] = { false, false };
+    static unsigned char* s_heldJoints[2] = { nullptr, nullptr };
+    static int s_heldIndices[2][32] = {};
+    static int s_heldCount[2] = { 0, 0 };
+    static float s_smoothCurl[2][5] = {};
+    static bool s_haveSmoothCurl[2] = { false, false };
+    static ULONGLONG s_lastCurlMs[2] = { 0, 0 };
+    static bool s_loggedLive[2] = { false, false };
+
     static uint32_t s_lastSnapSerial = 0;
     static ULONGLONG s_snapUntilMs = 0;
     static int s_snapWid = -1;
     static bool s_snapWasSlap = false;
-    static float s_lastFrac = 0.0f;
-    static float s_cachedIdlePose[16][4] = {};
-    static bool s_haveIdlePose = false;
+    static int s_lastOffArm = -1;
     static float s_cachedGripPose[256][16][4] = {};
     static bool s_haveGripPose[256] = {};
+    static ULONGLONG s_aimTwoHandSinceMs = 0;
 
-    auto releaseAll = [&]() {
-        if (!s_holding)
+    auto releaseHand = [&](int side) {
+        if (side < 0 || side > 1)
             return;
-        for (int i = 0; i < s_heldCount; ++i)
-            ReleaseJointPose(s_heldJoints ? s_heldJoints : body.joints, s_heldIndices[i]);
-        s_holding = false;
-        s_heldJoints = nullptr;
-        s_heldCount = 0;
-        s_lastFrac = 0.0f;
+        if (s_holding[side]) {
+            for (int i = 0; i < s_heldCount[side]; ++i)
+                ReleaseJointPose(s_heldJoints[side] ? s_heldJoints[side] : body.joints, s_heldIndices[side][i]);
+            s_holding[side] = false;
+            s_heldJoints[side] = nullptr;
+            s_heldCount[side] = 0;
+        }
+        s_haveSmoothCurl[side] = false;
     };
 
     const ULONGLONG nowMs = GetTickCount64();
@@ -5955,223 +6067,270 @@ void ApplyCockingHandFingerPose(const ArmIkBody& body, const unsigned char* pare
     bool twoHandCupped = false;
     const bool twoHanded = XrInput_GetTwoHand(&twoHandCupped);
     const bool aimHeld = XrInput_IsAimHeld();
-    const bool canDrive = !settings.characterLeftHanded && body.left.valid
-        && body.left.wrist >= 0 && body.left.wrist < count
+
+    const bool canDriveBase = settings.armIk && settings.armIkWriteLocal && !settings.gamepadMode
         && body.joints && parents && g_solvingJoints == body.joints
         && g_solvingBody == kPlayerBody
+        && !g_fbtCalibrating.load(std::memory_order_relaxed)
         && !g_playerAttacked.load(std::memory_order_relaxed)
-        && !g_playerTpAction.load(std::memory_order_relaxed);
+        && !g_playerTpAction.load(std::memory_order_relaxed)
+        && !IsTrueCutsceneYield()
+        && !CameraRigHook_IsInVehicleTurret()
+        && !CameraRigHook_IsDeathSequenceActive();
 
-    if (!canDrive) {
-        releaseAll();
+    if (!canDriveBase) {
+        releaseHand(0);
+        releaseHand(1);
+        s_aimTwoHandSinceMs = 0;
         return;
     }
 
-    bool isWristDesc[kMaxJoints] = {};
-    unsigned char boneIdForJoint[kMaxJoints] = {};
-    const int lim = count < kMaxJoints ? count : kMaxJoints;
-    for (int j = 0; j < lim; ++j) {
-        if (j == body.left.wrist)
-            continue;
-        int cur = j;
-        for (int hop = 0; hop < 6; ++hop) {
-            const int p = parents[cur];
-            if (p < 0 || p >= lim || p == cur)
-                break;
-            if (p == body.left.wrist) {
-                isWristDesc[j] = true;
-                break;
-            }
-            cur = p;
-        }
-        if (isWristDesc[j]) {
-            unsigned char links[4] = {};
-            if (TryRead(links, body.joints + j * kJointStride + kOffJointLinks, sizeof(links)))
-                boneIdForJoint[j] = links[3];
-        }
+    const int gunArm = settings.characterLeftHanded ? 0 : 1;
+    const int offArm = 1 - gunArm;
+    if (offArm != s_lastOffArm) {
+        s_lastOffArm = offArm;
+        std::memset(s_haveGripPose, 0, sizeof(s_haveGripPose));
+        s_aimTwoHandSinceMs = 0;
     }
 
-    static ULONGLONG s_idleSinceMs = 0;
-    static ULONGLONG s_aimTwoHandSinceMs = 0;
-    const bool inPureIdle = !aimHeld && !twoHanded && !racking && !inSnap && !holdingShell && !holdingMag;
+    unsigned char* activeWeaponPtr = nullptr;
+    const bool hasActiveWeapon = body.character && reinterpret_cast<uintptr_t>(body.character) >= 0x10000
+        && TryRead(&activeWeaponPtr, body.character + 0x2634, sizeof(activeWeaponPtr))
+        && reinterpret_cast<uintptr_t>(activeWeaponPtr) >= 0x10000;
+    const bool hasKnife = g_activeKnifeFast.active
+        || (g_activeKnifeObjFast.load(std::memory_order_relaxed) != nullptr);
+    const bool gunHandHolding = hasActiveWeapon || hasKnife || ArmIk_IsHoldingHealingItem()
+        || (grip.weaponId >= 0) || (grip.kind != ArmIkWeaponGrip::None);
+
     const bool inAimTwoHand = aimHeld && twoHanded && !racking && !inSnap && !holdingShell && !holdingMag;
-    if (inPureIdle && !s_holding) {
-        if (s_idleSinceMs == 0)
-            s_idleSinceMs = nowMs;
-    } else {
-        s_idleSinceMs = 0;
-    }
-    if (inAimTwoHand && !s_holding) {
+    if (inAimTwoHand && !s_holding[offArm]) {
         if (s_aimTwoHandSinceMs == 0)
             s_aimTwoHandSinceMs = nowMs;
     } else {
         s_aimTwoHandSinceMs = 0;
     }
 
-    if (!s_holding) {
-        auto captureNativeFingers = [&](float outQ[16][4]) -> bool {
-            for (int f = 0; f < 16; ++f) {
-                outQ[f][0] = 0.0f; outQ[f][1] = 0.0f; outQ[f][2] = 0.0f; outQ[f][3] = 1.0f;
+    const int lim = count < kMaxJoints ? count : kMaxJoints;
+
+    for (int side = 0; side < 2; ++side) {
+        const ArmIkArm& arm = (side == 0) ? body.left : body.right;
+        if (!arm.valid || arm.wrist < 0 || arm.wrist >= count) {
+            releaseHand(side);
+            continue;
+        }
+
+        const unsigned char boneIdBase = (side == 0) ? 40 : 24;
+        const unsigned char boneIdEnd = static_cast<unsigned char>(boneIdBase + 15);
+        bool isWristDesc[kMaxJoints] = {};
+        unsigned char boneIdForJoint[kMaxJoints] = {};
+        for (int j = 0; j < lim; ++j) {
+            if (j == arm.wrist)
+                continue;
+            int cur = j;
+            for (int hop = 0; hop < 6; ++hop) {
+                const int p = parents[cur];
+                if (p < 0 || p >= lim || p == cur)
+                    break;
+                if (p == arm.wrist) {
+                    isWristDesc[j] = true;
+                    break;
+                }
+                cur = p;
             }
-            int readCount = 0;
+            if (isWristDesc[j]) {
+                unsigned char links[4] = {};
+                if (TryRead(links, body.joints + j * kJointStride + kOffJointLinks, sizeof(links)))
+                    boneIdForJoint[j] = links[3];
+            }
+        }
+
+        const int xrHand = settings.swapHands ? (side == 0 ? 1 : 0) : side;
+        bool wantPose = false;
+        float targetQ[16][4] = {};
+
+        auto copyLeftPoseToSide = [&](const float srcLeft[16][4]) {
+            if (side == 1) {
+                for (int i = 0; i < 16; ++i)
+                    MirrorLeftToRightFingerQuat(srcLeft[i], targetQ[i]);
+            } else {
+                std::memcpy(targetQ, srcLeft, sizeof(targetQ));
+            }
+        };
+
+        auto buildLiveFingers = [&]() -> bool {
+            float rawCurls[5] = {};
+            if (!XrInput_GetHandFingerCurls(xrHand, rawCurls))
+                return false;
+            if (!s_haveSmoothCurl[side]) {
+                for (int f = 0; f < 5; ++f)
+                    s_smoothCurl[side][f] = std::clamp(rawCurls[f], 0.0f, 1.0f);
+                s_haveSmoothCurl[side] = true;
+            } else {
+                const float dtSec = std::clamp(static_cast<float>(nowMs - s_lastCurlMs[side]) * 0.001f, 0.001f, 0.05f);
+                const float alpha = 1.0f - std::exp(-dtSec * 22.0f);
+                for (int f = 0; f < 5; ++f) {
+                    const float tgt = std::clamp(rawCurls[f], 0.0f, 1.0f);
+                    s_smoothCurl[side][f] += (tgt - s_smoothCurl[side][f]) * alpha;
+                }
+            }
+            s_lastCurlMs[side] = nowMs;
+            BuildProceduralHandPose(s_smoothCurl[side], side == 1, targetQ);
+            if (!s_loggedLive[side]) {
+                s_loggedLive[side] = true;
+                Log_Printf("FingerPose: live controller finger tracking active (%s hand)", side == 0 ? "left" : "right");
+            }
+            return true;
+        };
+
+        if (side == offArm) {
+            if (!s_holding[side] && inAimTwoHand && s_aimTwoHandSinceMs != 0 && (nowMs - s_aimTwoHandSinceMs >= 300ull)
+                && grip.weaponId >= 0 && grip.weaponId < 256 && !s_haveGripPose[grip.weaponId]) {
+                float captured[16][4] = {};
+                for (int f = 0; f < 16; ++f) {
+                    captured[f][0] = 0.0f; captured[f][1] = 0.0f; captured[f][2] = 0.0f; captured[f][3] = 1.0f;
+                }
+                int readCount = 0;
+                for (int j = 0; j < lim; ++j) {
+                    if (!isWristDesc[j])
+                        continue;
+                    const unsigned char bid = boneIdForJoint[j];
+                    if (bid < boneIdBase || bid > boneIdEnd)
+                        continue;
+                    float q[4] = {};
+                    if (!TryRead(q, body.joints + j * kJointStride + kOffJointLocalRot, sizeof(q)))
+                        continue;
+                    const float qLen = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+                    if (!std::isfinite(qLen) || qLen < 0.90f || qLen > 1.10f)
+                        continue;
+                    for (int k = 0; k < 4; ++k)
+                        captured[bid - boneIdBase][k] = q[k] / qLen;
+                    ++readCount;
+                }
+                if (readCount >= 12) {
+                    std::memcpy(s_cachedGripPose[grip.weaponId], captured, sizeof(captured));
+                    s_haveGripPose[grip.weaponId] = true;
+                    Log_Printf("FingerPose: captured aiming foregrip pose for wid=0x%02X (%s hand)",
+                        grip.weaponId & 0xFF, side == 0 ? "left" : "right");
+                }
+            }
+
+            if (racking || inSnap) {
+                const int wid = racking ? grip.weaponId : s_snapWid;
+                if (IsSlideHandgunId(wid)) {
+                    static constexpr float kPinchCurls[5] = { 0.45f, 0.35f, 0.55f, 0.65f, 0.70f };
+                    BuildProceduralHandPose(kPinchCurls, side == 1, targetQ);
+                    wantPose = true;
+                } else {
+                    const bool slap = racking ? XrInput_IsSlideRackSlap() : s_snapWasSlap;
+                    if (const CockingHandPose* pose = GetCockingHandPoseForWeapon(wid, slap)) {
+                        const int kfIdx = racking ? (slap ? 1 : 2) : 4;
+                        copyLeftPoseToSide(pose->q[kfIdx]);
+                        wantPose = true;
+                    }
+                }
+            } else if (holdingShell) {
+                if (const StaticHandPose* staticPose = GetShellHoldHandPose()) {
+                    copyLeftPoseToSide(staticPose->q);
+                    wantPose = true;
+                }
+            } else if (holdingMag) {
+                if (const StaticHandPose* staticPose = GetMagHoldHandPoseForWeapon(grip.weaponId)) {
+                    copyLeftPoseToSide(staticPose->q);
+                    wantPose = true;
+                }
+            } else if (twoHanded && !twoHandCupped) {
+                if (const StaticHandPose* fgPose = GetForegripHandPoseForWeapon(grip.weaponId)) {
+                    copyLeftPoseToSide(fgPose->q);
+                    wantPose = true;
+                } else if (!aimHeld && grip.weaponId >= 0 && grip.weaponId < 256 && s_haveGripPose[grip.weaponId]) {
+                    std::memcpy(targetQ, s_cachedGripPose[grip.weaponId], sizeof(targetQ));
+                    wantPose = true;
+                }
+            } else if (twoHanded && !aimHeld) {
+                if (grip.weaponId >= 0 && grip.weaponId < 256 && s_haveGripPose[grip.weaponId]) {
+                    std::memcpy(targetQ, s_cachedGripPose[grip.weaponId], sizeof(targetQ));
+                    wantPose = true;
+                }
+            } else if (twoHanded && aimHeld) {
+                // Cupped two-handed aim: let Capcom's native grip pose show (and be captured).
+                wantPose = false;
+            } else {
+                // Off hand is free: drive fingers live from controller / hand tracking.
+                wantPose = buildLiveFingers();
+            }
+        } else {
+            // Gun hand: yield to Capcom's native grip whenever holding any weapon, knife, or healing item.
+            if (!gunHandHolding)
+                wantPose = buildLiveFingers();
+        }
+
+        if (!wantPose) {
+            releaseHand(side);
+            continue;
+        }
+
+        if (s_holding[side] && s_heldJoints[side] != body.joints)
+            releaseHand(side);
+
+        s_heldCount[side] = 0;
+        s_heldJoints[side] = body.joints;
+        for (int j = 0; j < lim; ++j) {
+            if (!isWristDesc[j])
+                continue;
+            const unsigned char bid = boneIdForJoint[j];
+            if (bid < boneIdBase || bid > boneIdEnd)
+                continue;
+            const float* q = targetQ[bid - boneIdBase];
+            TryWrite(body.joints + j * kJointStride + kOffJointLocalRot, q, sizeof(float) * 4);
+            std::memcpy(g_poseQuat[kPlayerBody][j], q, sizeof(float) * 4);
+            g_poseQuatValid[kPlayerBody][j] = true;
+            g_poseQuatJoints[kPlayerBody] = body.joints;
+            g_poseQuatMs[kPlayerBody] = nowMs;
+            PoseGuard_Hold(body.joints, j, q);
+            if (s_heldCount[side] < 32)
+                s_heldIndices[side][s_heldCount[side]++] = j;
+        }
+        s_holding[side] = (s_heldCount[side] > 0);
+
+        // Propagate updated local finger rotations through descendant world matrices immediately
+        // so both this frame's mesh and palm/fingertip checks see the new hand pose.
+        for (int pass = 0; pass < 4; ++pass) {
             for (int j = 0; j < lim; ++j) {
                 if (!isWristDesc[j])
                     continue;
-                const unsigned char bid = boneIdForJoint[j];
-                if (bid < 40 || bid > 55)
+                const int p = parents[j];
+                if (p < 0 || p >= lim)
                     continue;
-                float q[4] = {};
-                if (!TryRead(q, body.joints + j * kJointStride + kOffJointLocalRot, sizeof(q)))
+                float parW[16] = {};
+                if (!TryRead(parW, body.joints + p * kJointStride + kOffJointWorldMatrix, sizeof(parW))
+                    || std::fabs(parW[15] - 1.0f) > 1e-2f)
+                    continue;
+                float q[4] = {}, locPos[3] = {}, sc[3] = { 1.0f, 1.0f, 1.0f };
+                if (!TryRead(q, body.joints + j * kJointStride + kOffJointLocalRot, sizeof(q))
+                    || !TryRead(locPos, body.joints + j * kJointStride + kOffJointLocalPos, sizeof(locPos)))
                     continue;
                 const float qLen = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
                 if (!std::isfinite(qLen) || qLen < 0.90f || qLen > 1.10f)
                     continue;
-                for (int k = 0; k < 4; ++k)
-                    outQ[bid - 40][k] = q[k] / qLen;
-                ++readCount;
-            }
-            return readCount >= 12;
-        };
-
-        const bool leftHandNaturallyFree = (grip.kind == ArmIkWeaponGrip::Cupped || grip.kind == ArmIkWeaponGrip::None);
-        if (inPureIdle && leftHandNaturallyFree && s_idleSinceMs != 0 && (nowMs - s_idleSinceMs >= 220ull)) {
-            if (captureNativeFingers(s_cachedIdlePose))
-                s_haveIdlePose = true;
-        } else if (inAimTwoHand && s_aimTwoHandSinceMs != 0 && (nowMs - s_aimTwoHandSinceMs >= 300ull)
-            && grip.weaponId >= 0 && grip.weaponId < 256 && !s_haveGripPose[grip.weaponId]) {
-            if (captureNativeFingers(s_cachedGripPose[grip.weaponId])) {
-                s_haveGripPose[grip.weaponId] = true;
-                Log_Printf("FingerPose: captured aiming foregrip pose for wid=0x%02X", grip.weaponId & 0xFF);
-            }
-        }
-    }
-
-    float targetQ[16][4] = {};
-    if (racking || inSnap) {
-        const int wid = racking ? grip.weaponId : s_snapWid;
-        if (IsSlideHandgunId(wid)) {
-            // Default VR idle hand pose for pistol slide racking (steady, natural, no mid-pull animation).
-            if (s_haveIdlePose) {
-                std::memcpy(targetQ, s_cachedIdlePose, sizeof(targetQ));
-            } else {
-                releaseAll();
-                return;
-            }
-        } else {
-            const bool slap = racking ? XrInput_IsSlideRackSlap() : s_snapWasSlap;
-            const CockingHandPose* pose = GetCockingHandPoseForWeapon(wid, slap);
-            if (!pose) {
-                releaseAll();
-                return;
-            }
-            // Hold a steady grip keyframe while pulling the charging handle (no mid-pull finger animation);
-            // only transition on release snap/slap.
-            const int kfIdx = racking ? (slap ? 1 : 2) : 4;
-            std::memcpy(targetQ, pose->q[kfIdx], sizeof(targetQ));
-        }
-    } else if (holdingShell) {
-        const StaticHandPose* staticPose = GetShellHoldHandPose();
-        if (!staticPose) {
-            releaseAll();
-            return;
-        }
-        std::memcpy(targetQ, staticPose->q, sizeof(targetQ));
-    } else if (holdingMag) {
-        const StaticHandPose* staticPose = GetMagHoldHandPoseForWeapon(grip.weaponId);
-        if (!staticPose) {
-            releaseAll();
-            return;
-        }
-        std::memcpy(targetQ, staticPose->q, sizeof(targetQ));
-    } else if (twoHanded && !twoHandCupped) {
-        if (const StaticHandPose* fgPose = GetForegripHandPoseForWeapon(grip.weaponId)) {
-            std::memcpy(targetQ, fgPose->q, sizeof(targetQ));
-        } else if (!aimHeld && grip.weaponId >= 0 && grip.weaponId < 256 && s_haveGripPose[grip.weaponId]) {
-            std::memcpy(targetQ, s_cachedGripPose[grip.weaponId], sizeof(targetQ));
-        } else {
-            releaseAll();
-            return;
-        }
-    } else if (twoHanded && !aimHeld) {
-        if (grip.weaponId >= 0 && grip.weaponId < 256 && s_haveGripPose[grip.weaponId]) {
-            std::memcpy(targetQ, s_cachedGripPose[grip.weaponId], sizeof(targetQ));
-        } else {
-            releaseAll();
-            return;
-        }
-    } else if (!twoHanded && (aimHeld || grip.kind == ArmIkWeaponGrip::Forward)) {
-        if (s_haveIdlePose) {
-            std::memcpy(targetQ, s_cachedIdlePose, sizeof(targetQ));
-        } else {
-            releaseAll();
-            return;
-        }
-    } else {
-        releaseAll();
-        return;
-    }
-
-    if (s_holding && s_heldJoints != body.joints)
-        releaseAll();
-
-    s_heldCount = 0;
-    s_heldJoints = body.joints;
-    for (int j = 0; j < lim; ++j) {
-        if (!isWristDesc[j])
-            continue;
-        const unsigned char bid = boneIdForJoint[j];
-        if (bid < 40 || bid > 55)
-            continue;
-        const float* q = targetQ[bid - 40];
-        TryWrite(body.joints + j * kJointStride + kOffJointLocalRot, q, sizeof(float) * 4);
-        std::memcpy(g_poseQuat[kPlayerBody][j], q, sizeof(float) * 4);
-        g_poseQuatValid[kPlayerBody][j] = true;
-        g_poseQuatJoints[kPlayerBody] = body.joints;
-        g_poseQuatMs[kPlayerBody] = nowMs;
-        PoseGuard_Hold(body.joints, j, q);
-        if (s_heldCount < 32)
-            s_heldIndices[s_heldCount++] = j;
-    }
-    s_holding = (s_heldCount > 0);
-
-    // Propagate updated local finger rotations through descendant world matrices immediately
-    // so both this frame's mesh and palm/fingertip checks see the new hand pose.
-    for (int pass = 0; pass < 4; ++pass) {
-        for (int j = 0; j < lim; ++j) {
-            if (!isWristDesc[j])
-                continue;
-            const int p = parents[j];
-            if (p < 0 || p >= lim)
-                continue;
-            float parW[16] = {};
-            if (!TryRead(parW, body.joints + p * kJointStride + kOffJointWorldMatrix, sizeof(parW))
-                || std::fabs(parW[15] - 1.0f) > 1e-2f)
-                continue;
-            float q[4] = {}, locPos[3] = {}, sc[3] = { 1.0f, 1.0f, 1.0f };
-            if (!TryRead(q, body.joints + j * kJointStride + kOffJointLocalRot, sizeof(q))
-                || !TryRead(locPos, body.joints + j * kJointStride + kOffJointLocalPos, sizeof(locPos)))
-                continue;
-            const float qLen = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-            if (!std::isfinite(qLen) || qLen < 0.90f || qLen > 1.10f)
-                continue;
-            if (TryRead(sc, body.joints + j * kJointStride + kOffJointScale, sizeof(sc))) {
-                for (int r = 0; r < 3; ++r) {
-                    if (!std::isfinite(sc[r]) || sc[r] < 0.05f || sc[r] > 20.0f)
-                        sc[r] = 1.0f;
+                if (TryRead(sc, body.joints + j * kJointStride + kOffJointScale, sizeof(sc))) {
+                    for (int r = 0; r < 3; ++r) {
+                        if (!std::isfinite(sc[r]) || sc[r] < 0.05f || sc[r] > 20.0f)
+                            sc[r] = 1.0f;
+                    }
                 }
-            }
-            float locR[9] = {};
-            QuatToMat3(q, g_quatConvention == 1, locR);
-            const float locM[16] = {
-                locR[0] * sc[0], locR[1] * sc[0], locR[2] * sc[0], 0.0f,
-                locR[3] * sc[1], locR[4] * sc[1], locR[5] * sc[1], 0.0f,
-                locR[6] * sc[2], locR[7] * sc[2], locR[8] * sc[2], 0.0f,
-                locPos[0],       locPos[1],       locPos[2],       1.0f
-            };
-            float worldM[16] = {};
-            Mul4x4RowMajor(locM, parW, worldM);
-            if (TryWrite(body.joints + j * kJointStride + kOffJointWorldMatrix, worldM, sizeof(worldM))) {
-                TryWrite(body.joints + j * kJointStride + kOffJointWorldPos, &worldM[12], sizeof(float) * 3);
+                float locR[9] = {};
+                QuatToMat3(q, g_quatConvention == 1, locR);
+                const float locM[16] = {
+                    locR[0] * sc[0], locR[1] * sc[0], locR[2] * sc[0], 0.0f,
+                    locR[3] * sc[1], locR[4] * sc[1], locR[5] * sc[1], 0.0f,
+                    locR[6] * sc[2], locR[7] * sc[2], locR[8] * sc[2], 0.0f,
+                    locPos[0],       locPos[1],       locPos[2],       1.0f
+                };
+                float worldM[16] = {};
+                Mul4x4RowMajor(locM, parW, worldM);
+                if (TryWrite(body.joints + j * kJointStride + kOffJointWorldMatrix, worldM, sizeof(worldM))) {
+                    TryWrite(body.joints + j * kJointStride + kOffJointWorldPos, &worldM[12], sizeof(float) * 3);
+                }
             }
         }
     }

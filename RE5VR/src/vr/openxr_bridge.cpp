@@ -92,6 +92,16 @@ PFN_xrDestroyBodyTrackerFB g_xrDestroyBodyTrackerFB = nullptr;
 PFN_xrLocateBodyJointsFB g_xrLocateBodyJointsFB = nullptr;
 XrBodyTrackerFB g_xrBodyTracker = XR_NULL_HANDLE;
 
+// XR_EXT_hand_tracking + XR_EXT_hand_joints_motion_range:
+// True 5-finger independent tracking for Valve Index Knuckles, Steam Frame, and bare hands.
+bool g_handTrackingExtSupported = false;
+bool g_handMotionRangeExtSupported = false;
+bool g_systemSupportsHandTracking = false;
+PFN_xrCreateHandTrackerEXT g_xrCreateHandTrackerEXT = nullptr;
+PFN_xrDestroyHandTrackerEXT g_xrDestroyHandTrackerEXT = nullptr;
+PFN_xrLocateHandJointsEXT g_xrLocateHandJointsEXT = nullptr;
+XrHandTrackerEXT g_xrHandTracker[2] = { XR_NULL_HANDLE, XR_NULL_HANDLE };
+
 // What VDXR itself recommends per eye (queried via
 // xrEnumerateViewConfigurationViews) - suspected 2026-07-29 to matter for
 // the runtime's frame-pacing decision independent of measured performance.
@@ -395,6 +405,83 @@ XRBridgePoseId g_eyeViewsPoseId = 0;
 float g_trackingFrame[9] = {};
 bool g_haveTrackingFrame = false;
 XRBridgeUpperBodyPose g_upperBodyPose = {};
+XRBridgeHandFingerCurls g_handFingerCurls[2] = {};
+
+void ComputeHandFingerCurlsFromJoints(const XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT],
+    XRBridgeHandFingerCurls& out)
+{
+    out = {};
+    auto segDir = [&](int a, int b, float d[3]) -> bool {
+        if ((joints[a].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) == 0
+            || (joints[b].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) == 0)
+            return false;
+        d[0] = joints[b].pose.position.x - joints[a].pose.position.x;
+        d[1] = joints[b].pose.position.y - joints[a].pose.position.y;
+        d[2] = joints[b].pose.position.z - joints[a].pose.position.z;
+        const float len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (!std::isfinite(len) || len < 1e-4f)
+            return false;
+        d[0] /= len;
+        d[1] /= len;
+        d[2] /= len;
+        return true;
+    };
+    auto angleBetween = [](const float a[3], const float b[3]) -> float {
+        const float dot = std::clamp(a[0] * b[0] + a[1] * b[1] + a[2] * b[2], -1.0f, 1.0f);
+        return std::acos(dot);
+    };
+
+    int validFingers = 0;
+
+    // Thumb (finger 0)
+    float t0[3] = {}, t1[3] = {}, t2[3] = {};
+    if (segDir(XR_HAND_JOINT_THUMB_METACARPAL_EXT, XR_HAND_JOINT_THUMB_PROXIMAL_EXT, t0)
+        && segDir(XR_HAND_JOINT_THUMB_PROXIMAL_EXT, XR_HAND_JOINT_THUMB_DISTAL_EXT, t1)
+        && segDir(XR_HAND_JOINT_THUMB_DISTAL_EXT, XR_HAND_JOINT_THUMB_TIP_EXT, t2)) {
+        const float thumbBend = angleBetween(t0, t1) + angleBetween(t1, t2);
+        const float bendCurl = std::clamp((thumbBend - 0.22f) / 1.10f, 0.0f, 1.0f);
+        if ((joints[XR_HAND_JOINT_WRIST_EXT].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0
+            && (joints[XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0
+            && (joints[XR_HAND_JOINT_THUMB_TIP_EXT].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0) {
+            const XrVector3f& w = joints[XR_HAND_JOINT_WRIST_EXT].pose.position;
+            const XrVector3f& m = joints[XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT].pose.position;
+            const XrVector3f& tt = joints[XR_HAND_JOINT_THUMB_TIP_EXT].pose.position;
+            const float palmLen = std::sqrt((m.x - w.x) * (m.x - w.x) + (m.y - w.y) * (m.y - w.y) + (m.z - w.z) * (m.z - w.z));
+            if (palmLen > 0.03f) {
+                const float tipDist = std::sqrt((tt.x - m.x) * (tt.x - m.x) + (tt.y - m.y) * (tt.y - m.y) + (tt.z - m.z) * (tt.z - m.z));
+                const float oppCurl = std::clamp((1.05f - tipDist / palmLen) / 0.45f, 0.0f, 1.0f);
+                out.curl[0] = std::clamp(0.60f * bendCurl + 0.40f * oppCurl, 0.0f, 1.0f);
+            } else {
+                out.curl[0] = bendCurl;
+            }
+        } else {
+            out.curl[0] = bendCurl;
+        }
+        ++validFingers;
+    }
+
+    // Index, Middle, Ring, Pinky (fingers 1..4)
+    static const int kFingerBases[4] = {
+        XR_HAND_JOINT_INDEX_METACARPAL_EXT,
+        XR_HAND_JOINT_MIDDLE_METACARPAL_EXT,
+        XR_HAND_JOINT_RING_METACARPAL_EXT,
+        XR_HAND_JOINT_LITTLE_METACARPAL_EXT,
+    };
+    for (int f = 0; f < 4; ++f) {
+        const int base = kFingerBases[f];
+        float v0[3] = {}, v1[3] = {}, v2[3] = {}, v3[3] = {};
+        if (segDir(base, base + 1, v0)
+            && segDir(base + 1, base + 2, v1)
+            && segDir(base + 2, base + 3, v2)
+            && segDir(base + 3, base + 4, v3)) {
+            const float totalRad = angleBetween(v0, v1) + angleBetween(v1, v2) + angleBetween(v2, v3);
+            out.curl[f + 1] = std::clamp((totalRad - 0.35f) / 2.85f, 0.0f, 1.0f);
+            ++validFingers;
+        }
+    }
+
+    out.valid = (validFingers >= 4);
+}
 
 // Per-eye orientation reference, captured once per eye the first time a
 // valid view is located after XR mode is (re-)enabled - same recenter-on-
@@ -1302,6 +1389,8 @@ bool InitOpenXRInstanceAndSystem()
     bool haveBodyTrackingExt = false;
     bool haveViveTrackerExt = false;
     bool haveFrameControllerExt = false;
+    bool haveHandTrackingExt = false;
+    bool haveHandMotionRangeExt = false;
     for (const auto& ext : extProps) {
         if (std::strcmp(ext.extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME) == 0) {
             haveDisplayRefreshRateExt = true;
@@ -1313,6 +1402,10 @@ bool InitOpenXRInstanceAndSystem()
             haveViveTrackerExt = true;
         } else if (std::strcmp(ext.extensionName, XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME) == 0) {
             haveFrameControllerExt = true;
+        } else if (std::strcmp(ext.extensionName, XR_EXT_HAND_TRACKING_EXTENSION_NAME) == 0) {
+            haveHandTrackingExt = true;
+        } else if (std::strcmp(ext.extensionName, XR_EXT_HAND_JOINTS_MOTION_RANGE_EXTENSION_NAME) == 0) {
+            haveHandMotionRangeExt = true;
         }
     }
     Log_Printf("XRBridge: %s supported by runtime",
@@ -1357,6 +1450,19 @@ bool InitOpenXRInstanceAndSystem()
         extensions.push_back(XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME);
     } else {
         Log_Printf("XRBridge: %s NOT supported by runtime", XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME);
+    }
+    if (haveHandTrackingExt) {
+        Log_Printf("XRBridge: %s supported by runtime", XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+        extensions.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+        if (haveHandMotionRangeExt) {
+            Log_Printf("XRBridge: %s supported by runtime", XR_EXT_HAND_JOINTS_MOTION_RANGE_EXTENSION_NAME);
+            extensions.push_back(XR_EXT_HAND_JOINTS_MOTION_RANGE_EXTENSION_NAME);
+        } else {
+            Log_Printf("XRBridge: %s NOT supported by runtime", XR_EXT_HAND_JOINTS_MOTION_RANGE_EXTENSION_NAME);
+        }
+    } else {
+        Log_Printf("XRBridge: %s NOT supported by runtime (using controller touch/analog finger poses)",
+            XR_EXT_HAND_TRACKING_EXTENSION_NAME);
     }
 
     XrInstanceCreateInfo instanceInfo{ XR_TYPE_INSTANCE_CREATE_INFO };
@@ -1420,6 +1526,19 @@ bool InitOpenXRInstanceAndSystem()
         Log_Printf("XRBridge: XR_FB_body_tracking function pointers resolved -> %s",
             g_bodyTrackingExtSupported ? "OK" : "FAILED");
     }
+    if (haveHandTrackingExt) {
+        xrGetInstanceProcAddr(g_xrInstance, "xrCreateHandTrackerEXT",
+            reinterpret_cast<PFN_xrVoidFunction*>(&g_xrCreateHandTrackerEXT));
+        xrGetInstanceProcAddr(g_xrInstance, "xrDestroyHandTrackerEXT",
+            reinterpret_cast<PFN_xrVoidFunction*>(&g_xrDestroyHandTrackerEXT));
+        xrGetInstanceProcAddr(g_xrInstance, "xrLocateHandJointsEXT",
+            reinterpret_cast<PFN_xrVoidFunction*>(&g_xrLocateHandJointsEXT));
+        g_handTrackingExtSupported = g_xrCreateHandTrackerEXT && g_xrDestroyHandTrackerEXT && g_xrLocateHandJointsEXT;
+        g_handMotionRangeExtSupported = g_handTrackingExtSupported && haveHandMotionRangeExt;
+        Log_Printf("XRBridge: XR_EXT_hand_tracking function pointers resolved -> %s (motionRange=%s)",
+            g_handTrackingExtSupported ? "OK" : "FAILED",
+            g_handMotionRangeExtSupported ? "YES" : "NO");
+    }
     if (false) {
         Log_Printf("XRBridge: perf settings function pointer resolved -> %s",
             g_perfSettingsExtSupported ? "OK" : "FAILED");
@@ -1456,14 +1575,24 @@ bool InitOpenXRInstanceAndSystem()
     }
 
     XrSystemBodyTrackingPropertiesFB bodyTrackingProps{ XR_TYPE_SYSTEM_BODY_TRACKING_PROPERTIES_FB };
+    XrSystemHandTrackingPropertiesEXT handTrackingProps{ XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT };
     XrSystemProperties systemProps{ XR_TYPE_SYSTEM_PROPERTIES };
-    if (g_bodyTrackingExtSupported)
-        systemProps.next = &bodyTrackingProps;
+    void** nextPtr = &systemProps.next;
+    if (g_bodyTrackingExtSupported) {
+        *nextPtr = &bodyTrackingProps;
+        nextPtr = &bodyTrackingProps.next;
+    }
+    if (g_handTrackingExtSupported) {
+        *nextPtr = &handTrackingProps;
+        nextPtr = &handTrackingProps.next;
+    }
     if (XR_SUCCEEDED(xrGetSystemProperties(g_xrInstance, g_xrSystemId, &systemProps))) {
         g_systemSupportsBodyTracking = g_bodyTrackingExtSupported && (bodyTrackingProps.supportsBodyTracking == XR_TRUE);
-        Log_Printf("XRBridge: xrGetSystem OK - system \"%s\" (vendorId=%u, bodyTracking=%s)",
+        g_systemSupportsHandTracking = g_handTrackingExtSupported && (handTrackingProps.supportsHandTracking == XR_TRUE);
+        Log_Printf("XRBridge: xrGetSystem OK - system \"%s\" (vendorId=%u, bodyTracking=%s, handTracking=%s)",
             systemProps.systemName, systemProps.vendorId,
-            g_systemSupportsBodyTracking ? "YES (XR_FB_body_tracking)" : "inside-out estimator");
+            g_systemSupportsBodyTracking ? "YES (XR_FB_body_tracking)" : "inside-out estimator",
+            g_systemSupportsHandTracking ? "YES (XR_EXT_hand_tracking)" : "NO");
         strncpy_s(g_statusSystemName, systemProps.systemName, _TRUNCATE);
     }
 
@@ -1732,6 +1861,18 @@ bool CreateXrSessionAndSwapchains(UINT eyeWidth, UINT eyeHeight, D3DFORMAT d3d9F
         Log_Printf("XRBridge: xrCreateBodyTrackerFB -> %s", XR_SUCCEEDED(btRes) ? "OK" : XrResultName(btRes));
         if (XR_FAILED(btRes))
             g_xrBodyTracker = XR_NULL_HANDLE;
+    }
+    if (g_handTrackingExtSupported && g_systemSupportsHandTracking && g_xrCreateHandTrackerEXT) {
+        for (int h = 0; h < 2; ++h) {
+            XrHandTrackerCreateInfoEXT htCreateInfo{ XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT };
+            htCreateInfo.hand = (h == 0) ? XR_HAND_LEFT_EXT : XR_HAND_RIGHT_EXT;
+            htCreateInfo.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+            XrResult htRes = g_xrCreateHandTrackerEXT(g_xrSession, &htCreateInfo, &g_xrHandTracker[h]);
+            Log_Printf("XRBridge: xrCreateHandTrackerEXT(%s) -> %s",
+                (h == 0) ? "left" : "right", XR_SUCCEEDED(htRes) ? "OK" : XrResultName(htRes));
+            if (XR_FAILED(htRes))
+                g_xrHandTracker[h] = XR_NULL_HANDLE;
+        }
     }
 
     // Now that the runtime has the device, open the dgVoodoo2 addon's shared
@@ -2567,6 +2708,36 @@ void XrSubmitOneFrame()
                     }
                 }
 
+                // OpenXR 5-finger hand tracking (XR_EXT_hand_tracking + optional unobstructed motion range):
+                XRBridgeHandFingerCurls nextFingers[2] = {};
+                if (g_xrLocateHandJointsEXT != nullptr) {
+                    static bool s_loggedHandTrackingActive[2] = { false, false };
+                    for (int h = 0; h < 2; ++h) {
+                        if (g_xrHandTracker[h] == XR_NULL_HANDLE)
+                            continue;
+                        XrHandJointLocationEXT htJoints[XR_HAND_JOINT_COUNT_EXT] = {};
+                        XrHandJointLocationsEXT htLocations{ XR_TYPE_HAND_JOINT_LOCATIONS_EXT };
+                        htLocations.jointCount = XR_HAND_JOINT_COUNT_EXT;
+                        htLocations.jointLocations = htJoints;
+                        XrHandJointsMotionRangeInfoEXT motionRangeInfo{ XR_TYPE_HAND_JOINTS_MOTION_RANGE_INFO_EXT };
+                        motionRangeInfo.handJointsMotionRange = XR_HAND_JOINTS_MOTION_RANGE_UNOBSTRUCTED_EXT;
+                        XrHandJointsLocateInfoEXT htLocateInfo{ XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT };
+                        htLocateInfo.next = g_handMotionRangeExtSupported ? &motionRangeInfo : nullptr;
+                        htLocateInfo.baseSpace = g_xrLocalSpace;
+                        htLocateInfo.time = frameState.predictedDisplayTime;
+                        if (XR_SUCCEEDED(g_xrLocateHandJointsEXT(g_xrHandTracker[h], &htLocateInfo, &htLocations))
+                            && htLocations.isActive == XR_TRUE) {
+                            ComputeHandFingerCurlsFromJoints(htJoints, nextFingers[h]);
+                            if (nextFingers[h].valid && !s_loggedHandTrackingActive[h]) {
+                                s_loggedHandTrackingActive[h] = true;
+                                Log_Printf("XRBridge: XR_EXT_hand_tracking active (%s hand, motionRange=%s)",
+                                    (h == 0) ? "left" : "right",
+                                    g_handMotionRangeExtSupported ? "UNOBSTRUCTED" : "DEFAULT");
+                            }
+                        }
+                    }
+                }
+
                 // OpenXR Vive Trackers (XR_HTCX_vive_tracker_interaction):
                 // Works seamlessly across SteamLink, SteamVR (physical Vive Trackers), and Virtual Desktop ("Emulate Vive Trackers").
                 {
@@ -2908,6 +3079,8 @@ void XrSubmitOneFrame()
                 std::memcpy(g_eyeViews, next, sizeof(g_eyeViews));
                 std::memcpy(g_eyeViewHands, nextHands, sizeof(g_eyeViewHands));
                 g_upperBodyPose = nextUb;
+                g_handFingerCurls[0] = nextFingers[0];
+                g_handFingerCurls[1] = nextFingers[1];
                 g_eyeViewsPoseId = poseId;
                 g_haveEyeViews = true;
                 // The frame the deltas are measured against, published with
@@ -3494,6 +3667,16 @@ void DestroySession()
         g_xrDestroyBodyTrackerFB(g_xrBodyTracker);
         g_xrBodyTracker = XR_NULL_HANDLE;
     }
+    for (int h = 0; h < 2; ++h) {
+        if (g_xrHandTracker[h] != XR_NULL_HANDLE && g_xrDestroyHandTrackerEXT) {
+            g_xrDestroyHandTrackerEXT(g_xrHandTracker[h]);
+            g_xrHandTracker[h] = XR_NULL_HANDLE;
+        }
+    }
+    AcquireSRWLockExclusive(&g_eyeViewsLock);
+    g_handFingerCurls[0] = {};
+    g_handFingerCurls[1] = {};
+    ReleaseSRWLockExclusive(&g_eyeViewsLock);
     if (g_xrLocalSpace != XR_NULL_HANDLE) {
         xrDestroySpace(g_xrLocalSpace);
         g_xrLocalSpace = XR_NULL_HANDLE;
@@ -3965,6 +4148,17 @@ bool VRBridge_GetUpperBodyPose(XRBridgeUpperBodyPose& out)
         out = g_upperBodyPose;
     ReleaseSRWLockShared(&g_eyeViewsLock);
     return have;
+}
+
+bool VRBridge_GetHandFingerCurls(int hand, XRBridgeHandFingerCurls& out)
+{
+    out = {};
+    if ((hand != 0 && hand != 1) || !g_xrOutputOn.load(std::memory_order_acquire))
+        return false;
+    AcquireSRWLockShared(&g_eyeViewsLock);
+    out = g_handFingerCurls[hand];
+    ReleaseSRWLockShared(&g_eyeViewsLock);
+    return out.valid;
 }
 
 bool VRBridge_GetEyeViews(XRBridgeEyeView& outLeft, XRBridgeEyeView& outRight, XRBridgePoseId* outPoseId)
