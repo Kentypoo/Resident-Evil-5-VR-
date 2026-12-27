@@ -5844,6 +5844,7 @@ void UpdateRoomscaleCapsuleImpl(unsigned char* character)
         s_lastStickMs = nowHook;
 
     const bool inPickup = IsPickupActionName(actName);
+    const bool roomAnimGrace = !stickActive && ArmIk_IsRoomscaleAnimWalkActive();
     // Detect game locomotion / level load / teleport:
     const float gameMovedX = pos[0] - g_rsLastWrittenX;
     const float gameMovedZ = pos[2] - g_rsLastWrittenZ;
@@ -5869,7 +5870,8 @@ void UpdateRoomscaleCapsuleImpl(unsigned char* character)
                 g_rsWorldX += gameMovedX;
                 g_rsWorldZ += gameMovedZ;
             }
-        } else if ((doorOrChest1p || !hookQuietNow) && (stickActive || (s_lastStickMs != 0 && nowHook - s_lastStickMs < 750ull)
+        } else if ((!roomAnimGrace || doorOrChest1p || isAttacked || isTraversal)
+            && (doorOrChest1p || !hookQuietNow) && (stickActive || (s_lastStickMs != 0 && nowHook - s_lastStickMs < 750ull)
             || isAttacked || isTraversal || recentVertMove
             || (actName[0] != '\0' && !isIdleWait && !inPickup))) {
             g_rsWorldX += gameMovedX;

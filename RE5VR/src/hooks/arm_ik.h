@@ -202,6 +202,13 @@ unsigned long long ArmIk_GetPlayerSkeletonBuildGen();
 // ducking moves the rendered VR eye 1:1 instead of double-dropping.
 float ArmIk_GetCurrentDuckDrop();
 
+// Virtual left-stick direction (character-local right/forward in [-1..1]) while physically
+// roomscale-walking in half-body mode so RE5 plays Capcom's real walking animations.
+bool ArmIk_GetRoomscaleWalkStick(float* outStickX, float* outStickY);
+// True while virtual roomscale walk animation is active (plus a 450 ms stop-coast grace)
+// so UpdateRoomscaleCapsule does not double-add RE5's walk root-motion to g_rsWorldXZ.
+bool ArmIk_IsRoomscaleAnimWalkActive();
+
 // Current upward rigid height lift (RE5 units >= 0) applied to Chris's half-body skeleton
 // to match the player's real standing VR eye height. Subtracted in ApplyStandingRigNeckLock
 // so lifting Chris's body never pushes the VR camera upward or creates a feedback loop.

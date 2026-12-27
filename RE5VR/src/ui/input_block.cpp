@@ -3,6 +3,7 @@
 #include "../vr/xr_input.h"
 #include "../hooks/d3d9_hooks.h"
 #include "../hooks/camera_rig_hook.h"
+#include "../hooks/arm_ik.h"
 #include "../render/stereo_test.h"
 
 #define DIRECTINPUT_VERSION 0x0800
@@ -770,6 +771,16 @@ bool MergeMotionPad(XINPUT_GAMEPAD& g)
     };
     g.sThumbLX = add(g.sThumbLX, vr.sThumbLX);
     g.sThumbLY = add(g.sThumbLY, vr.sThumbLY);
+    if (!g_blocking.load(std::memory_order_relaxed) && g.sThumbLX == 0 && g.sThumbLY == 0
+        && !StereoTest_IsInPauseScreen() && !StereoTest_IsInTheatre()) {
+        float rsStickX = 0.0f, rsStickY = 0.0f;
+        if (ArmIk_GetRoomscaleWalkStick(&rsStickX, &rsStickY)) {
+            const float cx = rsStickX < -1.0f ? -1.0f : (rsStickX > 1.0f ? 1.0f : rsStickX);
+            const float cy = rsStickY < -1.0f ? -1.0f : (rsStickY > 1.0f ? 1.0f : rsStickY);
+            g.sThumbLX = static_cast<SHORT>(cx * 32767.0f);
+            g.sThumbLY = static_cast<SHORT>(cy * 32767.0f);
+        }
+    }
     g.sThumbRX = add(g.sThumbRX, vr.sThumbRX);
     if (StereoTest_IsEnabled() && !CameraRigHook_IsInVehicleTurret() && !XrInput_GetSettings().gamepadMode) {
         // In VR 1P, the headset controls pitch directly. Allow vertical stick in vehicle turrets (2-3 jeep) and VR 3rd-person.
