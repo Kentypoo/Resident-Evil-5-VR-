@@ -4969,7 +4969,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
         && haveReadyStandingFeet;
     const bool wantLowerBody = fbtMode || fbtCalib
         || (!halfBodyStickWalk && !halfBodyStickCoast
-            && (duckDrop > 0.5f || tiptoeRise > 0.05f || inPickupAct || g_roomscaleDetached || holdStandLegs));
+            && (duckDrop > 0.15f || tiptoeRise > 0.05f || inPickupAct || g_roomscaleDetached || holdStandLegs));
 
     static float s_standEntryBlend = 1.0f;
     static bool s_standEntryActive = false;
@@ -5379,22 +5379,74 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
     float targetFwd[2] = { fbtCalib ? 0.0f : kDefaultHalfStaggerCm, fbtCalib ? 0.0f : -kDefaultHalfStaggerCm };
     float targetYaw[2] = { fbtCalib ? 0.0f : -kDefaultToeOutRad, fbtCalib ? 0.0f : kDefaultToeOutRad };
     constexpr float kSquatOutwardRad = 27.0f * (3.1415926535f / 180.0f);
-    const float squatOutBlend = (!fbtMode && !fbtCalib)
-        ? std::clamp((duckDrop - 1.0f) / 12.0f, 0.0f, 1.0f)
+    // Keep knees and feet straight in the upper/mid squat; only angle them outward
+    // once entering the lower part of the squat (~9 to 18 inches down).
+    const float squatOutRaw = (!fbtMode && !fbtCalib)
+        ? std::clamp((duckDrop - 22.0f) / 24.0f, 0.0f, 1.0f)
         : 0.0f;
+    const float squatOutBlend = squatOutRaw * squatOutRaw * (3.0f - 2.0f * squatOutRaw);
+
+    static float s_aimStanceT = 0.0f;
+    static unsigned char* s_aimStanceChar = nullptr;
+    static unsigned char* s_aimStanceJoints = nullptr;
+    if (body.character != s_aimStanceChar || body.joints != s_aimStanceJoints || fbtMode || fbtCalib) {
+        s_aimStanceChar = body.character;
+        s_aimStanceJoints = body.joints;
+        s_aimStanceT = 0.0f;
+    }
+    const bool wantAimStance = !fbtMode && !fbtCalib && s_walkStrideWeight < 0.35f
+        && (body.aiming || XrInput_IsAimHeld() || XrInput_GetTwoHand(nullptr));
+    if (wantAimStance)
+        s_aimStanceT = (std::min)(1.0f, s_aimStanceT + walkDt / 0.22f);
+    else
+        s_aimStanceT = (std::max)(0.0f, s_aimStanceT - walkDt / 0.24f);
+    const float aimU = s_aimStanceT * s_aimStanceT * (3.0f - 2.0f * s_aimStanceT);
+    const float aimStepArcSin = (s_aimStanceT > 0.01f && s_aimStanceT < 0.99f)
+        ? (std::sin(aimU * 3.1415926535f) * (1.0f - s_walkStrideWeight))
+        : 0.0f;
+    const int aimLeadSide = XrInput_GetSettings().characterLeftHanded ? 1 : 0;
+
     if (fbtCalib) {
         targetRight[0] = -12.0f;
         targetRight[1] = 12.0f;
     } else if (!fbtMode && !fbtCalib) {
-        // Clean symmetrical upright standing & squat stance in half-body (replaces Capcom's wide 56 cm split combat stance).
+        // Upright neutral stance: clean symmetrical hip-width stance.
         const float baseRight[2] = { -11.5f, 11.5f };
         const float baseFwd[2] = { 0.0f, 0.0f };
         const float baseYaw[2] = { -0.07f, 0.07f }; // ~+-4 deg natural toe-out when standing
+
+        // Shooting stance when aiming:
+        // - Upright aiming: compact grounded stagger (lead +10.5 cm, rear -11.0 cm relative to hip)
+        //   so boots stay 100% planted with zero straight-leg float.
+        // - Ducking a little while aiming (1.5..16 cm / ~0.6..6.3 in): smoothly widens & deepens
+        //   into Capcom's original wide RE5 tactical aiming stance (~36 cm wide, ~48 cm split, 37 deg rear foot).
+        const float aimDuckRaw = std::clamp((duckDrop - 1.5f) / 14.5f, 0.0f, 1.0f);
+        const float aimDuckWiden = aimDuckRaw * aimDuckRaw * (3.0f - 2.0f * aimDuckRaw);
+        const float deepPullRaw = std::clamp((duckDrop - 26.0f) / 22.0f, 0.0f, 1.0f);
+        const float deepPull = deepPullRaw * deepPullRaw * (3.0f - 2.0f * deepPullRaw);
+
         for (int s = 0; s < 2; ++s) {
-            const float targetSquatYaw = (s == 0) ? -kSquatOutwardRad : kSquatOutwardRad;
-            targetRight[s] = baseRight[s];
-            targetFwd[s] = baseFwd[s];
-            targetYaw[s] = baseYaw[s] * (1.0f - squatOutBlend) + targetSquatYaw * squatOutBlend;
+            const float signS = (s == 0) ? -1.0f : 1.0f;
+            const bool isLead = (s == aimLeadSide);
+            const float standYaw = baseYaw[s] * (1.0f - squatOutBlend) + (signS * kSquatOutwardRad) * squatOutBlend;
+
+            const float aimOutCm = isLead
+                ? (12.8f + 4.7f * aimDuckWiden)
+                : (12.8f + 5.7f * aimDuckWiden);
+            const float aimRight = signS * aimOutCm;
+            const float aimFwd = isLead
+                ? (22.0f + 11.0f * aimDuckWiden - 8.0f * deepPull)
+                : (0.5f - 15.0f * aimDuckWiden + 4.0f * deepPull);
+            const float aimBaseYaw = isLead
+                ? (signS * 0.035f) // ~2 deg straight at target
+                : (signS * (0.56f + 0.09f * aimDuckWiden)); // ~32 deg upright -> ~37 deg braced rear boot
+            const float aimYaw = isLead
+                ? (aimBaseYaw * (1.0f - squatOutBlend) + (signS * kSquatOutwardRad) * squatOutBlend)
+                : aimBaseYaw;
+
+            targetRight[s] = baseRight[s] + (aimRight - baseRight[s]) * aimU;
+            targetFwd[s] = baseFwd[s] + (aimFwd - baseFwd[s]) * aimU;
+            targetYaw[s] = standYaw + (aimYaw - standYaw) * aimU;
         }
     } else if (g_lowerBody.left.haveStandingFoot && g_lowerBody.right.haveStandingFoot) {
         const float baseRight[2] = {
@@ -5542,7 +5594,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                 const float effTiptoe = tiptoeRise * invS;
                 const float rawTiptoeHeelLift = effTiptoe * (1.0f - s_walkStrideWeight);
                 const float footDx = targetRight[side] + bp[0];
-                const float footDz = footAnchorFwd - bp[2];
+                const float footDz = (targetFwd[side] * staggerFade + footAnchorFwd) - bp[2];
                 const float legStraightLen = leg.upperLen + leg.lowerLen - 0.02f;
                 const float straightVertReach = std::sqrt((std::max)(1.0f,
                     legStraightLen * legStraightLen - footDx * footDx - footDz * footDz));
@@ -5569,7 +5621,10 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
             }
             float footRight = targetRight[side] + strideR + pivotFwdShift * std::sin(targetYaw[side]);
             float footFwd = targetFwd[side] * staggerFade + footAnchorFwd + strideF + pivotFwdShift * std::cos(targetYaw[side]);
-            float footUp = (!fbtMode ? symAnkleUp : leg.ankleAboveFloor) + liftY + totalHeelLift;
+            const float aimStepLift = (!fbtMode && !fbtCalib && !s_standEntryActive)
+                ? (aimStepArcSin * ((side == aimLeadSide) ? 3.0f : 0.8f))
+                : 0.0f;
+            float footUp = (!fbtMode ? symAnkleUp : leg.ankleAboveFloor) + liftY + aimStepLift + totalHeelLift;
             if (!fbtMode && !fbtCalib && s_standEntryActive && entryT < 0.999f) {
                 const float dr = footRight - s_entryAnkR[side];
                 const float df = footFwd - s_entryAnkF[side];
