@@ -2344,13 +2344,13 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         }
 
         const bool recordSlideGrip = ArmIk_IsSlideGripRecordArmed();
-        const bool cupAutoIn = !recordSlideGrip && isCuppedPistol && tracked && dist > 0.01f && dist < 0.092f
-            && sideOffset > 0.005f && sideOffset < 0.081f
+        const bool cupAutoIn = !recordSlideGrip && isCuppedPistol && tracked && dist > 0.01f && dist < 0.118f
+            && sideOffset > 0.005f && sideOffset < 0.107f
             && l[1] > -0.060f && l[1] < 0.005f
             && l[2] > -0.040f && l[2] < 0.030f
             && fwdDot > 0.0f && upDot > -0.35f;
-        const bool cupAutoStay = !recordSlideGrip && isCuppedPistol && tracked && dist < 0.112f
-            && sideOffset > -0.015f && sideOffset < 0.102f
+        const bool cupAutoStay = !recordSlideGrip && isCuppedPistol && tracked && dist < 0.138f
+            && sideOffset > -0.015f && sideOffset < 0.128f
             && l[1] > -0.080f && l[1] < 0.020f
             && l[2] > -0.060f && l[2] < 0.048f
             && fwdDot > -0.15f;
