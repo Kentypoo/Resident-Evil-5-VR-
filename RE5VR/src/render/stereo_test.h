@@ -134,8 +134,8 @@ struct StereoSettings {
     float hudScale = 0.67f;
     bool theatre = true;             // menus and cutscenes play on a flat screen
     bool theatreFollowsHead = false; // off: it hangs in the room and you can look away
-    float theatreDistanceMeters = 2.2f;
-    float theatreScale = 0.95f;
+    float theatreDistanceMeters = 2.5f;
+    float theatreScale = 0.50f;
     bool headPositionTracking = false; // lean and peek: your head's real movement moves the view
     float leanScale = 1.0f;            // how far the game moves for how far you do
     bool verticalStepSmooth = false;   // One-Euro vertical smoothing on relY (off = 1:1)

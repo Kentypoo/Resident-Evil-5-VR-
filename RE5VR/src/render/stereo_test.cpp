@@ -254,8 +254,8 @@ bool g_enabled = false;
 bool g_suppressed = false;
 
 bool g_theatre = true;
-float g_theatreDistanceMeters = 2.2f;
-float g_theatreScale = 0.95f;
+float g_theatreDistanceMeters = 2.5f;
+float g_theatreScale = 0.50f;
 bool g_inTheatre = false;
 // Held on by hand, whatever the tests think (2026-09-25, user: "while not a
 // permanent fix, it'd be nice to have a bind to go into theatre mode").
@@ -3500,11 +3500,11 @@ void ComposeTheatreNow(IDirect3DDevice9* dev)
 
     // How big, in metres. The slider says what share of your view it fills, so
     // that becomes an angle, and the angle becomes a size at the set distance.
-    float spanX = 2.4f;
+    float spanX = 2.0f;
     {
         const float sx = std::tan(views[0].angleRight) - std::tan(views[0].angleLeft);
         if (sx > 0.1f)
-            spanX = sx;
+            spanX = std::clamp(sx, 1.4f, 2.2f);
     }
     const float dist = g_theatreDistanceMeters;
     const float halfWm = dist * spanX * g_theatreScale * 0.5f;
@@ -4344,7 +4344,7 @@ void StereoTest_ApplySettings(const StereoSettings& in)
     s.hudDistanceMeters = clamp(s.hudDistanceMeters, 0.5f, 10.0f);
     s.hudScale = clamp(s.hudScale, 0.3f, 1.0f);
     s.theatreDistanceMeters = clamp(s.theatreDistanceMeters, 0.8f, 12.0f);
-    s.theatreScale = clamp(s.theatreScale, 0.3f, 1.0f);
+    s.theatreScale = clamp(s.theatreScale, 0.2f, 1.0f);
 
     const StereoSettings old = StereoTest_GetSettings();
     if (s.stereoEnabled != old.stereoEnabled)

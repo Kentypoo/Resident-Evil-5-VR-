@@ -3004,11 +3004,11 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
         const float preWanted = Length3(preToTarget);
         const float span = l1 + l2;
         const float frac = span > 0.001f ? preWanted / span : 0.0f;
-        constexpr float kClavSwingOnset = 0.68f;
+        constexpr float kClavSwingOnset = 0.90f;
         float tt = (frac - kClavSwingOnset) / (1.0f - kClavSwingOnset);
         tt = tt < 0.0f ? 0.0f : (tt > 1.35f ? 1.35f : tt);
         const float shDial = (XrInput_GetSettings().armIkShoulder > 0.05f) ? XrInput_GetSettings().armIkShoulder : 0.35f;
-        const float clavShare = (std::min)(0.45f, shDial * tt * 1.40f);
+        const float clavShare = (std::min)(0.20f, shDial * tt * 0.70f);
         if (hand >= 0 && hand < 2) {
             g_lastReachFrac[hand] = frac;
             g_lastClavShare[hand] = clavShare;
@@ -3036,11 +3036,13 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                         delta = 0.0f;
                     else
                         delta *= horizReachW;
+                } else if (i == 1) {
+                    delta *= 0.22f;
                 }
                 clavDir[i] = baseClavDir[i] + delta * clavShare;
             }
             if (Normalise3(clavDir)) {
-                constexpr float kMaxClavSwingRad = 18.0f * (3.1415926535f / 180.0f);
+                constexpr float kMaxClavSwingRad = 6.5f * (3.1415926535f / 180.0f);
                 const float kMinClavCos = std::cos(kMaxClavSwingRad);
                 const float dRest = Dot3(clavDir, restDir);
                 if (dRest < kMinClavCos) {
@@ -4162,6 +4164,19 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                             if (targetPos)
                                 TryWrite(joints + jIdx * kJointStride + kOffJointWorldPos, targetPos, sizeof(float) * 3);
                         };
+                        auto syncPosOnly = [&](int jIdx, const float targetPos[3]) {
+                            if (jIdx < 0 || jIdx >= count)
+                                return;
+                            float wm[16] = {};
+                            if (!TryRead(wm, joints + jIdx * kJointStride + kOffJointWorldMatrix, sizeof(wm))
+                                || std::fabs(wm[15] - 1.0f) >= 1e-3f)
+                                return;
+                            wm[12] = targetPos[0];
+                            wm[13] = targetPos[1];
+                            wm[14] = targetPos[2];
+                            TryWrite(joints + jIdx * kJointStride + kOffJointWorldMatrix, wm, sizeof(wm));
+                            TryWrite(joints + jIdx * kJointStride + kOffJointWorldPos, targetPos, sizeof(float) * 3);
+                        };
                         syncRotPosKeepScale(arm.shoulder, wantShoulder, liveShoulder);
                         syncRotPosKeepScale(arm.elbow, wantElbow, newElbow);
                         float elbowCapRot[9];
@@ -4191,8 +4206,10 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                                 liveShoulder[1] + upperDir[1] * (effL1 * ratio),
                                 liveShoulder[2] + upperDir[2] * (effL1 * ratio)
                             };
-                            const float* helpRot = (ratio > 0.85f) ? elbowCapRot : wantShoulder;
-                            syncRotPosKeepScale(c, helpRot, helpPos);
+                            if (ratio > 0.85f)
+                                syncRotPosKeepScale(c, elbowCapRot, helpPos);
+                            else
+                                syncPosOnly(c, helpPos);
                             int helpSub[kMaxJoints];
                             const int nHelp = Subtree(parents, count, c, helpSub);
                             for (int hi = 0; hi < nHelp; ++hi) {
@@ -4202,7 +4219,10 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                                 float subBind[4] = {};
                                 if (TryRead(subBind, joints + sub * kJointStride + kOffJointBindOffset, sizeof(subBind))
                                     && Length3(subBind) < 0.5f) {
-                                    syncRotPosKeepScale(sub, helpRot, helpPos);
+                                    if (ratio > 0.85f)
+                                        syncRotPosKeepScale(sub, elbowCapRot, helpPos);
+                                    else
+                                        syncPosOnly(sub, helpPos);
                                 }
                             }
                         }
@@ -8950,17 +8970,9 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                         target[2] - poleShoulder[2]
                     };
                     handAboveShM = shRel[1] / upm;
-                    const float handFwdShM = Dot3(shRel, forward) / upm;
                     handLocalY = -0.24f + handAboveShM;
-                    const float fwdFromReach = std::clamp((handFwdShM - 0.28f) * 14.0f, 0.0f, 4.5f);
-                    const float upFromReach = std::clamp((handAboveShM - 0.14f) * 8.5f, 0.0f, 4.0f);
-                    const float fwdFromUp = std::clamp((handAboveShM - 0.14f) * 5.0f, 0.0f, 2.0f);
-                    const float targetUp = upFromReach;
-                    const float targetFwd = (std::min)(4.5f, fwdFromReach + fwdFromUp);
-                    g_clavGlideCm[hand][0] += (targetUp - g_clavGlideCm[hand][0]) * 0.25f;
-                    g_clavGlideCm[hand][1] += (targetFwd - g_clavGlideCm[hand][1]) * 0.25f;
-                    if (targetUp == 0.0f && g_clavGlideCm[hand][0] < 0.05f) g_clavGlideCm[hand][0] = 0.0f;
-                    if (targetFwd == 0.0f && g_clavGlideCm[hand][1] < 0.05f) g_clavGlideCm[hand][1] = 0.0f;
+                    g_clavGlideCm[hand][0] = 0.0f;
+                    g_clavGlideCm[hand][1] = 0.0f;
                 }
             }
         }
@@ -9062,8 +9074,8 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
         // stays well away from 180 deg deltoid flip, never pointing backward behind head).
         const float midRaiseArc = (1.0f - std::fabs(2.0f * ohBlend - 1.0f))
             * smooth01(upDot, 0.05f, 0.30f);
-        const float ohOut = 0.82f * (1.0f - 0.25f * palmIn);
-        const float ohFwd = 0.55f + 0.12f * palmIn;
+        const float ohOut = 0.88f * (1.0f - 0.15f * palmIn);
+        const float ohFwd = 0.42f + 0.08f * palmIn;
         poleUp = poleUp * (1.0f - ohBlend) - 0.42f * midRaiseArc;
         poleOut = poleOut * (1.0f - ohBlend) + ohOut * ohBlend;
         poleFwd = poleFwd * (1.0f - ohBlend) + ohFwd * ohBlend;

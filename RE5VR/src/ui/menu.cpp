@@ -2555,7 +2555,7 @@ void DrawVrTab(AllSettings& s, bool& changed)
         HelpMarker("Hold both sticks for three seconds to do this without opening the menu, or press F10. "
                    "The screen comes down on its own once your HUD is back and the camera is on you again.");
     }
-    changed |= ImGui::SliderFloat("Screen size", &s.stereo.theatreScale, 0.3f, 1.0f, "%.2f");
+    changed |= ImGui::SliderFloat("Screen size", &s.stereo.theatreScale, 0.2f, 1.0f, "%.2f");
     changed |= ImGui::SliderFloat("Screen distance", &s.stereo.theatreDistanceMeters, 0.8f, 12.0f, "%.1f m");
     HelpMarker("Distance sets how far apart the two eyes' copies sit, which is what your eyes converge "
                "on. Size is what makes it feel big. They are worth setting together.");
