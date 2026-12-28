@@ -767,6 +767,48 @@ void SuggestEveryProfile()
         Suggest("/interaction_profiles/khr/simple_controller", b, _countof(b));
     }
     if (g_frameControllerExt) {
+        const Binding bFullTouch[] = {
+            { g_trigger, "/user/hand/left/input/trigger/value" },
+            { g_trigger, "/user/hand/right/input/trigger/value" },
+            { g_squeeze, "/user/hand/left/input/squeeze/value" },
+            { g_squeeze, "/user/hand/right/input/squeeze/value" },
+            { g_stick, "/user/hand/left/input/thumbstick" },
+            { g_stick, "/user/hand/right/input/thumbstick" },
+            { g_stickClick, "/user/hand/left/input/thumbstick/click" },
+            { g_stickClick, "/user/hand/right/input/thumbstick/click" },
+            { g_primary, "/user/hand/right/input/a/click" },
+            { g_secondary, "/user/hand/right/input/b/click" },
+            { g_faceX, "/user/hand/right/input/x/click" },
+            { g_faceY, "/user/hand/right/input/y/click" },
+            { g_dpadUp, "/user/hand/left/input/dpad_up/click" },
+            { g_dpadDown, "/user/hand/left/input/dpad_down/click" },
+            { g_dpadLeft, "/user/hand/left/input/dpad_left/click" },
+            { g_dpadRight, "/user/hand/left/input/dpad_right/click" },
+            { g_bumper, "/user/hand/left/input/bumper/click" },
+            { g_bumper, "/user/hand/right/input/bumper/click" },
+            { g_view, "/user/hand/left/input/view/click" },
+            { g_menu, "/user/hand/right/input/menu/click" },
+            { g_thumbrest, "/user/hand/left/input/thumbrest/touch" },
+            { g_thumbrest, "/user/hand/right/input/thumbrest/touch" },
+            { g_triggerTouch, "/user/hand/left/input/trigger/touch" },
+            { g_triggerTouch, "/user/hand/right/input/trigger/touch" },
+            { g_stickTouch, "/user/hand/left/input/thumbstick/touch" },
+            { g_stickTouch, "/user/hand/right/input/thumbstick/touch" },
+            { g_primaryTouch, "/user/hand/right/input/a/touch" },
+            { g_secondaryTouch, "/user/hand/right/input/b/touch" },
+            { g_primaryTouch, "/user/hand/right/input/x/touch" },
+            { g_secondaryTouch, "/user/hand/right/input/y/touch" },
+            { g_thumbrest, "/user/hand/right/input/menu/touch" },
+            { g_primaryTouch, "/user/hand/left/input/dpad_up/touch" },
+            { g_primaryTouch, "/user/hand/left/input/dpad_down/touch" },
+            { g_secondaryTouch, "/user/hand/left/input/dpad_left/touch" },
+            { g_secondaryTouch, "/user/hand/left/input/dpad_right/touch" },
+            { g_thumbrest, "/user/hand/left/input/view/touch" },
+            { g_aimPose, "/user/hand/left/input/aim/pose" },
+            { g_aimPose, "/user/hand/right/input/aim/pose" },
+            { g_haptic, "/user/hand/left/output/haptic" },
+            { g_haptic, "/user/hand/right/output/haptic" },
+        };
         const Binding bTouch[] = {
             { g_trigger, "/user/hand/left/input/trigger/value" },
             { g_trigger, "/user/hand/right/input/trigger/value" },
@@ -794,6 +836,14 @@ void SuggestEveryProfile()
             { g_stickTouch, "/user/hand/right/input/thumbstick/touch" },
             { g_primaryTouch, "/user/hand/right/input/a/touch" },
             { g_secondaryTouch, "/user/hand/right/input/b/touch" },
+            { g_primaryTouch, "/user/hand/right/input/x/touch" },
+            { g_secondaryTouch, "/user/hand/right/input/y/touch" },
+            { g_thumbrest, "/user/hand/right/input/menu/touch" },
+            { g_primaryTouch, "/user/hand/left/input/dpad_up/touch" },
+            { g_primaryTouch, "/user/hand/left/input/dpad_down/touch" },
+            { g_secondaryTouch, "/user/hand/left/input/dpad_left/touch" },
+            { g_secondaryTouch, "/user/hand/left/input/dpad_right/touch" },
+            { g_thumbrest, "/user/hand/left/input/view/touch" },
             { g_aimPose, "/user/hand/left/input/aim/pose" },
             { g_aimPose, "/user/hand/right/input/aim/pose" },
             { g_haptic, "/user/hand/left/output/haptic" },
@@ -825,10 +875,14 @@ void SuggestEveryProfile()
             { g_haptic, "/user/hand/left/output/haptic" },
             { g_haptic, "/user/hand/right/output/haptic" },
         };
-        if (!Suggest("/interaction_profiles/valve/frame_controller_valve", bTouch, _countof(bTouch)))
-            Suggest("/interaction_profiles/valve/frame_controller_valve", b, _countof(b));
-        if (!Suggest("/interaction_profiles/valve/frame_controller", bTouch, _countof(bTouch)))
-            Suggest("/interaction_profiles/valve/frame_controller", b, _countof(b));
+        if (!Suggest("/interaction_profiles/valve/frame_controller_valve", bFullTouch, _countof(bFullTouch))) {
+            if (!Suggest("/interaction_profiles/valve/frame_controller_valve", bTouch, _countof(bTouch)))
+                Suggest("/interaction_profiles/valve/frame_controller_valve", b, _countof(b));
+        }
+        if (!Suggest("/interaction_profiles/valve/frame_controller", bFullTouch, _countof(bFullTouch))) {
+            if (!Suggest("/interaction_profiles/valve/frame_controller", bTouch, _countof(bTouch)))
+                Suggest("/interaction_profiles/valve/frame_controller", b, _countof(b));
+        }
     }
     if (g_viveTrackersEnabled && g_trackerPose != XR_NULL_HANDLE) {
         const Binding b[] = {
@@ -4804,23 +4858,33 @@ bool XrInput_GetHandFingerCurls(int hand, float outCurls[5])
     if (!gotCurls)
         return false;
 
+    if (isSteamFrame && ctrlValid)
+        outCurls[0] = (std::max)(outCurls[0], std::clamp(ctrlCurls[0], 0.0f, 1.0f));
+
     if (isSteamFrame && proTubeBoost) {
         // Steam Frame ProTube gunstock cups sit over the lower handle and attenuate ring/pinky sensors.
-        // Boost ring & pinky sensitivity while keeping open hand (0.0) and lifted pinky responsive.
+        // Boost ring & pinky sensitivity while keeping open hand (0.0) and lifted pinky (e.g. rock-and-roll) responsive.
+        auto smooth01 = [](float x, float lo, float hi) {
+            const float t = std::clamp((x - lo) / (hi - lo), 0.0f, 1.0f);
+            return t * t * (3.0f - 2.0f * t);
+        };
         const float rawRing = std::clamp(outCurls[3], 0.0f, 1.0f);
         const float rawPinky = std::clamp(outCurls[4], 0.0f, 1.0f);
         const float gripCue = ctrlValid ? std::clamp(ctrlCurls[3], 0.0f, 1.0f) : 0.0f;
         const float midCue = std::clamp((outCurls[2] - 0.35f) / 0.55f, 0.0f, 1.0f);
 
+        const float ringPresent = smooth01(rawRing, 0.10f, 0.24f);
+        const float pinkyPresent = smooth01(rawPinky, 0.10f, 0.24f);
+
         float ringBoost = std::pow(std::clamp((rawRing - 0.06f) / 0.49f, 0.0f, 1.0f), 0.80f);
-        ringBoost = (std::max)(ringBoost, std::clamp(gripCue * 1.15f, 0.0f, 1.0f));
-        if (rawRing > 0.10f && midCue > 0.40f)
-            ringBoost = (std::max)(ringBoost, midCue * 0.90f);
+        ringBoost = (std::max)(ringBoost, std::clamp(gripCue * 1.15f, 0.0f, 1.0f) * ringPresent);
+        if (ringPresent > 0.01f && midCue > 0.40f)
+            ringBoost = (std::max)(ringBoost, midCue * 0.90f * ringPresent);
 
         float pinkyBoost = std::pow(std::clamp((rawPinky - 0.05f) / 0.40f, 0.0f, 1.0f), 0.78f);
-        pinkyBoost = (std::max)(pinkyBoost, std::clamp(gripCue * 1.15f, 0.0f, 1.0f));
-        if (rawPinky > 0.08f && ringBoost > 0.40f)
-            pinkyBoost = (std::max)(pinkyBoost, ringBoost * 0.92f);
+        pinkyBoost = (std::max)(pinkyBoost, std::clamp(gripCue * 1.15f, 0.0f, 1.0f) * pinkyPresent);
+        if (pinkyPresent > 0.01f && ringBoost > 0.40f)
+            pinkyBoost = (std::max)(pinkyBoost, ringBoost * 0.92f * pinkyPresent);
 
         outCurls[3] = std::clamp(ringBoost, 0.0f, 1.0f);
         outCurls[4] = std::clamp(pinkyBoost, 0.0f, 1.0f);
