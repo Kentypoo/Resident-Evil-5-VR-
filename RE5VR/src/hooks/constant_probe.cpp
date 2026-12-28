@@ -1,6 +1,8 @@
+#include <cmath>
+#include "camera_rig_hook.h"
+#include "arm_ik.h"
 #include "constant_probe.h"
 #include "d3d9_hooks.h"
-#include "camera_rig_hook.h"
 #include "fade_probe.h"
 #include "../render/stereo_test.h"
 #include "../render/bone_palette.h"
@@ -223,6 +225,25 @@ void NoteBigUpload(UINT start, UINT count)
 HRESULT WINAPI hkSetVertexShaderConstantF(IDirect3DDevice9* This, UINT StartRegister, const float* pConstantData, UINT Vector4fCount)
 {
     FadeProbe_OnSetVertexShaderConstantF(StartRegister, pConstantData, Vector4fCount);
+
+    if (pConstantData && Vector4fCount >= 3) {
+        if (ArmIk_IsIkMirrorEnabled()) {
+            const bool ptrMatch = CameraRigHook_IsMirrorPalettePtr(pConstantData);
+            if (ptrMatch || StartRegister == 23) {
+                CameraRigHook_SetLastBonePaletteMirror(ptrMatch);
+                if (ptrMatch) {
+                    static bool s_loggedMirrorUpload = false;
+                    if (!s_loggedMirrorUpload) {
+                        s_loggedMirrorUpload = true;
+                        Log_Printf("IkMirror: detected mirrored bone palette upload (reg=%u count=%u ptrMatch=1)",
+                            StartRegister, Vector4fCount);
+                    }
+                }
+            }
+        } else if (StartRegister == 23) {
+            CameraRigHook_SetLastBonePaletteMirror(false);
+        }
+    }
 
 #if RE5VR_DIAGNOSTICS
     if (StartRegister == 23 && pConstantData && Vector4fCount >= 3 && Vector4fCount % 3 == 0) {

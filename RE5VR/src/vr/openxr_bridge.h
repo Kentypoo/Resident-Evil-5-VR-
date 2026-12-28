@@ -130,6 +130,7 @@ struct XRBridgeUpperBodyPose {
     bool haveShoulder[2] = {};
     float shoulderMeters[2][3] = {}; // Left(0)/Right(1) shoulder (upper arm root) in g_xrLocalSpace
     bool haveElbow[2] = {};
+    bool haveHardwareElbow[2] = {}; // true ONLY from XR_FB_body_tracking or physical/emulated Vive Elbow Trackers
     float elbowMeters[2][3] = {};   // Left(0)/Right(1) elbow in g_xrLocalSpace
     bool haveWrist[2] = {};
     float wristMeters[2][3] = {};   // Left(0)/Right(1) wrist in g_xrLocalSpace
@@ -142,6 +143,14 @@ struct XRBridgeUpperBodyPose {
     float kneeMeters[2][3] = {};    // Left(0)/Right(1) knee tracker in g_xrLocalSpace
 };
 bool VRBridge_GetUpperBodyPose(XRBridgeUpperBodyPose& out);
+
+// Normalized per-finger curls [0=thumb, 1=index, 2=middle, 3=ring, 4=pinky] in [0..1]
+// extracted from XR_EXT_hand_tracking (Valve Index Knuckles, Steam Frame, optical hand tracking).
+struct XRBridgeHandFingerCurls {
+    bool valid = false;
+    float curl[5] = {};
+};
+bool VRBridge_GetHandFingerCurls(int hand /* 0=left, 1=right */, XRBridgeHandFingerCurls& out);
 
 // ---- Rendered-pose tracking (2026-09-12) -------------------------------
 // A tester reported VR being janky and twitchy while the desktop split view
@@ -215,6 +224,7 @@ void VRBridge_GetStatus(VRBridgeStatus& out);
 
 // Dynamic headset refresh-rate pacing helpers (72/80/90/120/144 Hz).
 bool VRBridge_IsSessionRunning();
+bool VRBridge_IsStageSpace();
 float VRBridge_GetNominalDisplayPeriodMs();
 void VRBridge_WaitForNextFrameTick();
 

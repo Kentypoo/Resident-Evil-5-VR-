@@ -1,4 +1,5 @@
 #include "hud_shaders.h"
+#include "../hooks/camera_rig_hook.h"
 #include "../hooks/d3d9_hooks.h"
 #include "../util/log.h"
 
@@ -186,6 +187,7 @@ HRESULT WINAPI hkSetVertexShader(IDirect3DDevice9* This, IDirect3DVertexShader9*
 {
     if (static_cast<void*>(pShader) != g_boundVs) {
         g_boundVs = pShader;
+        CameraRigHook_SetLastBonePaletteMirror(false);
         if (!pShader) {
             g_boundVsIsPure2d = false;
             g_boundVsIsLaserSprite = false;

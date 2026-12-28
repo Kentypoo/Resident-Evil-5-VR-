@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <intrin.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -41,7 +42,7 @@
 // different routine (a box test?) - being checked separately.
 
 extern "C" volatile unsigned char g_shadowLodOverrideActive = 0;
-extern "C" float g_shadowCascadeLodScale = 1.0f / (0.5f * 1.483f);
+extern "C" float g_shadowCascadeLodScale = 1.0f / (0.5f * 1.235f);
 extern "C" void* g_shadowMode1LodTrampoline = nullptr;
 extern "C" void* g_shadowMode1LodResume = nullptr;
 extern "C" void* g_shadowMode0LodTrampoline = nullptr;
@@ -94,10 +95,10 @@ constexpr uintptr_t kOffShadowSetSize = 0x23C8A0;
 constexpr uintptr_t kOffCameraGetProjectionMatrix = 0x435C50;
 constexpr uintptr_t kRetOffShadowBuildCascadeProj = 0x2398C6;
 
-constexpr float kVrMainEffectiveProj22 = 3.2f;
-constexpr float kShadowCascadeEffectiveProj22 = 1.483f; // cot(68 deg / 2), matches shadow FOV
-constexpr float kShadowCascadeMaxFovDeg = 68.0f;        // tighter crisp cascades while covering feet/ledges
-constexpr float kShadowCascadeMaxAspect = 1.45f;        // replaces bogus 2.000 SBS double-wide backbuffer aspect
+constexpr float kVrMainEffectiveProj22 = 10.0f;
+constexpr float kShadowCascadeEffectiveProj22 = 1.235f; // cot(78 deg / 2), matches shadow FOV
+constexpr float kShadowCascadeMaxFovDeg = 78.0f;        // wide cascade vertical coverage so looking down at legs stays shadowed
+constexpr float kShadowCascadeMaxAspect = 1.55f;        // replaces bogus 2.000 SBS double-wide backbuffer aspect
 
 bool g_shadowLodDivHooksOk = false;
 
@@ -814,11 +815,15 @@ extern "C" void __cdecl RenderViewBuilt(void* renderCtx)
             *reinterpret_cast<int*>(sRender + 0x17550) = 0; // force mLodOffset = 0 (highest quality LOD table)
         }
         float* pLodScale = reinterpret_cast<float*>(renderView + 0x1F0);
+        const float scopeZoom = std::clamp(StereoTest_GetScopeZoom(), 1.0f, 12.0f);
+        const float effProj22 = kVrMainEffectiveProj22 * scopeZoom;
         float vrLodScale = 0.0f;
-        if (ComputeLodScaleFromSRender(base, kVrMainEffectiveProj22, &vrLodScale)) {
+        if (ComputeLodScaleFromSRender(base, effProj22, &vrLodScale)) {
+            if (*pLodScale > 1e-6f && *pLodScale < 1e6f && *pLodScale < vrLodScale)
+                vrLodScale = *pLodScale;
             *pLodScale = vrLodScale;
         } else if (*pLodScale > 0.0f && *pLodScale < 1e6f) {
-            *pLodScale *= 0.08f;
+            *pLodScale *= (0.08f / scopeZoom);
             vrLodScale = *pLodScale;
         }
         if (isMainScene && vrLodScale > 0.0f && vrLodScale < 1e6f) {
@@ -859,10 +864,12 @@ extern "C" void __cdecl ShadowRecvPrepared(void* renderCtx)
         // receiver meshes use the exact same LOD 0 geometry as Z-prepass, eliminating black
         // LOD-mismatch Z-fighting triangles across floors, walls, and characters.
         float vrLodScale = 0.0f;
-        if (!ComputeLodScaleFromSRender(base, kVrMainEffectiveProj22, &vrLodScale)) {
+        const float scopeZoom = std::clamp(StereoTest_GetScopeZoom(), 1.0f, 12.0f);
+        const float effProj22 = kVrMainEffectiveProj22 * scopeZoom;
+        if (!ComputeLodScaleFromSRender(base, effProj22, &vrLodScale)) {
             vrLodScale = g_lastVrMainLodScale.load(std::memory_order_relaxed);
             if (!(vrLodScale > 0.0f && vrLodScale < 1e6f))
-                vrLodScale = 1.0f / (0.5f * kVrMainEffectiveProj22);
+                vrLodScale = 1.0f / (0.5f * effProj22);
         }
         *reinterpret_cast<float*>(renderView + 0x1F0) = vrLodScale;
 

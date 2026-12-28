@@ -108,6 +108,23 @@ void ArmIk_SolvePartnerNow();
 void ArmIk_Calibrate();
 void ArmIk_ResetCalibration();
 
+void ArmIk_StartFbtCalibration();
+void ArmIk_CancelFbtCalibration();
+bool ArmIk_IsFbtCalibrating();
+bool ArmIk_IsFbtActive();
+void ArmIk_DisableFbt();
+void ArmIk_NotifyFbtTriggers(float leftTrig, float rightTrig);
+void ArmIk_GetFbtSummary(char* buf, int bufSize);
+bool ArmIk_HasAnyFbtTracker();
+float ArmIk_GetArmSpanScale();
+float ArmIk_GetArmSpanUserMeters();
+void ArmIk_ResetArmSpanScale();
+bool ArmIk_GetArmSpanCalibRetryHint();
+
+// True when lower-body IK, roomscale detach, ducking, or FBT owns the player's feet,
+// so RE5's built-in collision raycast foot adjustment (uModel::adjustFootJoint) must be suppressed.
+bool ArmIk_ShouldSuppressFootAdjust();
+
 // When a costume or character change last cleared the T-pose calibration, or 0.
 // The menu turns this into a prompt; clearing it dismisses that prompt.
 unsigned long long ArmIk_CostumeChangedMs();
@@ -177,11 +194,31 @@ ArmIkWeaponGripInfo ArmIk_GetWeaponGripInfo();
 // solve posed it, which tells a recoil layer overriding us apart from the
 // weapon model's own firing animation.
 void ArmIk_OnEndScene();
+bool ArmIk_IsPlayerSkeletonActive(unsigned long long maxAgeMs);
+unsigned long long ArmIk_GetPlayerSkeletonBuildGen();
 
 // Current downward vertical drop (RE5 units >= 0) applied to the character's hips/spine by
 // lower-body duck/crouch IK. Added back to the neck pivot before stereo_test applies dy so
 // ducking moves the rendered VR eye 1:1 instead of double-dropping.
 float ArmIk_GetCurrentDuckDrop();
+
+// Virtual left-stick direction (character-local right/forward in [-1..1]) while physically
+// roomscale-walking in half-body mode so RE5 plays Capcom's real walking animations.
+bool ArmIk_GetRoomscaleWalkStick(float* outStickX, float* outStickY);
+// True while virtual roomscale walk animation is active (plus a 240 ms stop-coast grace)
+// so UpdateRoomscaleCapsule does not double-add RE5's walk root-motion to g_rsWorldXZ
+// and footstep sounds stay muted during roomscale walking.
+bool ArmIk_IsRoomscaleAnimWalkActive();
+// Current local player uModel/character pointer (nullptr when inactive).
+unsigned char* ArmIk_GetPlayerCharacter();
+// Playback speed multiplier (0.22..1.00) applied to uModel::mMotion[0].mSpeed while
+// physically roomscale-walking so Capcom's walk cadence matches real physical steps.
+float ArmIk_GetRoomscaleWalkAnimRate();
+
+// Current upward rigid height lift (RE5 units >= 0) applied to Chris's half-body skeleton
+// to match the player's real standing VR eye height. Subtracted in ApplyStandingRigNeckLock
+// so lifting Chris's body never pushes the VR camera upward or creates a feedback loop.
+float ArmIk_GetCurrentBodyHeightLift();
 
 // After the arm is posed each frame: puts the weapon's attach transforms back
 // toward where they sit on the hand between shots, letting only the chosen
@@ -330,6 +367,12 @@ struct ArmIkPushGeometry {
     float gunEnd[3];         // RE5 world units (muzzle/tip)
     float gunStartVel[3];    // RE5 world units/sec
     float gunEndVel[3];      // RE5 world units/sec
+    bool footValid[2];       // 0 = left, 1 = right
+    bool footTracked[2];     // true when FBT foot trackers are actively driving ankles
+    float footStart[2][3];   // RE5 world units (ankle joint)
+    float footEnd[2][3];     // RE5 world units (boot toe tip)
+    float footStartVel[2][3];// RE5 world units/sec (character-root-relative kick velocity)
+    float footEndVel[2][3];  // RE5 world units/sec (character-root-relative kick velocity)
 };
 bool ArmIk_GetPushGeometry(ArmIkPushGeometry& out);
 
@@ -344,12 +387,81 @@ void* ArmIk_GetLocalPlayerWeaponOrChar();
 // and weapon ID when the local player has an active weapon in hand and is not attacked/3rd-person.
 bool ArmIk_GetLocalPlayerAndWeapon(void** outPlayer, void** outWeapon, int* outWeaponId = nullptr);
 
+// True when the local player's currently equipped item is a usable healing spray/herb
+// (item class 0x03xx, e.g. First Aid Spray 0x0304 or Green/Mixed Herb sprays, excluding Red Herb 0x0302).
+bool ArmIk_IsHoldingHealingItem();
+
 // True when the off-hand palm or fingertip is within maxDistCm of the active weapon's
 // laser emitter (bone 0x64). Used to toggle the tactical laser with the off-hand trigger.
 bool ArmIk_IsOffHandTouchingWeaponLaser(float maxDistCm = 11.0f, float* outDistCm = nullptr);
+
+// True when the off-hand palm or fingertip is near the active magazine weapon's slide,
+// bolt, or charging handle so squeezing off-hand grip grabs and racks it.
+bool ArmIk_IsOffHandNearSlide(float* outDistCm = nullptr);
+
+// Arms/disarms live recording of the off-hand slide/charging-handle grip pose
+// relative to the slide, persisted to re5vr_slidegrips.ini.
+void ArmIk_SetSlideGripRecordArmed(bool armed);
+bool ArmIk_IsSlideGripRecordArmed();
+void ArmIk_ClearRecordedSlideGrips();
+int ArmIk_GetRecordedSlideGripCount();
+
+// Spawns a physics-driven ejected round (brass bullet or red 12g shotgun shell) out of
+// the equipped weapon's ejection port.
+void ArmIk_NotifyEjectedRound(int wid, bool isShotgunShell, bool isLiveBullet);
 
 // Checks whether RE5 currently has an active contextual melee prompt (X) on a stunned
 // enemy for the local player AND whether the player's gun hand or weapon barrel is
 // physically colliding with that stunned enemy in 3D world space. Read-only.
 bool ArmIk_CheckGunMeleeHit(bool gunIsLeft, float* outDistCm = nullptr, int* outMesId = nullptr);
+
+struct ArmIkMirrorPose {
+    bool valid = false;
+    float charPos[3] = {};
+    float right[3] = { 1, 0, 0 };
+    float up[3] = { 0, 1, 0 };
+    float forward[3] = { 0, 0, 1 };
+
+    bool havePelvis = false;
+    float pelvis[3] = {};
+    float pelvisFwd[3] = { 0, 0, 1 };
+
+    int spineCount = 0;
+    float spinePts[6][3] = {};
+
+    bool haveChest = false;
+    float chest[3] = {};
+    float chestFwd[3] = { 0, 0, 1 };
+    float chestRight[3] = { 1, 0, 0 };
+
+    bool haveNeck = false;
+    float neck[3] = {};
+
+    bool haveHead = false;
+    float head[3] = {};
+    float headFwd[3] = { 0, 0, 1 };
+    float headUp[3] = { 0, 1, 0 };
+    float headRight[3] = { 1, 0, 0 };
+
+    bool haveArm[2] = {};
+    bool haveClav[2] = {};
+    float clav[2][3] = {};
+    float shoulder[2][3] = {};
+    float elbow[2][3] = {};
+    float wrist[2][3] = {};
+    float wristFwd[2][3] = {};
+    float wristUp[2][3] = {};
+
+    bool haveLeg[2] = {};
+    bool haveToe[2] = {};
+    float hip[2][3] = {};
+    float knee[2][3] = {};
+    float ankle[2][3] = {};
+    float toe[2][3] = {};
+    float kneeFwd[2][3] = {};
+};
+
+void ArmIk_SetIkMirrorEnabled(bool enabled);
+bool ArmIk_IsIkMirrorEnabled();
+bool ArmIk_GetIkMirrorPose(ArmIkMirrorPose& out);
 

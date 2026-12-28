@@ -38,12 +38,14 @@ enum class XrDpadMethod {
     LeftStickClick,   // hold the left stick in, then the right stick
     RightStickAlways, // the right stick is always the d-pad, never the camera
     Off,
+    LeftTriggerLeftStick, // hold the left trigger, then the left stick
 };
 
 struct XrInputSettings {
     bool enabled = true;
     bool gamepadMode = false; // VR Third-Person: controllers act as a pure Xbox gamepad (no 6DOF hands/gestures)
     int dpadMethod = 0; // an XrDpadMethod, kept as an int so it stores in re5vr.ini
+    bool questDpadDefaultApplied = false; // auto-select LeftTriggerLeftStick once when Quest Touch is detected
     float deadzone = 0.15f; // stick centre to ignore, as a fraction of full tilt
     bool swapHands = false; // left-handed: the hands trade roles
     // The CHARACTER's handedness, which is a different fact from the player's
@@ -200,6 +202,13 @@ struct XrInputSettings {
     // Freeform gun melee on NPCs (uEnemy): physically striking an enemy with an
     // equipped firearm dispatches RE5's native networked hit capsule (sHit/sNet).
     bool gunBashEnemies = true;
+    // Full-body 3D IK Mirror: renders a live mirrored copy of Chris's solved skeleton
+    // in front of you so you can inspect arms, shoulders, spine, neck, knees, and toes.
+    bool ikMirror = false;
+    // Steam Frame ProTube VR gunstock cups partially shield the ring & pinky capacitive
+    // sensors on the controller handle. When enabled (default ON), boosts ring & pinky
+    // curl sensitivity on Steam Frame controllers so they curl easily into a full fist.
+    bool steamFrameProTubeFingers = true;
     // Holsters (2026-09-19). Reach to a place on your body and squeeze the gun
     // hand's grip, and that place is a weapon: over the left shoulder is the
     // knife, the two hips and the right shoulder and the lower back are the
@@ -361,7 +370,7 @@ struct XrInputSettings {
     // how much of the jitter gets through. The camera shake is not touched.
     bool steadyHandsFiring = false;
     float kickOneHanded = 0.5f;
-    float kickTwoHanded = 0.15f;
+    float kickTwoHanded = 0.5f;
     // A tap of the gun hand on the top of the other wrist opens the inventory,
     // the way you glance at a watch. Hand to hand needs no head pose and no
     // body yaw, only two tracked controllers, so it is the steadiest gesture
@@ -386,6 +395,12 @@ struct XrInputSettings {
     // things people install a VR mod FOR, and leaving it off meant it was
     // only found by people who read every checkbox.
     bool manualReload = true;
+    // Realistic physical slide, bolt & charging-handle racking (with live round
+    // ejection and slingshot/slap chambering) in addition to belt magazine reloads.
+    bool realisticReload = true;
+    // Physical 1:1 left-hand pump-action racking after every pump-shotgun shot,
+    // ejecting the spent 12-gauge shell and chambering the next round.
+    bool manualPumpShotgun = true;
     // What was still in the magazine when it left. RE5 keeps spare
     // ammunition as one pool rather than as separate magazines, so putting
     // those rounds back is the honest sum and reloading early costs nothing.
@@ -557,6 +572,7 @@ bool XrInput_GetTwoHand(bool* cupped);
 // something you hold, and which hand you hold it in should not depend on which
 // character you are playing.
 bool XrInput_GripHeld(int hand);
+bool XrInput_IsLocomoting();
 
 // A magazine is in your off hand right now. Two-handing the weapon and the
 // wrist tap both live where a reload passes through, and neither should fire
@@ -606,11 +622,19 @@ unsigned long long XrInput_LastShotMs();
 bool XrInput_IsSlideLockedBack();
 bool XrInput_Mp5BoltLocked();
 bool XrInput_ShotgunNeedsPump();
+float XrInput_ShotgunPumpFrac();
+bool XrInput_IsShotgunPumping();
 bool XrInput_IsAimHeld();
 unsigned long long XrInput_ShotgunPumpAnimStartMs();
 // Monotonic counter incremented only when a magazine is freshly ejected/dropped,
 // so switching back to an already-magless weapon hides the mag without re-dropping it.
 uint32_t XrInput_MagDropSerial();
+// Physical slide / charging-handle grab & rack state (0.0 .. 1.25 while pulling).
+float XrInput_SlideRackFrac();
+bool XrInput_IsSlideRacking();
+bool XrInput_IsSlideRackSlap();
+uint32_t XrInput_SlideSnapSerial();
+unsigned long long XrInput_LastSlideEjectMs();
 
 // The pad built from the last sync. False when motion controllers are off, a
 // controller hasn't answered recently, or VR isn't running.
@@ -618,6 +642,7 @@ bool XrInput_GetPad(XINPUT_GAMEPAD* out);
 
 // One line for the menu's Status tab, e.g. "Touch controllers, both hands".
 void XrInput_DescribeStatus(char* out, size_t size);
+bool XrInput_IsQuestTouchActive();
 
 // Where the gun hand is pointing, in the VR reference space, degrees: yaw 0
 // straight ahead and growing to the left, pitch positive upward. False when
@@ -643,6 +668,12 @@ struct XrHandPose {
     unsigned long long ms = 0;
 };
 bool XrInput_GetHandPose(int hand /* 0 left, 1 right */, XrHandPose& out);
+
+// Live normalized finger curls [0=thumb, 1=index, 2=middle, 3=ring, 4=pinky] in [0..1]
+// for physical controller hand (0=left, 1=right). Uses XR_EXT_hand_tracking on Valve Index,
+// Steam Frame, and bare-hand tracking; uses direct capacitive touch + analog trigger/grip
+// on Meta Quest Touch / Plus / Pro and as automatic fallback on all controllers.
+bool XrInput_GetHandFingerCurls(int hand /* 0 left, 1 right */, float outCurls[5]);
 
 enum XrTrackerRole {
     kTrackerChest = 0,
@@ -671,6 +702,7 @@ void XrInput_OnInstanceCreated(XrInstance instance, bool viveTrackersSupported =
 void XrInput_AttachToSession(XrSession session);
 // Every frame from the submit thread, after xrWaitFrame.
 void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime);
+void XrInput_OnSystemDashboardOpened();
 void XrInput_OnSessionEnding();
 void XrInput_OnInstanceDestroyed();
 #endif

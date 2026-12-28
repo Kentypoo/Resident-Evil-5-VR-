@@ -14,13 +14,10 @@
 
 namespace {
 
-// The mod on Nexus: nexusmods.com/residentevil5goldedition/mods/1107
-constexpr const char* kNexusUrl = "https://www.nexusmods.com/residentevil5goldedition/mods/1107";
-constexpr const wchar_t* kApiHost = L"api.nexusmods.com";
-constexpr const wchar_t* kApiPath = L"/v2/graphql";
-constexpr const char* kQuery =
-    "{\"query\":\"{ legacyModsByDomain(ids: [{ gameDomain: \\\"residentevil5goldedition\\\", modId: 1107 }]) "
-    "{ nodes { version } } }\"}";
+// The mod on GitHub: github.com/Kentypoo/Resident-Evil-5-VR-/releases
+constexpr const char* kReleasesUrl = "https://github.com/Kentypoo/Resident-Evil-5-VR-/releases";
+constexpr const wchar_t* kApiHost = L"api.github.com";
+constexpr const wchar_t* kApiPath = L"/repos/Kentypoo/Resident-Evil-5-VR-/releases/latest";
 
 std::atomic<int> g_state{static_cast<int>(UpdateState::Off)};
 std::atomic<bool> g_running{false};
@@ -30,11 +27,11 @@ std::atomic<unsigned> g_generation{0};
 std::mutex g_latestMutex;
 std::string g_latest;
 
-// POSTs the query and returns the body, or an empty string.
+// GETs the latest GitHub release JSON and returns the body, or an empty string.
 std::string Fetch()
 {
     std::string body;
-    const std::wstring agent = L"TrueFP-VR/" RE5VR_VERSION_W;
+    const std::wstring agent = L"RE5VR-Kentypoo/" RE5VR_VERSION_W;
     HINTERNET session = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session) {
@@ -43,16 +40,15 @@ std::string Fetch()
     }
     WinHttpSetTimeouts(session, 5000, 5000, 5000, 10000);
     HINTERNET connect = WinHttpConnect(session, kApiHost, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    HINTERNET request = connect ? WinHttpOpenRequest(connect, L"POST", kApiPath, nullptr, WINHTTP_NO_REFERER,
+    HINTERNET request = connect ? WinHttpOpenRequest(connect, L"GET", kApiPath, nullptr, WINHTTP_NO_REFERER,
                                       WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
                                 : nullptr;
-    const DWORD queryLen = static_cast<DWORD>(strlen(kQuery));
     bool ok = request &&
-        WinHttpSendRequest(request, L"Content-Type: application/json\r\n", static_cast<DWORD>(-1),
-            const_cast<LPVOID>(static_cast<const void*>(kQuery)), queryLen, queryLen, 0) &&
+        WinHttpSendRequest(request, L"Accept: application/vnd.github+json\r\n", static_cast<DWORD>(-1),
+            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
         WinHttpReceiveResponse(request, nullptr);
     if (!ok) {
-        Log_Printf("UpdateCheck: request to Nexus failed (%lu)", GetLastError());
+        Log_Printf("UpdateCheck: request to GitHub failed (%lu)", GetLastError());
     } else {
         DWORD status = 0, size = sizeof(status);
         WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
@@ -62,7 +58,7 @@ std::string Fetch()
             if (!WinHttpQueryDataAvailable(request, &avail) || avail == 0)
                 break;
             const size_t old = body.size();
-            if (old + avail > 65536) // the answer is under 100 bytes
+            if (old + avail > 262144)
                 break;
             body.resize(old + avail);
             DWORD read = 0;
@@ -73,7 +69,7 @@ std::string Fetch()
             body.resize(old + read);
         }
         if (status != 200) {
-            Log_Printf("UpdateCheck: Nexus answered HTTP %lu", status);
+            Log_Printf("UpdateCheck: GitHub answered HTTP %lu", status);
             body.clear();
         }
     }
@@ -85,16 +81,28 @@ std::string Fetch()
     return body;
 }
 
-// Pulls "version":"..." out of the answer. The only string field we ask for.
+// Pulls "tag_name":"..." out of the GitHub release JSON and strips any leading 'v'.
 bool ParseVersion(const std::string& body, std::string& out)
 {
-    constexpr const char* kKey = "\"version\":\"";
+    constexpr const char* kKey = "\"tag_name\"";
     size_t at = body.find(kKey);
     if (at == std::string::npos)
         return false;
     at += strlen(kKey);
+    while (at < body.size() && (body[at] == ' ' || body[at] == '\t' || body[at] == '\r' || body[at] == '\n'))
+        ++at;
+    if (at >= body.size() || body[at] != ':')
+        return false;
+    ++at;
+    while (at < body.size() && (body[at] == ' ' || body[at] == '\t' || body[at] == '\r' || body[at] == '\n'))
+        ++at;
+    if (at >= body.size() || body[at] != '"')
+        return false;
+    ++at;
+    if (at < body.size() && (body[at] == 'v' || body[at] == 'V'))
+        ++at;
     out.clear();
-    for (size_t i = at; i < body.size() && out.size() < 32; ++i) {
+    for (size_t i = at; i < body.size() && out.size() < 48; ++i) {
         const char c = body[i];
         if (c == '"')
             return !out.empty();
@@ -114,7 +122,7 @@ DWORD WINAPI CheckThread(LPVOID param)
 
     if (g_generation.load() == generation) {
         if (!parsed) {
-            Log_Printf("UpdateCheck: couldn't read a version from Nexus");
+            Log_Printf("UpdateCheck: couldn't read a release version from GitHub");
             g_state = static_cast<int>(UpdateState::Failed);
         } else {
             {
@@ -122,7 +130,7 @@ DWORD WINAPI CheckThread(LPVOID param)
                 g_latest = latest;
             }
             const bool newer = UpdateCheck_CompareVersions(latest.c_str(), RE5VR_VERSION) > 0;
-            Log_Printf("UpdateCheck: Nexus has %s, this is %s - %s", latest.c_str(), RE5VR_VERSION,
+            Log_Printf("UpdateCheck: GitHub has %s, this is %s - %s", latest.c_str(), RE5VR_VERSION,
                 newer ? "update available" : "up to date");
             g_state = static_cast<int>(newer ? UpdateState::Available : UpdateState::UpToDate);
         }
@@ -134,7 +142,7 @@ DWORD WINAPI CheckThread(LPVOID param)
 DWORD WINAPI OpenPageThread(LPVOID)
 {
     const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    ShellExecuteA(nullptr, "open", kNexusUrl, nullptr, nullptr, SW_SHOWNORMAL);
+    ShellExecuteA(nullptr, "open", kReleasesUrl, nullptr, nullptr, SW_SHOWNORMAL);
     if (SUCCEEDED(co))
         CoUninitialize();
     return 0;
@@ -197,12 +205,12 @@ UpdateStatus UpdateCheck_GetStatus()
     return s;
 }
 
-const char* UpdateCheck_NexusUrl()
+const char* UpdateCheck_ReleasesUrl()
 {
-    return kNexusUrl;
+    return kReleasesUrl;
 }
 
-void UpdateCheck_OpenNexusPage()
+void UpdateCheck_OpenReleasesPage()
 {
     // ShellExecute can take a moment to start the browser; keep it off the
     // render thread.

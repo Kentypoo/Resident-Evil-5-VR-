@@ -33,6 +33,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -51,7 +52,10 @@ namespace {
 // since Windows XP/Vista; 0 = QueryInterface). Verified against the
 // IDirect3D9 / IDirect3DDevice9 declaration order in d3d9.h.
 constexpr size_t kIDirect3D9_CreateDevice = 16;
+constexpr size_t kIDirect3DDevice9_CreateTexture = 23;
 constexpr size_t kIDirect3DDevice9_EndScene = 42;
+constexpr size_t kIDirect3DTexture9_LockRect = 19;
+constexpr size_t kIDirect3DTexture9_UnlockRect = 20;
 
 void* VTableEntry(void* pInterface, size_t index)
 {
@@ -127,18 +131,40 @@ typedef HRESULT(WINAPI* CreateDevice_t)(
 
 CreateDevice_t oCreateDevice = nullptr;
 
-UINT SafeFullscreenRefreshHz(UINT requestedHz)
+HWND g_lastFocusWindow = nullptr;
+
+void ConvertExclusiveFullscreenToBorderless(HWND hwnd, D3DPRESENT_PARAMETERS* pp)
 {
-    if (requestedHz > 0 && requestedHz < 50) {
-        DEVMODEA dm = {};
-        dm.dmSize = sizeof(dm);
-        if (EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &dm)
-            && dm.dmDisplayFrequency >= 50 && dm.dmDisplayFrequency <= 500) {
-            return static_cast<UINT>(dm.dmDisplayFrequency);
+    if (!pp || pp->Windowed)
+        return;
+
+    const UINT w = pp->BackBufferWidth;
+    const UINT h = pp->BackBufferHeight;
+    pp->Windowed = TRUE;
+    pp->FullScreen_RefreshRateInHz = 0;
+
+    HWND target = pp->hDeviceWindow ? pp->hDeviceWindow : hwnd;
+    if (target && IsWindow(target)) {
+        MONITORINFO mi = {};
+        mi.cbSize = sizeof(mi);
+        HMONITOR mon = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+        if (mon && GetMonitorInfoA(mon, &mi)) {
+            LONG style = GetWindowLongA(target, GWL_STYLE);
+            const LONG newStyle = (style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU))
+                | WS_POPUP | WS_VISIBLE;
+            if (newStyle != style)
+                SetWindowLongA(target, GWL_STYLE, newStyle);
+            const RECT& rc = mi.rcMonitor;
+            SetWindowPos(target, HWND_TOP, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
         }
-        return 60u;
     }
-    return requestedHz;
+
+    static bool s_logged = false;
+    if (!s_logged) {
+        s_logged = true;
+        Log_Printf("Fullscreen: converted exclusive fullscreen to borderless windowed (%ux%u) so VR SBS resolutions never crash Reset", w, h);
+    }
 }
 
 HRESULT WINAPI hkCreateDevice(
@@ -156,14 +182,9 @@ HRESULT WINAPI hkCreateDevice(
         pPresentationParameters ? pPresentationParameters->BackBufferWidth : 0,
         pPresentationParameters ? pPresentationParameters->BackBufferHeight : 0);
 
-    if (pPresentationParameters && !pPresentationParameters->Windowed
-        && pPresentationParameters->FullScreen_RefreshRateInHz > 0
-        && pPresentationParameters->FullScreen_RefreshRateInHz < 50) {
-        const UINT safeHz = SafeFullscreenRefreshHz(pPresentationParameters->FullScreen_RefreshRateInHz);
-        Log_Printf("hkCreateDevice: upgrading low fullscreen RefreshRate %uHz -> %uHz",
-            pPresentationParameters->FullScreen_RefreshRateInHz, safeHz);
-        pPresentationParameters->FullScreen_RefreshRateInHz = safeHz;
-    }
+    if (hFocusWindow)
+        g_lastFocusWindow = hFocusWindow;
+    ConvertExclusiveFullscreenToBorderless(hFocusWindow, pPresentationParameters);
 
     HRESULT hr = oCreateDevice(This, Adapter, DeviceType, hFocusWindow, BehaviorFlags,
         pPresentationParameters, ppReturnedDeviceInterface);
@@ -185,6 +206,198 @@ typedef HRESULT(WINAPI* EndScene_t)(IDirect3DDevice9* This);
 
 EndScene_t oEndScene = nullptr;
 UINT64 g_frameCounter = 0;
+
+// ---- Inventory button prompt patch (LT -> RG in mes_tex) ----------------
+typedef HRESULT(WINAPI* CreateTexture_t)(IDirect3DDevice9* This, UINT Width, UINT Height, UINT Levels,
+    DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DTexture9** ppTexture, HANDLE* pSharedHandle);
+typedef HRESULT(WINAPI* TexLockRect_t)(IDirect3DTexture9* This, UINT Level, D3DLOCKED_RECT* pLockedRect,
+    const RECT* pRect, DWORD Flags);
+typedef HRESULT(WINAPI* TexUnlockRect_t)(IDirect3DTexture9* This, UINT Level);
+
+CreateTexture_t oCreateTexture = nullptr;
+TexLockRect_t oTexLockRect = nullptr;
+TexUnlockRect_t oTexUnlockRect = nullptr;
+bool g_texVtableHooked = false;
+std::atomic<bool> g_texVtableHookAttempted{ false };
+std::atomic<bool> g_mesTexPatched{ false };
+SRWLOCK g_mesTexLock = SRWLOCK_INIT;
+struct TrackedMesTex {
+    IDirect3DTexture9* tex = nullptr;
+    void* pBits = nullptr;
+    int pitch = 0;
+    bool patched = false;
+};
+TrackedMesTex g_trackedMesTex[8] = {};
+
+TrackedMesTex* FindTrackedMesTex(IDirect3DTexture9* tex)
+{
+    for (TrackedMesTex& e : g_trackedMesTex) {
+        if (e.tex == tex)
+            return &e;
+    }
+    return nullptr;
+}
+
+bool PatchMesTexPixelsSafe(void* pBits, int pitch)
+{
+    __try {
+        BYTE* base = static_cast<BYTE*>(pBits);
+        // Verify unique mes_tex signature pixels inside the "LT" glyph (1024x256 A8R8G8B8).
+        const DWORD p0 = *reinterpret_cast<const DWORD*>(base + 136 * pitch + 17 * 4);
+        const DWORD p1 = *reinterpret_cast<const DWORD*>(base + 148 * pitch + 17 * 4);
+        const DWORD p2 = *reinterpret_cast<const DWORD*>(base + 135 * pitch + 27 * 4);
+        const DWORD p3 = *reinterpret_cast<const DWORD*>(base + 144 * pitch + 27 * 4);
+        if (p0 != 0xFF313131u || p1 != 0xFF383838u || p2 != 0xFF2D2D2Du || p3 != 0xFFB2B2B2u)
+            return false;
+
+        // Erase original "LT" glyphs inside x=15..29, y=134..148 using column x=13's metallic gradient.
+        for (int y = 134; y <= 148; ++y) {
+            DWORD* row = reinterpret_cast<DWORD*>(base + y * pitch);
+            const DWORD bg = row[13];
+            for (int x = 15; x <= 29; ++x)
+                row[x] = bg;
+        }
+
+        // Draw crisp 7x14 "R" (x=15..21) and "G" (x=23..29) matching Capcom's button font weight.
+        static const char* const kGlyphR[14] = {
+            "######.",
+            "#######",
+            "##...##",
+            "##...##",
+            "##...##",
+            "##..###",
+            "######.",
+            "#####..",
+            "##..##.",
+            "##...##",
+            "##...##",
+            "##...##",
+            "##...##",
+            "##...##"
+        };
+        static const char* const kGlyphG[14] = {
+            ".#####.",
+            "#######",
+            "##...##",
+            "##.....",
+            "##.....",
+            "##.....",
+            "##..###",
+            "##..###",
+            "##...##",
+            "##...##",
+            "##...##",
+            "##...##",
+            "#######",
+            ".#####."
+        };
+
+        constexpr DWORD kInk = 0xFF2E2E2Eu;
+        for (int r = 0; r < 14; ++r) {
+            DWORD* row = reinterpret_cast<DWORD*>(base + (135 + r) * pitch);
+            for (int c = 0; c < 7; ++c) {
+                if (kGlyphR[r][c] == '#')
+                    row[15 + c] = kInk;
+                if (kGlyphG[r][c] == '#')
+                    row[23 + c] = kInk;
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void TryPatchMesTexLtToRg(TrackedMesTex& entry)
+{
+    if (entry.patched || !entry.tex || !entry.pBits || entry.pitch < 1024 * 4)
+        return;
+    D3DSURFACE_DESC desc = {};
+    if (FAILED(entry.tex->GetLevelDesc(0, &desc))
+        || desc.Width != 1024 || desc.Height != 256 || desc.Format != D3DFMT_A8R8G8B8) {
+        entry.tex = nullptr;
+        entry.pBits = nullptr;
+        entry.pitch = 0;
+        return;
+    }
+    if (!PatchMesTexPixelsSafe(entry.pBits, entry.pitch))
+        return;
+    entry.patched = true;
+    g_mesTexPatched.store(true, std::memory_order_release);
+    Log_Printf("HUD: patched CoreResource mes_tex inventory icon LT -> RG");
+}
+
+HRESULT WINAPI hkTexLockRect(IDirect3DTexture9* This, UINT Level, D3DLOCKED_RECT* pLockedRect,
+    const RECT* pRect, DWORD Flags)
+{
+    if (g_mesTexPatched.load(std::memory_order_acquire))
+        return oTexLockRect(This, Level, pLockedRect, pRect, Flags);
+    const HRESULT hr = oTexLockRect(This, Level, pLockedRect, pRect, Flags);
+    if (SUCCEEDED(hr) && Level == 0 && pLockedRect && pLockedRect->pBits && !pRect) {
+        AcquireSRWLockExclusive(&g_mesTexLock);
+        if (TrackedMesTex* e = FindTrackedMesTex(This)) {
+            e->pBits = pLockedRect->pBits;
+            e->pitch = pLockedRect->Pitch;
+        }
+        ReleaseSRWLockExclusive(&g_mesTexLock);
+    }
+    return hr;
+}
+
+HRESULT WINAPI hkTexUnlockRect(IDirect3DTexture9* This, UINT Level)
+{
+    if (g_mesTexPatched.load(std::memory_order_acquire))
+        return oTexUnlockRect(This, Level);
+    if (Level == 0) {
+        AcquireSRWLockExclusive(&g_mesTexLock);
+        if (TrackedMesTex* e = FindTrackedMesTex(This)) {
+            if (e->pBits)
+                TryPatchMesTexLtToRg(*e);
+            e->pBits = nullptr;
+            e->pitch = 0;
+        }
+        ReleaseSRWLockExclusive(&g_mesTexLock);
+    }
+    return oTexUnlockRect(This, Level);
+}
+
+HRESULT WINAPI hkCreateTexture(IDirect3DDevice9* This, UINT Width, UINT Height, UINT Levels,
+    DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DTexture9** ppTexture, HANDLE* pSharedHandle)
+{
+    const HRESULT hr = oCreateTexture(This, Width, Height, Levels, Usage, Format, Pool, ppTexture, pSharedHandle);
+    if (g_mesTexPatched.load(std::memory_order_acquire))
+        return hr;
+    if (SUCCEEDED(hr) && Width == 1024 && Height == 256 && Format == D3DFMT_A8R8G8B8 && ppTexture && *ppTexture) {
+        if (!g_texVtableHookAttempted.exchange(true, std::memory_order_acq_rel)) {
+            void* pLock = VTableEntry(*ppTexture, kIDirect3DTexture9_LockRect);
+            void* pUnlock = VTableEntry(*ppTexture, kIDirect3DTexture9_UnlockRect);
+            if (MH_CreateHook(pLock, reinterpret_cast<void*>(&hkTexLockRect), reinterpret_cast<void**>(&oTexLockRect)) == MH_OK
+                && MH_CreateHook(pUnlock, reinterpret_cast<void*>(&hkTexUnlockRect), reinterpret_cast<void**>(&oTexUnlockRect)) == MH_OK) {
+                MH_EnableHook(pLock);
+                MH_EnableHook(pUnlock);
+                g_texVtableHooked = true;
+            }
+        }
+        AcquireSRWLockExclusive(&g_mesTexLock);
+        TrackedMesTex* slot = FindTrackedMesTex(*ppTexture);
+        if (!slot) {
+            for (TrackedMesTex& e : g_trackedMesTex) {
+                if (!e.tex) {
+                    slot = &e;
+                    break;
+                }
+            }
+            if (!slot)
+                slot = &g_trackedMesTex[0];
+        }
+        slot->tex = *ppTexture;
+        slot->pBits = nullptr;
+        slot->pitch = 0;
+        slot->patched = false;
+        ReleaseSRWLockExclusive(&g_mesTexLock);
+    }
+    return hr;
+}
 
 #if RE5VR_DIAGNOSTICS
 struct DebugVertex {
@@ -237,15 +450,8 @@ HRESULT WINAPI hkReset(IDirect3DDevice9* This, D3DPRESENT_PARAMETERS* pPresentat
         pPresentationParameters ? pPresentationParameters->BackBufferWidth : 0,
         pPresentationParameters ? pPresentationParameters->BackBufferHeight : 0,
         pPresentationParameters ? pPresentationParameters->Windowed : -1);
+    ConvertExclusiveFullscreenToBorderless(g_lastFocusWindow, pPresentationParameters);
     RenderSize_OnBeforeReset(pPresentationParameters);
-    if (pPresentationParameters && !pPresentationParameters->Windowed
-        && pPresentationParameters->FullScreen_RefreshRateInHz > 0
-        && pPresentationParameters->FullScreen_RefreshRateInHz < 50) {
-        const UINT safeHz = SafeFullscreenRefreshHz(pPresentationParameters->FullScreen_RefreshRateInHz);
-        Log_Printf("hkReset: upgrading low fullscreen RefreshRate %uHz -> %uHz",
-            pPresentationParameters->FullScreen_RefreshRateInHz, safeHz);
-        pPresentationParameters->FullScreen_RefreshRateInHz = safeHz;
-    }
     Menu_OnBeforeReset(); // the menu's D3DPOOL_DEFAULT textures and buffers must go first
     StereoTest_OnBeforeDeviceReset(); // and so must the theatre's copy of the frame
     D3D12AddonBridge_NotifyReset(true);
@@ -389,9 +595,11 @@ void __fastcall hkSMainUpdateTimer(void* sMain, void* edx)
             s_origFixedTime = *reinterpret_cast<const uint8_t*>(base + 0x40);
             s_savedOrig = true;
         }
-        // Unlock above 120 Hz and enforce variable timestep so RE5's internal
-        // sleep loop never fights our phase-locked OpenXR xrWaitFrame cadence.
-        *reinterpret_cast<float*>(base + 0x3C) = 240.0f;
+        // Cap RE5 slightly above the headset refresh rate so RE5's sleep loop never
+        // fights OpenXR xrWaitFrame while preventing 240fps GPU flooding if pacing pauses.
+        const float nominalHz = 1000.0f / periodMs;
+        const float safeCapHz = (std::min)(144.0f, (std::max)(60.0f, nominalHz * 1.08f));
+        *reinterpret_cast<float*>(base + 0x3C) = safeCapHz;
         *reinterpret_cast<uint8_t*>(base + 0x40) = 0;
     } else if (base && s_savedOrig) {
         *reinterpret_cast<float*>(base + 0x3C) = s_origMaxFps;
@@ -688,6 +896,12 @@ void Hooks_OnDeviceCreated(IDirect3DDevice9* pDevice)
     if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
         st = MH_QueueEnableHook(pSetGammaRamp);
     Log_Printf("Hooks_OnDeviceCreated: SetGammaRamp hook queued -> %d", static_cast<int>(st));
+
+    void* pCreateTexture = VTableEntry(pDevice, kIDirect3DDevice9_CreateTexture);
+    st = MH_CreateHook(pCreateTexture, reinterpret_cast<void*>(&hkCreateTexture), reinterpret_cast<void**>(&oCreateTexture));
+    if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+        st = MH_QueueEnableHook(pCreateTexture);
+    Log_Printf("Hooks_OnDeviceCreated: CreateTexture hook queued -> %d", static_cast<int>(st));
 
     ConstantProbe_Install(pDevice);
 #if RE5VR_DIAGNOSTICS

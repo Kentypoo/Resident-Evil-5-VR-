@@ -59,6 +59,9 @@ void StereoTest_SetSuppressed(bool suppressed);
 // Render VR-only 3D overlays (e.g. a shotgun shell held in the off-hand) directly
 // onto the backbuffer in both eye views right before Present / ComposeTheatre.
 void StereoTest_DrawOverlays(IDirect3DDevice9* pDevice);
+void StereoTest_ResetIkMirrorAnchor();
+void StereoTest_SpawnEjectedRound(const float pos[3], const float vel[3], const float axis[3],
+    float upm, bool isShotgunShell, bool isLiveBullet, float floorY = -1e9f);
 bool StereoTest_IsOverlayDrawing();
 
 // Directly forces dual-rendering on/off, bypassing the F8 hotkey. Used by
@@ -170,6 +173,13 @@ bool StereoTest_GetLeanWorld(float out[3]);
 // when roomStep is disabled). Keeps arm IK anchored to the exact rendered eyes.
 bool StereoTest_GetEyeShiftWorld(float out[3]);
 
+// Physical OpenXR STAGE standing eye height (cm, 100 units/m * leanScale), independent of
+// Chris's skeleton/bodyEye so half-body upright lift has zero circular camera feedback loop.
+bool StereoTest_GetStageStandingEyeCm(float* outCm);
+
+// Active stereo world scale in RE5 units per physical metre (g_halfSeparation / 0.0318).
+float StereoTest_GetUnitsPerMetre();
+
 // Advances the room reference by the player's physical capsule movement in game units,
 // so that moving the character capsule in the world does not double-translate the camera.
 void StereoTest_AdvanceRoomReference(float worldDx, float worldDz);
@@ -231,3 +241,10 @@ void StereoTest_ComposeTheatre(IDirect3DDevice9* pDevice);
 void StereoTest_ToggleTheatre();
 bool StereoTest_TheatreHeld();
 bool StereoTest_IsInTheatre();
+
+bool StereoTest_IsInPauseScreen();
+bool StereoTest_IsHudVisible();
+float StereoTest_GetScopeZoom();
+bool StereoTest_GetSniperAnchorRay(float outOrigin[3], float outDir[3]);
+void StereoTest_SetPauseMenuHidden(bool hidden);
+bool StereoTest_IsPauseMenuHidden();

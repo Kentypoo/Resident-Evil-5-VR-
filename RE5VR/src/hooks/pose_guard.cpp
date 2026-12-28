@@ -16,7 +16,7 @@
 namespace {
 
 constexpr int kSlots = 4;  // debug registers, and there are only four
-constexpr int kHeld = 48;  // joints whose pose we put back, which can be more
+constexpr int kHeld = 128; // joints whose pose we put back, which can be more (includes both hands' 32 finger bones)
 constexpr int kHeldPos = 8; // joints whose local translation we hold (e.g. J0 root height)
 
 struct Slot {
@@ -129,9 +129,17 @@ LONG CALLBACK GuardHandler(EXCEPTION_POINTERS* ep)
 // Suspending seventy threads to rewrite registers they already hold is what a
 // tester saw as a rhythmic stutter - a clean 120 to 100 and back, once per
 // sweep, for work that changed nothing (2026-09-18).
+// Owned exclusively by ArmThread so concurrent Set/Clear calls never race on it
+// or suspend each other (which caused ABBA deadlocks on level transitions).
 constexpr int kKnownThreads = 256;
 DWORD g_knownThreads[kKnownThreads] = {};
 int g_knownCount = 0;
+
+std::atomic<unsigned long> g_configGen{ 0 };
+std::atomic<bool> g_workerRunning{ false };
+std::atomic<bool> g_sweepWanted{ false };
+std::atomic<bool> g_sweepForceAll{ false };
+std::atomic<bool> g_retrySoon{ false };
 
 bool AlreadyArmed(DWORD id)
 {
@@ -145,8 +153,49 @@ bool AlreadyArmed(DWORD id)
 // Arms (or clears, when every address is null) the four watchpoints. onlyNew
 // skips threads that already have them, which is every thread on a sweep where
 // the game has not made any. Nothing between Suspend and Resume may take a lock.
-void ApplyToAllThreads(int* outArmed, int* outFailed, bool onlyNew)
+using NtQueryInformationThreadFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+bool ShouldSkipThreadForPoseGuard(HANDLE t)
 {
+    static NtQueryInformationThreadFn s_ntQuery = reinterpret_cast<NtQueryInformationThreadFn>(
+        GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread"));
+    if (!s_ntQuery)
+        return true;
+
+    PVOID startAddr = nullptr;
+    // ThreadQuerySetWin32StartAddress = 9
+    if (s_ntQuery(t, 9, &startAddr, sizeof(startAddr), nullptr) < 0 || !startAddr)
+        return true;
+
+    HMODULE hMod = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(startAddr), &hMod) || !hMod) {
+        return true;
+    }
+
+    static HMODULE s_exeMod = GetModuleHandleA(nullptr);
+    if (hMod == s_exeMod)
+        return false;
+
+    char path[MAX_PATH] = {};
+    if (!GetModuleFileNameA(hMod, path, MAX_PATH))
+        return true;
+    const char* slash = std::strrchr(path, '\\');
+    const char* base = slash ? (slash + 1) : path;
+
+    if (_strnicmp(base, "msvcr", 5) == 0 || _strnicmp(base, "vcruntime", 9) == 0)
+        return false;
+    return true;
+}
+
+// Note: ApplyToAllThreads is strictly for RE5's game/animation threads. D3D12,
+// dgVoodoo, NVIDIA driver, and OpenXR/SteamVR threads are skipped so SuspendThread
+// can never stall the GPU/compositor pipeline or trigger D3D12 races.
+void ApplyToAllThreads(int* outArmed, int* outFailed, bool onlyNew, unsigned long expectedGen)
+{
+    if (!onlyNew)
+        g_knownCount = 0;
+
     DWORD dr7 = 0;
     DWORD addr[kSlots] = {};
     for (int i = 0; i < kSlots; ++i) {
@@ -157,6 +206,7 @@ void ApplyToAllThreads(int* outArmed, int* outFailed, bool onlyNew)
         dr7 |= 1u << (16 + i * 4);         // R/Wn = 01: on write
         dr7 |= 3u << (18 + i * 4);         // LENn = 11: four bytes
     }
+    const bool clearing = (dr7 == 0);
 
     const DWORD self = GetCurrentThreadId();
     const DWORD pid = GetCurrentProcessId();
@@ -166,15 +216,25 @@ void ApplyToAllThreads(int* outArmed, int* outFailed, bool onlyNew)
     THREADENTRY32 te = {};
     te.dwSize = sizeof(te);
     for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+        if (g_configGen.load(std::memory_order_acquire) != expectedGen)
+            break;
         if (te.th32OwnerProcessID != pid || te.th32ThreadID == self)
             continue;
         if (onlyNew && AlreadyArmed(te.th32ThreadID))
             continue;
-        HANDLE t = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE,
-            te.th32ThreadID);
+        HANDLE t = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION,
+            FALSE, te.th32ThreadID);
         if (!t) {
             if (outFailed)
                 ++*outFailed;
+            continue;
+        }
+        if (ShouldSkipThreadForPoseGuard(t)) {
+            if (!clearing && g_configGen.load(std::memory_order_acquire) == expectedGen
+                && !AlreadyArmed(te.th32ThreadID) && g_knownCount < kKnownThreads) {
+                g_knownThreads[g_knownCount++] = te.th32ThreadID;
+            }
+            CloseHandle(t);
             continue;
         }
         bool armed = false;
@@ -194,8 +254,10 @@ void ApplyToAllThreads(int* outArmed, int* outFailed, bool onlyNew)
         if (armed) {
             if (outArmed)
                 ++*outArmed;
-            if (g_knownCount < kKnownThreads)
+            if (!clearing && g_configGen.load(std::memory_order_acquire) == expectedGen
+                && !AlreadyArmed(te.th32ThreadID) && g_knownCount < kKnownThreads) {
                 g_knownThreads[g_knownCount++] = te.th32ThreadID;
+            }
         } else if (outFailed) {
             ++*outFailed;
         }
@@ -204,23 +266,47 @@ void ApplyToAllThreads(int* outArmed, int* outFailed, bool onlyNew)
     CloseHandle(snap);
 }
 
-std::atomic<bool> g_sweepOnlyNew{ false };
-
 DWORD WINAPI ArmThread(LPVOID)
 {
-    int armed = 0, failed = 0;
-    const bool onlyNew = g_sweepOnlyNew.exchange(false, std::memory_order_acq_rel);
-    ApplyToAllThreads(&armed, &failed, onlyNew);
-    if (armed || !onlyNew)
-        Log_Printf("PoseGuard: holding the arm pose on %d more thread(s), %d failed", armed, failed);
+    for (;;) {
+        g_sweepWanted.store(false, std::memory_order_release);
+        const bool forceAll = g_sweepForceAll.exchange(false, std::memory_order_acq_rel);
+        const unsigned long gen = g_configGen.load(std::memory_order_acquire);
+        int armed = 0, failed = 0;
+        ApplyToAllThreads(&armed, &failed, !forceAll, gen);
+        if (g_configGen.load(std::memory_order_acquire) != gen) {
+            g_sweepForceAll.store(true, std::memory_order_release);
+            continue;
+        }
+        g_retrySoon.store(failed > 0 && g_armed.load(std::memory_order_relaxed), std::memory_order_release);
+        if (armed || forceAll || failed > 0)
+            Log_Printf("PoseGuard: holding the arm pose on %d more thread(s), %d failed", armed, failed);
+        if (!g_sweepWanted.load(std::memory_order_acquire)) {
+            g_workerRunning.store(false, std::memory_order_release);
+            if (!g_sweepWanted.load(std::memory_order_acquire))
+                break;
+            if (g_workerRunning.exchange(true, std::memory_order_acq_rel))
+                break;
+        }
+    }
     return 0;
 }
 
-void ReArm()
+void RequestSweep(bool forceAll)
 {
-    HANDLE t = CreateThread(nullptr, 0, &ArmThread, nullptr, 0, nullptr);
-    if (t)
-        CloseHandle(t);
+    if (forceAll) {
+        g_configGen.fetch_add(1, std::memory_order_acq_rel);
+        g_sweepForceAll.store(true, std::memory_order_release);
+    }
+    g_sweepWanted.store(true, std::memory_order_release);
+    if (!g_workerRunning.exchange(true, std::memory_order_acq_rel)) {
+        HANDLE t = CreateThread(nullptr, 0, &ArmThread, nullptr, 0, nullptr);
+        if (t) {
+            CloseHandle(t);
+        } else {
+            g_workerRunning.store(false, std::memory_order_release);
+        }
+    }
 }
 
 } // namespace
@@ -283,8 +369,7 @@ void PoseGuard_Set(const PoseGuardSlot* slots, int count, int jointStride, int r
         }
     }
     g_armed.store(true, std::memory_order_release);
-    g_knownCount = 0; // the addresses changed, so every thread needs the new ones
-    ReArm();
+    RequestSweep(true);
 }
 
 void PoseGuard_Hold(unsigned char* joints, int index, const float quat[4])
@@ -382,8 +467,7 @@ void PoseGuard_ReleasePos(unsigned char* joints, int index)
 
 void PoseGuard_Clear()
 {
-    if (!g_armed.exchange(false, std::memory_order_acq_rel))
-        return;
+    const bool wasArmed = g_armed.exchange(false, std::memory_order_acq_rel);
     for (int i = 0; i < kSlots; ++i) {
         InterlockedExchange(&g_slots[i].active, 0);
         g_slots[i].address = nullptr;
@@ -405,9 +489,10 @@ void PoseGuard_Clear()
     for (int i = 0; i < kSlots; ++i)
         g_slotJoints[i] = nullptr;
     g_count = 0;
-    g_knownCount = 0;
-    ReArm(); // with every slot inactive this clears the registers
-    Log_Printf("PoseGuard: released the arm pose");
+    if (wasArmed) {
+        RequestSweep(true); // with every slot inactive this clears the registers
+        Log_Printf("PoseGuard: released the arm pose");
+    }
 }
 
 void PoseGuard_Tick()
@@ -416,14 +501,14 @@ void PoseGuard_Tick()
         return;
     // A watchpoint lives on the threads it was set on, and the game makes more
     // as it goes. Re-arming every couple of seconds catches them without
-    // suspending everything every frame.
+    // suspending everything every frame; retry faster if any thread failed.
     static ULONGLONG s_lastMs = 0;
     const ULONGLONG now = GetTickCount64();
-    if (now - s_lastMs < 3000)
+    const ULONGLONG interval = g_retrySoon.load(std::memory_order_relaxed) ? 500ull : 3000ull;
+    if (now - s_lastMs < interval)
         return;
     s_lastMs = now;
-    g_sweepOnlyNew.store(true, std::memory_order_release);
-    ReArm();
+    RequestSweep(false);
 }
 
 unsigned long PoseGuard_TakeSaveCount()

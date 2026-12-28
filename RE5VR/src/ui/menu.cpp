@@ -43,8 +43,6 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 
 namespace {
 
-// Defined below, next to the developer tab; used by the VR tab above it.
-void DrawArmCalibration();
 // Defined further down, with the input handling.
 void OpenMenu(bool open);
 
@@ -55,12 +53,6 @@ void OpenMenu(bool open);
 // get into the pose after letting go of the sticks, and the countdown is drawn
 // over the game so nobody has to guess when it fires.
 ULONGLONG g_calFiresAtMs = 0;
-
-void StartTPoseCalibration()
-{
-    g_calFiresAtMs = GetTickCount64() + 5000;
-    Log_Printf("Menu: T-pose calibration in five seconds - arms out to the sides, palms down");
-}
 
 // A figure in the pose being asked for, drawn rather than shipped as an image:
 // a stick person is legible at any resolution, costs nothing, and cannot go
@@ -146,6 +138,55 @@ void DrawTPoseOverlay(float secondsLeft)
     ImGui::End();
 }
 
+void DrawFbtCalibrationOverlay()
+{
+    const ImGuiIO& io = ImGui::GetIO();
+    const ImVec2 screen = io.DisplaySize;
+    if (screen.x < 1.0f || screen.y < 1.0f)
+        return;
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+    ImGui::SetNextWindowSize(screen);
+    ImGui::SetNextWindowBgAlpha(0.0f);
+    ImGui::Begin("##fbtcal", nullptr,
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav
+            | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus
+            | ImGuiWindowFlags_NoFocusOnAppearing);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    const bool hasTrackers = ArmIk_HasAnyFbtTracker();
+    const bool retryHint = ArmIk_GetArmSpanCalibRetryHint();
+    const char* title = hasTrackers ? "FULL BODY & ARM SPAN CALIBRATION" : "ARM SPAN CALIBRATION";
+    const char* line1 = hasTrackers
+        ? "Step inside Chris's T-pose & hold both arms straight out to your sides"
+        : (retryHint
+            ? "Arms were too close! Hold BOTH arms wide out to your sides in a T-pose"
+            : "Hold both arms straight out to your sides in a T-pose");
+    const char* line2 = hasTrackers
+        ? "Pull BOTH triggers to snap  (open menu to cancel)"
+        : "Pull BOTH triggers to match Chris's arm length to yours  (open menu to cancel)";
+    const ImVec2 tt = ImGui::CalcTextSize(title);
+    const ImVec2 t1 = ImGui::CalcTextSize(line1);
+    const ImVec2 t2 = ImGui::CalcTextSize(line2);
+    const float cx = screen.x * 0.5f;
+    const float cy = screen.y * 0.22f;
+    const float pad = screen.y * 0.025f;
+    const float halfW = (std::max)(tt.x, (std::max)(t1.x, t2.x)) * 0.5f + pad * 1.4f;
+    const float boxH = tt.y + t1.y + t2.y + pad * 2.8f;
+
+    dl->AddRectFilled(ImVec2(cx - halfW, cy - pad), ImVec2(cx + halfW, cy + boxH),
+        IM_COL32(0, 0, 0, 175), pad * 0.6f);
+    dl->AddRect(ImVec2(cx - halfW, cy - pad), ImVec2(cx + halfW, cy + boxH),
+        IM_COL32(120, 215, 255, 220), pad * 0.6f, 0, 2.0f);
+
+    float y = cy;
+    dl->AddText(ImVec2(cx - tt.x * 0.5f, y), IM_COL32(120, 215, 255, 255), title);
+    y += tt.y * 1.35f;
+    dl->AddText(ImVec2(cx - t1.x * 0.5f, y), IM_COL32(255, 255, 255, 245), line1);
+    y += t1.y * 1.25f;
+    dl->AddText(ImVec2(cx - t2.x * 0.5f, y), IM_COL32(180, 255, 190, 245), line2);
+    ImGui::End();
+}
+
 
 constexpr const char* kTitle = "STB - TrueFP/VR Mod v" RE5VR_VERSION;
 
@@ -162,7 +203,7 @@ struct MenuPrefs {
     bool autoStartVr = true;
     int playMode = 0;            // 0 = VR First-Person, 1 = VR Third-Person, 2 = Flat Vanilla
     bool desktopRightEye = true; // VR: which eye the game window shows (never both side by side)
-    bool checkForUpdates = true; // ask Nexus for the latest version at startup
+    bool checkForUpdates = true; // ask GitHub Releases for the latest version at startup
 };
 
 struct AllSettings {
@@ -242,6 +283,8 @@ XrInputSettings MakeNoMotionXrSettings(const XrInputSettings& src, bool gamepadM
     xr.gunBashEnemies = false;
     xr.wristInventory = false;
     xr.manualReload = false;
+    xr.realisticReload = false;
+    xr.manualPumpShotgun = false;
     xr.stickPitch = true;
     return xr;
 }
@@ -285,6 +328,7 @@ void ApplySettings(const AllSettings& in)
             /*xrEnabled=*/keepVrSessionForFrame && norm.xrInput.enabled));
         InputBlock_SetDisableGameMouse(false);
         ArmIk_SetReachAllowance(norm.xrInput.armIkReachAllowanceM);
+        ArmIk_SetIkMirrorEnabled(false);
         IkSync_SetSettings(norm.ikSync);
         IkSync_Update();
         if (FilterPatch_IsAvailable())
@@ -334,6 +378,7 @@ void ApplySettings(const AllSettings& in)
     XrInput_SetSettings(xrToApply);
     InputBlock_SetDisableGameMouse(norm.xrInput.disableGameMouse);
     ArmIk_SetReachAllowance(norm.xrInput.armIkReachAllowanceM);
+    ArmIk_SetIkMirrorEnabled(norm.xrInput.ikMirror && norm.menu.playMode == 0);
     IkSync_SetSettings(norm.ikSync);
     IkSync_Update();
     if (FilterPatch_IsAvailable())
@@ -457,6 +502,7 @@ void ApplySettings(const AllSettings& in)
     X("VR", "DisableGameMouse", xrInput.disableGameMouse)            \
     X("VR", "MotionControllers", xrInput.enabled)                    \
     X("VR", "MotionDpadMethod", xrInput.dpadMethod)                  \
+    X("VR", "QuestDpadDefaultApplied", xrInput.questDpadDefaultApplied) \
     X("VR", "MotionDeadzone", xrInput.deadzone)                      \
     X("VR", "SixDofArms", xrInput.armIk)                             \
     X("VR", "SixDofDrivesPose", xrInput.armIkWriteLocal)             \
@@ -468,6 +514,8 @@ void ApplySettings(const AllSettings& in)
     X("VR", "GunMelee", xrInput.gunMelee)                            \
     X("VR", "HandPushObjects", xrInput.handPushObjects)              \
     X("VR", "GunBashEnemies", xrInput.gunBashEnemies)                \
+    X("VR", "IkMirror", xrInput.ikMirror)                            \
+    X("VR", "SteamFrameProTubeFingers", xrInput.steamFrameProTubeFingers) \
     X("VR", "ReachAllowance", xrInput.armIkReachAllowanceM)          \
     X("VR", "CharacterLeftHanded", xrInput.characterLeftHanded)      \
     X("VR", "StickPitch", xrInput.stickPitch)                        \
@@ -502,6 +550,8 @@ void ApplySettings(const AllSettings& in)
     X("VR", "MenuLaser", xrInput.menuLaser)                          \
     X("VR", "WristInventory", xrInput.wristInventory)                \
     X("VR", "ManualReload", xrInput.manualReload)                    \
+    X("VR", "RealisticReload", xrInput.realisticReload)              \
+    X("VR", "ManualPumpShotgun", xrInput.manualPumpShotgun)          \
     X("VR", "ReloadKeepsRounds", xrInput.reloadKeepsRounds)          \
     X("VR", "MagazineBone", xrInput.magazineBone)                    \
     X("VR", "MagazineWithBone", xrInput.magazineWithBone)            \
@@ -663,54 +713,7 @@ void SaveSettings(const AllSettings& s)
         }
         fclose(curIni);
     }
-    if (!preservedCal) {
-        text += "\r\n[Calibration]\r\n"
-                "Calibrated=1\r\n"
-                "Left_UnitsPerMetre=80.2122\r\n"
-                "Left_Shoulder_0=-0.2141\r\n"
-                "Left_Shoulder_1=-0.2719\r\n"
-                "Left_Shoulder_2=-0.1487\r\n"
-                "Left_Wrist_0=-0.957203\r\n"
-                "Left_CtrlRef_0=-0.213569\r\n"
-                "Left_Wrist_1=0.289414\r\n"
-                "Left_CtrlRef_1=0.289157\r\n"
-                "Left_Wrist_2=-0.001249\r\n"
-                "Left_CtrlRef_2=-0.933154\r\n"
-                "Left_Wrist_3=0.289157\r\n"
-                "Left_CtrlRef_3=0.103349\r\n"
-                "Left_Wrist_4=0.956519\r\n"
-                "Left_CtrlRef_4=0.956519\r\n"
-                "Left_Wrist_5=0.038191\r\n"
-                "Left_CtrlRef_5=0.272744\r\n"
-                "Left_Wrist_6=-0.012248\r\n"
-                "Left_CtrlRef_6=-0.971446\r\n"
-                "Left_Wrist_7=-0.036195\r\n"
-                "Left_CtrlRef_7=0.038191\r\n"
-                "Left_Wrist_8=0.999270\r\n"
-                "Left_CtrlRef_8=0.234167\r\n"
-                "Right_UnitsPerMetre=80.4341\r\n"
-                "Right_Shoulder_0=0.2141\r\n"
-                "Right_Shoulder_1=-0.2719\r\n"
-                "Right_Shoulder_2=-0.1487\r\n"
-                "Right_Wrist_0=-0.977836\r\n"
-                "Right_CtrlRef_0=-0.085071\r\n"
-                "Right_Wrist_1=-0.101939\r\n"
-                "Right_CtrlRef_1=-0.146618\r\n"
-                "Right_Wrist_2=-0.182881\r\n"
-                "Right_CtrlRef_2=-0.985528\r\n"
-                "Right_Wrist_3=-0.146618\r\n"
-                "Right_CtrlRef_3=0.240138\r\n"
-                "Right_Wrist_4=0.956940\r\n"
-                "Right_CtrlRef_4=0.956940\r\n"
-                "Right_Wrist_5=0.250537\r\n"
-                "Right_CtrlRef_5=-0.163094\r\n"
-                "Right_Wrist_6=-0.149467\r\n"
-                "Right_CtrlRef_6=-0.967004\r\n"
-                "Right_Wrist_7=-0.271798\r\n"
-                "Right_CtrlRef_7=0.250537\r\n"
-                "Right_Wrist_8=0.950676\r\n"
-                "Right_CtrlRef_8=0.046200\r\n";
-    }
+    (void)preservedCal;
 
     // The list keeps each section's keys together, so one pass is enough.
     // Write beside the file and swap it in, so a crash mid-write can't leave
@@ -850,9 +853,22 @@ LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     // Allow RE5 to run continuously in background without pausing or throttling when another window is focused:
     if (CameraRigHook_IsVrActive()) {
         if (msg == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE) {
+            ClipCursor(nullptr);
+            ReleaseCapture();
             // Keep game ticking even when desktop loses focus, but NEVER steal focus or trap window
             w = MAKEWPARAM(WA_ACTIVE, HIWORD(w));
             return CallWindowProcA(g_gameWndProc, hwnd, msg, w, l);
+        }
+        if (msg == WM_ACTIVATEAPP && w == FALSE) {
+            ClipCursor(nullptr);
+            ReleaseCapture();
+            // Prevent RE5's WndProc from muting game audio when another desktop window is focused,
+            // while letting DefWindowProc finish normal Windows deactivation cleanly.
+            return DefWindowProcA(hwnd, msg, w, l);
+        }
+        if (msg == WM_KILLFOCUS) {
+            ClipCursor(nullptr);
+            ReleaseCapture();
         }
     }
     return CallWindowProcA(g_gameWndProc, hwnd, msg, w, l);
@@ -1445,10 +1461,19 @@ void RenderToBackbuffer(IDirect3DDevice9* dev, const Layout& L)
             dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
             dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
             dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+            dev->SetRenderState(D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD);
             dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
             dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+            dev->SetRenderState(D3DRS_TWOSIDEDSTENCILMODE, FALSE);
             dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
             dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+            dev->SetRenderState(D3DRS_VERTEXBLEND, D3DVBF_DISABLE);
+            dev->SetRenderState(D3DRS_INDEXEDVERTEXBLENDENABLE, FALSE);
+            dev->SetRenderState(D3DRS_POINTSPRITEENABLE, FALSE);
+            dev->SetRenderState(D3DRS_DEPTHBIAS, 0);
+            dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, 0);
+            dev->SetRenderState(D3DRS_MULTISAMPLEANTIALIAS, FALSE);
             dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
             dev->SetRenderState(D3DRS_COLORWRITEENABLE,
                 D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE
@@ -1457,6 +1482,8 @@ void RenderToBackbuffer(IDirect3DDevice9* dev, const Layout& L)
             dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
             dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
             dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+            dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+            dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
             dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
             dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
             dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
@@ -1464,6 +1491,12 @@ void RenderToBackbuffer(IDirect3DDevice9* dev, const Layout& L)
             dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
             dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
             dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+            for (DWORD s = 1; s < 4; ++s) {
+                dev->SetTexture(s, nullptr);
+                dev->SetStreamSource(s, nullptr, 0, 0);
+            }
+            dev->SetStreamSourceFreq(0, 1);
+            dev->SetStreamSourceFreq(1, 1);
 
             const float fullW = L.bbW;
             const float fullH = L.bbH;
@@ -1724,16 +1757,6 @@ void DrawCameraTab(AllSettings& s, bool& changed)
     changed |= ImGui::Checkbox("Show head during action cameras", &s.cam.showHeadDuringActions);
     HelpMarker("When the game swings its camera out for a kick, a vault or a grab, Chris's head pops back in so "
                "you don't see a headless body. Off keeps the head hidden no matter where the camera goes.");
-    // Nothing here is VR only: the game takes the camera on a flat screen
-    // exactly the same way (2026-09-28, user: "it should also work in
-    // flatscreen").
-    changed |= ImGui::Checkbox("Refuse the melee and jump cameras", &s.cam.holdViewInMelee);
-    HelpMarker("A stomp, an uppercut, a door kick or a vault hands the camera to the game, which swings it "
-               "round to frame the shot. In a headset that is a shove, and on a flat screen it is still a "
-               "view you did not ask for.\n\n"
-               "This refuses the handover outright. Your ordinary camera stays in charge for the whole "
-               "animation and you keep looking wherever you like, exactly as you can the rest of the time.\n\n"
-               "A cutscene cut, a teleport or a level load still places the camera normally.");
     changed |= ImGui::Checkbox("Partner locate does not move the camera", &s.cam.partnerNoCamera);
     HelpMarker("Holding locate swings the view onto your partner. On a flat screen that is a convenience; in "
                "a headset it is somebody taking hold of your head and turning it.\n\n"
@@ -1756,18 +1779,10 @@ void DrawCameraTab(AllSettings& s, bool& changed)
                "through a window - instead of leaving you behind to watch your own neck. Cutscenes framed from "
                "elsewhere are left alone.");
     ImGui::BeginDisabled(!s.cam.headLock);
-    changed |= ImGui::SliderFloat("Follow reach", &s.cam.headLockReach, 100.0f, 4000.0f, "%.0f units");
-    HelpMarker("How far the game may throw the camera and still have it brought back to your head. Going through a "
-               "window throws it a long way, and that is exactly when you want to go with it. Lower this only if a "
-               "cutscene gets dragged onto your head.");
     changed |= ImGui::SliderFloat("Swing limit", &s.cam.viewTurnLimitDeg, 0.0f, 2000.0f, "%.0f deg/sec");
     HelpMarker("The fastest the game may turn your view for you. A stomp was measured swinging it at 1353 degrees a "
                "second, which no stick or mouse could ask for. The view still gets where the game wants it, just at "
                "a speed a person could have asked for. 0 lets the game do as it likes.");
-    changed |= ImGui::Checkbox("Face where your character faces", &s.cam.headLockDirection);
-    HelpMarker("A scripted camera swings the world around you: fine on a monitor, a fairground ride in a headset. "
-               "While the game is driving, the view faces the way your character faces and your own head turning is "
-               "added on top, so a revive or a vault stops spinning you.");
     ImGui::EndDisabled();
     changed |= ImGui::SliderFloat("Near clip", &s.stereo.nearPlaneUnits, 0.0f, 40.0f, s.stereo.nearPlaneUnits <= 0.0f ? "Default (1 cm)" : "%.1f cm");
     HelpMarker("How close something can get before it is clipped away. Default is 1 cm, allowing hands and weapons "
@@ -1789,8 +1804,15 @@ void DrawCameraTab(AllSettings& s, bool& changed)
     ImGui::SeparatorText("Picture");
     ImGui::BeginDisabled(!FilterPatch_IsAvailable());
     changed |= ImGui::Checkbox("Remove RE5's colour filter", &s.filterRemoved);
+    ImGui::EndDisabled();
+    HelpMarker(FilterPatch_IsAvailable() ? "The heavy yellow grade over everything. Untick for the original look."
+                                         : "This game executable doesn't match the one the patch was made for.");
     ImGui::BeginDisabled(!LaserPatch_IsAvailable());
     changed |= ImGui::Checkbox("Force the laser sight on", &s.laserSight);
+    ImGui::EndDisabled();
+    HelpMarker("RE5 shows the laser only when you aim with a pad, so the mod forces it on. Turn this OFF "
+               "if another mod has its own laser setting - two of them writing the same three instructions "
+               "is worth being able to stop.");
     if (TremorPatch_IsAvailable()) {
         changed |= ImGui::Checkbox("Steady the hands", &s.steadyHands);
         HelpMarker("RE5 shakes the character's hands while the gun is up. On a gamepad that is a difficulty "
@@ -1801,13 +1823,6 @@ void DrawCameraTab(AllSettings& s, bool& changed)
     } else {
         ImGui::TextDisabled("Steady the hands - not available on this game build");
     }
-    HelpMarker("RE5 shows the laser only when you aim with a pad, so the mod forces it on. Turn this OFF "
-               "if another mod has its own laser setting - two of them writing the same three instructions "
-               "is worth being able to stop.");
-    ImGui::EndDisabled();
-    ImGui::EndDisabled();
-    HelpMarker(FilterPatch_IsAvailable() ? "The heavy yellow grade over everything. Untick for the original look."
-                                         : "This game executable doesn't match the one the patch was made for.");
     ImGui::BeginDisabled(!FilterPatch_IsHazeAvailable());
     changed |= ImGui::Checkbox("Remove heat haze / mirage effect", &s.hazeRemoved);
     ImGui::EndDisabled();
@@ -1831,6 +1846,73 @@ void DrawVrTab(AllSettings& s, bool& changed)
     DrawPlayModeSelector(s, changed);
     VRBridgeStatus vr;
     VRBridge_GetStatus(vr);
+
+    ImGui::SeparatorText("Full Body & Arm Span Calibration");
+    if (!vr.available) {
+        ImGui::TextDisabled("Full body & arm span calibration requires VR mode.");
+    } else {
+        const bool hasTrackers = ArmIk_HasAnyFbtTracker();
+        const float spanScale = ArmIk_GetArmSpanScale();
+        const float spanUserM = ArmIk_GetArmSpanUserMeters();
+        const bool hasCustomSpan = std::fabs(spanScale - 1.0f) > 0.005f;
+        if (!ArmIk_IsFbtCalibrating()) {
+            ImGui::BeginDisabled(!vr.sessionRunning);
+            const char* btnLabel = hasTrackers
+                ? "Calibrate Full Body & Arm Span (T-Pose)"
+                : "Calibrate Full Body / Arm Span (T-Pose)";
+            if (ImGui::Button(btnLabel)) {
+                ArmIk_StartFbtCalibration();
+                OpenMenu(false);
+            }
+            ImGui::EndDisabled();
+        } else {
+            if (ImGui::Button("Cancel Calibration"))
+                ArmIk_CancelFbtCalibration();
+        }
+        if (hasCustomSpan) {
+            ImGui::SameLine();
+            if (ImGui::Button("Reset Arm Span"))
+                ArmIk_ResetArmSpanScale();
+        }
+        if (ArmIk_IsFbtActive()) {
+            ImGui::SameLine();
+            if (ImGui::Button("Exit FBT Mode"))
+                ArmIk_DisableFbt();
+        }
+        bool mirrorOn = s.xrInput.ikMirror;
+        if (ImGui::Checkbox("IK Mirror (copy of Chris's body)", &mirrorOn)) {
+            s.xrInput.ikMirror = mirrorOn;
+            changed = true;
+            if (mirrorOn)
+                StereoTest_ResetIkMirrorAnchor();
+        }
+        if (s.xrInput.ikMirror) {
+            ImGui::SameLine();
+            if (ImGui::Button("Reset Mirror"))
+                StereoTest_ResetIkMirrorAnchor();
+        }
+        HelpMarker("Puts Chris into a T-pose. When FBT trackers are connected, step inside Chris's body with arms "
+                   "spread wide and pull both triggers to align full-body tracking and arm span. When no trackers "
+                   "are connected, hold both arms straight out in a T-pose and pull both triggers to calibrate "
+                   "Chris's VR first-person arm length to yours (third-person always stays vanilla).");
+        char fbtSummary[160] = "";
+        ArmIk_GetFbtSummary(fbtSummary, sizeof(fbtSummary));
+        ImGui::SameLine();
+        if (ArmIk_IsFbtActive())
+            ImGui::TextColored(kGood, "FBT: %s", fbtSummary);
+        else if (hasTrackers)
+            ImGui::TextColored(ImVec4(0.55f, 0.88f, 1.0f, 1.0f), "FBT: %s", fbtSummary);
+        else
+            ImGui::TextDisabled("FBT: %s", fbtSummary);
+        if (hasCustomSpan) {
+            if (spanUserM > 0.1f)
+                ImGui::TextColored(kGood, "Arm span: %.2fx (%.2f m) [1P VR only]", spanScale, spanUserM);
+            else
+                ImGui::TextColored(kGood, "Arm span: %.2fx [1P VR only]", spanScale);
+        } else {
+            ImGui::TextDisabled("Arm span: 1.00x (vanilla)");
+        }
+    }
 
     ImGui::SeparatorText("Headset");
     if (!vr.available) {
@@ -1889,66 +1971,23 @@ void DrawVrTab(AllSettings& s, bool& changed)
 
     ImGui::SeparatorText("Motion controllers");
     {
-        changed |= ImGui::Checkbox("Use motion controllers", &s.xrInput.enabled);
-        HelpMarker("Your VR controllers act as a gamepad: right grip aims, right trigger fires, the left stick "
-                   "moves and the right stick looks. The gun still points where the game points it; this is "
-                   "buttons and sticks, not motion aiming.");
-
         char controllers[160] = "";
         XrInput_DescribeStatus(controllers, sizeof(controllers));
         ImGui::TextDisabled("Seen: %s", controllers);
 
-        ImGui::BeginDisabled(!s.xrInput.enabled);
         static const char* const kDpadMethods[] = {
             "Hold left trigger, right stick",
             "Right thumbrest touch, left stick",
             "Hold left stick in, right stick",
             "Right stick is always the d-pad",
             "No d-pad",
+            "Hold left trigger, left stick",
         };
-        changed |= ImGui::Combo("D-pad", &s.xrInput.dpadMethod, kDpadMethods, 5);
+        changed |= ImGui::Combo("D-pad", &s.xrInput.dpadMethod, kDpadMethods, 6);
         HelpMarker("A pad has a d-pad and a controller doesn't, so one stick stands in for it while you hold the "
                    "modifier. The thumbrest option only exists on Quest and Rift Touch controllers.");
         changed |= ImGui::SliderFloat("Stick deadzone", &s.xrInput.deadzone, 0.0f, 0.5f, "%.2f");
         HelpMarker("How much of the stick's centre to ignore. Raise it if you drift while standing still.");
-        changed |= ImGui::Checkbox("Body follows your head", &s.xrInput.bodyFollowsHead);
-        HelpMarker("Your character's body always faces where your headset faces, and the right stick turns the "
-                   "whole room. Your view, hands and walking direction all stay true to your real head. Not "
-                   "applied while aiming - the gun takes the body then. Replaces 'Look to turn'.");
-        changed |= ImGui::Checkbox("Look to turn", &s.xrInput.headTurn);
-        HelpMarker("Turn your head and your character turns to face the same way, so his body is always where "
-                   "you are looking. Your thumb still works; the two add together. Turning back stops him, "
-                   "because he only turns while your head is ahead of him.");
-        ImGui::BeginDisabled(!s.xrInput.headTurn);
-        changed |= ImGui::SliderFloat("Before he turns", &s.xrInput.headTurnDeadDeg, 5.0f, 60.0f, "%.0f deg");
-        HelpMarker("How far you can glance without him following. Too small and he chases every look; too "
-                   "large and you have to crane round before anything happens.");
-        changed |= ImGui::SliderFloat("Full speed at", &s.xrInput.headTurnFullDeg, 20.0f, 120.0f, "%.0f deg");
-        HelpMarker("How far past that before he turns as fast as the stick would.");
-        ImGui::EndDisabled();
-        changed |= ImGui::Checkbox("Stick looks up and down", &s.xrInput.stickPitch);
-        HelpMarker("Off, the look stick only turns you left and right and your head does the rest. On, it also "
-                   "tilts the view up and down the way a pad does, which fights your head and is hard to put "
-                   "back level.");
-        // 3DOF aiming, as one checkbox (2026-09-17). It used to be a pile of
-        // ini keys because it was a servo chasing the gun around and needed
-        // tuning per person. It is not that any more: the pitch is written
-        // straight into the game's own aim and the yaw turns the body, both
-        // absolute, so there is nothing left to tune and nothing to explain.
-        // Everything it needs - writing the rate rather than the stick, the
-        // body turn, the ceiling, the filter - is set to what worked and moved
-        // out of sight. The individual knobs live on in the Developer tab.
-        //
-        // Left-handed belongs here too and is still out: it decides which real
-        // hand points the gun, which needs testing with someone left-handed
-        // rather than a guess.
-        changed |= ImGui::Checkbox("3DOF", &s.xrInput.pointToAim);
-        HelpMarker("The gun turns to wherever your controller points. Aiming only - your arms stay on the "
-                   "game's own animation.");
-        changed |= ImGui::Checkbox("6DOF arms", &s.xrInput.armIk);
-        // Not greyed out when 6DOF is off (2026-09-18): dimmed controls read as
-        // absent, and the user went looking for these and could not find them.
-        ImGui::Indent();
 #if RE5VR_DIAGNOSTICS
         // On is the intended setting and always has been, so a release build
         // simply IS that setting rather than offering a switch nobody should
@@ -1961,8 +2000,6 @@ void DrawVrTab(AllSettings& s, bool& changed)
 #endif
         changed |= ImGui::Checkbox("Disable mouse in game", &s.xrInput.disableGameMouse);
         HelpMarker("Blocks physical mouse input from moving the camera or firing weapons in the game during VR.");
-        changed |= ImGui::Checkbox("Turn the gun with your hand", &s.xrInput.armIkWrist);
-        DrawArmCalibration();
         changed |= ImGui::SliderFloat("Arm reach", &s.xrInput.armIkScale, 0.5f, 2.0f, "%.2fx");
         changed |= ImGui::SliderFloat("Shoulder movement", &s.xrInput.armIkShoulder, 0.0f, 1.0f, "%.2f");
         HelpMarker("How much the shoulder travels when you reach past comfortable, the way a real one does. "
@@ -1975,7 +2012,6 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "measured arm, so raising it makes the character's arms SHORTER. If your arms come out "
                    "stubby, lower it and calibrate again. 0 trusts the measurement exactly.");
 #endif
-        changed |= ImGui::SliderFloat("Wrist pivot", &s.xrInput.armIkWristPivotM, 0.0f, 0.15f, "%.2f m");
         changed |= ImGui::Checkbox("Hands stop at people", &s.xrInput.armIkTouch);
         HelpMarker("Your hands hold at Sheva and at your own body instead of passing through. Your real hand "
                    "carries on, and the two parting company is what reads as something solid.");
@@ -1984,13 +2020,9 @@ void DrawVrTab(AllSettings& s, bool& changed)
         HelpMarker("How thick a body is. Raise it if you can push into somebody before you feel them; lower it "
                    "if you cannot reach past an arm to what is behind it.");
         ImGui::EndDisabled();
-        changed |= ImGui::Checkbox("Untwist torso and square shoulders", &s.xrInput.untwistTorso);
-        HelpMarker("Squares Chris\'s chest and shoulders with your physical torso in VR, untwisting the 3rd-person bladed stance.");
         if (ImGui::TreeNode("Hand & Controller Alignment")) {
             changed |= ImGui::SliderFloat("Reach multiplier", &s.xrInput.armReachMult, 0.70f, 1.40f, "%.2fx");
             HelpMarker("1.00x gives true 1:1 hand tracking and allows elbows to bend immediately when hands are pulled toward the chest.");
-            changed |= ImGui::SliderFloat("Shoulder pull on reach", &s.xrInput.shoulderForwardPull, 0.0f, 1.5f, "%.2f");
-            HelpMarker("How much your shoulder bone slides forward as you reach your hands forward, giving extra natural reach.");
             changed |= ImGui::SliderFloat("Hand forward/back", &s.xrInput.handOffsetZCm, -30.0f, 30.0f, "%.1f cm");
             HelpMarker("Shifts Chris\'s hands forward or backward along the controller.");
             changed |= ImGui::SliderFloat("Hand up/down", &s.xrInput.handOffsetYCm, -30.0f, 30.0f, "%.1f cm");
@@ -2002,50 +2034,21 @@ void DrawVrTab(AllSettings& s, bool& changed)
             changed |= ImGui::SliderFloat("Hand roll", &s.xrInput.handRollDeg, -90.0f, 90.0f, "%.0f deg");
             ImGui::TreePop();
         }
-        changed |= ImGui::Checkbox("Your body leans with you", &s.xrInput.spineLean);
-        HelpMarker("Lean out from cover and your character leans too, from the base of his spine, instead of "
-                   "only the camera moving. Needs leaning and peeking turned on, since it follows the same "
-                   "head movement. Whether it moves you out of the way of a swing is something to find out.");
-        ImGui::BeginDisabled(!s.xrInput.spineLean);
-        changed |= ImGui::SliderFloat("How far he leans", &s.xrInput.spineLeanAmount, 0.0f, 1.5f, "%.2f");
-        HelpMarker("1 puts his head where yours is. Less keeps him nearer upright, more exaggerates it.");
-        changed |= ImGui::SliderFloat("Most he will bend", &s.xrInput.spineLeanMaxDeg, 5.0f, 60.0f, "%.0f deg");
-        HelpMarker("A ceiling on the bend, so a big step in the room does not fold him in half.");
-        ImGui::EndDisabled();
-        changed |= ImGui::Checkbox("Step in your room and he steps", &s.xrInput.roomStep);
-        HelpMarker("Walk or sidestep where you are standing and your character walks to catch up, so you and he "
-                   "stay in the same place. Needs leaning and peeking on, since it follows the same head "
-                   "movement, and it does nothing while you are aiming because the game will not let you walk "
-                   "then. This is the only kind of dodging that moves what an enemy can hit.");
-        ImGui::BeginDisabled(!s.xrInput.roomStep);
-        changed |= ImGui::SliderFloat("Before he starts", &s.xrInput.roomStepDeadM, 0.00f, 0.40f, "%.2f m");
-        HelpMarker("How far you can lean and shift about before the capsule steps (0.00 m = direct 1:1 roomscale follow).");
-        ImGui::EndDisabled();
+        changed |= ImGui::Checkbox("Steam Frame ProTube cups finger boost", &s.xrInput.steamFrameProTubeFingers);
+        HelpMarker("Boosts ring and pinky finger curl sensitivity on Steam Frame controllers "
+                   "when using ProTube gunstock cups that partially shield the lower handle sensors.");
         changed |= ImGui::Checkbox("Holsters", &s.xrInput.holsters);
         HelpMarker("Reach to a spot on your body and squeeze the gun hand's grip to draw from it. Over your "
-                   "left shoulder is the knife; your right hip, left hip, right shoulder and lower back are "
-                   "the four d-pad slots you assigned in the inventory. That grip does not raise your "
-                   "weapon while it is drawing.");
-        changed |= ImGui::Checkbox("Two hands on the gun", &s.xrInput.twoHanded);
-        HelpMarker("Put your other hand on the gun - cupping a pistol, or out along a rifle or shotgun - and "
-                   "squeeze its grip. Long guns then point along the line between your hands. With holsters "
-                   "on, that grip no longer readies the knife; the knife comes from its holster.");
-        ImGui::BeginDisabled(!s.xrInput.twoHanded);
+                   "left shoulder is the knife; right shoulder is d-pad up, right hip is d-pad right, left hip "
+                   "is d-pad left, and chest is d-pad down. That grip does not raise your weapon while it is drawing.");
         changed |= ImGui::SliderFloat("Support hand height", &s.xrInput.twoHandRaiseCm, -10.0f, 10.0f, "%.1f cm");
         HelpMarker("Vertical trim for where your off hand grips under a rifle, shotgun or SMG. 0 sits under the "
                    "barrel automatically; adjust if you want it slightly lower or higher.");
-        changed |= ImGui::Checkbox("Lock the gun in the hand", &s.xrInput.gunLock);
-        HelpMarker("The weapon keeps the place in your hand it already had, instead of being rebuilt every frame "
-                   "from the character's animation. This is what takes out the shake while firing and the hop on "
-                   "the way into aim. The correction is made inside the game's own code, where it cannot be "
-                   "overwritten before the frame is drawn.");
-        ImGui::BeginDisabled(!s.xrInput.gunLock);
-        changed |= ImGui::SliderFloat("Firing kick, one hand", &s.xrInput.kickOneHanded, 0.0f, 1.0f, "%.2f");
+        changed |= ImGui::SliderFloat("Firing kick, one hand", &s.xrInput.kickOneHanded, 0.0f, 2.0f, "%.2f");
         HelpMarker("How much the gun jumps in your hand when it fires, held one-handed. 1 is the game's full kick, "
                    "0 holds it dead still.");
-        changed |= ImGui::SliderFloat("Firing kick, two hands", &s.xrInput.kickTwoHanded, 0.0f, 1.0f, "%.2f");
+        changed |= ImGui::SliderFloat("Firing kick, two hands", &s.xrInput.kickTwoHanded, 0.0f, 2.0f, "%.2f");
         HelpMarker("The same with your other hand on the gun.");
-        ImGui::EndDisabled();
 #if RE5VR_DIAGNOSTICS
         changed |= ImGui::Checkbox("Freeze the body while firing (experimental)", &s.xrInput.steadyHandsFiring);
         HelpMarker("Every bone of your character is pinned to the pose it had when the burst started, except the "
@@ -2063,23 +2066,10 @@ void DrawVrTab(AllSettings& s, bool& changed)
         HelpMarker("How much the gun rolls with your support hand. Pointing the gun at your other hand cannot "
                    "roll it on its own, so without this a rifle stays flat however you turn your wrists. Works "
                    "on a cupped pistol as well, which makes lining up the sights easier.");
-        ImGui::EndDisabled();
         changed |= ImGui::Checkbox("Point at this menu with your gun hand", &s.xrInput.menuLaser);
         HelpMarker("Aim your controller at the menu and the cursor goes where you point, trigger to click and "
                    "grip for a right click. The mouse and the pad still work; whichever you used last is the "
                    "one in charge.");
-        changed |= ImGui::Checkbox("VR menu follows your head", &s.menu.vrMenuFollowsHead);
-        HelpMarker("Off (default) leaves this menu hanging still in space right where you opened it so you can "
-                   "look around freely. Turn on to lock the menu to your head.");
-        changed |= ImGui::Checkbox("Tell the game where you are looking from", &s.xrInput.cameraFollowsEye);
-        HelpMarker("The mod replaces the view the renderer draws with, but the game keeps its own camera "
-                   "and sorts see-through surfaces, measures fade distances and picks detail levels from "
-                   "that. When the two disagree - during a stomp, a punch or any action camera - "
-                   "transparencies come out in the wrong order and look like a stipple that never "
-                   "resolves.\n\n"
-                   "This moves the game's own camera to your eye as well. It needs to know where that "
-                   "camera keeps its position, which it works out by watching; the log says when it has "
-                   "settled on an answer.");
         changed |= ImGui::Checkbox("Tap your wrist for the inventory", &s.xrInput.wristInventory);
         HelpMarker("Tap the top of your other wrist with your gun hand, the way you glance at a watch, and "
                    "the inventory opens. No button, and it has to be a tap rather than your hands resting "
@@ -2139,12 +2129,43 @@ void DrawVrTab(AllSettings& s, bool& changed)
                            "0.09 suits Arms.");
             }
         }
-        changed |= ImGui::Checkbox("Reload by hand", &s.xrInput.manualReload);
+        changed |= ImGui::Checkbox("Manual Reloading Without Charging", &s.xrInput.manualReload);
         HelpMarker("Reach to your belt on your support side and squeeze the grip: the magazine drops and a "
-                   "fresh one is in your hand. Bring that hand to the weapon and it goes in, with as much as "
-                   "you are carrying. Take your hand away and it is racked. The gun is empty in between, and "
-                   "letting go before the magazine arrives puts the old one back.");
-        ImGui::BeginDisabled(!s.xrInput.manualReload);
+                   "fresh one is in your hand. Bring that hand to the weapon and press reload (A) while aiming "
+                   "to release the slide/bolt without physically grabbing and pulling the slide or charging handle.");
+        changed |= ImGui::Checkbox("Realistic Reloading", &s.xrInput.realisticReload);
+        HelpMarker("Full physical reloading: belt magazine swaps plus physically grabbing and racking slides, "
+                   "bolts, and charging handles with your support hand (ejecting live rounds and slingshotting "
+                   "or MP5-slapping locked bolts forward).");
+        if (!s.xrInput.realisticReload && ArmIk_IsSlideGripRecordArmed())
+            ArmIk_SetSlideGripRecordArmed(false);
+        if (s.xrInput.realisticReload) {
+            ImGui::Indent(16.0f);
+            bool recArmed = ArmIk_IsSlideGripRecordArmed();
+            if (ImGui::Checkbox("Record Slide Grip Pose", &recArmed))
+                ArmIk_SetSlideGripRecordArmed(recArmed);
+            HelpMarker("Check this, close the menu, hold your left hand at the exact spot and angle you want on "
+                       "the left or right side of a pistol slide (or MP5 handle), then squeeze Left Grip to lock "
+                       "that pose permanently into re5vr_slidegrips.ini. Uncheck when done.");
+            const int savedCount = ArmIk_GetRecordedSlideGripCount();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(savedCount == 0);
+            char clearLbl[48];
+            _snprintf_s(clearLbl, sizeof(clearLbl), _TRUNCATE, "Clear Saved (%d)", savedCount);
+            if (ImGui::Button(clearLbl))
+                ArmIk_ClearRecordedSlideGrips();
+            ImGui::EndDisabled();
+            if (recArmed) {
+                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.2f, 1.0f),
+                    "RECORDING: place left hand on slide/handle & squeeze Left Grip to save");
+            }
+            ImGui::Unindent(16.0f);
+        }
+        changed |= ImGui::Checkbox("Manual Pump Shotgun", &s.xrInput.manualPumpShotgun);
+        HelpMarker("Require physically pumping the forend back and forward with your support hand after every "
+                   "shot on pump shotguns (Ithaca M37 / M3), ejecting a spent shell on the rear stroke.");
+        const bool anyReloadMode = s.xrInput.manualReload || s.xrInput.realisticReload || s.xrInput.manualPumpShotgun;
+        ImGui::BeginDisabled(!anyReloadMode);
         {
             static const char* const kMagModes[] = {
                 "Arcade style - save current ammo",
@@ -2158,38 +2179,6 @@ void DrawVrTab(AllSettings& s, bool& changed)
             HelpMarker("Arcade style puts whatever was left in the magazine back into your spare "
                        "ammunition, so reloading early costs you nothing.\n\n"
                        "Realistic lets those rounds leave with the magazine, the way they would.");
-        }
-        if (ImGui::Checkbox("Magazine sounds", &s.xrInput.reloadSounds)) {
-            changed = true;
-            Sound_Forget(); // so a file swapped while the game runs is picked up
-        }
-        ImGui::BeginDisabled(!s.xrInput.reloadSounds);
-        changed |= ImGui::SliderFloat("Magazine volume", &s.xrInput.reloadSoundVolume, 0.0f, 1.0f, "%.2f");
-        HelpMarker("These play beside the game rather than through it, so RE5's own effects slider cannot "
-                   "reach them. This is theirs.");
-        ImGui::EndDisabled();
-        HelpMarker("Plays re5vr_magout.wav when the magazine drops, re5vr_magin.wav when it goes in and "
-                   "re5vr_dryfire.wav on an empty trigger, "
-                   "from the Resident Evil 5 folder next to the game. The mod ships neither: put any short "
-                   "WAV there and it is used. Nothing breaks if they are missing, those steps are just "
-                   "silent. The eject is the one worth having, since the game's own reload noise only "
-                   "plays when the magazine goes back in.");
-        {
-            int bone = -1, which = 0, outOf = 0;
-            if (ArmIk_MagazinePick(bone, which, outOf)) {
-                ImGui::Text("This weapon: part %d of %d is the magazine (bone %d)", which, outOf, bone);
-                ImGui::BeginDisabled(outOf < 2);
-                if (ImGui::Button("That was the wrong part"))
-                    ArmIk_NextMagazinePick();
-                ImGui::EndDisabled();
-                HelpMarker("If the thing that drops out of your gun is a shell or a bolt rather than the "
-                           "magazine, press this and reload again. The mod can measure what MOVES on any "
-                           "weapon, but which mover is the magazine is a guess, and no rule about grips or "
-                           "timings survives thirty different guns. You can see it; it cannot. One press "
-                           "per weapon at most, and it is remembered for good.");
-            } else {
-                ImGui::TextDisabled("This weapon has not been watched through a reload yet.");
-            }
         }
 #if RE5VR_DIAGNOSTICS
         changed |= ImGui::InputInt("Magazine bone", &s.xrInput.magazineBone);
@@ -2279,24 +2268,6 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "or nothing.");
         changed |= ImGui::SliderFloat("Poke angle", &s.xrInput.armIkPokeDeg, -180.0f, 180.0f, "%.0f deg");
 #endif
-        HelpMarker("How far back from your controller the arm aims. A controller sits in your palm, so at 0 "
-                   "the arm ends where your palm is and flexing your wrist swings the whole arm. Raise it "
-                   "until the bend happens at your wrist instead of up your forearm - about 0.09 for most "
-                   "controllers. Raising it shortens reach a little, so check Arm reach afterwards.");
-        HelpMarker("Above 1 reaches further for the same real movement. Calibrating should make 1.00 right, "
-                   "so if the arms still come up short, nudge it and tell me by how much - that is a "
-                   "measurement, not a preference.");
-        HelpMarker("Takes the forearm's direction and roll from your controller, which turns the gun over. "
-                   "Known fault: the roll sits ninety degrees out, so the controller has to be held turned "
-                   "for it to look straight. Off by default until that is fixed.");
-        ImGui::Unindent();
-        HelpMarker("Your controllers drive the character's arms: the hands go where you are holding them, "
-                   "the forearms turn as you turn your wrists, and whatever is being held comes along. Aiming "
-                   "still points the gun where you point it.");
-        HelpMarker("The gun goes where you point, up and down and left and right, instead of where the stick puts "
-                   "it. Chris turns to follow your hand. Raising the gun ties it to wherever you are pointing, so "
-                   "lower it and raise it again to recentre after you turn your chair.");
-        ImGui::EndDisabled();
     }
 
     ImGui::SeparatorText("3rd-person actions");
@@ -2408,11 +2379,13 @@ void DrawVrTab(AllSettings& s, bool& changed)
     if (ImGui::Button("Recentre lean"))
         StereoTest_RecentreLean();
     ImGui::EndDisabled();
-    changed |= ImGui::SliderFloat("Eye height##vr", &s.cam.vrEyeUp, 0.0f, 3.0f, "%.2f");
-    changed |= ImGui::SliderFloat("Eye forward##vr", &s.cam.vrEyeAhead, -1.0f, 2.0f, "%.2f");
+    if (!s.cam.vrEyeOnNeck) {
+        changed |= ImGui::SliderFloat("Eye height##vr", &s.cam.vrEyeUp, 0.0f, 3.0f, "%.2f");
+        changed |= ImGui::SliderFloat("Eye forward##vr", &s.cam.vrEyeAhead, -1.0f, 2.0f, "%.2f");
+    }
     changed |= ImGui::SliderFloat("World scale", &s.stereo.halfSeparation, 0.5f, 8.0f, "%.2f");
     HelpMarker("Eye separation in game units. Higher makes the world look smaller, lower makes it look bigger. "
-               "2.75 was measured to make Sheva, guns and doors feel life-size.");
+               "3.18 is true 1:1 scale (100 units/m: Sheva ~5'5\", Chris ~6'0\").");
     if (ResetButton("vrview")) {
         s.cam.vrEyeUp = g_defaults.cam.vrEyeUp;
         s.cam.vrEyeAhead = g_defaults.cam.vrEyeAhead;
@@ -2436,7 +2409,8 @@ void DrawVrTab(AllSettings& s, bool& changed)
         changed = true;
     }
 
-    ImGui::SeparatorText("Ammunition");
+#if RE5VR_DIAGNOSTICS
+    ImGui::SeparatorText("Ammunition (debug)");
     {
         // WHAT THE GUN IS HOLDING (2026-09-25). Manual reloading needs the
         // three numbers to be right before a gesture is worth writing, and the
@@ -2503,7 +2477,6 @@ void DrawVrTab(AllSettings& s, bool& changed)
         }
     }
 
-#if RE5VR_DIAGNOSTICS
     // A trainer in two buttons, and it calls into arm_ik.cpp helpers that are
     // themselves diagnostics only - so a release build would not link
     // (2026-09-28, found the first time one was ever built).
@@ -2632,19 +2605,19 @@ void DrawUpdateRow()
         ImGui::TextDisabled("not checked (turned off in the Menu tab)");
         break;
     case UpdateState::Checking:
-        ImGui::TextUnformatted("checking Nexus...");
+        ImGui::TextUnformatted("checking GitHub...");
         break;
     case UpdateState::UpToDate:
         ImGui::TextColored(kGood, "up to date");
         break;
     case UpdateState::Available:
-        ImGui::TextColored(kNotice, "v%s is on Nexus", u.latest.c_str());
+        ImGui::TextColored(kNotice, "v%s is on GitHub", u.latest.c_str());
         ImGui::SameLine();
-        if (ImGui::SmallButton("Open Nexus page##status"))
-            UpdateCheck_OpenNexusPage();
+        if (ImGui::SmallButton("Open GitHub Releases##status"))
+            UpdateCheck_OpenReleasesPage();
         break;
     case UpdateState::Failed:
-        ImGui::TextDisabled("couldn't reach Nexus");
+        ImGui::TextDisabled("couldn't reach GitHub");
         break;
     }
 }
@@ -2657,8 +2630,8 @@ void DrawUpdateBanner()
         return;
     ImGui::TextColored(kNotice, "Update available: v%s (you have v%s)", u.latest.c_str(), RE5VR_VERSION);
     ImGui::SameLine();
-    if (ImGui::SmallButton("Open Nexus page##banner"))
-        UpdateCheck_OpenNexusPage();
+    if (ImGui::SmallButton("Open GitHub Releases##banner"))
+        UpdateCheck_OpenReleasesPage();
 }
 
 void DrawStatusTab()
@@ -2813,15 +2786,15 @@ void DrawMenuTab(AllSettings& s, bool& changed, bool& resetAll)
     changed |= ImGui::SliderFloat("Text size", &s.menu.uiScale, 0.50f, 2.0f, "%.2fx");
     changed |= ImGui::Checkbox("Open with a click of both sticks", &s.menu.padChord);
     changed |= ImGui::Checkbox("Show the menu hint at startup", &s.menu.startupHint);
-    if (ImGui::Checkbox("Check Nexus for updates at startup", &s.menu.checkForUpdates)) {
+    if (ImGui::Checkbox("Check GitHub for updates at startup", &s.menu.checkForUpdates)) {
         changed = true;
         if (s.menu.checkForUpdates)
             UpdateCheck_Start();
         else
             UpdateCheck_SetOff();
     }
-    HelpMarker("Asks nexusmods.com for this mod's latest version number once per launch. Nothing about you or your "
-               "game is sent. The answer shows at the top of this menu and in the Status tab.");
+    HelpMarker("Asks GitHub Releases (github.com/Kentypoo/Resident-Evil-5-VR-) for the latest release tag once per "
+               "launch. Nothing about you or your game is sent. The answer shows at the top of this menu and in the Status tab.");
     if (s.menu.checkForUpdates) {
         ImGui::SameLine();
         if (ImGui::SmallButton("Check now"))
@@ -2851,26 +2824,6 @@ void DrawMenuTab(AllSettings& s, bool& changed, bool& resetAll)
             ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
-}
-
-// One path for this now: the button and the stick gesture both start the same
-// countdown, and the menu gets out of the way so the figure is visible.
-void DrawArmCalibration()
-{
-    ImGui::TextDisabled("Hands are auto-aligned 1:1 to VR controllers by default (zero calibration needed).");
-    if (ImGui::Button("Calibrate Full Body Trackers (T-pose)")) {
-        StartTPoseCalibration();
-        OpenMenu(false);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Reset to Default 1:1 Hands")) {
-        ArmIk_ResetCalibration();
-    }
-    ImGui::SameLine();
-    ImGui::TextDisabled(ArmIk_IsCalibrated() ? "(custom calibrated)" : "(1:1 auto-aligned)");
-    HelpMarker("Default mode automatically aligns wrists 1:1 to VR controllers without calibration. "
-               "Calibration is ONLY intended for full-body tracking setups. If you ever calibrated accidentally, "
-               "click 'Reset to Default 1:1 Hands' to return to neutral.");
 }
 
 #if RE5VR_DIAGNOSTICS
@@ -3511,9 +3464,9 @@ void DrawUpdateNotice(const Layout& L, float alpha, const std::string& latest)
     ImGui::Begin("##update", nullptr,
         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
             ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
-    ImGui::TextColored(kNotice, "TrueFP/VR update available: v%s (you have v%s)", latest.c_str(), RE5VR_VERSION);
-    ImGui::TextDisabled(g_prefs.padChord ? "Open the menu (Insert or click both sticks) for the Nexus link"
-                                         : "Open the menu (Insert) for the Nexus link");
+    ImGui::TextColored(kNotice, "RE5 VR update available: v%s (you have v%s)", latest.c_str(), RE5VR_VERSION);
+    ImGui::TextDisabled(g_prefs.padChord ? "Open the menu (Insert or click both sticks) for the GitHub link"
+                                         : "Open the menu (Insert) for the GitHub link");
     ImGui::End();
     ImGui::PopStyleVar();
 }
@@ -3649,6 +3602,23 @@ void Menu_OnPresent(IDirect3DDevice9* device)
             }
             Log_Printf("Menu: starting VR automatically (StartInVR=1)");
             VRBridge_RequestXrMode(true);
+        }
+    }
+
+    // One-time automatic Quest Touch default: set D-pad to "Hold left trigger, left stick"
+    // unless the user already chose a different custom D-pad mode.
+    if (XrInput_IsQuestTouchActive()) {
+        XrInputSettings xs = XrInput_GetSettings();
+        if (!xs.questDpadDefaultApplied) {
+            AllSettings s = CaptureSettings();
+            s.xrInput.questDpadDefaultApplied = true;
+            if (s.xrInput.dpadMethod == static_cast<int>(XrDpadMethod::LeftTrigger)) {
+                s.xrInput.dpadMethod = static_cast<int>(XrDpadMethod::LeftTriggerLeftStick);
+                Log_Printf("Menu: Quest Touch detected - defaulting D-pad to 'Hold left trigger, left stick'");
+            }
+            ApplySettings(s);
+            g_lastChangeMs = nowMs;
+            g_dirty = true;
         }
     }
 
@@ -3798,7 +3768,7 @@ void Menu_OnPresent(IDirect3DDevice9* device)
     constexpr float kHintSec = 10.0f;
     const bool showHint = g_prefs.startupHint && hintAgeSec < kHintSec && !g_open;
 
-    // Update notice: once per launch, when the Nexus check finds a newer
+    // Update notice: once per launch, when the GitHub check finds a newer
     // version. Same rule as the hint for when its clock starts. Opening the
     // menu ends it; the menu shows the same news with the link.
     const UpdateStatus update = UpdateCheck_GetStatus();
@@ -3808,7 +3778,7 @@ void Menu_OnPresent(IDirect3DDevice9* device)
     if (!s_noticeStartMs && !s_noticeDone && update.state == UpdateState::Available && deltaSec < 0.1f &&
         GameIsForeground()) {
         s_noticeStartMs = nowMs;
-        Log_Printf("Menu: showing the update notice (Nexus has v%s)", update.latest.c_str());
+        Log_Printf("Menu: showing the update notice (GitHub has v%s)", update.latest.c_str());
     }
     const float noticeAgeSec = s_noticeStartMs ? (nowMs - s_noticeStartMs) / 1000.0f : 0.0f;
     if (s_noticeStartMs && !s_noticeDone && (g_open || noticeAgeSec >= kNoticeSec))
@@ -3895,6 +3865,8 @@ void Menu_OnPresent(IDirect3DDevice9* device)
     // getting ready, not reading a menu.
     if (showCostume)
         DrawCostumeNotice(L, (std::min)(1.0f, (kCostumeSec - costumeAgeSec) / 1.5f));
+    if (!g_open && ArmIk_IsFbtCalibrating())
+        DrawFbtCalibrationOverlay();
     // Over everything, menu open or not.
     if (g_calFiresAtMs) {
         const ULONGLONG nowCal = GetTickCount64();

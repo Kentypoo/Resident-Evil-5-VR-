@@ -23,6 +23,12 @@
 // on the disk twice for the same name.
 void Sound_Play(const char* name);
 
+// Plays Capcom's weapon-specific slide pull (release=false) or slide release
+// (release=true) sound decoded from nativePC_MT\sound\se\wp\se_wpXX.spc,
+// falling back to re5vr_slideback.wav / re5vr_sliderelease.wav if present
+// or se_wp10.spc when the weapon has no dedicated slide bank.
+void Sound_PlayWeaponSlide(int weaponId, bool release);
+
 // Forgets what it has loaded, so a file replaced while the game is running is
 // picked up. Called when the menu's sound setting is switched on.
 void Sound_Forget();

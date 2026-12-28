@@ -31,12 +31,48 @@
 std::atomic<bool> g_recenterRoomscale{ false };
 std::atomic<bool> g_recenterHeading{ false };
 std::atomic<bool> g_resetStandingRig{ false };
+std::atomic<bool> g_mirrorResetAnchor{ true };
+std::atomic<uintptr_t> g_mirrorPalRingLo{ 0 };
+std::atomic<uintptr_t> g_mirrorPalRingHi{ 0 };
+std::atomic<const bool*> g_mirrorPalFlags{ nullptr };
+std::atomic<size_t> g_mirrorPalSlotBytes{ 0 };
+thread_local bool t_lastBonePaletteMirror = false;
 
 void CameraRigHook_RecenterRoomscale()
 {
     g_recenterRoomscale.store(true, std::memory_order_release);
     g_recenterHeading.store(true, std::memory_order_release);
     g_resetStandingRig.store(true, std::memory_order_release);
+}
+
+void CameraRigHook_ResetIkMirrorAnchor()
+{
+    g_mirrorResetAnchor.store(true, std::memory_order_release);
+}
+
+bool CameraRigHook_IsMirrorPalettePtr(const void* ptr)
+{
+    const uintptr_t lo = g_mirrorPalRingLo.load(std::memory_order_acquire);
+    const uintptr_t hi = g_mirrorPalRingHi.load(std::memory_order_acquire);
+    const bool* flags = g_mirrorPalFlags.load(std::memory_order_acquire);
+    const size_t slotBytes = g_mirrorPalSlotBytes.load(std::memory_order_acquire);
+    if (!lo || !hi || !flags || !slotBytes || !ptr)
+        return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    if (addr < lo || addr >= hi)
+        return false;
+    const size_t slot = (addr - lo) / slotBytes;
+    return flags[slot];
+}
+
+void CameraRigHook_SetLastBonePaletteMirror(bool isMirror)
+{
+    t_lastBonePaletteMirror = isMirror;
+}
+
+bool CameraRigHook_IsLastBonePaletteMirror()
+{
+    return t_lastBonePaletteMirror;
 }
 
 extern "C" volatile uintptr_t g_poseFastLo0 = 0;
@@ -284,6 +320,7 @@ void KeepTheRigCollapsed()
     const unsigned char* playerCtrl = static_cast<const unsigned char*>(CameraRigHook_GetPlayerController());
     if (!g_enabled || !playerCtrl
         || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        || CameraRigHook_IsInVehicleTurret()
         || CameraRigHook_IsDeathSequenceActive()
         || StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying())
         return;
@@ -1008,6 +1045,7 @@ bool IsVrThirdPersonCameraOffsetActive()
 }
 std::atomic<bool> g_tpHeadAimingNow{ false };
 std::atomic<bool> g_scopedSniperAiming{ false };
+std::atomic<bool> g_inVehicleTurret{ false };
 std::atomic<float> g_tpHeadAimPitchVal{ 0.0f };
 std::atomic<unsigned long long> g_tpHeadAimPitchMs{ 0 };
 
@@ -2019,7 +2057,6 @@ bool IsPickupActionName(const char* actName)
     return std::strstr(actName, "item_get") != nullptr
         || std::strstr(actName, "item_put") != nullptr
         || std::strstr(actName, "item_dump") != nullptr
-        || std::strstr(actName, "item_use") != nullptr
         || std::strstr(actName, "item_load") != nullptr
         || std::strstr(actName, "item_hand_partner") != nullptr
         || std::strstr(actName, "coop_item_") != nullptr;
@@ -2055,17 +2092,26 @@ bool IsDoorOrChestActionName(const char* actName)
         return false;
     if (ContainsCaseInsensitive(actName, "coop"))
         return false;
-    return ContainsCaseInsensitive(actName, "door_")
+    return ContainsCaseInsensitive(actName, "door")
         || ContainsCaseInsensitive(actName, "open_")
         || ContainsCaseInsensitive(actName, "chest")
         || ContainsCaseInsensitive(actName, "itembox")
         || ContainsCaseInsensitive(actName, "box_open")
+        || ContainsCaseInsensitive(actName, "box_")
+        || ContainsCaseInsensitive(actName, "key")
+        || ContainsCaseInsensitive(actName, "unlock")
+        || ContainsCaseInsensitive(actName, "lock_")
+        || ContainsCaseInsensitive(actName, "shutter")
+        || ContainsCaseInsensitive(actName, "gate_")
         || ContainsCaseInsensitive(actName, "treasure")
         || ContainsCaseInsensitive(actName, "tresure")
         || ContainsCaseInsensitive(actName, "locker")
         || ContainsCaseInsensitive(actName, "drawer")
         || StartsWithCaseInsensitive(actName, "cOmDoor")
         || StartsWithCaseInsensitive(actName, "cOmBox")
+        || StartsWithCaseInsensitive(actName, "cOmItemBox")
+        || StartsWithCaseInsensitive(actName, "cOmKey")
+        || StartsWithCaseInsensitive(actName, "cOmLock")
         || StartsWithCaseInsensitive(actName, "cOmShutter")
         || StartsWithCaseInsensitive(actName, "cOmGate")
         || StartsWithCaseInsensitive(actName, "cOmChest");
@@ -2079,12 +2125,28 @@ bool IsPartnerHealOrSprayActionName(const char* actName)
         || ContainsCaseInsensitive(actName, "herb")
         || ContainsCaseInsensitive(actName, "first_aid")
         || ContainsCaseInsensitive(actName, "firstaid")
+        || ContainsCaseInsensitive(actName, "item_use")
+        || ContainsCaseInsensitive(actName, "use_item")
+        || ContainsCaseInsensitive(actName, "use_herb")
+        || ContainsCaseInsensitive(actName, "use_spray")
+        || ContainsCaseInsensitive(actName, "recovery")
+        || ContainsCaseInsensitive(actName, "revive_")
+        || ContainsCaseInsensitive(actName, "rescue_")
+        || ContainsCaseInsensitive(actName, "help_partner")
+        || ContainsCaseInsensitive(actName, "partner_help")
+        || ContainsCaseInsensitive(actName, "partner_aid")
+        || ContainsCaseInsensitive(actName, "partner_heal")
+        || ContainsCaseInsensitive(actName, "partner_rescue")
+        || ContainsCaseInsensitive(actName, "partner_revive")
         || ContainsCaseInsensitive(actName, "coop_treat")
         || ContainsCaseInsensitive(actName, "coop_heal")
         || ContainsCaseInsensitive(actName, "coop_cure")
         || ContainsCaseInsensitive(actName, "coop_aid")
         || ContainsCaseInsensitive(actName, "coop_spray")
         || ContainsCaseInsensitive(actName, "coop_herb")
+        || ContainsCaseInsensitive(actName, "coop_rescue")
+        || ContainsCaseInsensitive(actName, "coop_revive")
+        || ContainsCaseInsensitive(actName, "coop_help")
         || ContainsCaseInsensitive(actName, "heal_")
         || ContainsCaseInsensitive(actName, "cure_")
         || ContainsCaseInsensitive(actName, "treat_");
@@ -2178,6 +2240,24 @@ bool IsActionSequenceName(const char* actName)
         || ContainsCaseInsensitive(actName, "qte")
         || ContainsCaseInsensitive(actName, "evact")
         || ContainsCaseInsensitive(actName, "plevent");
+}
+
+bool IsVehicleTurretActionName(const char* actName)
+{
+    if (!actName || !actName[0])
+        return false;
+    return ContainsCaseInsensitive(actName, "gunemp_")
+        || ContainsCaseInsensitive(actName, "jeep")
+        || ContainsCaseInsensitive(actName, "humvee")
+        || ContainsCaseInsensitive(actName, "turret")
+        || ContainsCaseInsensitive(actName, "vehicle")
+        || ContainsCaseInsensitive(actName, "gatling")
+        || ContainsCaseInsensitive(actName, "truck")
+        || ContainsCaseInsensitive(actName, "car_")
+        || ContainsCaseInsensitive(actName, "pl_act_car")
+        || ContainsCaseInsensitive(actName, "s203")
+        || ContainsCaseInsensitive(actName, "s107")
+        || ContainsCaseInsensitive(actName, "mounted");
 }
 
 bool IsTraversalOrScriptedActionName(const char* actName)
@@ -2289,6 +2369,37 @@ bool ReadPlayerActionVtable(const unsigned char* character, uintptr_t* outVt)
     }
 }
 
+void SuppressFirstPersonIdleRelax(unsigned char* character)
+{
+    if (!g_enabled || !g_vrActive.load(std::memory_order_relaxed) || !character)
+        return;
+    unsigned char* curAct = nullptr;
+    if (!TryRead(&curAct, character + 0x10f8, sizeof(curAct))
+        || reinterpret_cast<uintptr_t>(curAct) < 0x10000)
+        return;
+    uintptr_t vt = 0;
+    if (!TryRead(&vt, curAct, sizeof(vt)) || !vt)
+        return;
+
+    static std::atomic<uintptr_t> s_waitActionVt{ 0 };
+    thread_local uintptr_t tl_checkedVt = 0;
+    if (s_waitActionVt.load(std::memory_order_relaxed) == 0 && vt != tl_checkedVt) {
+        tl_checkedVt = vt;
+        char actName[96] = {};
+        if (ReadPlayerActionName(character, actName, sizeof(actName))
+            && std::strcmp(actName, "cPlAction_pl_act_wait") == 0) {
+            s_waitActionVt.store(vt, std::memory_order_relaxed);
+        }
+    }
+    const uintptr_t waitVt = s_waitActionVt.load(std::memory_order_relaxed);
+    if (waitVt != 0 && vt == waitVt) {
+        const uint8_t zeroAllow = 0;
+        const float zeroTimer = 0.0f;
+        TryWrite(curAct + 0x24, &zeroAllow, sizeof(zeroAllow));
+        TryWrite(curAct + 0x1c, &zeroTimer, sizeof(zeroTimer));
+    }
+}
+
 ActionClassFlags GetPlayerActionFlags(const unsigned char* character)
 {
     uintptr_t vt = 0;
@@ -2358,8 +2469,12 @@ bool IsPlayerAttackedImpl(const unsigned char* character)
     const bool partnerHeal1p = af.valid && af.partnerHeal;
     const bool partnerItem1p = af.valid && af.partnerItem;
     const bool pickup1p = af.valid && af.pickup && !g_tpPickups.load(std::memory_order_relaxed);
-    const bool scriptedAction = !gunMelee1p && !partnerHeal1p && !partnerItem1p && !pickup1p
-        && (actionCamFlag != 0 && CameraRigHook_InScriptedCamera());
+    const bool doorOrChest1p = af.valid && af.doorOrChest && !g_tpDoorsAndChests.load(std::memory_order_relaxed);
+    char atkActName[96] = {};
+    ReadPlayerActionName(character, atkActName, sizeof(atkActName));
+    const bool isVehicleActAtk = IsVehicleTurretActionName(atkActName);
+    const bool scriptedAction = !gunMelee1p && !partnerHeal1p && !partnerItem1p && !pickup1p && !doorOrChest1p
+        && !normalAction && !isVehicleActAtk && (actionCamFlag != 0 && CameraRigHook_InScriptedCamera());
     const bool attackedNow = actionAttacked || hpCritical || scriptedAction;
 
     AcquireSRWLockExclusive(&s_attackLock);
@@ -2452,21 +2567,28 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         return;
     }
 
+    const bool fbtActive = ArmIk_IsFbtActive();
     const float duckDropNow = ArmIk_GetCurrentDuckDrop();
+    const float bodyLiftNow = ArmIk_GetCurrentBodyHeightLift();
     if (duckDropNow > 0.05f)
         s_lastDuckMs = now;
-    pivotWorld[1] += duckDropNow;
+    if (!fbtActive)
+        pivotWorld[1] += duckDropNow - bodyLiftNow;
 
-    if (controller != g_lastRigController || g_resetStandingRig.exchange(false, std::memory_order_acquire)) {
-        g_lastRigController = controller;
-        g_haveStandingRig = false;
+    const bool ctrlChanged = (controller != g_lastRigController);
+    const bool resetReq = g_resetStandingRig.exchange(false, std::memory_order_acquire);
+    if (ctrlChanged || resetReq) {
+        if (ctrlChanged)
+            g_lastRigController = controller;
+        if (ctrlChanged || !fbtActive || !g_haveStandingRig)
+            g_haveStandingRig = false;
         g_lastWeaponOrAimNeckMs = 0;
         s_lastLowOrAttackedMs = 0;
         s_lastDuckMs = 0;
         s_stillWaitSinceMs = 0;
     }
 
-    const bool isAiming = CameraRigHook_IsPlayerAiming(controller);
+    const bool isAiming = CameraRigHook_IsPlayerAiming(controller) || XrInput_IsAimHeld();
     char actName[96] = {};
     const bool haveActName = character
         && ReadPlayerActionName(character, actName, sizeof(actName));
@@ -2508,6 +2630,14 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         g_haveStandingRig = false;
 
     if (!g_haveStandingRig) {
+        if (fbtActive) {
+            const float fallbackY = (g_standingRigNeck[1] >= 125.0f && g_standingRigNeck[1] <= 178.0f)
+                ? g_standingRigNeck[1]
+                : 155.0f;
+            rigNow[1] = fallbackY;
+            RigToWorld(controller, kOffNormalTransform, rigNow, pivotWorld);
+            return;
+        }
         if (settledUpright) {
             std::memcpy(g_standingRigNeck, rigNow, sizeof(g_standingRigNeck));
             g_haveStandingRig = true;
@@ -2536,7 +2666,7 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         } else {
             s_stillWaitSinceMs = 0;
         }
-        if (settledUpright) {
+        if (settledUpright && !fbtActive) {
             if (stillWait && s_stillWaitSinceMs != 0 && (now - s_stillWaitSinceMs) >= 350ull
                 && std::fabs(rigNow[1] - g_standingRigNeck[1]) > 2.0f) {
                 g_standingRigNeck[1] += (rigNow[1] - g_standingRigNeck[1]) * 0.10f;
@@ -2776,7 +2906,9 @@ bool LastCameraPosition(float out[3])
     if (ConstantProbe_GetCachedCameraMatrix(m)) {
         const float sx = Length3(&m[0]), sy = Length3(&m[4]), sf = Length3(&m[8]);
         const bool identityish = std::fabs(sx - 1.0f) < 0.01f && std::fabs(sy - 1.0f) < 0.01f;
-        if (sx > 0.05f && sy > 0.05f && sf > 0.9f && sf < 1.1f && !identityish) {
+        // Reject upside-down / planar reflection matrices (e.g. floor puddles) so they
+        // never poison g_camRight / g_camForward.
+        if (sx > 0.05f && sy > 0.05f && sf > 0.9f && sf < 1.1f && !identityish && (m[5] / sy) > 0.15f) {
             const float rhs0 = -m[3] / sx, rhs1 = -m[7] / sy, rhs2 = -m[15];
             for (int i = 0; i < 3; ++i) {
                 s_pos[i] = (m[i] / sx) * rhs0 + (m[4 + i] / sy) * rhs1 + m[8 + i] * rhs2;
@@ -2825,7 +2957,7 @@ constexpr DWORD kRvaBindBonePalette = 0x02C3E0;
 constexpr DWORD kRvaBuildCpuMorphVB = 0x199940;
 constexpr uintptr_t kOffSRenderCurPalSlot = 0xE342E0;
 constexpr uintptr_t kOffSRenderPrevPalSlot = 0xE3430C;
-constexpr int kPalRingSlots = 256;
+constexpr int kPalRingSlots = 1024;
 constexpr int kMaxPalBones = 32;
 constexpr int kPalFloatsPerBone = 12;
 
@@ -2846,6 +2978,7 @@ bool g_morphHooked = false;
 std::atomic<bool> g_hooksOk{ false };
 std::atomic<bool> g_hideActive{ false };
 std::atomic<void*> g_hideModel{ nullptr };
+std::atomic<void*> g_cpuMorphDirtyModel{ nullptr };
 std::atomic<int> g_headIdx{ -1 };
 uintptr_t g_exeBase = 0;
 
@@ -2868,6 +3001,21 @@ struct DrawHideCtx {
     unsigned char headMask[256];
 };
 thread_local DrawHideCtx t_ctx = {};
+
+struct MirrorDrawCtx {
+    bool active;
+    float pivot[3];
+    float normal[2]; // unit horizontal plane normal (nx, nz)
+    float planeD;    // dot(normal, pivot.xz)
+    uint32_t numEnv;
+    uint32_t handles[64];
+};
+thread_local MirrorDrawCtx t_mirrorCtx = {};
+bool g_haveMirrorAnchor = false;
+float g_mirrorPivot[3] = {};
+float g_mirrorNormal[2] = { 0.0f, -1.0f };
+float g_mirrorPlaneD = 0.0f;
+bool g_palIsMirror[kPalRingSlots] = {};
 
 bool IsReady()
 {
@@ -2933,7 +3081,12 @@ void SetHidden(unsigned char* character, unsigned char* joints, int jointCount, 
 
     g_headIdx.store(headIdx, std::memory_order_relaxed);
     g_hideModel.store(character, std::memory_order_release);
-    g_hideActive.store(true, std::memory_order_release);
+    const bool prevActive = g_hideActive.exchange(true, std::memory_order_release);
+    if (!prevActive) {
+        Log_Printf("HeadShadow: hiding head (char=%p headIdx=%d joints=%d inCutscene=%d)",
+            character, headIdx, jointCount,
+            (StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying()) ? 1 : 0);
+    }
 }
 
 bool TrySetupDrawHideCtx(void* model, void* renderCtx, DrawHideCtx& ctx)
@@ -2983,11 +3136,115 @@ bool TrySetupDrawHideCtx(void* model, void* renderCtx, DrawHideCtx& ctx)
     }
 }
 
+void MaybeRebuildDirtyCpuMorph(void* self)
+{
+    if (!self || !g_origBuildCpuMorphVB)
+        return;
+    if (self != g_cpuMorphDirtyModel.load(std::memory_order_acquire))
+        return;
+    void* expected = self;
+    if (g_cpuMorphDirtyModel.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+        g_origBuildCpuMorphVB(self);
+        static unsigned long long s_lastRebuildLogMs = 0;
+        const unsigned long long now = GetTickCount64();
+        if (now - s_lastRebuildLogMs >= 2000) {
+            s_lastRebuildLogMs = now;
+            Log_Printf("HeadShadow: rebuilt CPU morph VB on head restore (model=%p)", self);
+        }
+    }
+}
+
+bool TryUpdateMirrorPivot(void* model, float outPivot[3], float outNormal[2], float* outPlaneD)
+{
+    if (!model)
+        return false;
+    const unsigned char* m = static_cast<const unsigned char*>(model);
+    float charPos[4] = {};
+    if (!TryRead(charPos, m + kOffBodyTransform[0] + 0x30, sizeof(charPos)))
+        return false;
+    if (!std::isfinite(charPos[0]) || !std::isfinite(charPos[1]) || !std::isfinite(charPos[2]))
+        return false;
+
+    const bool needReset = g_mirrorResetAnchor.exchange(false, std::memory_order_acq_rel) || !g_haveMirrorAnchor;
+    if (!needReset) {
+        const float dx = charPos[0] - g_mirrorPivot[0];
+        const float dz = charPos[2] - g_mirrorPivot[2];
+        if (dx * dx + dz * dz <= 600.0f * 600.0f) {
+            std::memcpy(outPivot, g_mirrorPivot, sizeof(g_mirrorPivot));
+            std::memcpy(outNormal, g_mirrorNormal, sizeof(g_mirrorNormal));
+            *outPlaneD = g_mirrorPlaneD;
+            return true;
+        }
+    }
+
+    float fwdX = 0.0f, fwdZ = 1.0f;
+    float row2[4] = {};
+    if (TryRead(row2, m + kOffBodyTransform[0] + 0x20, sizeof(row2))) {
+        const float fl = std::sqrt(row2[0] * row2[0] + row2[2] * row2[2]);
+        if (fl > 1e-3f) {
+            fwdX = row2[0] / fl;
+            fwdZ = row2[2] / fl;
+        }
+    }
+    // Vertical optical mirror plane 46 cm (~1.5 ft) in front of Chris so his true
+    // reflected image stands ~92 cm (~3 ft) ahead: left hand stays on your left
+    // side (mirror Chris's right hand). Cull mode is flipped CW<->CCW per draw.
+    g_mirrorPivot[0] = charPos[0] + fwdX * 46.0f;
+    g_mirrorPivot[1] = charPos[1];
+    g_mirrorPivot[2] = charPos[2] + fwdZ * 46.0f;
+    g_mirrorNormal[0] = -fwdX;
+    g_mirrorNormal[1] = -fwdZ;
+    g_mirrorPlaneD = g_mirrorNormal[0] * g_mirrorPivot[0] + g_mirrorNormal[1] * g_mirrorPivot[2];
+    g_haveMirrorAnchor = true;
+    std::memcpy(outPivot, g_mirrorPivot, sizeof(g_mirrorPivot));
+    std::memcpy(outNormal, g_mirrorNormal, sizeof(g_mirrorNormal));
+    *outPlaneD = g_mirrorPlaneD;
+    return true;
+}
+
+bool TrySetupMirrorCtx(void* model, void* renderCtx, MirrorDrawCtx& mctx)
+{
+    mctx = {};
+    if (!ArmIk_IsIkMirrorEnabled() || !model || !renderCtx)
+        return false;
+    __try {
+        const unsigned char* rc = static_cast<const unsigned char*>(renderCtx);
+        const unsigned char* rv = *reinterpret_cast<const unsigned char* const*>(rc + 8);
+        if (!rv)
+            return false;
+        const uint32_t viewType = *reinterpret_cast<const uint32_t*>(rv + 0x1FC) & 0xFFu;
+        if (viewType != 0x01u && viewType != 0x04u)
+            return false;
+        if (!TryUpdateMirrorPivot(model, mctx.pivot, mctx.normal, &mctx.planeD))
+            return false;
+        const unsigned char* m = static_cast<const unsigned char*>(model);
+        uint32_t numEnv = *reinterpret_cast<const uint32_t*>(m + 0x294);
+        if (numEnv == 0)
+            return false;
+        if (numEnv > 64u)
+            numEnv = 64u;
+        mctx.numEnv = numEnv;
+        const uint32_t* handles = reinterpret_cast<const uint32_t*>(m + 0x194);
+        for (uint32_t i = 0; i < numEnv; ++i)
+            mctx.handles[i] = handles[i];
+        mctx.active = true;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 void __fastcall DrawModelHook(void* self, void* edxUnused, void* renderCtx)
 {
+    const bool mirrorOn = ArmIk_IsIkMirrorEnabled();
+    if (mirrorOn && self == g_hideModel.load(std::memory_order_relaxed))
+        MaybeRebuildDirtyCpuMorph(self);
+
     if (!g_hideActive.load(std::memory_order_acquire)
         || self != g_hideModel.load(std::memory_order_relaxed)
         || !g_origModelDraw) {
+        if (!g_hideActive.load(std::memory_order_acquire))
+            MaybeRebuildDirtyCpuMorph(self);
         if (g_origModelDraw)
             g_origModelDraw(self, edxUnused, renderCtx);
         return;
@@ -3008,13 +3265,37 @@ void __fastcall DrawModelHook(void* self, void* edxUnused, void* renderCtx)
     g_origModelDraw(self, edxUnused, renderCtx);
     InterlockedDecrement(&g_headShadowInDraw);
     t_ctx.active = prevActive;
+
+    static thread_local bool s_inMirrorModel = false;
+    if (mirrorOn && !s_inMirrorModel) {
+        MirrorDrawCtx mctx = {};
+        if (TrySetupMirrorCtx(self, renderCtx, mctx)) {
+            const MirrorDrawCtx prevMirror = t_mirrorCtx;
+            const bool savedHide = t_ctx.active;
+            t_ctx.active = false;
+            t_mirrorCtx = mctx;
+            s_inMirrorModel = true;
+            InterlockedIncrement(&g_headShadowInDraw);
+            g_origModelDraw(self, edxUnused, renderCtx);
+            InterlockedDecrement(&g_headShadowInDraw);
+            s_inMirrorModel = false;
+            t_mirrorCtx = prevMirror;
+            t_ctx.active = savedHide;
+        }
+    }
 }
 
 bool __fastcall DrawBioModelHook(void* self, void* edxUnused, void* renderCtx, void* drawParams)
 {
+    const bool mirrorOn = ArmIk_IsIkMirrorEnabled();
+    if (mirrorOn && self == g_hideModel.load(std::memory_order_relaxed))
+        MaybeRebuildDirtyCpuMorph(self);
+
     if (!g_hideActive.load(std::memory_order_acquire)
         || self != g_hideModel.load(std::memory_order_relaxed)
         || !g_origBioModelDraw) {
+        if (!g_hideActive.load(std::memory_order_acquire))
+            MaybeRebuildDirtyCpuMorph(self);
         return g_origBioModelDraw ? g_origBioModelDraw(self, edxUnused, renderCtx, drawParams) : false;
     }
 
@@ -3031,6 +3312,24 @@ bool __fastcall DrawBioModelHook(void* self, void* edxUnused, void* renderCtx, v
     const bool res = g_origBioModelDraw(self, edxUnused, renderCtx, drawParams);
     InterlockedDecrement(&g_headShadowInDraw);
     t_ctx.active = prevActive;
+
+    static thread_local bool s_inMirrorBio = false;
+    if (mirrorOn && !s_inMirrorBio) {
+        MirrorDrawCtx mctx = {};
+        if (TrySetupMirrorCtx(self, renderCtx, mctx)) {
+            const MirrorDrawCtx prevMirror = t_mirrorCtx;
+            const bool savedHide = t_ctx.active;
+            t_ctx.active = false;
+            t_mirrorCtx = mctx;
+            s_inMirrorBio = true;
+            InterlockedIncrement(&g_headShadowInDraw);
+            g_origBioModelDraw(self, edxUnused, renderCtx, drawParams);
+            InterlockedDecrement(&g_headShadowInDraw);
+            s_inMirrorBio = false;
+            t_mirrorCtx = prevMirror;
+            t_ctx.active = savedHide;
+        }
+    }
     return res;
 }
 
@@ -3067,6 +3366,76 @@ void __stdcall DeferredAlphaDrawHook(void* drawCmd, void* renderCtx)
     g_origDeferredAlphaDraw(drawCmd, renderCtx);
     InterlockedDecrement(&g_headShadowInDraw);
     t_ctx.active = prevActive;
+
+    static thread_local bool s_inMirrorAlpha = false;
+    if (ArmIk_IsIkMirrorEnabled() && !s_inMirrorAlpha) {
+        MirrorDrawCtx mctx = {};
+        if (TrySetupMirrorCtx(model, renderCtx, mctx)) {
+            const MirrorDrawCtx prevMirror = t_mirrorCtx;
+            const bool savedHide = t_ctx.active;
+            t_ctx.active = false;
+            t_mirrorCtx = mctx;
+            s_inMirrorAlpha = true;
+            InterlockedIncrement(&g_headShadowInDraw);
+            g_origDeferredAlphaDraw(drawCmd, renderCtx);
+            InterlockedDecrement(&g_headShadowInDraw);
+            s_inMirrorAlpha = false;
+            t_mirrorCtx = prevMirror;
+            t_ctx.active = savedHide;
+        }
+    }
+}
+
+void TransformPaletteMirrorSafe(uint32_t* cmd, const MirrorDrawCtx& mctx)
+{
+    __try {
+        if (!cmd)
+            return;
+        const uint32_t regCount = cmd[0];
+        const float* src = reinterpret_cast<const float*>(cmd[1]);
+        if (!src || regCount < 3u)
+            return;
+        uint32_t copyFloats = regCount * 4u;
+        if (copyFloats > kMaxPalBones * kPalFloatsPerBone)
+            copyFloats = kMaxPalBones * kPalFloatsPerBone;
+        const LONG rawIdx = InterlockedIncrement(&g_palRingCursor) - 1;
+        const int slot = static_cast<int>(static_cast<unsigned long>(rawIdx) % kPalRingSlots);
+        float* dst = g_palRing[slot];
+        std::memcpy(dst, src, copyFloats * sizeof(float));
+
+        const uint32_t cmdBones = copyFloats / kPalFloatsPerBone;
+        const float nx = mctx.normal[0];
+        const float nz = mctx.normal[1];
+        const float r00 = 1.0f - 2.0f * nx * nx;
+        const float r02 = -2.0f * nx * nz;
+        const float r22 = 1.0f - 2.0f * nz * nz;
+        const float tx = 2.0f * mctx.planeD * nx;
+        const float tz = 2.0f * mctx.planeD * nz;
+        for (uint32_t k = 0; k < cmdBones; ++k) {
+            float* m = dst + k * kPalFloatsPerBone;
+            // True optical Householder reflection across vertical plane (pivot, normal):
+            // det = -1 so left hand stays on your left side (his right hand raises).
+            for (int c = 0; c < 3; ++c) {
+                const float x0 = m[c];
+                const float z0 = m[8 + c];
+                m[c] = r00 * x0 + r02 * z0;
+                m[8 + c] = r02 * x0 + r22 * z0;
+            }
+            const float xt = m[3];
+            const float zt = m[11];
+            m[3] = r00 * xt + r02 * zt + tx;
+            m[11] = r02 * xt + r22 * zt + tz;
+        }
+        g_palIsMirror[slot] = true;
+        if (!g_mirrorPalRingLo.load(std::memory_order_relaxed)) {
+            g_mirrorPalSlotBytes.store(sizeof(g_palRing[0]), std::memory_order_release);
+            g_mirrorPalFlags.store(g_palIsMirror, std::memory_order_release);
+            g_mirrorPalRingLo.store(reinterpret_cast<uintptr_t>(g_palRing), std::memory_order_release);
+            g_mirrorPalRingHi.store(reinterpret_cast<uintptr_t>(g_palRing) + sizeof(g_palRing), std::memory_order_release);
+        }
+        cmd[1] = reinterpret_cast<uint32_t>(dst);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
 }
 
 void PatchPaletteSlotSafe(uint32_t* cmd, const uint8_t* envBoneIds, uint32_t envBoneCount, const DrawHideCtx& ctx)
@@ -3100,6 +3469,7 @@ void PatchPaletteSlotSafe(uint32_t* cmd, const uint8_t* envBoneIds, uint32_t env
                 m[8] = 0.0f; m[9] = 0.0f; m[10] = 0.0f; m[11] = hz;
             }
         }
+        g_palIsMirror[slot] = false;
         cmd[1] = reinterpret_cast<uint32_t>(dst);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -3107,6 +3477,31 @@ void PatchPaletteSlotSafe(uint32_t* cmd, const uint8_t* envBoneIds, uint32_t env
 
 void OnBindBonePalettePostImpl(void* renderCtx, uint32_t handle)
 {
+    if (t_mirrorCtx.active && renderCtx && g_exeBase && handle != 0xFFFFFFFFu) {
+        bool matched = false;
+        for (uint32_t e = 0; e < t_mirrorCtx.numEnv; ++e) {
+            if (t_mirrorCtx.handles[e] == handle) {
+                matched = true;
+                break;
+            }
+        }
+        if (matched) {
+            __try {
+                unsigned char* rc = static_cast<unsigned char*>(renderCtx);
+                uint32_t* const* stateArr = *reinterpret_cast<uint32_t* const* const*>(rc + 0x0C);
+                if (stateArr) {
+                    const uint32_t curSlot = *reinterpret_cast<const uint32_t*>(g_exeBase + kOffSRenderCurPalSlot);
+                    const uint32_t prevSlot = *reinterpret_cast<const uint32_t*>(g_exeBase + kOffSRenderPrevPalSlot);
+                    TransformPaletteMirrorSafe(stateArr[curSlot], t_mirrorCtx);
+                    if (prevSlot != curSlot)
+                        TransformPaletteMirrorSafe(stateArr[prevSlot], t_mirrorCtx);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+        return;
+    }
+
     if (!t_ctx.active || !renderCtx || !g_exeBase || handle == 0xFFFFFFFFu)
         return;
 
@@ -3205,9 +3600,15 @@ void RestoreCpuMorphJoints(const SavedJointMat saved[64], int count)
 
 void __stdcall BuildCpuMorphVBHook(void* model)
 {
-    if (!g_hideActive.load(std::memory_order_acquire)
+    const bool inCutscene = StereoTest_IsInTheatre() || FilterPatch_IsMoviePlaying()
+        || (FilterPatch_IsCinemaScopeActive() && CameraRigHook_InScriptedCamera());
+    if (inCutscene
+        || ArmIk_IsIkMirrorEnabled()
+        || !g_hideActive.load(std::memory_order_acquire)
         || model != g_hideModel.load(std::memory_order_relaxed)
         || !g_origBuildCpuMorphVB) {
+        void* expected = model;
+        g_cpuMorphDirtyModel.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
         if (g_origBuildCpuMorphVB)
             g_origBuildCpuMorphVB(model);
         return;
@@ -3222,8 +3623,10 @@ void __stdcall BuildCpuMorphVBHook(void* model)
     int savedCount = 0;
     const bool collapsed = PrepareCpuMorphHeadCollapse(model, maskCopy, saved, &savedCount);
     g_origBuildCpuMorphVB(model);
-    if (collapsed)
+    if (collapsed) {
         RestoreCpuMorphJoints(saved, savedCount);
+        g_cpuMorphDirtyModel.store(model, std::memory_order_release);
+    }
 }
 
 void Install(uintptr_t moduleBase, bool sayIt)
@@ -3455,9 +3858,42 @@ bool IsVrFirstPersonLocked()
         && g_enabled
         && g_keepCameraOnHead.load(std::memory_order_relaxed)
         && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        && !CameraRigHook_IsDeathSequenceActive()
+        && !ArmIk_IsFbtCalibrating()
         && !StereoTest_IsInTheatre()
         && !FilterPatch_IsCinemaScopeActive()
         && !FilterPatch_IsMoviePlaying();
+}
+
+constexpr DWORD kRvaSUnitPlayer = 0xDB27DC;
+
+unsigned char* ReadSUnitPlayerSlot(int slot)
+{
+    if (slot < 0 || slot >= 4)
+        return nullptr;
+    const uintptr_t moduleBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (!moduleBase)
+        return nullptr;
+    unsigned char* sUnitPlayer = nullptr;
+    if (!TryRead(&sUnitPlayer, reinterpret_cast<const void*>(moduleBase + kRvaSUnitPlayer), sizeof(sUnitPlayer))
+        || reinterpret_cast<uintptr_t>(sUnitPlayer) < 0x10000)
+        return nullptr;
+    unsigned char* pl = nullptr;
+    if (!TryRead(&pl, sUnitPlayer + 0x24 + slot * 4, sizeof(pl))
+        || reinterpret_cast<uintptr_t>(pl) < 0x10000)
+        return nullptr;
+    return pl;
+}
+
+bool IsCharInSUnitPlayer(const unsigned char* ch)
+{
+    if (!ch || reinterpret_cast<uintptr_t>(ch) < 0x10000)
+        return false;
+    for (int i = 0; i < 4; ++i) {
+        if (ReadSUnitPlayerSlot(i) == ch)
+            return true;
+    }
+    return false;
 }
 
 // Collapses/restores this controller's character's head, and when first
@@ -3498,6 +3934,25 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     if (!TryRead(headWorld, head + kOffJointWorldPos, sizeof(headWorld)))
         return;
 
+    unsigned char* const p1Char = ReadSUnitPlayerSlot(0);
+    auto findLiveTrackForChar = [&](const unsigned char* targetChar) -> const HeadTrack* {
+        if (!targetChar)
+            return nullptr;
+        const HeadTrack* fallback = nullptr;
+        for (const HeadTrack& t : g_heads) {
+            if (!t.controller || !t.head || now - t.ms > kHeadTrackExpiryMs)
+                continue;
+            unsigned char* tChar = nullptr;
+            if (!TryRead(&tChar, t.controller + kOffControllerCharacter, sizeof(tChar)) || tChar != targetChar)
+                continue;
+            if (t.direct)
+                return &t;
+            if (!fallback)
+                fallback = &t;
+        }
+        return fallback;
+    };
+
     if (!g_enabled) {
         if (track->collapsed) {
             ApplyPlayerHeadVisibility(nullptr, head, track->joints, track->skel.jointCount, track->skel.headIndex, true);
@@ -3521,32 +3976,47 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
         // walking closer to the offset camera never ping-pongs g_playerController.
         bool currentAlive = false;
         if (g_playerController) {
-            for (const HeadTrack& t : g_heads) {
-                if (t.controller == g_playerController && t.head && now - t.ms <= kHeadTrackExpiryMs) {
-                    currentAlive = true;
-                    break;
+            unsigned char* curChar = nullptr;
+            TryRead(&curChar, g_playerController + kOffControllerCharacter, sizeof(curChar));
+            if (!p1Char || curChar == p1Char) {
+                for (const HeadTrack& t : g_heads) {
+                    if (t.controller == g_playerController && t.head && now - t.ms <= kHeadTrackExpiryMs) {
+                        currentAlive = true;
+                        break;
+                    }
                 }
             }
         }
         if (!currentAlive) {
-            bool anyDirect = false;
-            for (const HeadTrack& t : g_heads) {
-                if (t.controller && t.head && now - t.ms <= kHeadTrackExpiryMs && t.direct)
-                    anyDirect = true;
-            }
-            const HeadTrack* best = nullptr;
-            for (const HeadTrack& t : g_heads) {
-                if (!t.controller || !t.head || now - t.ms > kHeadTrackExpiryMs || (anyDirect && !t.direct))
-                    continue;
-                if (!best || t.distance < best->distance)
-                    best = &t;
-            }
-            if (best && (best->distance < 400.0f || best->direct) && best->controller != g_playerController) {
-                Log_Printf("CameraRigHook: player controller now %p (3rd-person %s, head %.1f from camera)",
-                    best->controller, best->direct ? "main-camera candidate" : "fallback", best->distance);
-                ClearLiveBases();
-                g_playerController = best->controller;
-                g_playerFarSinceMs = 0;
+            const HeadTrack* p1Pick = findLiveTrackForChar(p1Char);
+            if (p1Pick) {
+                if (p1Pick->controller != g_playerController) {
+                    Log_Printf("CameraRigHook: player controller now %p (3rd-person sUnitPlayer[0], head %.1f from camera)",
+                        p1Pick->controller, p1Pick->distance);
+                    ClearLiveBases();
+                    g_playerController = p1Pick->controller;
+                    g_playerFarSinceMs = 0;
+                }
+            } else if (!p1Char) {
+                bool anyDirect = false;
+                for (const HeadTrack& t : g_heads) {
+                    if (t.controller && t.head && now - t.ms <= kHeadTrackExpiryMs && t.direct)
+                        anyDirect = true;
+                }
+                const HeadTrack* best = nullptr;
+                for (const HeadTrack& t : g_heads) {
+                    if (!t.controller || !t.head || now - t.ms > kHeadTrackExpiryMs || (anyDirect && !t.direct))
+                        continue;
+                    if (!best || t.distance < best->distance)
+                        best = &t;
+                }
+                if (best && (best->distance < 400.0f || best->direct) && best->controller != g_playerController) {
+                    Log_Printf("CameraRigHook: player controller now %p (3rd-person %s, head %.1f from camera)",
+                        best->controller, best->direct ? "main-camera candidate" : "fallback", best->distance);
+                    ClearLiveBases();
+                    g_playerController = best->controller;
+                    g_playerFarSinceMs = 0;
+                }
             }
         }
         track->isPlayer = (controller == g_playerController);
@@ -3675,6 +4145,11 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
         if (t.controller && t.head && now - t.ms <= kHeadTrackExpiryMs && t.direct)
             anyDirect = true;
     }
+    unsigned char* currentChar = nullptr;
+    if (g_playerController)
+        TryRead(&currentChar, g_playerController + kOffControllerCharacter, sizeof(currentChar));
+    const bool currentCharAlive = currentChar && IsCharInSUnitPlayer(currentChar);
+
     // Identity first. Once the player's skeleton is known, a controller that
     // is not following it cannot become the player and cannot lose its head,
     // no matter where the camera happens to be. This is the rule that keeps
@@ -3687,7 +4162,7 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
             if (t.controller && t.head && now - t.ms <= kHeadTrackExpiryMs && SkeletonMatches(t.skel, g_playerSkeleton))
                 anyMatch = true;
         }
-        if (anyMatch) {
+        if (anyMatch || currentCharAlive) {
             g_playerSkeletonSeenMs = now;
         } else if (g_playerSkeletonSeenMs && now - g_playerSkeletonSeenMs >= kPlayerSkeletonGoneMs) {
             Log_Printf("CameraRigHook: the player's skeleton (%d joints, head %d, face %.1f) has been gone for %llu ms "
@@ -3724,7 +4199,9 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     // runs on a real measurement: an unmeasured frame (an odd pose failing
     // the plausibility check) is no evidence either way.
     if (controller == g_playerController && track->distance < 1e8f) {
-        if (track->distance <= kPlayerKeepDistance || !g_enabled || CameraRigHook_IsCurrentPlayerInThirdPersonAction())
+        if (track->distance <= kPlayerKeepDistance || !g_enabled
+            || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+            || g_inVehicleTurret.load(std::memory_order_acquire))
             g_playerFarSinceMs = 0;
         else if (!g_playerFarSinceMs)
             g_playerFarSinceMs = now;
@@ -3734,15 +4211,38 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
         if (t.controller && t.controller == g_playerController && t.head && now - t.ms <= kHeadTrackExpiryMs)
             current = &t;
     }
-    const bool currentHolds = current && !(g_playerFarSinceMs && now - g_playerFarSinceMs >= kPlayerSwitchDelayMs);
+    bool currentHolds = current && !(g_playerFarSinceMs && now - g_playerFarSinceMs >= kPlayerSwitchDelayMs);
     const float maxPickDist = g_enabled ? kPlayerEyeMaxDistance : 350.0f;
-    if (best && best->distance < maxPickDist && best->controller != g_playerController) {
+    if (best && best->controller != g_playerController) {
+        unsigned char* bestChar = nullptr;
+        TryRead(&bestChar, best->controller + kOffControllerCharacter, sizeof(bestChar));
+        // Never allow another alive character (such as AI Sheva during a crank/co-op shot)
+        // to steal g_playerController while our own player character still lives in sUnitPlayer.
+        if (currentCharAlive && bestChar != currentChar && (!p1Char || currentChar == p1Char))
+            currentHolds = true;
+    }
+    if (p1Char && currentChar != p1Char) {
+        if (const HeadTrack* p1Pick = findLiveTrackForChar(p1Char)) {
+            if (p1Pick->controller != g_playerController) {
+                const unsigned char* oldCtrl = g_playerController;
+                ClearLiveBases();
+                g_playerController = p1Pick->controller;
+                g_playerFarSinceMs = 0;
+                if (g_enabled && p1Pick->skel.valid && (!g_playerSkeleton.valid || !SkeletonMatches(p1Pick->skel, g_playerSkeleton))) {
+                    g_playerSkeleton = p1Pick->skel;
+                    g_playerSkeletonSeenMs = now;
+                }
+                Log_Printf("CameraRigHook: reclaimed player controller %p (sUnitPlayer[0]) from %p",
+                    p1Pick->controller, oldCtrl);
+            }
+        }
+    } else if (best && best->distance < maxPickDist && best->controller != g_playerController) {
         if (currentHolds) {
             if (now - g_lastHoldLogMs >= 5000) {
                 g_lastHoldLogMs = now;
                 Log_Printf("CameraRigHook: kept player controller %p - %p's eye came within %.1f of the camera "
                            "(the player's: %.1f)",
-                    g_playerController, best->controller, best->distance, current->distance);
+                    g_playerController, best->controller, best->distance, current ? current->distance : 0.0f);
             }
         } else {
             Log_Printf("CameraRigHook: player controller now %p (%s, eye %.1f from the rendered camera)",
@@ -3751,6 +4251,22 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
                 ClearLiveBases();
             g_playerController = best->controller;
             g_playerFarSinceMs = 0;
+        }
+    } else if (!g_playerController) {
+        // Chapter restart / fresh spawn: LastCameraPosition can still hold the unloaded fade
+        // or menu camera so distance exceeds maxPickDist on frame 1. Fall back immediately to
+        // the active main-camera controller driving local P1 (sUnitPlayer[0]) so the first
+        // rendered frame already collapses the head and locks VR stereo.
+        if (const HeadTrack* p1Pick = findLiveTrackForChar(p1Char)) {
+            ClearLiveBases();
+            g_playerController = p1Pick->controller;
+            g_playerFarSinceMs = 0;
+            if (g_enabled && !g_playerSkeleton.valid && p1Pick->skel.valid) {
+                g_playerSkeleton = p1Pick->skel;
+                g_playerSkeletonSeenMs = now;
+            }
+            Log_Printf("CameraRigHook: player controller now %p (sUnitPlayer[0] direct fallback, eye %.1f from camera)",
+                p1Pick->controller, p1Pick->distance);
         }
     }
     // Belt and braces: even if the pick still points here, a mismatched
@@ -3888,14 +4404,35 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     if (nearest) {
         unsigned char* headChar = nullptr;
         if (TryRead(&headChar, controller + kOffControllerCharacter, sizeof(headChar))
-            && headChar && CameraRigHook_IsThirdPersonAction(headChar)) {
+            && headChar && (CameraRigHook_IsThirdPersonAction(headChar)
+                || g_inVehicleTurret.load(std::memory_order_acquire)
+                || CameraRigHook_IsDeathSequenceActive())) {
             track->headShown = true;
             track->histDistance = track->distance;
             track->histMs = now;
             track->headNearSinceMs = 0;
-        } else if (IsVrFirstPersonLocked()) {
-            track->headShown = false;
+        } else if (ArmIk_IsFbtCalibrating()) {
+            // During FBT / Arm Span T-pose calibration, show Chris's head from outside so you can see where to step,
+            // and hide it once your eyes enter his head!
+            float calShift[3] = {};
+            const float calShiftDist = StereoTest_GetEyeShiftWorld(calShift) ? Length3(calShift) : 0.0f;
+            track->headShown = (track->distance > 30.0f) || (calShiftDist > 18.0f);
             track->headNearSinceMs = 0;
+        } else if (IsVrFirstPersonLocked()) {
+            const bool frozenOverlay = !CameraRigHook_IsRoomscaleCapsuleActive()
+                && !CameraRigHook_IsCurrentPlayerAttacked()
+                && (CameraRigHook_InScriptedCamera() || CameraRigHook_IsCurrentPlayerInPickupAction());
+            if (frozenOverlay) {
+                // When the body is frozen (e.g. picking up/inspecting the 3-1 tablet piece or paused),
+                // show Chris's head cleanly as soon as the player leans out of it (with hysteresis).
+                float shift[3] = {};
+                const float shiftDist = StereoTest_GetEyeShiftWorld(shift) ? Length3(shift) : 0.0f;
+                track->headShown = track->headShown ? (shiftDist > 11.0f) : (shiftDist > 16.0f);
+                track->headNearSinceMs = 0;
+            } else {
+                track->headShown = false;
+                track->headNearSinceMs = 0;
+            }
         }
         // The watchdog needs to know who to fall back to, and that this frame
         // happened at all - its whole job is noticing that these stop.
@@ -4883,7 +5420,8 @@ float WrapDeg180(float a)
     return a;
 }
 
-void UpdateRoomscaleCapsule(unsigned char* character);
+void UpdateRoomscaleCapsuleImpl(unsigned char* character);
+void UpdateVehicleTurretState(const unsigned char* controller, unsigned char* character, int heldWid);
 
 void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
 {
@@ -4931,7 +5469,7 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
 
     // While paused or in a brief scripted gap, preserve the active playspace heading
     // for the same character so pausing does not snap camera yaw to the body's yaw.
-    if (CameraRigHook_InScriptedCamera()) {
+    if (CameraRigHook_InScriptedCamera() || ArmIk_IsFbtCalibrating()) {
         if (s_have && character == s_char) {
             g_playspaceThetaDeg.store(s_heading, std::memory_order_relaxed);
             g_playspaceMs.store(nowMs, std::memory_order_relaxed);
@@ -4982,7 +5520,8 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
     // without turning Chris's body when the player turns their head.
     // Also yield while scoped with a sniper rifle so head-aiming owns Chris's azimuth 1:1 with zero deadzone.
     if (IsPlayerAttackedImpl(character) || inTraversalAnim || inCutsceneOrTheatre
-        || g_scopedSniperAiming.load(std::memory_order_relaxed)) {
+        || g_scopedSniperAiming.load(std::memory_order_relaxed)
+        || g_inVehicleTurret.load(std::memory_order_relaxed)) {
         s_lastTarget = theta;
         g_playspaceThetaDeg.store(s_heading, std::memory_order_relaxed);
         g_playspaceMs.store(nowMs, std::memory_order_relaxed);
@@ -4994,7 +5533,7 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
     // The headset's yaw against the room, from both eyes so the toe-in of the
     // lenses cancels. Positive is a turn to the RIGHT.
     XRBridgeEyeView hl, hr;
-    bool haveHead = StereoTest_GetFrameEyeViews(hl, hr) || VRBridge_GetEyeViews(hl, hr);
+    bool haveHead = VRBridge_GetEyeViews(hl, hr);
     float headRightDeg = 0.0f;
     if (haveHead) {
         const float fx = hl.rotationDelta[6] + hr.rotationDelta[6];
@@ -5033,19 +5572,23 @@ void UpdateBodyFollowsHead(unsigned char* controller, bool aiming)
         }
         XRBridgeUpperBodyPose ub = {};
         const bool haveUbPose = VRBridge_GetUpperBodyPose(ub) && ub.active;
-        const float bodyRightDeg = haveUbPose ? ub.torsoYawDeg : headRightDeg;
+        const bool locomotingNow = XrInput_IsLocomoting();
+        // Immediate HMD steering locomotion: when moving with the stick, steer straight to headRightDeg
+        // on frame 1 with zero neck deadzone and zero turn lag. When standing still, keep the subtle
+        // neck deadzone so casual head glances don't rotate your torso or holsters unnecessarily.
+        const float bodyRightDeg = (locomotingNow || !haveUbPose) ? headRightDeg : ub.torsoYawDeg;
         s_overlay = WrapDeg180(-bodyRightDeg);
         const float target = WrapDeg180(s_heading + s_overlay);
         const float delta = WrapDeg180(target - theta);
 
-        // When upper-body pose is active, ub.torsoYawDeg already includes the 20-deg neck deadzone,
-        // so avoid stacking a second 10-deg deadzone on top of it.
-        const float deadzone = haveUbPose ? 0.5f : 10.0f;
+        const float deadzone = locomotingNow ? 0.0f : (haveUbPose ? 0.5f : 10.0f);
         if (std::fabs(delta) > deadzone) {
             const float excess = (delta > 0.0f) ? (delta - deadzone) : (delta + deadzone);
-            float turnAlpha = 1.0f - std::exp(-50.0f * dt);
-            if (turnAlpha < 0.05f) turnAlpha = 0.05f;
-            if (turnAlpha > 0.85f) turnAlpha = 0.85f;
+            float turnAlpha = locomotingNow ? 1.0f : (1.0f - std::exp(-50.0f * dt));
+            if (!locomotingNow) {
+                if (turnAlpha < 0.05f) turnAlpha = 0.05f;
+                if (turnAlpha > 0.85f) turnAlpha = 0.85f;
+            }
             TurnBodyBy(character, excess * turnAlpha);
             s_lastTarget = WrapDeg180(theta + excess * turnAlpha);
         } else {
@@ -5108,6 +5651,12 @@ static float g_rsLastWrittenX = 0.0f;
 static float g_rsLastWrittenZ = 0.0f;
 static unsigned char* g_rsLastChar = nullptr;
 static bool g_rsAnchorSet = false;
+static std::atomic<unsigned long long> g_rsHookTickMs{ 0 };
+static SRWLOCK g_armIkPumpLock = SRWLOCK_INIT;
+static ArmIkBody g_lastPlayerIkBody = {};
+static bool g_haveLastPlayerIkBody = false;
+static std::atomic<unsigned long long> g_lastArmIkTickMs{ 0 };
+static std::atomic<unsigned long long> g_lastPumpedBuildGen{ 0 };
 
 void RoomscaleCapsule_AddIntentionalStep(unsigned char* character, float stepX, float stepZ)
 {
@@ -5129,7 +5678,7 @@ void RoomscaleCapsule_AddIntentionalStep(unsigned char* character, float stepX, 
     }
 }
 
-void UpdateRoomscaleCapsule(unsigned char* character)
+void UpdateRoomscaleCapsuleImpl(unsigned char* character)
 {
     if (!character || !XrInput_GetSettings().roomStep)
         return;
@@ -5137,6 +5686,14 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     static float s_prevRoomDx = 0.0f;
     static float s_prevRoomDz = 0.0f;
     static bool s_prevLeanValid = false;
+    if (ArmIk_IsFbtCalibrating()) {
+        g_playerWorldActive.store(false, std::memory_order_release);
+        s_prevLeanValid = false;
+        return;
+    }
+    static unsigned long long s_prevWalkMs = 0;
+    static float s_prevHeadYawDeg = 0.0f;
+    static bool s_prevHeadYawValid = false;
     static unsigned long long s_lastWeaponOrAimMs = 0;
     static unsigned long long s_lastStickMs = 0;
     static float s_prevPosY = 0.0f;
@@ -5145,30 +5702,22 @@ void UpdateRoomscaleCapsule(unsigned char* character)
 
     float* pos = reinterpret_cast<float*>(character + kOffCharacterPos);
 
-    // Measure dynamic horizontal offset from character root to neck joint
+    // Shift Chris's capsule +5.5 cm forward along his facing direction relative to the
+    // eye/head pivot (rsX, rsZ) so his shoulders sit directly under the player's real
+    // shoulders instead of ~2-3 inches behind them. rsX/rsZ, ComputeBodyEye(), rendered
+    // eyes, and VR controller hand targets remain 100% unchanged.
     float neckOffsetX = 0.0f;
     float neckOffsetZ = 0.0f;
-    bool haveNeckOffset = false;
-    if (false && g_lastPlayerJoints && g_lastPlayerHead) {
-        unsigned char links[4] = {};
-        if (TryRead(links, g_lastPlayerHead + kOffJointLinks, sizeof(links))) {
-            const int neckIndex = links[1];
-            float neckWorld[3];
-            if (neckIndex < 200 && TryRead(neckWorld, g_lastPlayerJoints + neckIndex * kJointStride + kOffJointWorldPos, sizeof(neckWorld))) {
-                neckOffsetX = neckWorld[0] - pos[0];
-                neckOffsetZ = neckWorld[2] - pos[2];
-                haveNeckOffset = true;
-            }
-        }
-    }
-    if (false && !haveNeckOffset) {
-        float row0[4] = {};
-        if (TryRead(row0, character + kOffBodyTransform[0], sizeof(row0))) {
-            const float flat = std::sqrt(row0[0] * row0[0] + row0[2] * row0[2]);
+    constexpr float kVrBodyForwardAlignCm = 0.0f;
+    {
+        float row0Fwd[4] = {};
+        if (TryRead(row0Fwd, character + kOffBodyTransform[0], sizeof(row0Fwd))) {
+            const float flat = std::sqrt(row0Fwd[0] * row0Fwd[0] + row0Fwd[2] * row0Fwd[2]);
             if (flat > 1e-3f) {
-                constexpr float kFallbackNeckOffset = 18.0f; // in cm (~7 inches)
-                neckOffsetX = (row0[0] / flat) * kFallbackNeckOffset;
-                neckOffsetZ = (row0[2] / flat) * kFallbackNeckOffset;
+                const float charFwdX = -row0Fwd[2] / flat;
+                const float charFwdZ = row0Fwd[0] / flat;
+                neckOffsetX = -charFwdX * kVrBodyForwardAlignCm;
+                neckOffsetZ = -charFwdZ * kVrBodyForwardAlignCm;
             }
         }
     }
@@ -5237,18 +5786,28 @@ void UpdateRoomscaleCapsule(unsigned char* character)
     static unsigned long long s_postTraversalUntil = 0;
     const bool isLadder = IsLadderActionName(actName);
     const bool normalRecoverable = IsNormalRecoverableActionName(actName);
-    if (isLadder || isTraversal || isTp || isAttacked) {
+    const bool doorOrChest1p = IsDoorOrChestActionName(actName) && !g_tpDoorsAndChests.load(std::memory_order_relaxed);
+    const bool pickup1p = IsPickupActionName(actName) && !g_tpPickups.load(std::memory_order_relaxed);
+    const bool stayInBody1p = doorOrChest1p || pickup1p;
+    if ((isLadder || isTraversal || isTp || isAttacked) && !stayInBody1p) {
         const unsigned long long until = nowHook + 150ull;
         if (until > s_postTraversalUntil)
             s_postTraversalUntil = until;
-    } else if (normalRecoverable) {
-        // Resume 6DOF roomscale immediately once back in a normal stance after a ladder/door.
+    } else if (normalRecoverable || stayInBody1p) {
+        // Resume 6DOF roomscale immediately once back in a normal stance or during 1P doors/chests/pickups.
         s_postTraversalUntil = 0;
     }
 
-    const bool inCutscene = (nowHook - g_lastPlayerHeadMs >= kHookQuietMs)
+    const bool hookQuietNow = (g_lastPlayerHeadMs != 0 && (nowHook - g_lastPlayerHeadMs >= kHookQuietMs));
+    const bool isVehicleAct = IsVehicleTurretActionName(actName);
+    UpdateVehicleTurretState(g_playerController, character, -1);
+    const bool vehicleTurretNow = g_inVehicleTurret.load(std::memory_order_acquire);
+    const bool inCutscene = (StereoTest_IsInPauseScreen() && !pickup1p)
         || !g_keepCameraOnHead.load(std::memory_order_relaxed)
+        || vehicleTurretNow || isVehicleAct
+        || (hookQuietNow && !stayInBody1p && !ArmIk_IsPlayerSkeletonActive(60ull))
         || isTraversal || isTp || isAttacked || (nowHook < s_postTraversalUntil)
+        || CameraRigHook_IsDeathSequenceActive()
         || StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
     if (inCutscene) {
         g_rsWorldX = pos[0] + neckOffsetX;
@@ -5285,6 +5844,7 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         s_lastStickMs = nowHook;
 
     const bool inPickup = IsPickupActionName(actName);
+    const bool roomAnimGrace = !stickActive && ArmIk_IsRoomscaleAnimWalkActive();
     // Detect game locomotion / level load / teleport:
     const float gameMovedX = pos[0] - g_rsLastWrittenX;
     const float gameMovedZ = pos[2] - g_rsLastWrittenZ;
@@ -5306,13 +5866,14 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         } else if (aimingNow) {
             // Never absorb root motion while aiming (AimWalk updates g_rsWorld explicitly).
         } else if (inWeaponAnim || inWeaponGrace) {
-            if (stickActive || isAttacked) {
+            if (stickActive || (s_lastStickMs != 0 && nowHook - s_lastStickMs < 750ull) || isAttacked) {
                 g_rsWorldX += gameMovedX;
                 g_rsWorldZ += gameMovedZ;
             }
-        } else if (stickActive || (s_lastStickMs != 0 && nowHook - s_lastStickMs < 250ull)
+        } else if ((!roomAnimGrace || doorOrChest1p || isAttacked || isTraversal)
+            && (doorOrChest1p || !hookQuietNow) && (stickActive || (s_lastStickMs != 0 && nowHook - s_lastStickMs < 750ull)
             || isAttacked || isTraversal || recentVertMove
-            || (actName[0] != '\0' && !isIdleWait && !inPickup)) {
+            || (actName[0] != '\0' && !isIdleWait && !inPickup))) {
             g_rsWorldX += gameMovedX;
             g_rsWorldZ += gameMovedZ;
         }
@@ -5320,22 +5881,62 @@ void UpdateRoomscaleCapsule(unsigned char* character)
 
     if (!haveLean) {
         s_prevLeanValid = false;
+        s_prevWalkMs = 0;
+        s_prevHeadYawValid = false;
         return;
+    }
+
+    float curHeadYawDeg = 0.0f;
+    bool haveHeadYawNow = false;
+    {
+        XRBridgeEyeView hl = {}, hr = {};
+        if (StereoTest_GetFrameEyeViews(hl, hr) || VRBridge_GetEyeViews(hl, hr)) {
+            const float fx = hl.rotationDelta[6] + hr.rotationDelta[6];
+            const float fz = hl.rotationDelta[8] + hr.rotationDelta[8];
+            const float flatF = std::sqrt(fx * fx + fz * fz);
+            if (flatF > 0.25f) {
+                curHeadYawDeg = std::atan2(fx, fz) * (180.0f / 3.14159265f);
+                haveHeadYawNow = true;
+            }
+        }
     }
 
     if (!s_prevLeanValid) {
         s_prevRoomDx = roomDx;
         s_prevRoomDz = roomDz;
         s_prevLeanValid = true;
+        s_prevWalkMs = nowHook;
+        if (haveHeadYawNow) {
+            s_prevHeadYawDeg = curHeadYawDeg;
+            s_prevHeadYawValid = true;
+        }
     } else {
         // Physical walk delta in room tracking space:
         const float dWalkX = roomDx - s_prevRoomDx;
         const float dWalkZ = roomDz - s_prevRoomDz;
         s_prevRoomDx = roomDx;
         s_prevRoomDz = roomDz;
-        if (dWalkX * dWalkX + dWalkZ * dWalkZ <= 45.0f * 45.0f) {
+        const float dtWalk = (s_prevWalkMs && nowHook > s_prevWalkMs)
+            ? std::clamp(static_cast<float>(nowHook - s_prevWalkMs) * 0.001f, 0.008f, 0.060f)
+            : 0.014f;
+        s_prevWalkMs = nowHook;
+        const float maxStepCm = std::clamp(dtWalk * 320.0f, 5.5f, 18.0f);
+        const float stepSq = dWalkX * dWalkX + dWalkZ * dWalkZ;
+        bool spaceTurnArtifact = false;
+        if (haveHeadYawNow) {
+            if (s_prevHeadYawValid) {
+                const float dYawDeg = std::fabs(WrapDeg180(curHeadYawDeg - s_prevHeadYawDeg));
+                if (dYawDeg > 2.2f && stepSq > (2.2f * 2.2f))
+                    spaceTurnArtifact = true;
+            }
+            s_prevHeadYawDeg = curHeadYawDeg;
+            s_prevHeadYawValid = true;
+        } else {
+            s_prevHeadYawValid = false;
+        }
+        if (!spaceTurnArtifact && stepSq <= maxStepCm * maxStepCm) {
             // Project genuine physical step into world space using current heading;
-            // larger jumps (> 45cm/frame) are OVRAS space turns / redirected-walking snaps and are ignored.
+            // OVRAS Space Turn pivot offsets and large snaps are filtered out.
             const float walkWorldX = bRight[0] * dWalkX + bFwd[0] * dWalkZ;
             const float walkWorldZ = bRight[2] * dWalkX + bFwd[2] * dWalkZ;
             g_rsWorldX += walkWorldX;
@@ -5365,7 +5966,7 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         if (flat > 1e-3f) {
             float pitchDownRetract = 0.0f;
             XRBridgeEyeView lv = {}, rv = {};
-            if (StereoTest_GetFrameEyeViews(lv, rv) || VRBridge_GetEyeViews(lv, rv)) {
+            if (VRBridge_GetEyeViews(lv, rv)) {
                 const float fwdY = (lv.rotationDelta[7] + rv.rotationDelta[7]) * 0.5f;
                 const float sinPitchDown = (fwdY < 0.0f) ? (-fwdY > 1.0f ? 1.0f : -fwdY) : 0.0f;
                 pitchDownRetract = sinPitchDown * 3.5f;
@@ -5375,31 +5976,6 @@ void UpdateRoomscaleCapsule(unsigned char* character)
             const float backDist = 0.0f;
             pos[0] += (row0[2] / flat) * backDist;
             pos[2] += (-row0[0] / flat) * backDist;
-
-            // Hips / Waist IK root translation when hardware waist/hips tracking is active:
-            XRBridgeUpperBodyPose ub = {};
-            float frame[9] = {};
-            if (VRBridge_GetUpperBodyPose(ub) && ub.hardwareTracked && ub.haveHips && ub.haveNeck
-                && VRBridge_GetTrackingFrame(frame)) {
-                const float hipRaw[3] = {
-                    ub.hipsMeters[0] - ub.neckMeters[0],
-                    ub.hipsMeters[1] - ub.neckMeters[1],
-                    ub.hipsMeters[2] - ub.neckMeters[2]
-                };
-                const float hipRefX = hipRaw[0] * frame[0] + hipRaw[1] * frame[1] + hipRaw[2] * frame[2];
-                const float hipRefZ = hipRaw[0] * frame[6] + hipRaw[1] * frame[7] + hipRaw[2] * frame[8];
-                const float tRad = ub.torsoYawDeg * (3.1415926535f / 180.0f);
-                const float cosY = std::cos(tRad);
-                const float sinY = std::sin(tRad);
-                const float hipRightM = std::clamp(hipRefX * cosY - hipRefZ * sinY, -0.25f, 0.25f);
-                const float hipFwdM = std::clamp(hipRefX * sinY + hipRefZ * cosY, -0.25f, 0.25f);
-                const float charRightX = -row0[0] / flat;
-                const float charRightZ = -row0[2] / flat;
-                const float charFwdX = -row0[2] / flat;
-                const float charFwdZ = row0[0] / flat;
-                pos[0] += (charRightX * hipRightM + charFwdX * hipFwdM) * 85.8f;
-                pos[2] += (charRightZ * hipRightM + charFwdZ * hipFwdM) * 85.8f;
-            }
             if (false) pos[0] += (row0[2] / flat) * 7.62f;
             // (pos[2] updated above with backDist and hip offset)
         }
@@ -5413,6 +5989,26 @@ void UpdateRoomscaleCapsule(unsigned char* character)
         float* row3 = reinterpret_cast<float*>(character + kOffBodyTransform[t] + 0x30);
         row3[0] = pos[0];
         row3[2] = pos[2];
+    }
+}
+
+void UpdateRoomscaleCapsule(unsigned char* character)
+{
+    if (!character || reinterpret_cast<uintptr_t>(character) < 0x10000)
+        return;
+    float probePos[3] = {};
+    if (!TryRead(probePos, character + kOffCharacterPos, sizeof(probePos))) {
+        g_rsAnchorSet = false;
+        g_rsLastChar = nullptr;
+        g_playerWorldActive.store(false, std::memory_order_release);
+        return;
+    }
+    __try {
+        UpdateRoomscaleCapsuleImpl(character);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_rsAnchorSet = false;
+        g_rsLastChar = nullptr;
+        g_playerWorldActive.store(false, std::memory_order_release);
     }
 }
 
@@ -6568,11 +7164,44 @@ int ReadCharacterEquippedWeaponId(const unsigned char* character)
     return -1;
 }
 
+bool IsVehicleTurretWeaponId(int wid)
+{
+    return wid == 0x2D || wid == 0x2E || wid == 0x2F;
+}
+
+void UpdateVehicleTurretState(const unsigned char* controller, unsigned char* character, int heldWid)
+{
+    static bool s_wasVehicleTurret = false;
+    const bool inNonPlayOverlay = StereoTest_IsInTheatre()
+        || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying()
+        || CameraRigHook_IsDeathSequenceActive();
+    bool vehicleTurretNow = false;
+    int reportWid = heldWid;
+    char actName[96] = {};
+    if (controller && character && g_enabled && g_vrActive.load(std::memory_order_relaxed) && !inNonPlayOverlay) {
+        ReadPlayerActionName(character, actName, sizeof(actName));
+        const int equippedWid = ReadCharacterEquippedWeaponId(character);
+        const bool isVehicleWid = IsVehicleTurretWeaponId(heldWid) || IsVehicleTurretWeaponId(equippedWid);
+        reportWid = IsVehicleTurretWeaponId(equippedWid) ? equippedWid : (heldWid >= 0 ? heldWid : equippedWid);
+        const bool isVehicleAct = IsVehicleTurretActionName(actName);
+        vehicleTurretNow = isVehicleWid || isVehicleAct;
+    }
+    g_inVehicleTurret.store(vehicleTurretNow, std::memory_order_release);
+    if (vehicleTurretNow != s_wasVehicleTurret) {
+        s_wasVehicleTurret = vehicleTurretNow;
+        Log_Printf("VehicleTurret: %s (wid=0x%02X, act=%s)",
+            vehicleTurretNow ? "ACTIVE" : "inactive",
+            reportWid >= 0 ? reportWid : 0xFF,
+            actName[0] ? actName : "none");
+    }
+}
+
 void UpdateScopedSniperHeadAim(const unsigned char* controller)
 {
     static int s_wasScoped = -1;
     if (!controller) {
         g_scopedSniperAiming.store(false, std::memory_order_release);
+        UpdateVehicleTurretState(nullptr, nullptr, -1);
         if (s_wasScoped == 1) {
             s_wasScoped = 0;
             Log_Printf("SniperScope: inactive (no controller)");
@@ -6586,12 +7215,15 @@ void UpdateScopedSniperHeadAim(const unsigned char* controller)
     if (heldWid < 0 && tpChar)
         heldWid = ReadCharacterEquippedWeaponId(tpChar);
 
+    UpdateVehicleTurretState(controller, tpChar, heldWid);
+
     const bool inSceneOrTheatre = StereoTest_IsInTheatre() || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
     unsigned char aimFlagHead = 0;
     const bool aimFlagOn = TryRead(&aimFlagHead, controller + kOffControllerAimFlag, sizeof(aimFlagHead)) && aimFlagHead == 1;
     const bool vrActive = g_vrActive.load(std::memory_order_relaxed);
     const bool isScopedSniper = g_enabled && vrActive && StereoTest_IsEnabled()
         && !inSceneOrTheatre && !CameraRigHook_IsDeathSequenceActive()
+        && !g_inVehicleTurret.load(std::memory_order_relaxed)
         && (aimFlagOn || XrInput_IsAimHeld()) && IsSniperWeaponId(heldWid);
 
     g_scopedSniperAiming.store(isScopedSniper, std::memory_order_release);
@@ -6600,11 +7232,33 @@ void UpdateScopedSniperHeadAim(const unsigned char* controller)
         Log_Printf("SniperScope: %s (wid=0x%02X)", isScopedSniper ? "ACTIVE" : "inactive", heldWid);
     }
 
-    if (!isScopedSniper || !tpChar)
+    if (!isScopedSniper || !tpChar) {
+        if (g_inVehicleTurret.load(std::memory_order_relaxed) && g_enabled
+            && g_vrActive.load(std::memory_order_relaxed) && StereoTest_IsEnabled()
+            && !inSceneOrTheatre && !CameraRigHook_IsDeathSequenceActive()) {
+            // Right joystick drives vehicle turrets exclusively (both X and Y); log only for diagnostics.
+            const ULONGLONG nowMs = GetTickCount64();
+            static ULONGLONG s_lastTurretDiagMs = 0;
+            if (nowMs - s_lastTurretDiagMs >= 1000ull) {
+                s_lastTurretDiagMs = nowMs;
+                unsigned char* aimStruct = g_aimStruct.load(std::memory_order_relaxed);
+                const ULONGLONG aimMs = g_aimStructMs.load(std::memory_order_relaxed);
+                float readPitch = 0.0f;
+                if (aimStruct)
+                    TryRead(&readPitch, aimStruct + 0x4B8, sizeof(readPitch));
+                char actBuf[96] = {};
+                if (tpChar)
+                    CameraRigHook_GetPlayerActionName(tpChar, actBuf, sizeof(actBuf));
+                Log_Printf("TurretDiag: act=%s readPitch=%.3f aimStruct=%p ageMs=%llu (right-stick exclusive)",
+                    actBuf[0] ? actBuf : "none", readPitch, aimStruct,
+                    aimMs ? static_cast<unsigned long long>(nowMs - aimMs) : 0ull);
+            }
+        }
         return;
+    }
 
     XRBridgeEyeView hl = {}, hr = {};
-    if (!(StereoTest_GetFrameEyeViews(hl, hr) || VRBridge_GetEyeViews(hl, hr)))
+    if (!VRBridge_GetEyeViews(hl, hr))
         return;
 
     float fwdY = (hl.rotationDelta[7] + hr.rotationDelta[7]) * 0.5f;
@@ -6620,8 +7274,23 @@ void UpdateScopedSniperHeadAim(const unsigned char* controller)
 
     unsigned char* aimStruct = g_aimStruct.load(std::memory_order_relaxed);
     const ULONGLONG aimMs = g_aimStructMs.load(std::memory_order_relaxed);
-    if (aimStruct && (nowMs - aimMs) <= 2000ull)
+    const bool wroteAimStruct = (aimStruct != nullptr);
+    if (wroteAimStruct)
         TryWrite(aimStruct + 0x4B8, &pitchVal, sizeof(pitchVal));
+
+    {
+        static ULONGLONG s_lastSniperDiagMs = 0;
+        if (nowMs - s_lastSniperDiagMs >= 1000ull) {
+            s_lastSniperDiagMs = nowMs;
+            float readPitch = 0.0f;
+            if (aimStruct)
+                TryRead(&readPitch, aimStruct + 0x4B8, sizeof(readPitch));
+            Log_Printf("SniperDiag: wid=0x%02X aimFlag=%d xrAim=%d headPitch=%.1f pitchVal=%.3f readPitch=%.3f aimStruct=%p ageMs=%llu wrote=%d",
+                heldWid, aimFlagOn ? 1 : 0, XrInput_IsAimHeld() ? 1 : 0,
+                headPitchDeg, pitchVal, readPitch, aimStruct,
+                aimMs ? static_cast<unsigned long long>(nowMs - aimMs) : 0ull, wroteAimStruct ? 1 : 0);
+        }
+    }
 
     const float fx = hl.rotationDelta[6] + hr.rotationDelta[6];
     const float fz = hl.rotationDelta[8] + hr.rotationDelta[8];
@@ -6684,31 +7353,54 @@ void AimWalk(unsigned char* controller)
         speedScale = std::sqrt(forward * forward + strafe * strafe);
     }
 
-    float fx = g_camForward[0], fz = g_camForward[2];
-    float rx = g_camRight[0], rz = g_camRight[2];
-    const float fl = std::sqrt(fx * fx + fz * fz), rl = std::sqrt(rx * rx + rz * rz);
-    if (fl < 1e-3f || rl < 1e-3f)
+    unsigned char* character = nullptr;
+    if (!TryRead(&character, controller + kOffControllerCharacter, sizeof(character)) || !character)
         return;
-    fx /= fl; fz /= fl; rx /= rl; rz /= rl;
-    // View-only (2026-09-15): the drawn camera follows the head, so walking
-    // "forward" while aiming went where you looked. The user wants walking to
-    // always follow Chris' body forward - the game camera - aiming or not. Walk relative to the
-    // game camera - the gun's direction - instead: turn both drawn axes by the
-    // yaw from the drawn forward to the controller's own eye->target
-    // (+0x170 -> +0x190), which needs no knowledge of the world's handedness.
-    if (g_aimViewTest.load(std::memory_order_relaxed)) {
-        float eye[3], target[3];
-        if (TryRead(eye, controller + 0x170, sizeof(eye)) && TryRead(target, controller + 0x190, sizeof(target))) {
-            float gx = target[0] - eye[0], gz = target[2] - eye[2];
-            const float gl = std::sqrt(gx * gx + gz * gz);
-            if (gl > 1e-3f) {
-                gx /= gl;
-                gz /= gl;
-                const float c = fx * gx + fz * gz;
-                const float s = fx * gz - fz * gx;
-                const float nfx = c * fx - s * fz, nfz = s * fx + c * fz;
-                const float nrx = c * rx - s * rz, nrz = s * rx + c * rz;
-                fx = nfx; fz = nfz; rx = nrx; rz = nrz;
+
+    float fx = 0.0f, fz = 0.0f, rx = 0.0f, rz = 0.0f;
+    bool haveBodyBasis = false;
+    if (g_vrActive.load(std::memory_order_relaxed) && XrInput_GetSettings().bodyFollowsHead) {
+        float row0[4] = {};
+        if (TryRead(row0, character + kOffBodyTransform[0], sizeof(row0))) {
+            const float flat = std::sqrt(row0[0] * row0[0] + row0[2] * row0[2]);
+            if (flat > 1e-3f) {
+                fx = -row0[2] / flat;
+                fz = row0[0] / flat;
+                rx = -row0[0] / flat;
+                rz = -row0[2] / flat;
+                haveBodyBasis = true;
+            }
+        }
+    }
+    if (!haveBodyBasis) {
+        fx = g_camForward[0];
+        fz = g_camForward[2];
+        rx = g_camRight[0];
+        rz = g_camRight[2];
+        const float fl = std::sqrt(fx * fx + fz * fz), rl = std::sqrt(rx * rx + rz * rz);
+        if (fl < 1e-3f || rl < 1e-3f)
+            return;
+        fx /= fl; fz /= fl; rx /= rl; rz /= rl;
+        // View-only (2026-09-15): the drawn camera follows the head, so walking
+        // "forward" while aiming went where you looked. The user wants walking to
+        // always follow Chris' body forward - the game camera - aiming or not. Walk relative to the
+        // game camera - the gun's direction - instead: turn both drawn axes by the
+        // yaw from the drawn forward to the controller's own eye->target
+        // (+0x170 -> +0x190), which needs no knowledge of the world's handedness.
+        if (g_aimViewTest.load(std::memory_order_relaxed)) {
+            float eye[3], target[3];
+            if (TryRead(eye, controller + 0x170, sizeof(eye)) && TryRead(target, controller + 0x190, sizeof(target))) {
+                float gx = target[0] - eye[0], gz = target[2] - eye[2];
+                const float gl = std::sqrt(gx * gx + gz * gz);
+                if (gl > 1e-3f) {
+                    gx /= gl;
+                    gz /= gl;
+                    const float c = fx * gx + fz * gz;
+                    const float s = fx * gz - fz * gx;
+                    const float nfx = c * fx - s * fz, nfz = s * fx + c * fz;
+                    const float nrx = c * rx - s * rz, nrz = s * rx + c * rz;
+                    fx = nfx; fz = nfz; rx = nrx; rz = nrz;
+                }
             }
         }
     }
@@ -6720,9 +7412,6 @@ void AimWalk(unsigned char* controller)
     dx /= dl;
     dz /= dl;
 
-    unsigned char* character = nullptr;
-    if (!TryRead(&character, controller + kOffControllerCharacter, sizeof(character)) || !character)
-        return;
     float* pos = reinterpret_cast<float*>(character + kOffCharacterPos);
     const float stepX = dx * kAimWalkSpeed * speedScale * dt;
     const float stepZ = dz * kAimWalkSpeed * speedScale * dt;
@@ -6961,6 +7650,13 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
     float eyeNormal[3] = { g_targetHorizontalDistance, g_targetVerticalDistance, g_targetDistance };
     float eyeAim[3] = { g_targetHorizontalDistance, g_targetVerticalDistance, g_targetDistance };
     const bool vrActive = g_vrActive.load(std::memory_order_relaxed);
+    if (controller) {
+        unsigned char* preChar = nullptr;
+        if (TryRead(&preChar, controller + kOffControllerCharacter, sizeof(preChar)) && preChar) {
+            if (controller == g_playerController || (!g_playerController && preChar == ReadSUnitPlayerSlot(0)))
+                UpdateVehicleTurretState(controller, preChar, -1);
+        }
+    }
     UpdateHead(controller, vrActive, eyeNormal, eyeAim);
     if (vrActive && g_vrStabiliseEye.load(std::memory_order_relaxed))
         StabiliseEye(controller, eyeNormal, eyeAim);
@@ -7312,6 +8008,9 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                 s_reported = nullptr;
                 s_reportedJoints = nullptr;
                 s_arms.valid = false;
+                AcquireSRWLockExclusive(&g_armIkPumpLock);
+                g_haveLastPlayerIkBody = false;
+                ReleaseSRWLockExclusive(&g_armIkPumpLock);
                 ArmIk_ForgetSkeleton();
             }
             unsigned char* character = nullptr;
@@ -7393,6 +8092,9 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                             ids[k], s_armLinks[k], now);
                         s_reported = nullptr;
                         s_arms.valid = false;
+                        AcquireSRWLockExclusive(&g_armIkPumpLock);
+                        g_haveLastPlayerIkBody = false;
+                        ReleaseSRWLockExclusive(&g_armIkPumpLock);
                         ArmIk_ForgetSkeleton();
                         break;
                     }
@@ -7419,12 +8121,16 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
 #endif
             if (g_enabled && vrActive) {
                 unsigned char* capChar = nullptr;
-                if (TryRead(&capChar, controller + kOffControllerCharacter, sizeof(capChar)) && capChar)
+                if (TryRead(&capChar, controller + kOffControllerCharacter, sizeof(capChar)) && capChar) {
+                    g_rsHookTickMs.store(GetTickCount64(), std::memory_order_relaxed);
                     UpdateRoomscaleCapsule(capChar);
+                    SuppressFirstPersonIdleRelax(capChar);
+                }
                 unsigned char aimEarly = 0;
                 const bool aimingEarly = TryRead(&aimEarly, controller + kOffControllerAimFlag, sizeof(aimEarly))
                     && aimEarly == 1;
-                if (!capChar || !CameraRigHook_IsThirdPersonAction(capChar))
+                if ((!capChar || !CameraRigHook_IsThirdPersonAction(capChar))
+                    && !g_inVehicleTurret.load(std::memory_order_acquire))
                     UpdateBodyFollowsHead(controller, aimingEarly);
             }
             if (haveBody && s_arms.valid && s_arms.head >= 0 && s_reported == character
@@ -7445,11 +8151,17 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                 unsigned char aimNow = 0;
                 ikBody.aiming = TryRead(&aimNow, controller + kOffControllerAimFlag, sizeof(aimNow))
                     && aimNow == 1;
+                AcquireSRWLockExclusive(&g_armIkPumpLock);
+                g_lastPlayerIkBody = ikBody;
+                g_haveLastPlayerIkBody = true;
+                g_lastArmIkTickMs.store(GetTickCount64(), std::memory_order_relaxed);
+                g_lastPumpedBuildGen.store(ArmIk_GetPlayerSkeletonBuildGen(), std::memory_order_relaxed);
                 ArmIk_SetBody(ikBody);
                 if (g_enabled) {
                     ArmIk_LeanSpine(); // does nothing unless the body is set to lean with you
                     ArmIk_SteadyGun(); // does nothing unless 'Steady the gun when firing' is ticked
                 }
+                ReleaseSRWLockExclusive(&g_armIkPumpLock);
             }
         }
     }
@@ -7482,7 +8194,7 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                 unsigned char* tpChar = nullptr;
                 XRBridgeEyeView hl, hr;
                 const bool haveHead = aimingHead
-                    && (StereoTest_GetFrameEyeViews(hl, hr) || VRBridge_GetEyeViews(hl, hr));
+                    && VRBridge_GetEyeViews(hl, hr);
                 if (aimingHead && haveHead && TryRead(&tpChar, controller + kOffControllerCharacter, sizeof(tpChar)) && tpChar) {
                     float fwdY = (hl.rotationDelta[7] + hr.rotationDelta[7]) * 0.5f;
                     if (fwdY > 1.0f) fwdY = 1.0f;
@@ -7586,8 +8298,10 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
         // actually in hand.
         const XrInputSettings motion = XrInput_GetSettings();
         float gunYaw = 0.0f, gunPitch = 0.0f;
+        const bool headAimOwnsView = g_scopedSniperAiming.load(std::memory_order_relaxed)
+            || g_inVehicleTurret.load(std::memory_order_relaxed);
         g_pointToAimActive.store(
-            vrActive && motion.enabled && motion.pointToAim && XrInput_GetGunAim(&gunYaw, &gunPitch),
+            vrActive && motion.enabled && motion.pointToAim && !headAimOwnsView && XrInput_GetGunAim(&gunYaw, &gunPitch),
             std::memory_order_relaxed);
     }
 
@@ -7696,8 +8410,9 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
         }
     }
 
+    const bool vehicleTurretNow = g_inVehicleTurret.load(std::memory_order_acquire);
     if (controller == g_playerController && vrActive) {
-        if (aiming && !tpActionNow) {
+        if (aiming && !tpActionNow && !g_scopedSniperAiming.load(std::memory_order_relaxed) && !vehicleTurretNow) {
             AimFromController(controller);
         } else {
             // The gun being down is itself a reason for nothing happening,
@@ -7708,6 +8423,9 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
             g_aimStickY.store(0.0f, std::memory_order_relaxed);
             g_aimMouseDx.store(0, std::memory_order_relaxed);
             g_aimMouseDy.store(0, std::memory_order_relaxed);
+            g_aimWriteMs.store(0, std::memory_order_relaxed);
+            g_aimPointMs.store(0, std::memory_order_relaxed);
+            g_absoluteAimMs.store(0, std::memory_order_relaxed);
             g_aimYawDebtDeg = 0.0f;
             // The gun coming down is what re-ties absolute yaw: the next time
             // it goes up, wherever the hand is pointing becomes wherever the
@@ -7733,7 +8451,8 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
     // Picture turning 4 (compositor only) is the one mode where the camera must
     // NOT follow the head: the whole point is a single rotation source, so the
     // runtime's reprojection has nothing to disagree with. See g_pictureTurnMode.
-    const bool headWanted = vrActive && isPlayer && !tpActionNow && g_headFollow.load(std::memory_order_relaxed) &&
+    const bool headWanted = vrActive && isPlayer && !tpActionNow && !vehicleTurretNow
+        && g_headFollow.load(std::memory_order_relaxed) &&
         !CameraRigHook_BodyFollowActive() &&
         StereoTest_GetPictureTurnMode() != kPictureTurnModeCompositorOnly;
     const bool aimViewTest = false;
@@ -7812,6 +8531,8 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
 
     }
     for (int i = 0; i < 3; ++i) {
+        if (vehicleTurretNow)
+            continue;
         unsigned char* normalRig = controller + kOffNormalRigs + i * kRigStride;
         unsigned char* aimRig = controller + kOffAimRigs + i * kRigStride;
         if (tpActionNow) {
@@ -7837,7 +8558,8 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
             ApplyHeadFollow(hf.cameraForward, &vx, &vy, &vz);
             RigDirToWorld(controller, kOffNormalTransform, vx, vy, vz, hf.worldDir[i]);
         }
-        PlaceRigAtEye(normalRig, eyeNormal, nx, ny, nz, fov);
+        if (isPlayer || g_playerController == nullptr)
+            PlaceRigAtEye(normalRig, eyeNormal, nx, ny, nz, fov);
 
         float ax = 0.0f;
         float ay = aimOk[i] ? aimDy[i] : baseDy;
@@ -7854,7 +8576,8 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
             RigDirToWorld(controller, kOffAimTransform, vx, vy, vz, av.viewDir[i]);
             std::memcpy(hf.worldDir[3 + i], av.viewDir[i], sizeof(av.viewDir[i]));
         }
-        PlaceRigAtEye(controller + kOffAimRigs + i * kRigStride, eyeAim, ax, ay, az, fov);
+        if (isPlayer || g_playerController == nullptr)
+            PlaceRigAtEye(controller + kOffAimRigs + i * kRigStride, eyeAim, ax, ay, az, fov);
     }
     if (aimViewTest) {
         g_aimViewFront.store(avBack, std::memory_order_release);
@@ -8184,7 +8907,11 @@ void ViewRefused(const char* why);
 bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[3])
 {
     if (!g_enabled || !g_keepCameraOnHead.load(std::memory_order_relaxed) || !forward
-        || !outEye || CameraRigHook_IsCurrentPlayerInThirdPersonAction())
+        || !outEye || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        || g_inVehicleTurret.load(std::memory_order_acquire))
+        return false;
+    if (g_lastPlayerHeadMs != 0 && (GetTickCount64() - g_lastPlayerHeadMs) > 150ull
+        && !ArmIk_IsPlayerSkeletonActive(150ull))
         return false;
     if (!g_lastPlayerHead)
         return false;
@@ -8193,6 +8920,15 @@ bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[
         return false;
     // Pure first-person: always compute body eye unconditionally without 3rd-person dropouts
     (void)camPos;
+    const bool playerAttacked = (g_lastPlayerChar && IsPlayerAttackedImpl(g_lastPlayerChar));
+    if (playerAttacked) {
+        // When grabbed or hit, anchor directly inside Chris's hunched head joint
+        // (slightly forward) instead of floating above his neck collar.
+        outEye[0] = pivot[0] + forward[0] * 3.0f;
+        outEye[1] = pivot[1];
+        outEye[2] = pivot[2] + forward[2] * 3.0f;
+        return true;
+    }
     float eyeAbove = kEyeAbovePivot;
     if (g_vrEyeOnNeck.load(std::memory_order_relaxed) && g_lastPlayerJoints) {
         unsigned char links[4] = {};
@@ -8256,8 +8992,12 @@ void ViewRefused(const char* why)
 
 bool BuildHeadLockedView(void* self, float* out)
 {
-    if (!g_enabled || CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
-        ViewRefused(CameraRigHook_IsCurrentPlayerInThirdPersonAction() ? "3rd-person action active" : "first person is off");
+    if (!g_enabled || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        || g_inVehicleTurret.load(std::memory_order_acquire)
+        || (g_lastPlayerHeadMs != 0 && (GetTickCount64() - g_lastPlayerHeadMs) > 150ull
+            && !ArmIk_IsPlayerSkeletonActive(150ull))) {
+        ViewRefused(CameraRigHook_IsCurrentPlayerInThirdPersonAction() ? "3rd-person action active"
+            : (g_inVehicleTurret.load(std::memory_order_relaxed) ? "vehicle turret active" : "first person is off"));
         return false;
     }
     if (CameraRigHook_IsDeathSequenceActive()) {
@@ -8887,7 +9627,8 @@ bool BuildHeadLockedView(void* self, float* out)
                 // this replaces - mouse movement, the servo, movement keys,
                 // hold expiry - existed only because we could not tell.
                 const bool gameDriving = GameIsDrivingTheCamera()
-                    && !g_scopedSniperAiming.load(std::memory_order_relaxed);
+                    && !g_scopedSniperAiming.load(std::memory_order_relaxed)
+                    && !g_inVehicleTurret.load(std::memory_order_relaxed);
                 // Says when the flag flips, so "the melee cam was not being
                 // stopped" can be told apart from "the flag never said melee".
                 // Those want completely different work and the log can settle
@@ -8980,7 +9721,7 @@ bool BuildHeadLockedView(void* self, float* out)
             const float playRightZ = playFwdX;
 
             XRBridgeEyeView hl = {}, hr = {};
-            if (StereoTest_GetFrameEyeViews(hl, hr) || VRBridge_GetEyeViews(hl, hr)) {
+            if (VRBridge_GetEyeViews(hl, hr)) {
                 const float fx = (hl.rotationDelta[6] + hr.rotationDelta[6]) * 0.5f;
                 const float fy = (hl.rotationDelta[7] + hr.rotationDelta[7]) * 0.5f;
                 const float fz = (hl.rotationDelta[8] + hr.rotationDelta[8]) * 0.5f;
@@ -9515,6 +10256,7 @@ void ApplyShadowPoleGuards(float shadowDir[3], bool haveLight, const float light
 bool BuildShadowCascadeView(void* self, float* out)
 {
     if (!g_vrActive.load(std::memory_order_relaxed) || !self || !out
+        || g_inVehicleTurret.load(std::memory_order_acquire)
         || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying() || StereoTest_IsInTheatre())
         return false;
 
@@ -9594,7 +10336,7 @@ bool BuildShadowCascadeView(void* self, float* out)
     float hz = 1.0f;
     const float flatLen = std::sqrt(fwd[0] * fwd[0] + fwd[2] * fwd[2]);
     AcquireSRWLockExclusive(&g_shadowCacheLock);
-    if (flatLen > 0.30f) {
+    if (flatLen > 0.55f) {
         hx = fwd[0] / flatLen;
         hz = fwd[2] / flatLen;
         s_lastShadowHx = hx;
@@ -9605,8 +10347,8 @@ bool BuildShadowCascadeView(void* self, float* out)
     }
     ReleaseSRWLockExclusive(&g_shadowCacheLock);
 
-    const float pullBack = (CameraRigHook_IsCurrentPlayerInThirdPersonAction() || !g_enabled) ? 65.0f : 160.0f;
-    const float py = (std::max)(-0.26f, (std::min)(0.20f, fwd[1]));
+    const float pullBack = (CameraRigHook_IsCurrentPlayerInThirdPersonAction() || !g_enabled) ? 65.0f : 185.0f;
+    const float py = (std::max)(-0.34f, (std::min)(0.20f, fwd[1]));
     const float cosP = std::sqrt((std::max)(0.0f, 1.0f - py * py));
     float shadowDir[3] = { hx * cosP, py, hz * cosP };
     ApplyShadowPoleGuards(shadowDir, haveLight, lightDir, hx, hz);
@@ -9702,7 +10444,7 @@ bool BuildShadowCascadeView(void* self, float* out)
         ahz = anchoredDir[2] / aHorizLen;
     }
 
-    const float shadowEye[3] = { anchoredEye[0] - ahx * pullBack, anchoredEye[1] + 25.0f, anchoredEye[2] - ahz * pullBack };
+    const float shadowEye[3] = { anchoredEye[0] - ahx * pullBack, anchoredEye[1] - 25.0f, anchoredEye[2] - ahz * pullBack };
     const float shadowTarget[3] = {
         shadowEye[0] + anchoredDir[0] * 1000.0f,
         shadowEye[1] + anchoredDir[1] * 1000.0f,
@@ -9941,6 +10683,8 @@ void LogViewCallers()
 // waiting for this exact character.
 void AimPitchWritten(unsigned char* character)
 {
+    if (g_inVehicleTurret.load(std::memory_order_relaxed))
+        return;
     if (!character || character != g_aimWriteCharacter.load(std::memory_order_relaxed))
         return;
     const unsigned long long when = g_aimWriteMs.load(std::memory_order_relaxed);
@@ -9958,6 +10702,8 @@ void AimPitchWritten(unsigned char* character)
 // to where the controller points without touching where it points across.
 void AimPointWritten(unsigned char* character)
 {
+    if (g_inVehicleTurret.load(std::memory_order_relaxed))
+        return;
     if (!character || character != g_aimPointCharacter.load(std::memory_order_relaxed))
         return;
     const unsigned long long when = g_aimPointMs.load(std::memory_order_relaxed);
@@ -10045,13 +10791,14 @@ void AimAnglesWritten(unsigned char* aimStruct)
 
     const unsigned long long tpMs = g_tpHeadAimPitchMs.load(std::memory_order_relaxed);
     const bool scopedSniperNow = g_scopedSniperAiming.load(std::memory_order_relaxed);
-    if (tpMs && GetTickCount64() - tpMs <= 200 && (!g_enabled || scopedSniperNow)
+    const bool vehicleTurretNow = g_inVehicleTurret.load(std::memory_order_relaxed);
+    if (!vehicleTurretNow && tpMs && GetTickCount64() - tpMs <= 200 && (!g_enabled || scopedSniperNow)
         && g_vrActive.load(std::memory_order_relaxed) && StereoTest_IsEnabled()) {
         const float v = g_tpHeadAimPitchVal.load(std::memory_order_relaxed);
         TryWrite(aimStruct + 0x4B8, &v, sizeof(v));
     }
 #if RE5VR_DIAGNOSTICS
-    if (g_enabled && !scopedSniperNow) {
+    if (g_enabled && !scopedSniperNow && !vehicleTurretNow) {
         // Absolute pitch (2026-09-17). The run paired the stored value against the
         // angle it produces: it is linear and inverted, saturating at exactly
         // 1.0000 when the rig sits at -50.1 degrees, so a degree is a fiftieth of a
@@ -10273,7 +11020,9 @@ void HeadWatchdog_Tick()
         return;
     static unsigned long long s_awaySinceMs = 0;
     const unsigned long long now = GetTickCount64();
-    const bool forceTpVisible = CameraRigHook_IsCurrentPlayerInThirdPersonAction();
+    const bool forceTpVisible = CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        || g_inVehicleTurret.load(std::memory_order_acquire)
+        || CameraRigHook_IsDeathSequenceActive();
     const bool vr1pLocked = !forceTpVisible && IsVrFirstPersonLocked();
     const bool hookQuiet = (now - g_lastPlayerHeadMs >= kHookQuietMs);
     if (!hookQuiet && !forceTpVisible && !(vr1pLocked && g_watchdogRestored)) {
@@ -10311,7 +11060,17 @@ void HeadWatchdog_Tick()
     if (forceTpVisible) {
         wantVisible = true;
     } else if (vr1pLocked) {
-        wantVisible = false;
+        if ((CameraRigHook_InScriptedCamera() || CameraRigHook_IsCurrentPlayerInPickupAction())
+            && !CameraRigHook_IsRoomscaleCapsuleActive()
+            && !CameraRigHook_IsCurrentPlayerAttacked()) {
+            // While paused or inspecting a pickup (hook quiet), let Chris's head appear as soon as the player's
+            // 6DOF headset view moves away from inside his head, with hysteresis to prevent clipping.
+            float shift[3] = {};
+            const float shiftDist = StereoTest_GetEyeShiftWorld(shift) ? Length3(shift) : 0.0f;
+            wantVisible = g_watchdogRestored ? (shiftDist > 11.0f) : (shiftDist > 16.0f);
+        } else {
+            wantVisible = false;
+        }
         s_awaySinceMs = 0;
     } else {
         float pivot[3], cam[3];
@@ -10350,7 +11109,7 @@ void HeadWatchdog_Tick()
         }
         // The flicker guard outranks this: if two cameras are being read as one,
         // the watchdog would happily join in the strobing.
-        if (HeadLockedHidden(now) || !g_showHeadDuringActions.load(std::memory_order_relaxed))
+        if (!ArmIk_IsFbtCalibrating() && (HeadLockedHidden(now) || !g_showHeadDuringActions.load(std::memory_order_relaxed)))
             wantVisible = false;
     }
 
@@ -10460,7 +11219,8 @@ void __fastcall SetLookAtHook(void* self, void* edx, const float* eye, const flo
     bool mine = false;
     float newEye[3] = {}, newTarget[3] = {}, asked[3] = {};
     if (ours && eye && target && g_enabled && g_holdViewInMelee.load(std::memory_order_relaxed)
-        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()) {
+        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        && !g_inVehicleTurret.load(std::memory_order_acquire)) {
         __try {
             const float* was = reinterpret_cast<const float*>(static_cast<unsigned char*>(self) + 0x30);
             const float* wasAt = reinterpret_cast<const float*>(static_cast<unsigned char*>(self) + 0x50);
@@ -10577,7 +11337,6 @@ bool g_contextualMeleeHooked = false;
 int g_installAttempt = 0;
 unsigned long g_killDelta = 0; // read from the asm stub, so a plain long
 
-constexpr DWORD kRvaSUnitPlayer = 0xDB27DC;
 constexpr DWORD kRvaContextualMeleeUpdate = 0x87DDC0;
 constexpr BYTE kExpectedContextualMeleePrologue[12] = {
     0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x81, 0xEC, 0xB4, 0x00, 0x00, 0x00
@@ -10647,6 +11406,17 @@ bool CheckPlayerActiveInUnitPlayer()
         g_playerFarSinceMs = 0;
         g_playerWorldActive.store(false, std::memory_order_release);
         g_havePlayerWorld = false;
+        g_lastPlayerHead = nullptr;
+        g_lastPlayerJoints = nullptr;
+        g_lastPlayerChar = nullptr;
+        g_lastPlayerJointCount = 0;
+        g_lastPlayerHeadIdx = -1;
+        g_lastPlayerHeadMs = 0;
+        g_playerSkeleton = SkeletonId{};
+        g_playerSkeletonSeenMs = 0;
+        std::memset(g_heads, 0, sizeof(g_heads));
+        ArmIk_ForgetSkeleton();
+        UpdateVehicleTurretState(nullptr, nullptr, -1);
         s_noPlayerSinceMs = 0;
         Log_Printf("CameraRigHook: player controller no longer matches sUnitPlayer - clearing player state");
     }
@@ -11276,7 +12046,8 @@ void __cdecl NoteMeleeBlend()
     // question left is whether the game is driving it, and this is the one
     // place and moment where asking is both cheap and exactly timed.
     const bool driving = g_refuseBlend != 0 && g_enabled && GameIsDrivingTheCamera()
-        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction();
+        && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        && !g_inVehicleTurret.load(std::memory_order_acquire);
     g_refuseNow = driving ? 1u : 0u;
     if (driving) {
         g_refusedAtMs = now;
@@ -11672,6 +12443,218 @@ void InstallKnifePickupPatch(uintptr_t moduleBase)
     }
 }
 
+namespace footadjust {
+
+constexpr DWORD kRvaModelAdjustFootJoint = 0x19AE50;
+static const unsigned char kExpectedAdjustFootPrologue[12] = {
+    0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x81, 0xEC, 0xB4, 0x01, 0x00, 0x00
+};
+
+using AdjustFootJointFn = bool(__fastcall*)(void* self, void* edxUnused, void* joint, const float* rayOrigin);
+AdjustFootJointFn g_origAdjustFootJoint = nullptr;
+bool g_adjustFootHooked = false;
+
+bool __fastcall AdjustFootJointHook(void* self, void* edxUnused, void* joint, const float* rayOrigin)
+{
+    const bool isPlayerSelf = self && (self == g_lastPlayerChar || self == g_rsLastChar);
+    bool isPlayerJoint = false;
+    int jointIdx = -1;
+    if (joint && g_lastPlayerJoints && g_lastPlayerJointCount > 0) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(g_lastPlayerJoints);
+        const uintptr_t jAddr = reinterpret_cast<uintptr_t>(joint);
+        const uintptr_t span = static_cast<uintptr_t>(g_lastPlayerJointCount) * static_cast<uintptr_t>(kJointStride);
+        if (jAddr >= base && jAddr < base + span) {
+            isPlayerJoint = true;
+            jointIdx = static_cast<int>((jAddr - base) / static_cast<uintptr_t>(kJointStride));
+        }
+    }
+    if (isPlayerSelf || isPlayerJoint) {
+        const bool vrRoomscale = StereoTest_IsEnabled() && CameraRigHook_IsEnabled()
+            && XrInput_GetSettings().roomStep
+            && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+            && !CameraRigHook_InScriptedCamera();
+        bool rsShifted = false;
+        float rsX = 0.0f, rsZ = 0.0f;
+        if (HasLiveRoomscaleWorldXZ(rsX, rsZ)) {
+            float pos[4] = {};
+            const unsigned char* charPtr = isPlayerSelf
+                ? static_cast<const unsigned char*>(self)
+                : g_lastPlayerChar;
+            if (charPtr && TryRead(pos, charPtr + kOffCharacterPos, sizeof(pos))) {
+                const float dx = rsX - pos[0];
+                const float dz = rsZ - pos[2];
+                rsShifted = (dx * dx + dz * dz > 0.5f * 0.5f);
+            }
+        }
+        if (ArmIk_ShouldSuppressFootAdjust() || vrRoomscale || rsShifted) {
+            static bool s_loggedSuppress = false;
+            if (!s_loggedSuppress) {
+                s_loggedSuppress = true;
+                Log_Printf("FootAdjust: suppressing player foot adjust (self=%p rsLast=%p lastChar=%p isSelf=%d isJoint=%d j=%d)",
+                    self, g_rsLastChar, g_lastPlayerChar, isPlayerSelf ? 1 : 0, isPlayerJoint ? 1 : 0, jointIdx);
+            }
+            return false;
+        }
+    }
+    return g_origAdjustFootJoint ? g_origAdjustFootJoint(self, edxUnused, joint, rayOrigin) : false;
+}
+
+void Install(uintptr_t moduleBase, bool sayIt)
+{
+    if (g_adjustFootHooked || !moduleBase)
+        return;
+
+    const auto enableHook = [](void* target) -> MH_STATUS {
+        return Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
+    };
+
+    unsigned char* at = reinterpret_cast<unsigned char*>(moduleBase + kRvaModelAdjustFootJoint);
+    unsigned char sig[12] = {};
+    if (TryRead(sig, at, sizeof(sig))
+        && std::memcmp(sig, kExpectedAdjustFootPrologue, sizeof(kExpectedAdjustFootPrologue)) == 0) {
+        MH_STATUS st = MH_CreateHook(at, reinterpret_cast<void*>(&AdjustFootJointHook),
+            reinterpret_cast<void**>(&g_origAdjustFootJoint));
+        if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+            st = enableHook(at);
+        g_adjustFootHooked = (st == MH_OK);
+        if (g_adjustFootHooked || sayIt)
+            Log_Printf("FootAdjust: uModel::adjustFootJoint hook at exe+19AE50 -> %s (%d)",
+                g_adjustFootHooked ? "OK" : "FAILED", static_cast<int>(st));
+    } else if (sayIt) {
+        Log_Printf("FootAdjust: uModel::adjustFootJoint prologue mismatch at exe+19AE50");
+    }
+}
+
+} // namespace footadjust
+
+namespace roomscalewalk {
+
+constexpr DWORD kRvaAdvanceModelMotions = 0x1A1C00;
+constexpr DWORD kRvaFootstepEvent       = 0x84A680;
+constexpr DWORD kRvaSMatSePlayCore      = 0x3A4560;
+constexpr DWORD kRvaSMatSePlayMatSe     = 0x3A4680;
+constexpr DWORD kOffMotion0Speed        = 0x3A4;
+
+static const unsigned char kProAdvanceModelMotions[12] = {
+    0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x24, 0x8B, 0x45, 0x08
+};
+static const unsigned char kProFootstepEvent[12] = {
+    0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x81, 0xEC, 0xA4, 0x00, 0x00, 0x00
+};
+static const unsigned char kProSMatSePlayCore[12] = {
+    0xA1, 0x18, 0x78, 0x0E, 0x01, 0x8B, 0x0D, 0x60, 0x9C, 0x24, 0x01, 0x53
+};
+static const unsigned char kProSMatSePlayMatSe[12] = {
+    0x51, 0x53, 0x55, 0x8B, 0x6C, 0x24, 0x14, 0x8B, 0xD9, 0x56, 0x8D, 0x83
+};
+
+using AdvanceModelMotions_t = void(__stdcall*)(unsigned char* model);
+using FootstepEvent_t       = void(__fastcall*)(void* eventObj, void* edxUnused, unsigned char* actor);
+using SMatSePlayCore_t      = void(__stdcall*)(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5);
+using SMatSePlayMaterialSe_t = void(__fastcall*)(void* sMatSe, void* edxUnused, uint32_t matFlags, uint32_t seId, const float* hitPos);
+
+AdvanceModelMotions_t  g_origAdvanceModelMotions = nullptr;
+FootstepEvent_t        g_origFootstepEvent       = nullptr;
+SMatSePlayCore_t       g_origSMatSePlayCore      = nullptr;
+SMatSePlayMaterialSe_t g_origSMatSePlayMatSe     = nullptr;
+
+bool g_advHooked = false;
+bool g_stepHooked = false;
+bool g_seCoreHooked = false;
+bool g_seMatHooked = false;
+
+thread_local bool tl_suppressRoomscaleFootstepSe = false;
+
+void __stdcall hkAdvanceModelMotions(unsigned char* model)
+{
+    bool scaled = false;
+    float savedSpeed = 1.0f;
+    if (model && model == ArmIk_GetPlayerCharacter()) {
+        const float rate = ArmIk_GetRoomscaleWalkAnimRate();
+        if (rate > 0.05f && rate < 0.999f
+            && TryRead(&savedSpeed, model + kOffMotion0Speed, sizeof(savedSpeed))
+            && savedSpeed > 0.01f && savedSpeed < 5.0f) {
+            const float modSpeed = savedSpeed * rate;
+            if (TryWrite(model + kOffMotion0Speed, &modSpeed, sizeof(modSpeed)))
+                scaled = true;
+        }
+    }
+    if (g_origAdvanceModelMotions)
+        g_origAdvanceModelMotions(model);
+    if (scaled)
+        TryWrite(model + kOffMotion0Speed, &savedSpeed, sizeof(savedSpeed));
+}
+
+void __fastcall hkFootstepEvent(void* eventObj, void* edxUnused, unsigned char* actor)
+{
+    const bool suppress = actor && actor == ArmIk_GetPlayerCharacter() && ArmIk_IsRoomscaleAnimWalkActive();
+    const bool prev = tl_suppressRoomscaleFootstepSe;
+    if (suppress)
+        tl_suppressRoomscaleFootstepSe = true;
+    if (g_origFootstepEvent)
+        g_origFootstepEvent(eventObj, edxUnused, actor);
+    tl_suppressRoomscaleFootstepSe = prev;
+}
+
+void __stdcall hkSMatSePlayCore(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
+{
+    if (tl_suppressRoomscaleFootstepSe)
+        return;
+    if (g_origSMatSePlayCore)
+        g_origSMatSePlayCore(a1, a2, a3, a4, a5);
+}
+
+void __fastcall hkSMatSePlayMaterialSe(void* sMatSe, void* edxUnused, uint32_t matFlags, uint32_t seId, const float* hitPos)
+{
+    if (tl_suppressRoomscaleFootstepSe)
+        return;
+    if (g_origSMatSePlayMatSe)
+        g_origSMatSePlayMatSe(sMatSe, edxUnused, matFlags, seId, hitPos);
+}
+
+void Install(uintptr_t moduleBase, bool sayIt)
+{
+    if (!moduleBase)
+        return;
+    const auto enableHook = [](void* target) -> MH_STATUS {
+        return Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
+    };
+    const auto installOne = [&](bool& flag, DWORD rva, const unsigned char expected[12],
+                                void* detour, void** orig, const char* label) {
+        if (flag)
+            return;
+        unsigned char* at = reinterpret_cast<unsigned char*>(moduleBase + rva);
+        unsigned char sig[12] = {};
+        if (TryRead(sig, at, sizeof(sig)) && std::memcmp(sig, expected, 12) == 0) {
+            MH_STATUS st = MH_CreateHook(at, detour, orig);
+            if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+                st = enableHook(at);
+            flag = (st == MH_OK);
+            if (flag || sayIt)
+                Log_Printf("RoomscaleWalk: %s hook at exe+%lX -> %s (%d)",
+                    label, static_cast<unsigned long>(rva), flag ? "OK" : "FAILED", static_cast<int>(st));
+        } else if (sayIt) {
+            Log_Printf("RoomscaleWalk: %s prologue mismatch at exe+%lX",
+                label, static_cast<unsigned long>(rva));
+        }
+    };
+
+    installOne(g_advHooked, kRvaAdvanceModelMotions, kProAdvanceModelMotions,
+        reinterpret_cast<void*>(&hkAdvanceModelMotions),
+        reinterpret_cast<void**>(&g_origAdvanceModelMotions), "AdvanceModelMotions");
+    installOne(g_stepHooked, kRvaFootstepEvent, kProFootstepEvent,
+        reinterpret_cast<void*>(&hkFootstepEvent),
+        reinterpret_cast<void**>(&g_origFootstepEvent), "FootstepEvent");
+    installOne(g_seCoreHooked, kRvaSMatSePlayCore, kProSMatSePlayCore,
+        reinterpret_cast<void*>(&hkSMatSePlayCore),
+        reinterpret_cast<void**>(&g_origSMatSePlayCore), "sMatSe::playCore");
+    installOne(g_seMatHooked, kRvaSMatSePlayMatSe, kProSMatSePlayMatSe,
+        reinterpret_cast<void*>(&hkSMatSePlayMaterialSe),
+        reinterpret_cast<void**>(&g_origSMatSePlayMatSe), "sMatSe::playMaterialSe");
+}
+
+} // namespace roomscalewalk
+
 void CameraRigHook_Install()
 {
     MH_STATUS initSt = MH_Initialize();
@@ -11981,6 +12964,8 @@ void CameraRigHook_Install()
     }
 
     headshadow::Install(moduleBase, sayIt);
+    footadjust::Install(moduleBase, sayIt);
+    roomscalewalk::Install(moduleBase, sayIt);
 
     if (!kInstallLegacyWriteHooks)
         return;
@@ -13090,8 +14075,67 @@ void CameraRigHook_OnEndScene()
 #if RE5VR_DIAGNOSTICS
     LogViewCallers();
 #endif
-    // Before anything else: the game's camera code may not have run this
-    // frame, and if it has not run for a while the head is stuck collapsed.
+    // Before anything else: keep physical roomscale following, idle relax suppression,
+    // and 6DOF upper-body/arm IK pumping even when the gameplay camera hook pauses briefly
+    // (e.g., scripted enemy reveals), while leaving Pause Screen inspection free; then tick
+    // the head watchdog.
+    if (g_enabled && g_vrActive.load(std::memory_order_relaxed)
+        && !g_inVehicleTurret.load(std::memory_order_acquire)
+        && !StereoTest_IsInPauseScreen()
+        && !StereoTest_IsInTheatre() && !FilterPatch_IsCinemaScopeActive() && !FilterPatch_IsMoviePlaying()
+        && !CameraRigHook_IsDeathSequenceActive()) {
+        unsigned char* rsChar = ReadSUnitPlayerSlot(0);
+        if (rsChar) {
+            SuppressFirstPersonIdleRelax(rsChar);
+            const unsigned long long nowEnd = GetTickCount64();
+            const bool fbtCal = ArmIk_IsFbtCalibrating();
+            const bool skelActive = ArmIk_IsPlayerSkeletonActive(60ull);
+            const unsigned long long curBuildGen = ArmIk_GetPlayerSkeletonBuildGen();
+            const bool hookQuiet = CameraRigHook_InScriptedCamera();
+            const unsigned long long rsFallbackMs = hookQuiet ? 8ull : 25ull;
+            const unsigned long long ikFallbackMs = hookQuiet ? 6ull : 25ull;
+            static unsigned long long s_lastPumpedRsGen = 0;
+            if (skelActive && XrInput_GetSettings().roomStep && !fbtCal
+                && curBuildGen != 0 && curBuildGen != s_lastPumpedRsGen
+                && (nowEnd - g_rsHookTickMs.load(std::memory_order_relaxed) >= rsFallbackMs)) {
+                UpdateRoomscaleCapsule(rsChar);
+                s_lastPumpedRsGen = curBuildGen;
+            }
+            if (skelActive && !fbtCal && curBuildGen != 0
+                && curBuildGen != g_lastPumpedBuildGen.load(std::memory_order_relaxed)
+                && (nowEnd - g_lastArmIkTickMs.load(std::memory_order_relaxed) >= ikFallbackMs)
+                && TryAcquireSRWLockExclusive(&g_armIkPumpLock)) {
+                unsigned char* curJoints = nullptr;
+                const unsigned long long genNow = ArmIk_GetPlayerSkeletonBuildGen();
+                if (genNow != g_lastPumpedBuildGen.load(std::memory_order_relaxed)
+                    && g_haveLastPlayerIkBody && g_lastPlayerIkBody.character == rsChar
+                    && TryRead(&curJoints, rsChar + kOffCharacterJoints, sizeof(curJoints))
+                    && curJoints == g_lastPlayerIkBody.joints
+                    && g_lastPlayerIkBody.left.valid && g_lastPlayerIkBody.right.valid
+                    && g_lastPlayerIkBody.head >= 0 && g_lastPlayerIkBody.jointCount > 8
+                    && HeadJointStillValid(curJoints, curJoints + g_lastPlayerIkBody.head * kJointStride)) {
+                    unsigned char* ctrl = const_cast<unsigned char*>(g_playerController);
+                    unsigned char* ctrlChar = nullptr;
+                    const bool validCtrl = ctrl
+                        && TryRead(&ctrlChar, ctrl + kOffControllerCharacter, sizeof(ctrlChar))
+                        && ctrlChar == rsChar;
+                    if (validCtrl) {
+                        unsigned char aimFlag = 0;
+                        g_lastPlayerIkBody.aiming = TryRead(&aimFlag, ctrl + kOffControllerAimFlag, sizeof(aimFlag))
+                            && aimFlag == 1;
+                        if (!CameraRigHook_IsThirdPersonAction(rsChar))
+                            UpdateBodyFollowsHead(ctrl, g_lastPlayerIkBody.aiming);
+                    }
+                    ArmIk_SetBody(g_lastPlayerIkBody);
+                    ArmIk_LeanSpine();
+                    ArmIk_SteadyGun();
+                    g_lastPumpedBuildGen.store(genNow, std::memory_order_relaxed);
+                    g_lastArmIkTickMs.store(nowEnd, std::memory_order_relaxed);
+                }
+                ReleaseSRWLockExclusive(&g_armIkPumpLock);
+            }
+        }
+    }
     HeadWatchdog_Tick();
 
     // The camera hook reads the head scale back immediately after writing it,
@@ -13254,7 +14298,7 @@ void CameraRigHook_OnEndScene()
     if (g_headFollow.load(std::memory_order_relaxed) || nowMs - s_lastVrCheckMs >= 100) {
         s_lastVrCheckMs = nowMs;
         XRBridgeEyeView left, right;
-        const bool haveViews = StereoTest_GetFrameEyeViews(left, right) || VRBridge_GetEyeViews(left, right);
+        const bool haveViews = VRBridge_GetEyeViews(left, right);
         g_vrActive.store(haveViews, std::memory_order_relaxed);
         if (haveViews)
             PublishHeadForward(left.rotationDelta);
@@ -13463,6 +14507,7 @@ void FindTheRotation(unsigned char* camera)
 void PinCameraToBody()
 {
     if (CameraRigHook_IsCurrentPlayerInThirdPersonAction()
+        || g_inVehicleTurret.load(std::memory_order_acquire)
         || g_scopedSniperAiming.load(std::memory_order_relaxed)) {
         g_killDelta = 0u;
         return;
@@ -13826,6 +14871,9 @@ void CameraRigHook_ForgetArms()
 {
     g_forgetArms.store(true, std::memory_order_relaxed);
     g_boneTableTold = nullptr;
+    AcquireSRWLockExclusive(&g_armIkPumpLock);
+    g_haveLastPlayerIkBody = false;
+    ReleaseSRWLockExclusive(&g_armIkPumpLock);
 }
 
 // A DROPPED FRAME IS NOT A SCRIPTED CAMERA (2026-09-26, user: "my camera is
@@ -13871,24 +14919,38 @@ bool CameraRigHook_IsCurrentPlayerAttacked()
     return IsPlayerAttackedImpl(character);
 }
 
-static bool IsCharacterDeadOrDying(const unsigned char* ch)
+bool CameraRigHook_IsRoomscaleCapsuleActive()
 {
+    if (!g_havePlayerWorld || !g_playerWorldActive.load(std::memory_order_acquire))
+        return false;
+    const unsigned long long now = GetTickCount64();
+    const unsigned long long lastMs = g_playerWorldMs.load(std::memory_order_acquire);
+    return lastMs != 0 && (now - lastMs) <= 80ull;
+}
+
+static bool IsCharacterDeadOrDying(const unsigned char* ch, bool isLocalPlayer = true)
+{
+    (void)isLocalPlayer;
     if (!ch || reinterpret_cast<uintptr_t>(ch) < 0x10000)
+        return false;
+    char actName[96] = {};
+    const bool haveAct = ReadPlayerActionName(ch, actName, sizeof(actName));
+    const bool actIsDyingOnly = haveAct && (ContainsCaseInsensitive(actName, "dying")
+        || ContainsCaseInsensitive(actName, "help")
+        || ContainsCaseInsensitive(actName, "aid"));
+    const bool actIsDead = haveAct && !actIsDyingOnly && (ContainsCaseInsensitive(actName, "dead")
+        || ContainsCaseInsensitive(actName, "death")
+        || ContainsCaseInsensitive(actName, "gameover")
+        || ContainsCaseInsensitive(actName, "die"));
+    if (actIsDead)
+        return true;
+    if (actIsDyingOnly)
         return false;
     int16_t hpPair[2] = {};
     if (TryRead(hpPair, ch + 0x1364, sizeof(hpPair))) {
         const int16_t curHp = hpPair[0];
         const int16_t maxHp = hpPair[1];
         if (maxHp > 0 && maxHp <= 10000 && curHp <= 0)
-            return true;
-    }
-    char actName[96] = {};
-    if (ReadPlayerActionName(ch, actName, sizeof(actName))) {
-        if (ContainsCaseInsensitive(actName, "die")
-            || ContainsCaseInsensitive(actName, "dead")
-            || ContainsCaseInsensitive(actName, "death")
-            || ContainsCaseInsensitive(actName, "gameover")
-            || ContainsCaseInsensitive(actName, "dying"))
             return true;
     }
     return false;
@@ -13907,7 +14969,7 @@ bool CameraRigHook_IsDeathSequenceActive()
     const unsigned char* controller = g_playerController;
     unsigned char* curChar = nullptr;
     if (controller && TryRead(&curChar, controller + kOffControllerCharacter, sizeof(curChar)) && curChar) {
-        if (IsCharacterDeadOrDying(curChar))
+        if (IsCharacterDeadOrDying(curChar, true))
             dead = true;
     }
 
@@ -13920,7 +14982,7 @@ bool CameraRigHook_IsDeathSequenceActive()
                 unsigned char* pl = nullptr;
                 if (TryRead(&pl, sUnitPlayer + 0x24 + i * 4, sizeof(pl))
                     && reinterpret_cast<uintptr_t>(pl) >= 0x10000
-                    && IsCharacterDeadOrDying(pl)) {
+                    && IsCharacterDeadOrDying(pl, pl == curChar)) {
                     dead = true;
                     break;
                 }
@@ -14482,4 +15544,9 @@ bool CameraRigHook_IsThirdPersonHeadAiming()
 bool CameraRigHook_IsScopedSniperAiming()
 {
     return g_scopedSniperAiming.load(std::memory_order_acquire);
+}
+
+bool CameraRigHook_IsInVehicleTurret()
+{
+    return g_inVehicleTurret.load(std::memory_order_acquire);
 }

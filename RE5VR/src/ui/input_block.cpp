@@ -3,6 +3,7 @@
 #include "../vr/xr_input.h"
 #include "../hooks/d3d9_hooks.h"
 #include "../hooks/camera_rig_hook.h"
+#include "../hooks/arm_ik.h"
 #include "../render/stereo_test.h"
 
 #define DIRECTINPUT_VERSION 0x0800
@@ -235,11 +236,24 @@ void CutsceneInputProbe()
         g_probeStartSent.exchange(0, std::memory_order_relaxed));
 }
 
+bool IsBackgroundVrMode()
+{
+    if (!CameraRigHook_IsVrActive())
+        return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid != GetCurrentProcessId();
+}
+
 HRESULT FilterDeviceState(IDirectInputDevice8A* dev, DWORD cb, LPVOID data, HRESULT hr)
 {
     if (FAILED(hr) || !data || dev == g_diPad)
         return hr;
     const BYTE kind = KindOf(dev);
+    if (IsBackgroundVrMode() && (kind == DI8DEVTYPE_KEYBOARD || kind == DI8DEVTYPE_MOUSE)) {
+        std::memset(data, 0, cb);
+        return hr;
+    }
     (kind == DI8DEVTYPE_KEYBOARD  ? g_probeDiKeyboard
             : kind == DI8DEVTYPE_MOUSE ? g_probeDiOther
                                        : g_probeDiPadRead)
@@ -381,6 +395,10 @@ HRESULT FilterDeviceData(IDirectInputDevice8A* dev, LPDIDEVICEOBJECTDATA items, 
     if (FAILED(hr) || !count || !items || (flags & DIGDD_PEEK))
         return hr;
     const BYTE kind = KindOf(dev);
+    if (IsBackgroundVrMode() && (kind == DI8DEVTYPE_KEYBOARD || kind == DI8DEVTYPE_MOUSE)) {
+        *count = 0;
+        return hr;
+    }
     if (!g_blocking.load(std::memory_order_relaxed)) {
         if (kind == DI8DEVTYPE_MOUSE && g_disableGameMouse.load(std::memory_order_relaxed)) {
             *count = 0;
@@ -552,14 +570,22 @@ bool MotionPadIsTheActiveDevice();
 
 DWORD WINAPI hkXInputGetCapabilities(DWORD index, DWORD flags, XINPUT_CAPABILITIES* caps)
 {
+    if (index >= 1 && index < XUSER_MAX_COUNT && !MouseAimMode()
+        && StereoTest_IsEnabled() && XrInput_GetSettings().enabled) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
     const DWORD r = oXInputGetCapabilities(index, flags, caps);
     // Same as above: in mouse mode there is no pad as far as the game is
     // concerned, or it will not stay in keyboard and mouse mode.
     if (r == ERROR_SUCCESS || !caps || index != 0 || MouseAimMode())
         return r;
 
+    // In VR mode, keep slot 0 persistently reported as a gamepad (even if OpenXR momentarily
+    // reports unfocused while the dashboard is open) so RE5 never drops Player 1 to KBM and
+    // treats the next Start press as a Player 2 split-screen join.
+    const bool vrPadPinned = StereoTest_IsEnabled() && XrInput_GetSettings().enabled;
     XINPUT_GAMEPAD probe = {};
-    if (!XrInput_GetPad(&probe))
+    if (!vrPadPinned && !XrInput_GetPad(&probe))
         return r;
     // And no pad at all while the keyboard and mouse are the ones being used:
     // claiming one here is what pins the game in controller mode.
@@ -594,10 +620,25 @@ DWORD WINAPI hkXInputGetCapabilities(DWORD index, DWORD flags, XINPUT_CAPABILITI
     return ERROR_SUCCESS;
 }
 
-// Rumble sent to a pad that isn't there. Saying it worked keeps a game from
-// deciding the pad went away.
+// Rumble sent to a pad that isn't there (or swallowed when VR motion
+// controllers are driving slot 0, so RE5's long dual-motor Xbox rumble never
+// leaks into VR controllers).
 DWORD WINAPI hkXInputSetState(DWORD index, XINPUT_VIBRATION* vibration)
 {
+    static bool s_clearedNativeRumble = false;
+    if (index == 0 && XrInput_GetSettings().enabled) {
+        XINPUT_GAMEPAD probe = {};
+        if (XrInput_GetPad(&probe)) {
+            if (!s_clearedNativeRumble) {
+                s_clearedNativeRumble = true;
+                XINPUT_VIBRATION zero = {};
+                oXInputSetState(0, &zero);
+            }
+            return ERROR_SUCCESS;
+        }
+    }
+    if (index == 0)
+        s_clearedNativeRumble = false;
     const DWORD r = oXInputSetState(index, vibration);
     if (r == ERROR_SUCCESS || index != 0)
         return r;
@@ -730,9 +771,19 @@ bool MergeMotionPad(XINPUT_GAMEPAD& g)
     };
     g.sThumbLX = add(g.sThumbLX, vr.sThumbLX);
     g.sThumbLY = add(g.sThumbLY, vr.sThumbLY);
+    if (!g_blocking.load(std::memory_order_relaxed) && g.sThumbLX == 0 && g.sThumbLY == 0
+        && !StereoTest_IsInPauseScreen() && !StereoTest_IsInTheatre()) {
+        float rsStickX = 0.0f, rsStickY = 0.0f;
+        if (ArmIk_GetRoomscaleWalkStick(&rsStickX, &rsStickY)) {
+            const float cx = rsStickX < -1.0f ? -1.0f : (rsStickX > 1.0f ? 1.0f : rsStickX);
+            const float cy = rsStickY < -1.0f ? -1.0f : (rsStickY > 1.0f ? 1.0f : rsStickY);
+            g.sThumbLX = static_cast<SHORT>(cx * 32767.0f);
+            g.sThumbLY = static_cast<SHORT>(cy * 32767.0f);
+        }
+    }
     g.sThumbRX = add(g.sThumbRX, vr.sThumbRX);
-    if (StereoTest_IsEnabled()) {
-        // In VR, the headset controls pitch directly. Never let stick tilt the camera pitch.
+    if (StereoTest_IsEnabled() && !CameraRigHook_IsInVehicleTurret() && !XrInput_GetSettings().gamepadMode) {
+        // In VR 1P, the headset controls pitch directly. Allow vertical stick in vehicle turrets (2-3 jeep) and VR 3rd-person.
         g.sThumbRY = 0;
     } else {
         g.sThumbRY = add(g.sThumbRY, vr.sThumbRY);
@@ -807,6 +858,11 @@ DWORD WINAPI hkXInputGetState(DWORD index, XINPUT_STATE* state)
     if (MouseAimMode())
         return r;
 
+    // In VR single-player, keep slots 1..3 disconnected so a secondary virtual pad
+    // (Steam Input / dashboard) can never hijack Start and launch split-screen Player 2.
+    if (index >= 1 && index < XUSER_MAX_COUNT && StereoTest_IsEnabled() && XrInput_GetSettings().enabled)
+        return ERROR_DEVICE_NOT_CONNECTED;
+
     // No pad plugged in, but motion controllers in hand: the game is told
     // slot 0 has a pad, which is how RE5 comes to believe in them at all.
     if (r != ERROR_SUCCESS && state && index == 0) {
@@ -815,7 +871,9 @@ DWORD WINAPI hkXInputGetState(DWORD index, XINPUT_STATE* state)
         // skip it. With no pad plugged in this is the only path, so aiming by
         // pointing asked for full stick and the game never saw a thing.
         XINPUT_STATE vr = {};
-        if (MergeMotionPad(vr.Gamepad)) {
+        const bool merged = MergeMotionPad(vr.Gamepad);
+        const bool vrPadPinned = StereoTest_IsEnabled() && XrInput_GetSettings().enabled && MotionPadIsTheActiveDevice();
+        if (merged || vrPadPinned) {
             static DWORD s_packet = 0;
             vr.dwPacketNumber = ++s_packet;
             *state = vr;
@@ -841,7 +899,7 @@ DWORD WINAPI hkXInputGetState(DWORD index, XINPUT_STATE* state)
             state->dwPacketNumber += s_mergePacket;
         }
     }
-    if (StereoTest_IsEnabled() && CameraRigHook_IsEnabled())
+    if (StereoTest_IsEnabled() && CameraRigHook_IsEnabled() && !CameraRigHook_IsInVehicleTurret())
         g.sThumbRY = 0;
     if (g_blocking.load(std::memory_order_relaxed)) {
         std::memset(&g, 0, sizeof(g));
@@ -1024,9 +1082,54 @@ std::atomic<HCURSOR> g_gameCursor{ nullptr };
 // is open that re-showed the Windows cursor between our "no cursor" answers,
 // which flickered (user, 2026-09-13). Game requests are now remembered - that
 // handle is the graphic the menu draws - and turned into "no cursor".
+typedef BOOL(WINAPI* ClipCursor_t)(const RECT*);
+typedef HWND(WINAPI* SetCapture_t)(HWND);
+typedef int(WINAPI* ShowCursor_t)(BOOL);
+ClipCursor_t oClipCursor = nullptr;
+SetCapture_t oSetCapture = nullptr;
+ShowCursor_t oShowCursor = nullptr;
+
+BOOL WINAPI hkClipCursor(const RECT* lpRect)
+{
+    static std::atomic<bool> s_wasBgVr{ false };
+    const bool bgVr = IsBackgroundVrMode();
+    if (bgVr && !s_wasBgVr.exchange(true, std::memory_order_relaxed)) {
+        if (oClipCursor)
+            oClipCursor(nullptr);
+    } else if (!bgVr) {
+        s_wasBgVr.store(false, std::memory_order_relaxed);
+    }
+    if (lpRect && CalledFromSomebodyElse(_ReturnAddress())
+        && (bgVr || CameraRigHook_IsVrActive() || g_blocking.load(std::memory_order_relaxed)
+            || g_disableGameMouse.load(std::memory_order_relaxed))) {
+        return TRUE;
+    }
+    return oClipCursor(lpRect);
+}
+
+HWND WINAPI hkSetCapture(HWND hWnd)
+{
+    if (CalledFromSomebodyElse(_ReturnAddress())
+        && (IsBackgroundVrMode() || g_blocking.load(std::memory_order_relaxed))) {
+        return nullptr;
+    }
+    return oSetCapture(hWnd);
+}
+
+int WINAPI hkShowCursor(BOOL bShow)
+{
+    if (!bShow && CalledFromSomebodyElse(_ReturnAddress())
+        && (IsBackgroundVrMode() || g_blocking.load(std::memory_order_relaxed))) {
+        return 0;
+    }
+    return oShowCursor(bShow);
+}
+
 HCURSOR WINAPI hkSetCursor(HCURSOR cursor)
 {
     if (CalledFromGame(_ReturnAddress())) {
+        if (IsBackgroundVrMode())
+            return GetCursor();
         if (cursor)
             g_gameCursor.store(cursor, std::memory_order_relaxed);
         if (g_blocking.load(std::memory_order_relaxed))
@@ -1094,7 +1197,8 @@ UINT WINAPI hkGetRawInputData(HRAWINPUT h, UINT command, LPVOID data, PUINT size
         && CalledFromSomebodyElse(_ReturnAddress())) {
         const bool blocking = g_blocking.load(std::memory_order_relaxed);
         const bool disableMouse = g_disableGameMouse.load(std::memory_order_relaxed);
-        if (blocking || disableMouse) {
+        const bool bgVr = IsBackgroundVrMode();
+        if (blocking || disableMouse || bgVr) {
             g_counts.raw.fetch_add(1, std::memory_order_relaxed);
             RAWINPUT* ri = static_cast<RAWINPUT*>(data);
             if (ri->header.dwType == RIM_TYPEMOUSE) {
@@ -1104,7 +1208,7 @@ UINT WINAPI hkGetRawInputData(HRAWINPUT h, UINT command, LPVOID data, PUINT size
                 ri->data.mouse.lLastY = 0;
                 ri->data.mouse.usButtonFlags = 0;
                 ri->data.mouse.usButtonData = 0;
-            } else if (blocking && ri->header.dwType == RIM_TYPEKEYBOARD) {
+            } else if ((blocking || bgVr) && ri->header.dwType == RIM_TYPEKEYBOARD) {
                 ri->data.keyboard.VKey = 0;
                 ri->data.keyboard.Message = WM_NULL;
             }
@@ -1120,7 +1224,8 @@ UINT WINAPI hkGetRawInputBuffer(PRAWINPUT data, PUINT size, UINT headerSize)
         && CalledFromSomebodyElse(_ReturnAddress())) {
         const bool blocking = g_blocking.load(std::memory_order_relaxed);
         const bool disableMouse = g_disableGameMouse.load(std::memory_order_relaxed);
-        if (blocking || disableMouse) {
+        const bool bgVr = IsBackgroundVrMode();
+        if (blocking || disableMouse || bgVr) {
             g_counts.raw.fetch_add(r, std::memory_order_relaxed);
             RAWINPUT* ri = data;
             for (UINT i = 0; i < r && ri; ++i) {
@@ -1131,7 +1236,7 @@ UINT WINAPI hkGetRawInputBuffer(PRAWINPUT data, PUINT size, UINT headerSize)
                     ri->data.mouse.lLastY = 0;
                     ri->data.mouse.usButtonFlags = 0;
                     ri->data.mouse.usButtonData = 0;
-                } else if (blocking && ri->header.dwType == RIM_TYPEKEYBOARD) {
+                } else if ((blocking || bgVr) && ri->header.dwType == RIM_TYPEKEYBOARD) {
                     ri->data.keyboard.VKey = 0;
                     ri->data.keyboard.Message = WM_NULL;
                 }
@@ -1163,6 +1268,9 @@ bool g_parkedSinceRead = false;
 
 BOOL WINAPI hkSetCursorPos(int x, int y)
 {
+    if (CalledFromSomebodyElse(_ReturnAddress())
+        && (IsBackgroundVrMode() || g_blocking.load(std::memory_order_relaxed)))
+        return TRUE;
     g_parkedAt.x = x;
     g_parkedAt.y = y;
     g_haveParked = true;
@@ -1199,6 +1307,10 @@ void CaptureWinKeyMaskIfPending()
 
 BOOL WINAPI hkGetCursorPos(LPPOINT p)
 {
+    if (p && IsBackgroundVrMode() && CalledFromGame(_ReturnAddress())) {
+        *p = g_haveParked ? g_parkedAt : g_frozenCursor;
+        return TRUE;
+    }
     if (p && g_blocking.load(std::memory_order_relaxed) && CalledFromSomebodyElse(_ReturnAddress())) {
         g_counts.cursor.fetch_add(1, std::memory_order_relaxed);
         *p = g_frozenCursor;
@@ -1257,6 +1369,8 @@ BOOL WINAPI hkGetCursorPos(LPPOINT p)
 SHORT WINAPI hkGetKeyState(int vk)
 {
     if (CalledFromGame(_ReturnAddress())) {
+        if (IsBackgroundVrMode())
+            return 0;
         if (g_blocking.load(std::memory_order_relaxed)) {
             g_counts.keyState.fetch_add(1, std::memory_order_relaxed);
             return 0;
@@ -1278,6 +1392,8 @@ SHORT WINAPI hkGetKeyState(int vk)
 SHORT WINAPI hkGetAsyncKeyState(int vk)
 {
     if (CalledFromGame(_ReturnAddress())) {
+        if (IsBackgroundVrMode())
+            return 0;
         if (g_blocking.load(std::memory_order_relaxed)) {
             g_counts.asyncKey.fetch_add(1, std::memory_order_relaxed);
             return 0;
@@ -1301,6 +1417,10 @@ BOOL WINAPI hkGetKeyboardState(PBYTE keys)
     const BOOL r = oGetKeyboardState(keys);
     if (!r || !keys || !CalledFromGame(_ReturnAddress()))
         return r;
+    if (IsBackgroundVrMode()) {
+        std::memset(keys, 0, 256);
+        return r;
+    }
     if (g_blocking.load(std::memory_order_relaxed)) {
         g_counts.keyboardState.fetch_add(1, std::memory_order_relaxed);
         std::memset(keys, 0, 256);
@@ -1417,6 +1537,25 @@ void HookExport(HMODULE module, const char* name, void* detour, void** original)
     Log_Printf("InputBlock: %s hook -> %d", name, static_cast<int>(st));
 }
 
+typedef bool(__fastcall* IsWindowFocused_t)(void* thisPtr);
+IsWindowFocused_t oIsWindowFocused = nullptr;
+
+bool __fastcall hkIsWindowFocused(void* thisPtr)
+{
+    if (CameraRigHook_IsVrActive())
+        return true;
+    return oIsWindowFocused(thisPtr);
+}
+
+bool MatchBytesSafe(uintptr_t addr, const BYTE* expected, size_t len)
+{
+    __try {
+        return std::memcmp(reinterpret_cast<const void*>(addr), expected, len) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 void InstallWin32()
 {
     const HMODULE exe = GetModuleHandleA(nullptr);
@@ -1455,10 +1594,32 @@ void InstallWin32()
     HookExport(user32, "GetMessageA", reinterpret_cast<void*>(&hkGetMessageA), reinterpret_cast<void**>(&oGetMessageA));
     HookExport(user32, "GetMessageW", reinterpret_cast<void*>(&hkGetMessageW), reinterpret_cast<void**>(&oGetMessageW));
     HookExport(user32, "SetCursor", reinterpret_cast<void*>(&hkSetCursor), reinterpret_cast<void**>(&oSetCursor));
+    HookExport(user32, "ClipCursor", reinterpret_cast<void*>(&hkClipCursor), reinterpret_cast<void**>(&oClipCursor));
+    HookExport(user32, "SetCapture", reinterpret_cast<void*>(&hkSetCapture), reinterpret_cast<void**>(&oSetCapture));
+    HookExport(user32, "ShowCursor", reinterpret_cast<void*>(&hkShowCursor), reinterpret_cast<void**>(&oShowCursor));
     HookExport(user32, "GetRawInputData", reinterpret_cast<void*>(&hkGetRawInputData),
         reinterpret_cast<void**>(&oGetRawInputData));
     HookExport(user32, "GetRawInputBuffer", reinterpret_cast<void*>(&hkGetRawInputBuffer),
         reinterpret_cast<void**>(&oGetRawInputBuffer));
+
+    constexpr uintptr_t kIsWindowFocusedRva = 0x37F4B0;
+    static const BYTE kExpectedFocusPrologue[12] = {
+        0x80, 0xB9, 0x48, 0x05, 0x01, 0x00, 0x00, 0x74, 0x03, 0x32, 0xC0, 0xC3
+    };
+    const uintptr_t focusAddr = g_gameBegin + kIsWindowFocusedRva;
+    if (g_gameBegin && focusAddr + sizeof(kExpectedFocusPrologue) <= g_gameEnd
+        && MatchBytesSafe(focusAddr, kExpectedFocusPrologue, sizeof(kExpectedFocusPrologue))) {
+        MH_STATUS st = MH_CreateHook(reinterpret_cast<void*>(focusAddr),
+            reinterpret_cast<void*>(&hkIsWindowFocused),
+            reinterpret_cast<void**>(&oIsWindowFocused));
+        if (st == MH_OK)
+            st = Hooks_IsBatchHookInstall()
+                ? MH_QueueEnableHook(reinterpret_cast<void*>(focusAddr))
+                : MH_EnableHook(reinterpret_cast<void*>(focusAddr));
+        Log_Printf("InputBlock: game IsWindowFocused hook at exe+37F4B0 -> %d", static_cast<int>(st));
+    } else {
+        Log_Printf("InputBlock: exe+37F4B0 focus gate signature did not match - skipping hook");
+    }
 }
 
 // ---- The mod's own DirectInput pad (2026-09-15) ------------------------

@@ -4,6 +4,7 @@
 #include "../hooks/filter_patch.h"
 #include "../hooks/laser_patch.h"
 #include "../hooks/arm_ik.h"
+#include "../hooks/partner_collision_patch.h"
 #include "../hooks/constant_probe.h"
 #include "../hooks/fade_probe.h"
 #include "../hooks/head_hide_probe.h"
@@ -84,7 +85,40 @@ constexpr unsigned long long kRigTrackSampleEveryMs = 100;
 
 constexpr float kDefaultHalfSeparation = 2.75f;
 float g_halfSeparation = kDefaultHalfSeparation;
+std::atomic<float> g_lastStereoUpm{ 100.0f };
+
+constexpr float kNominalHalfIpdMeters = 0.0318f; // 63.6 mm nominal reference IPD
+
+float ComputeHeadsetHalfIpdMeters(const XRBridgeEyeView& leftView, const XRBridgeEyeView& rightView)
+{
+    const float dx = rightView.positionMeters[0] - leftView.positionMeters[0];
+    const float dy = rightView.positionMeters[1] - leftView.positionMeters[1];
+    const float dz = rightView.positionMeters[2] - leftView.positionMeters[2];
+    const float halfIpdM = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!std::isfinite(halfIpdM) || halfIpdM < 0.024f || halfIpdM > 0.042f)
+        return kNominalHalfIpdMeters;
+    return halfIpdM;
+}
+
+float ComputeStereoUnitsPerMetre(const XRBridgeEyeView& leftView, const XRBridgeEyeView& rightView)
+{
+    (void)leftView;
+    (void)rightView;
+    // World scale (RE5 units per real metre) depends ONLY on the user's VR scale setting
+    // (g_halfSeparation), never on the headset's physical IPD dial.
+    const float sep = (g_halfSeparation > 0.5f) ? g_halfSeparation : kDefaultHalfSeparation;
+    return std::clamp(sep / kNominalHalfIpdMeters, 50.0f, 180.0f);
+}
+
+float ComputeEffectiveHalfSeparation(const XRBridgeEyeView& leftView, const XRBridgeEyeView& rightView)
+{
+    // Render stereo eye offset using the headset's real physical IPD * world scale
+    // so turning the headset IPD wheel keeps height, world scale, and Guardian floor
+    // alignment 100% locked while stereo parallax matches the lenses.
+    return ComputeHeadsetHalfIpdMeters(leftView, rightView) * ComputeStereoUnitsPerMetre(leftView, rightView);
+}
 static SRWLOCK s_leanLock = SRWLOCK_INIT;
+static std::atomic<bool> s_resetTpEntryYaw{ false };
 static float g_leanRoomDx = 0.0f;
 static float g_leanRoomDz = 0.0f;
 static float g_leanRight[3] = {};
@@ -117,6 +151,11 @@ constexpr float kHalfSeparationStep = 0.25f;
 // during an experiment and left there, the leaks came back in the dev and
 // tester builds, and hours went into hunting a bug that was this line.
 std::atomic<bool> g_monoSmallTargets{ true };
+std::atomic<bool> g_hidePauseMenu{ false };
+bool g_pausedLeanAnchorSet = false;
+float g_pausedLeanRefDx = 0.0f;
+float g_pausedLeanRefDz = 0.0f;
+float g_pausedLeanRefDy = 0.0f;
 
 // Don't rotate the eye bases by the head delta while F9 is already steering
 // the game camera with it - see buildEyeBasis. '\' toggles.
@@ -236,6 +275,12 @@ unsigned long long g_cameraAwaySince = 0;
 unsigned g_hudDrawsThisFrame = 0;
 unsigned g_hudDrawsLastFrame = 0;
 unsigned long long g_hudGoneSince = 0;
+std::atomic<float> g_lastScopeZoom{ 1.0f };
+SRWLOCK g_sniperRayLock = SRWLOCK_INIT;
+bool g_sniperAnchorValid = false;
+float g_sniperAnchorOrigin[3] = {};
+float g_sniperAnchorDir[3] = { 0.0f, 0.0f, 1.0f };
+std::atomic<bool> g_resetFloorAlign{ false };
 // Hard cuts since the camera last left your body. A film is cut together; a
 // chest opening, a vault and a melee are each one continuous move.
 int g_cameraCuts = 0;
@@ -296,6 +341,8 @@ UINT g_backBufferHeight = 0;
 bool g_rt0ScreenShapedValid = false;
 bool g_rt0IsScreenShaped = true;
 bool g_rt0CachedMonoSmall = true;
+UINT g_rt0Width = 0;
+UINT g_rt0Height = 0;
 bool g_haveCachedViewport = false;
 D3DVIEWPORT9 g_cachedViewport = {};
 
@@ -306,6 +353,8 @@ SetViewport_t oSetViewport = nullptr;
 
 bool g_stereoCacheValid = false;
 unsigned g_stereoCachePresentCount = 0;
+IDirect3DSurface9* g_sceneDepthSurface = nullptr;
+unsigned g_sceneDepthPresentCount = 0;
 float g_stereoCacheBaseMatrix[16] = {};
 float g_stereoCacheLeftMatrix[16] = {};
 float g_stereoCacheRightMatrix[16] = {};
@@ -315,6 +364,9 @@ bool g_stereoCacheTp = false;
 bool g_stereoCacheFrameFixes = false;
 bool g_stereoCacheResult = false;
 int g_stereoCachePath = kStereoPathOff;
+D3DVIEWPORT9 g_stereoCacheVp = {};
+UINT g_stereoCacheRt0W = 0;
+UINT g_stereoCacheRt0H = 0;
 
 // What the draw hooks did with each draw, logged every 5 s while in VR.
 struct DrawCensus {
@@ -322,7 +374,7 @@ struct DrawCensus {
     struct Target {
         UINT w, h;
         unsigned n;
-    } targets[6];
+    } targets[32];
 };
 DrawCensus g_census = {};
 
@@ -338,6 +390,8 @@ void CountOffscreenTarget(UINT w, UINT h)
             t.w = w;
             t.h = h;
             t.n = 1;
+            Log_Printf("StereoTest: offscreen RT %ux%u (bb=%ux%u, monoSmall=%d)",
+                w, h, g_backBufferWidth, g_backBufferHeight, g_monoSmallTargets.load(std::memory_order_relaxed) ? 1 : 0);
             return;
         }
     }
@@ -731,6 +785,8 @@ bool ComputeRenderTargetScreenShaped(IDirect3DSurface9* rt)
     D3DSURFACE_DESC d = {};
     if (FAILED(rt->GetDesc(&d)) || !d.Width || !d.Height)
         return true;
+    g_rt0Width = d.Width;
+    g_rt0Height = d.Height;
     if (g_monoSmallTargets.load(std::memory_order_relaxed)) {
         const bool fullSize = d.Width * 10 >= g_backBufferWidth * 9 && d.Height * 10 >= g_backBufferHeight * 9;
         if (!fullSize) {
@@ -807,6 +863,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     if (!g_enabled || g_suppressed || g_inTheatre) {
         g_stereoPath = kStereoPathOff;
         g_haveLiveEyeFwd.store(false, std::memory_order_relaxed);
+        g_lastScopeZoom.store(1.0f, std::memory_order_relaxed);
         return false;
     }
 
@@ -837,6 +894,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     static bool s_frameTpNow = false;
     static bool s_frameDeathSeq = false;
     static bool s_frameScopedSniper = false;
+    static bool s_frameInVehicleTurret = false;
     if (g_presentCount != s_statePresentCount) {
         s_statePresentCount = g_presentCount;
         s_frameInCutscene = FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying();
@@ -844,14 +902,25 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         s_frameTpNow = (s_frameTpAction && !s_frameInCutscene) || !CameraRigHook_IsEnabled();
         s_frameDeathSeq = CameraRigHook_IsDeathSequenceActive();
         s_frameScopedSniper = CameraRigHook_IsScopedSniperAiming();
+        s_frameInVehicleTurret = CameraRigHook_IsInVehicleTurret();
     }
     const bool inCutscene = s_frameInCutscene;
     const bool tpNow = s_frameTpNow;
     const bool deathSeq = s_frameDeathSeq;
     const bool scopedSniper = s_frameScopedSniper;
+    const bool inVehicleTurret = s_frameInVehicleTurret;
+    if (!g_haveCachedViewport && SUCCEEDED(pDevice->GetViewport(&g_cachedViewport)))
+        g_haveCachedViewport = true;
+    const UINT rtW = g_rt0Width ? g_rt0Width : g_backBufferWidth;
+    const UINT rtH = g_rt0Height ? g_rt0Height : g_backBufferHeight;
+    const D3DVIEWPORT9& vpNow = g_cachedViewport;
+    const bool haveVpNow = g_haveCachedViewport && rtW > 0 && rtH > 0 && vpNow.Width > 0 && vpNow.Height > 0;
     if (g_stereoCacheValid && g_stereoCachePresentCount == g_presentCount
         && g_stereoCacheEnabled == g_enabled && g_stereoCacheInTheatre == g_inTheatre
         && g_stereoCacheTp == tpNow && g_stereoCacheFrameFixes == g_frameFixes
+        && (!haveVpNow || (g_stereoCacheVp.X == vpNow.X && g_stereoCacheVp.Y == vpNow.Y
+            && g_stereoCacheVp.Width == vpNow.Width && g_stereoCacheVp.Height == vpNow.Height))
+        && g_stereoCacheRt0W == rtW && g_stereoCacheRt0H == rtH
         && std::memcmp(g_stereoCacheBaseMatrix, baseMatrix, sizeof(baseMatrix)) == 0) {
         std::memcpy(ctx.leftMatrix, g_stereoCacheLeftMatrix, sizeof(ctx.leftMatrix));
         std::memcpy(ctx.rightMatrix, g_stereoCacheRightMatrix, sizeof(ctx.rightMatrix));
@@ -887,6 +956,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     // asymmetric per-eye angles OpenXR reports every frame.
     CameraBasis baseBasis;
     DecomposeCameraMatrix(baseMatrix, baseBasis);
+    const CameraBasis origScopeBasis = baseBasis;
 
     // VR Horizon Leveling:
     // In VR, the virtual horizon must always remain strictly level with the physical world (Up = 0, 1, 0).
@@ -927,10 +997,14 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         static bool s_wasInThirdPerson = false;
         static Mat3 s_tpEntryInvYaw = Mat3Identity();
         const bool inThirdPerson = tpNow;
+        if (s_resetTpEntryYaw.exchange(false, std::memory_order_acquire)) {
+            s_tpEntryInvYaw = Mat3Identity();
+            s_wasInThirdPerson = false;
+        }
         if (g_presentCount != s_headingFrameCount) {
             s_headingFrameCount = g_presentCount;
             s_haveFrameHeading = CameraRigHook_GetPlayspaceYawDeg(&s_frameHeadingDeg);
-            if (inThirdPerson && (!s_wasInThirdPerson || CameraRigHook_IsThirdPersonHeadAiming())) {
+            if ((inThirdPerson || inVehicleTurret) && (!s_wasInThirdPerson || CameraRigHook_IsThirdPersonHeadAiming())) {
                 const float hxRaw = leftView.rotationDelta[6] + rightView.rotationDelta[6];
                 const float hzRaw = leftView.rotationDelta[8] + rightView.rotationDelta[8];
                 const float hLen = std::sqrt(hxRaw * hxRaw + hzRaw * hzRaw);
@@ -953,12 +1027,12 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 yawMat.m[6] = hfx;
                 yawMat.m[8] = hfz;
                 s_tpEntryInvYaw = Mat3Transpose(yawMat);
-            } else if (!inThirdPerson) {
+            } else if (!inThirdPerson && !inVehicleTurret) {
                 s_tpEntryInvYaw = Mat3Identity();
             }
-            s_wasInThirdPerson = inThirdPerson;
+            s_wasInThirdPerson = inThirdPerson || inVehicleTurret;
         }
-        if (flatLen > 1e-4f && rgtLen > 1e-4f && s_haveFrameHeading && !inThirdPerson && !inCutscene && !deathSeq) {
+        if (flatLen > 1e-4f && rgtLen > 1e-4f && s_haveFrameHeading && !inThirdPerson && !inVehicleTurret && !inCutscene && !deathSeq) {
             constexpr float kPiF = 3.14159265358979f;
             const float want = (s_frameHeadingDeg - 90.0f) * kPiF / 180.0f;
             const float have = std::atan2(baseBasis.forward[0], baseBasis.forward[2]);
@@ -979,7 +1053,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             baseBasis.right[0] = rgtSign * baseBasis.forward[2];
             baseBasis.right[1] = 0.0f;
             baseBasis.right[2] = -rgtSign * baseBasis.forward[0];
-        } else if (inThirdPerson) {
+        } else if (inThirdPerson || inVehicleTurret) {
             ApplyHeadRotation(baseBasis, s_tpEntryInvYaw);
         }
     }
@@ -1098,7 +1172,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         }
     }
     const bool tpAction = s_frameTpAction;
-    bool haveBodyEye = !tpAction && !inCutscene && !deathSeq && s_haveFrameBodyEye;
+    bool haveBodyEye = !tpAction && !inVehicleTurret && !inCutscene && !deathSeq && s_haveFrameBodyEye;
     float bodyEye[3] = { s_frameBodyEye[0], s_frameBodyEye[1], s_frameBodyEye[2] };
     float awayUnits = 0.0f;
     if (haveBodyEye) {
@@ -1417,36 +1491,186 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     const float hx = s_lastHx;
     const float hz = s_lastHz;
 
-    const float scopeZoom = (scopedSniper && baseBasis.scaleY > 2.6f)
-        ? std::clamp(baseBasis.scaleY / 2.0f, 1.5f, 10.0f)
+    const bool scopePassActive = scopedSniper && baseBasis.scaleY > 2.2f;
+    const float scopeZoom = scopePassActive
+        ? std::clamp(baseBasis.scaleY / 2.0f, 1.0f, 10.0f)
         : 1.0f;
     {
-        static bool s_wasScopeZoom = false;
+        static unsigned s_scopeZoomFrame = ~0u;
+        static float s_frameMaxScopeZoom = 1.0f;
+        if (!scopedSniper) {
+            s_frameMaxScopeZoom = 1.0f;
+            s_scopeZoomFrame = g_presentCount;
+            g_lastScopeZoom.store(1.0f, std::memory_order_relaxed);
+        } else {
+            if (g_presentCount != s_scopeZoomFrame) {
+                s_scopeZoomFrame = g_presentCount;
+                s_frameMaxScopeZoom = scopeZoom;
+            } else if (scopeZoom > s_frameMaxScopeZoom) {
+                s_frameMaxScopeZoom = scopeZoom;
+            }
+            g_lastScopeZoom.store(s_frameMaxScopeZoom, std::memory_order_relaxed);
+        }
+    }
+    // Move VR camera forward along the initial headset sightline proportional to scope magnification,
+    // clamped by a live sScr::rayCast distance so targets zoom accurately even past 100 m while
+    // never flying behind closer enemies or through walls. Keep 1:1 native VR FOV and 1:1 IPD.
+    // Crucially, build eye rotation from zero-latency baseBasis + ApplyHeadRotation(delta) instead
+    // of the game-thread-lagged origScopeBasis so head turns have 1.00x tracking with zero drag/strafe.
+    const bool origNearBody = !haveBodyEye || [&]() {
+        const float dx = origScopeBasis.camPos[0] - bodyEye[0];
+        const float dy = origScopeBasis.camPos[1] - bodyEye[1];
+        const float dz = origScopeBasis.camPos[2] - bodyEye[2];
+        return (dx * dx + dy * dy + dz * dz) <= (500.0f * 500.0f);
+    }();
+    static unsigned s_scopeAdvFrame = ~0u;
+    static float s_smoothScopeAdvanceCm = 0.0f;
+    static float s_lockedRayDistCm = -1.0f;
+    static bool s_haveScopeAnchor = false;
+    static float s_scopeAnchorPos[3] = {};
+    static float s_scopeAnchorFwd[3] = { 0.0f, 0.0f, 1.0f };
+    if (!scopedSniper) {
+        s_smoothScopeAdvanceCm = 0.0f;
+        s_lockedRayDistCm = -1.0f;
+        s_haveScopeAnchor = false;
+        AcquireSRWLockExclusive(&g_sniperRayLock);
+        g_sniperAnchorValid = false;
+        ReleaseSRWLockExclusive(&g_sniperRayLock);
+    } else if (scopePassActive) {
+        if (!s_haveScopeAnchor && origNearBody) {
+            CameraBasis entryBasis = baseBasis;
+            Mat3 centerDelta{};
+            for (int k = 0; k < 9; ++k)
+                centerDelta.m[k] = 0.5f * (leftView.rotationDelta[k] + rightView.rotationDelta[k]);
+            ApplyHeadRotation(entryBasis, centerDelta);
+            const float efLen = Length3(entryBasis.forward);
+            if (efLen > 1e-4f) {
+                entryBasis.forward[0] /= efLen;
+                entryBasis.forward[1] /= efLen;
+                entryBasis.forward[2] /= efLen;
+            } else {
+                entryBasis.forward[0] = origScopeBasis.forward[0];
+                entryBasis.forward[1] = origScopeBasis.forward[1];
+                entryBasis.forward[2] = origScopeBasis.forward[2];
+            }
+            std::memcpy(s_scopeAnchorPos, haveBodyEye ? bodyEye : origScopeBasis.camPos, sizeof(s_scopeAnchorPos));
+            std::memcpy(s_scopeAnchorFwd, entryBasis.forward, sizeof(s_scopeAnchorFwd));
+            s_haveScopeAnchor = true;
+            s_lockedRayDistCm = -1.0f;
+            AcquireSRWLockExclusive(&g_sniperRayLock);
+            std::memcpy(g_sniperAnchorOrigin, s_scopeAnchorPos, sizeof(g_sniperAnchorOrigin));
+            std::memcpy(g_sniperAnchorDir, s_scopeAnchorFwd, sizeof(g_sniperAnchorDir));
+            g_sniperAnchorValid = true;
+            ReleaseSRWLockExclusive(&g_sniperRayLock);
+        }
+        if (s_haveScopeAnchor && g_presentCount != s_scopeAdvFrame) {
+            s_scopeAdvFrame = g_presentCount;
+            const float mag = (std::max)(1.0f, baseBasis.scaleY / 0.70f);
+            const float rayDistCm = PartnerCollisionPatch_GetSniperRayDistCm();
+            if (s_lockedRayDistCm < 0.0f && rayDistCm > 200.0f)
+                s_lockedRayDistCm = rayDistCm;
+            float targetAdvanceCm = 0.0f;
+            if (s_lockedRayDistCm > 200.0f) {
+                const float idealAdv = s_lockedRayDistCm * (1.0f - 1.0f / mag);
+                const float safeMax = (std::min)(s_lockedRayDistCm - 200.0f, 12000.0f);
+                targetAdvanceCm = std::clamp(idealAdv, 0.0f, safeMax);
+            } else {
+                targetAdvanceCm = std::clamp((baseBasis.scaleY - 2.0f) * 900.0f, 0.0f, 9500.0f);
+            }
+            s_smoothScopeAdvanceCm += (targetAdvanceCm - s_smoothScopeAdvanceCm) * 0.30f;
+        }
+    }
+    const bool useScopeCamera = scopePassActive && s_haveScopeAnchor;
+    const float scopeAdvanceCm = useScopeCamera ? s_smoothScopeAdvanceCm : 0.0f;
+    {
+        static bool s_wasScopedSniper = false;
         static float s_lastLoggedScaleY = 0.0f;
         static ULONGLONG s_lastScopeLogMs = 0;
-        const bool isZooming = scopeZoom > 1.01f;
         const ULONGLONG nowScope = GetTickCount64();
-        if ((isZooming && !s_wasScopeZoom)
-            || (scopedSniper && std::fabs(baseBasis.scaleY - s_lastLoggedScaleY) >= 0.4f
-                && (nowScope - s_lastScopeLogMs) >= 500ull)) {
+        if (scopedSniper && (!s_wasScopedSniper
+            || (scopePassActive && (std::fabs(baseBasis.scaleY - s_lastLoggedScaleY) >= 0.5f
+                || (nowScope - s_lastScopeLogMs) >= 1000ull)))) {
             s_lastLoggedScaleY = baseBasis.scaleY;
             s_lastScopeLogMs = nowScope;
-            Log_Printf("StereoTest: sniper scope zoom %.2fx (baseScaleY=%.2f)", scopeZoom, baseBasis.scaleY);
+            Log_Printf("StereoTest: sniper scope adv=%.0f cm lockedRay=%.0f cm zoom=%.2fx scaleY=%.2f halfSep=%.2f near=%d anchorFwd=(%.2f,%.2f,%.2f)",
+                scopeAdvanceCm, s_lockedRayDistCm, scopeZoom, baseBasis.scaleY, g_halfSeparation, origNearBody ? 1 : 0,
+                s_scopeAnchorFwd[0], s_scopeAnchorFwd[1], s_scopeAnchorFwd[2]);
         }
-        s_wasScopeZoom = isZooming;
+        s_wasScopedSniper = scopedSniper;
+    }
+
+    const bool fbtCalibFrame = ArmIk_IsFbtCalibrating();
+    static float s_fbtCalibCamOrigin[3] = {};
+    static bool s_haveFbtCalibCamOrigin = false;
+    if (!fbtCalibFrame) {
+        s_haveFbtCalibCamOrigin = false;
+    } else if (!s_haveFbtCalibCamOrigin) {
+        std::memcpy(s_fbtCalibCamOrigin, haveBodyEye ? bodyEye : baseBasis.camPos, sizeof(s_fbtCalibCamOrigin));
+        s_haveFbtCalibCamOrigin = true;
     }
 
     auto buildEyeBasis = [&](const XRBridgeEyeView& view, bool leftEye) {
+        if (useScopeCamera) {
+            // Zero-latency predicted HMD orientation on top of playspace-aligned, horizon-leveled
+            // baseBasis (no game-thread lag, no 2.07x double-rotation, zero drag/strafe/pan).
+            // Eyes pivot in place at s_scopeAnchorPos + s_scopeAnchorFwd * scopeAdvanceCm with
+            // true 1:1 native VR FOV and true 1:1 IPD (zero enlarged world scale).
+            CameraBasis basis = baseBasis;
+            Mat3 delta{};
+            std::memcpy(delta.m, view.rotationDelta, sizeof(delta.m));
+            ApplyHeadRotation(basis, delta);
+            const float eyeHalfSep = ComputeEffectiveHalfSeparation(leftView, rightView);
+            const float offset = leftEye ? -eyeHalfSep : eyeHalfSep;
+            for (int i = 0; i < 3; ++i)
+                basis.camPos[i] = s_scopeAnchorPos[i] + s_scopeAnchorFwd[i] * scopeAdvanceCm + basis.right[i] * offset;
+            const float tanL = std::tan(view.angleLeft);
+            const float tanR = std::tan(view.angleRight);
+            const float tanU = std::tan(view.angleUp);
+            const float tanD = std::tan(view.angleDown);
+            basis.scaleX = (2.0f / (tanR - tanL)) / g_fovWidenMultiplier;
+            basis.scaleY = (2.0f / (tanU - tanD)) / g_fovWidenMultiplier;
+            // Report forward eye offset to culling_patch so geometry near the advanced
+            // camera position is never frustum-culled.
+            const float off[3] = { basis.camPos[0] - baseBasis.camPos[0], basis.camPos[1] - baseBasis.camPos[1],
+                basis.camPos[2] - baseBasis.camPos[2] };
+            const float far3 = Length3(off);
+            if (far3 > g_eyeOffThisFrame)
+                g_eyeOffThisFrame = far3;
+            for (int k = 0; k < 3; ++k)
+                g_eyeOffSum[k] += off[k];
+            return basis;
+        }
         CameraBasis basis = baseBasis;
-        if (haveBodyEye) {
+        if (fbtCalibFrame && s_haveFbtCalibCamOrigin) {
+            std::memcpy(basis.camPos, s_fbtCalibCamOrigin, sizeof(s_fbtCalibCamOrigin));
+        } else if (haveBodyEye) {
             std::memcpy(basis.camPos, bodyEye, sizeof(bodyEye));
         }
 
         Mat3 delta{};
         std::memcpy(delta.m, view.rotationDelta, sizeof(delta.m));
+        if (!tpNow && !inVehicleTurret && !inCutscene && !deathSeq && CameraRigHook_IsCurrentPlayerAttacked()) {
+            // Gate yaw while grabbed or hit so the player can never turn 180-360 deg
+            // around to see Chris's headless back, while keeping pitch/roll natural.
+            constexpr float kMaxAttackedYawRad = 75.0f * 3.1415926535f / 180.0f;
+            const float hmdYaw = std::atan2(delta.m[6], delta.m[8]);
+            const float clampedYaw = std::clamp(hmdYaw, -kMaxAttackedYawRad, kMaxAttackedYawRad);
+            if (std::fabs(hmdYaw - clampedYaw) > 1e-4f) {
+                const float angle = clampedYaw - hmdYaw;
+                const float c = std::cos(angle);
+                const float s = std::sin(angle);
+                Mat3 invYaw = Mat3Identity();
+                invYaw.m[0] = c;
+                invYaw.m[2] = -s;
+                invYaw.m[6] = s;
+                invYaw.m[8] = c;
+                delta = Mat3Multiply(delta, invYaw);
+            }
+        }
         ApplyHeadRotation(basis, delta);
 
-        const float offset = (leftEye ? -g_halfSeparation : g_halfSeparation) / scopeZoom;
+        const float eyeHalfSep = ComputeEffectiveHalfSeparation(leftView, rightView);
+        const float offset = leftEye ? -eyeHalfSep : eyeHalfSep;
         for (int i = 0; i < 3; ++i)
             basis.camPos[i] += basis.right[i] * offset;
 
@@ -1469,7 +1693,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         // your head's movement is measured in the room, so lean left and you
         // go left relative to the character, whichever way you happen to be
         // looking at the time. OpenXR is +X right, +Y up, -Z forward.
-        if (g_headPositionTracking && !inCutscene) {
+        if (g_headPositionTracking) {
             // The reference has to come from a pose that means something
             // (2026-09-17, user: "lean and peek has my camera way high in the
             // air"). It was taken on the very first call, which can land before
@@ -1496,44 +1720,100 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             // headset ON somebody moves - breathing is enough - and one lying on
             // a surface does not. So wait for a centimetre of accumulated
             // movement before believing the pose is a person.
+            const bool tpMode = !CameraRigHook_IsEnabled();
             static float s_lastHead[3] = {};
             static bool s_haveLastHead = false;
             static float s_stirred = 0.0f;
-            if (poseMeansSomething) {
+            static int s_calmRefFrames = 0;
+            static ULONGLONG s_firstStirMs = 0;
+            static bool s_gameplayRefYChecked = false;
+            static int s_gameplayCalmFrames = 0;
+            static unsigned s_leanRefFrame = ~0u;
+            const bool refTick = (s_leanRefFrame != g_presentCount);
+            if (refTick)
+                s_leanRefFrame = g_presentCount;
+            const float hfYRef = (leftView.rotationDelta[7] + rightView.rotationDelta[7]) * 0.5f;
+            const float huYRef = (leftView.rotationDelta[4] + rightView.rotationDelta[4]) * 0.5f;
+            float headMoveY = 0.0f;
+            if (poseMeansSomething && refTick) {
                 if (s_haveLastHead) {
                     const float mx = headMeters[0] - s_lastHead[0];
                     const float my = headMeters[1] - s_lastHead[1];
                     const float mz = headMeters[2] - s_lastHead[2];
+                    headMoveY = my;
                     s_stirred += std::sqrt(mx * mx + my * my + mz * mz);
+                    if (s_stirred > 0.01f && s_firstStirMs == 0)
+                        s_firstStirMs = GetTickCount64();
+                    if (std::fabs(my) < 0.004f && std::fabs(hfYRef) < 0.50f && huYRef > 0.70f)
+                        ++s_calmRefFrames;
+                    else
+                        s_calmRefFrames = 0;
                 }
                 std::memcpy(s_lastHead, headMeters, sizeof(s_lastHead));
                 s_haveLastHead = true;
             }
-            if (!g_leanReferenceSet && poseMeansSomething && s_stirred > 0.01f) {
+            const bool stageNow = VRBridge_IsStageSpace();
+            if (!g_leanReferenceSet) {
+                s_gameplayRefYChecked = false;
+                s_gameplayCalmFrames = 0;
+            }
+            if (!g_leanReferenceSet && poseMeansSomething && s_stirred > 0.01f
+                && (!stageNow || headMeters[1] >= 0.85f)
+                && ((s_calmRefFrames >= 15 && std::fabs(hfYRef) < 0.35f && huYRef > 0.85f)
+                    || (s_firstStirMs != 0 && GetTickCount64() - s_firstStirMs >= 2500ull))) {
                 std::memcpy(g_leanReference, headMeters, sizeof(g_leanReference));
                 g_leanRefHeadFwd[0] = hx;
                 g_leanRefHeadFwd[1] = hz;
                 g_leanReferenceSet = true;
+                s_gameplayRefYChecked = false;
+                s_gameplayCalmFrames = 0;
                 Log_Printf("Lean: taking your standing height from here - the headset has moved, so somebody "
-                           "is wearing it (ref head forward: %.2f, %.2f)", hx, hz);
+                           "is wearing it (ref head forward: %.2f, %.2f, Y=%.3f m)", hx, hz, headMeters[1]);
             }
-            const bool tpMode = !CameraRigHook_IsEnabled();
+            if (g_leanReferenceSet && stageNow && g_leanReference[1] < 0.85f
+                && headMeters[1] >= 1.10f && poseMeansSomething) {
+                std::memcpy(g_leanReference, headMeters, sizeof(g_leanReference));
+                g_leanRefHeadFwd[0] = hx;
+                g_leanRefHeadFwd[1] = hz;
+                g_resetFloorAlign.store(true, std::memory_order_release);
+                s_gameplayRefYChecked = false;
+                s_gameplayCalmFrames = 0;
+                Log_Printf("Lean: re-anchored standing reference from low wake pose (new Y=%.3f m)", headMeters[1]);
+            }
+            if (refTick && g_leanReferenceSet && stageNow && !tpMode && haveBodyEye && !inCutscene && !s_gameplayRefYChecked) {
+                if (headMeters[1] >= 1.35f && headMeters[1] <= 2.15f
+                    && std::fabs(hfYRef) < 0.38f && huYRef > 0.80f && std::fabs(headMoveY) < 0.003f) {
+                    ++s_gameplayCalmFrames;
+                    if (s_gameplayCalmFrames >= 15) {
+                        if (std::fabs(g_leanReference[1] - headMeters[1]) > 0.010f) {
+                            g_leanReference[1] = headMeters[1];
+                            Log_Printf("Lean: adjusted standing ref Y to %.3f m on gameplay entry", headMeters[1]);
+                        }
+                        s_gameplayRefYChecked = true;
+                    }
+                } else {
+                    s_gameplayCalmFrames = 0;
+                }
+            }
             static bool s_wasTpMode = false;
             if (tpMode && !s_wasTpMode && poseMeansSomething) {
                 std::memcpy(g_leanReference, headMeters, sizeof(g_leanReference));
                 g_leanRefHeadFwd[0] = hx;
                 g_leanRefHeadFwd[1] = hz;
                 g_leanReferenceSet = true;
+                s_gameplayRefYChecked = false;
+                s_gameplayCalmFrames = 0;
             }
             s_wasTpMode = tpMode;
 
-            if (!g_leanReferenceSet)
-                return basis;
-            float ref[3];
+            if (g_leanReferenceSet) {
+                float ref[3];
             std::memcpy(ref, g_leanReference, sizeof(ref));
-            // RE5 world scale: 1 game unit = 1 cm, so 1 physical metre = 100.0 units.
-            // Using true 100.0f units per physical metre keeps roomscale 1:1 locked with Guardian floor.
-            const float unitsPerMetre = 100.0f;
+            // Match roomscale & floor-boundary units/metre directly to the live stereo world scale
+            // (g_halfSeparation / real headset half-IPD) so changing EyeSeparation never lifts or
+            // sinks the Guardian/chaperone floor off RE5's ground.
+            const float unitsPerMetre = ComputeStereoUnitsPerMetre(leftView, rightView);
+            g_lastStereoUpm.store(unitsPerMetre, std::memory_order_relaxed);
             const float scale = unitsPerMetre * g_leanScale;
             float trackFrame[9] = {};
             float relX = headMeters[0] - ref[0];
@@ -1589,6 +1869,57 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const float dy = relY * scale;
             const float dz = relZ * scale;
 
+            // Align VR 1P eye height 1:1 with the OpenXR STAGE floor so reaching down
+            // to touch the real-world floor puts virtual hands on RE5's ground, while
+            // keeping g_leanWorld[1] = dy relative to standing height for ducking IK.
+            float floorAlignCm = 0.0f;
+            {
+                static bool s_everStoodInStage = false;
+                static float s_charStandingEyeCm = 0.0f;
+                static bool s_haveCharStandingEye = false;
+                static float s_cachedFloorAlignCm = 0.0f;
+                if (leftEye) {
+                    if (g_resetFloorAlign.exchange(false, std::memory_order_acquire)) {
+                        s_everStoodInStage = false;
+                        s_haveCharStandingEye = false;
+                        s_cachedFloorAlignCm = 0.0f;
+                    }
+                    if (VRBridge_IsStageSpace()) {
+                        if (headMeters[1] >= 1.35f && headMeters[1] <= 2.25f)
+                            s_everStoodInStage = true;
+                        float pPos[3] = {};
+                        const bool tpModeNow = !CameraRigHook_IsEnabled();
+                        const bool fbtCalibNowCheck = ArmIk_IsFbtCalibrating();
+                        const bool fbtActiveNowCheck = ArmIk_IsFbtActive();
+                        const bool tpActCheck = CameraRigHook_IsCurrentPlayerInThirdPersonAction() || tpModeNow;
+                        if (s_everStoodInStage && haveBodyEye && !tpModeNow && !tpActCheck && !inCutscene
+                            && !fbtActiveNowCheck && ArmIk_GetCurrentDuckDrop() < 0.5f
+                            && CameraRigHook_GetPlayerWorldPos(pPos)) {
+                            const float eyeAboveFloor = bodyEye[1] - pPos[1];
+                            if (eyeAboveFloor >= 130.0f && eyeAboveFloor <= 210.0f) {
+                                if (!s_haveCharStandingEye) {
+                                    s_charStandingEyeCm = eyeAboveFloor;
+                                    s_haveCharStandingEye = true;
+                                } else if (std::fabs(dy) < 2.0f && !fbtCalibNowCheck) {
+                                    s_charStandingEyeCm += (eyeAboveFloor - s_charStandingEyeCm) * 0.05f;
+                                }
+                            }
+                        }
+                        if (s_haveCharStandingEye && ref[1] >= 1.40f) {
+                            s_cachedFloorAlignCm = std::clamp(ref[1] * scale - s_charStandingEyeCm, -55.0f, 45.0f);
+                        } else {
+                            s_cachedFloorAlignCm = 0.0f;
+                        }
+                    } else {
+                        s_everStoodInStage = false;
+                        s_haveCharStandingEye = false;
+                        s_cachedFloorAlignCm = 0.0f;
+                    }
+                }
+                floorAlignCm = s_cachedFloorAlignCm;
+            }
+            const float eyeDy = dy + floorAlignCm;
+
             // Physical neck pivot offset in room tracking space.
             // The headset sits ~0.09m (9cm) forward along (hx, hz) from the cervical neck axis.
             // Subtracting this forward component isolates pure physical translation of the neck,
@@ -1613,10 +1944,29 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             const float neckDx = dx - neckOffX;
             const float neckDz = dz - neckOffZ;
 
+            const bool fbtCalibNow = ArmIk_IsFbtCalibrating();
+            const bool capsuleLive = CameraRigHook_IsRoomscaleCapsuleActive();
             const bool tpActionShift = CameraRigHook_IsCurrentPlayerInThirdPersonAction() || tpMode;
-            const bool roomscaleCapsuleActive = !tpActionShift && haveBodyEye && XrInput_GetSettings().roomStep;
+            const bool roomscaleCapsuleActive = !tpActionShift && !inCutscene && !fbtCalibNow && haveBodyEye && XrInput_GetSettings().roomStep && capsuleLive;
+            static bool s_prevInVehicleTurret = false;
+            static bool s_prevInCutsceneLean = false;
+            static bool s_prevFbtCalibLean = false;
+            static bool s_prevPurePauseLean = false;
+            const bool inPausedBranch = !tpMode && (tpActionShift || inVehicleTurret || inCutscene || fbtCalibNow || (!capsuleLive && CameraRigHook_InScriptedCamera()));
+            const bool purePauseLean = inPausedBranch && !tpActionShift && !inVehicleTurret && !inCutscene && !fbtCalibNow;
+            if ((inVehicleTurret && !s_prevInVehicleTurret)
+                || (inCutscene && !s_prevInCutsceneLean)
+                || (fbtCalibNow && !s_prevFbtCalibLean)
+                || (purePauseLean && !s_prevPurePauseLean)) {
+                g_pausedLeanAnchorSet = false;
+            }
+            s_prevInVehicleTurret = inVehicleTurret;
+            s_prevInCutsceneLean = inCutscene;
+            s_prevFbtCalibLean = fbtCalibNow;
+            s_prevPurePauseLean = purePauseLean;
             float eyeShiftWorld[3] = { 0.0f, 0.0f, 0.0f };
             if (tpMode) {
+                g_pausedLeanAnchorSet = false;
                 // VR Third-Person: natural over-the-shoulder camera when walking, and
                 // smoothly glide forward & slightly right over Chris's shoulder when aiming
                 // (compensating for VR's wide ~100 deg FOV vs Capcom's zoomed 33 deg aim FOV),
@@ -1660,10 +2010,51 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                     basis.camPos[i] += eyeShiftWorld[i];
                 }
                 g_haveTpLean.store(false, std::memory_order_release);
-            } else if (tpActionShift) {
+            } else if (tpActionShift || inVehicleTurret || inCutscene || fbtCalibNow || (!capsuleLive && CameraRigHook_InScriptedCamera())) {
                 g_haveTpLean.store(false, std::memory_order_release);
-                // During 1st-person 3rd-person actions, leave baseBasis.camPos at Capcom's 3rd-person camera.
+                if (!inVehicleTurret && CameraRigHook_IsCurrentPlayerAttacked()) {
+                    // Preserve 6DOF freeze when grabbed, attacked, or knocked down so the
+                    // camera stays locked to Capcom's dramatic reaction animation cleanly.
+                    g_pausedLeanAnchorSet = false;
+                } else {
+                    if (!g_pausedLeanAnchorSet) {
+                        if (purePauseLean) {
+                            // Preserve exact eye-to-neck offset entering the pause screen so the
+                            // body never snaps forward into Chris's neck hole.
+                            g_pausedLeanRefDx = neckDx;
+                            g_pausedLeanRefDy = dy - eyeDy;
+                            g_pausedLeanRefDz = neckDz;
+                        } else {
+                            g_pausedLeanRefDx = dx;
+                            g_pausedLeanRefDy = dy;
+                            g_pausedLeanRefDz = dz;
+                        }
+                        g_pausedLeanAnchorSet = true;
+                    }
+                    float relDx = dx - g_pausedLeanRefDx;
+                    float relDy = (dy - g_pausedLeanRefDy)
+                        + ((fbtCalibNow && !tpActionShift && !inVehicleTurret && !inCutscene) ? floorAlignCm : 0.0f);
+                    float relDz = dz - g_pausedLeanRefDz;
+                    if (inVehicleTurret) {
+                        // Keep player tightly anchored inside the jeep turret instead of drifting outside.
+                        relDx = std::clamp(relDx, -30.0f, 30.0f);
+                        relDy = std::clamp(relDy, -20.0f, 20.0f);
+                        relDz = std::clamp(relDz, -30.0f, 30.0f);
+                    } else if (inCutscene) {
+                        // Keep player anchored inside the vehicle cutscene instead of drifting outside.
+                        relDx = std::clamp(relDx, -45.0f, 45.0f);
+                        relDy = std::clamp(relDy, -30.0f, 30.0f);
+                        relDz = std::clamp(relDz, -45.0f, 45.0f);
+                    }
+                    for (int i = 0; i < 3; ++i) {
+                        eyeShiftWorld[i] = baseBasis.right[i] * relDx
+                            + baseBasis.up[i] * relDy
+                            + baseBasis.forward[i] * relDz;
+                        basis.camPos[i] += eyeShiftWorld[i];
+                    }
+                }
             } else if (roomscaleCapsuleActive) {
+                g_pausedLeanAnchorSet = false;
                 g_haveTpLean.store(false, std::memory_order_release);
                 // Capsule position incorporates the neck roomscale offset (neckDx, neckDz).
                 // Add the eye-to-neck delta (dx - neckDx, dz - neckDz) directly to basis.camPos
@@ -1672,20 +2063,22 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 const float eyeDiffZ = dz - neckDz;
                 for (int i = 0; i < 3; ++i)
                     eyeShiftWorld[i] = baseBasis.right[i] * eyeDiffX + baseBasis.forward[i] * eyeDiffZ;
-                eyeShiftWorld[1] += dy;
+                eyeShiftWorld[1] += eyeDy;
                 for (int i = 0; i < 3; ++i)
                     basis.camPos[i] += eyeShiftWorld[i];
             } else if (!XrInput_GetSettings().roomStep) {
+                g_pausedLeanAnchorSet = false;
                 // Legacy lean-and-peek (roomscale capsule disabled):
                 for (int i = 0; i < 3; ++i) {
-                    eyeShiftWorld[i] = baseBasis.right[i] * dx + baseBasis.up[i] * dy + baseBasis.forward[i] * dz;
+                    eyeShiftWorld[i] = baseBasis.right[i] * dx + baseBasis.up[i] * eyeDy + baseBasis.forward[i] * dz;
                     basis.camPos[i] += eyeShiftWorld[i];
                 }
             } else {
-                // roomStep is enabled: Chris is already physically moved in room tracking space.
-                // Never add raw dx/dz room displacement to basis.camPos!
-                eyeShiftWorld[1] = dy;
-                basis.camPos[1] += dy;
+                // Keep camera anchored with Chris's body during brief 1P capsule transitions (e.g. doors/chests)
+                // so Chris's headless body never detaches in front of the player.
+                g_pausedLeanAnchorSet = false;
+                eyeShiftWorld[1] = eyeDy;
+                basis.camPos[1] += eyeDy;
             }
             if (leftEye) {
                 AcquireSRWLockExclusive(&s_leanLock);
@@ -1748,10 +2141,11 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 if (now - s_ms > 1000) {
                     s_ms = now;
                     Log_Printf("Lean: head at (%.3f, %.3f, %.3f) m, reference (%.3f, %.3f, %.3f), so the view moves "
-                               "(%.1f, %.1f, %.1f) units at %.1f units per metre",
+                               "(%.1f, %.1f, %.1f) units at %.1f units per metre (floorAlign=%.1f)",
                         headMeters[0], headMeters[1], headMeters[2], ref[0], ref[1],
-                        ref[2], dx, dy, dz, unitsPerMetre);
+                        ref[2], dx, eyeDy, dz, unitsPerMetre, floorAlignCm);
                 }
+            }
             }
         }
 
@@ -1764,8 +2158,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         const float tanR = std::tan(view.angleRight);
         const float tanU = std::tan(view.angleUp);
         const float tanD = std::tan(view.angleDown);
-        basis.scaleX = ((2.0f / (tanR - tanL)) / g_fovWidenMultiplier) * scopeZoom;
-        basis.scaleY = ((2.0f / (tanU - tanD)) / g_fovWidenMultiplier) * scopeZoom;
+        basis.scaleX = (2.0f / (tanR - tanL)) / g_fovWidenMultiplier;
+        basis.scaleY = (2.0f / (tanU - tanD)) / g_fovWidenMultiplier;
 
         // How far this eye ended up from the camera the game thinks it is
         // drawing from, for the culling.
@@ -1825,9 +2219,11 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 dotU = -1.0f;
             const float convergeDeg = std::acos(dotF) * 57.2957795f;
             const float cantDeg = std::acos(dotU) * 57.2957795f;
+            const float checkUpm = g_lastStereoUpm.load(std::memory_order_relaxed);
+            const float sepMm = sep / (checkUpm > 1.0f ? checkUpm : 100.0f) * 1000.0f;
             Log_Printf("EyeCheck: %.2f units apart (%.1f mm), converging %.3f deg, canted %.3f deg, each %.1f "
                        "units off the game camera",
-                sep, sep / 85.8f * 1000.0f, convergeDeg, cantDeg, g_eyeOffThisFrame);
+                sep, sepMm, convergeDeg, cantDeg, g_eyeOffThisFrame);
             // AND THE PROJECTION, WHICH IS WHAT IS LEFT (2026-09-26, user: "64
             // is in fact my IPD").
             //
@@ -1907,6 +2303,59 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     FitEyeFovToViewportHalf(ctx.leftMatrix, true);
     FitEyeFovToViewportHalf(ctx.rightMatrix, false);
 
+    // Compensate letterboxed/pillarboxed sub-RT viewports (e.g. Chapter 3-1 boat cutscene)
+    // so the 3D scene keeps true HMD angular proportions instead of stretching horizontally.
+    if (haveVpNow) {
+        static bool s_wasInCutsceneLog = false;
+        if (inCutscene && !s_wasInCutsceneLog) {
+            Log_Printf("StereoTest: 3D cutscene viewport vp=(%lu,%lu %lux%lu) rt0=%ux%u bb=%ux%u baseScale=(%.3f,%.3f)",
+                static_cast<unsigned long>(vpNow.X), static_cast<unsigned long>(vpNow.Y),
+                static_cast<unsigned long>(vpNow.Width), static_cast<unsigned long>(vpNow.Height),
+                rtW, rtH, g_backBufferWidth, g_backBufferHeight, baseBasis.scaleX, baseBasis.scaleY);
+        }
+        s_wasInCutsceneLog = inCutscene;
+
+        const bool subY = (vpNow.Height != rtH || vpNow.Y != 0);
+        const bool subX = (vpNow.Width != rtW || vpNow.X != 0);
+        if (subY) {
+            const float fRtH = static_cast<float>(rtH);
+            const float fVpH = static_cast<float>(vpNow.Height);
+            const float fVpY = static_cast<float>(vpNow.Y);
+            const float sy = fRtH / fVpH;
+            const float oy = (fVpH + 2.0f * fVpY - fRtH) / fVpH;
+            for (int i = 0; i < 4; ++i) {
+                ctx.leftMatrix[4 + i] = ctx.leftMatrix[4 + i] * sy + oy * ctx.leftMatrix[12 + i];
+                ctx.rightMatrix[4 + i] = ctx.rightMatrix[4 + i] * sy + oy * ctx.rightMatrix[12 + i];
+            }
+        }
+        if (subX) {
+            const float fRtW = static_cast<float>(rtW);
+            const float fVpW = static_cast<float>(vpNow.Width);
+            const float fVpX = static_cast<float>(vpNow.X);
+            const float sx = fRtW / fVpW;
+            const float ox = (fRtW - fVpW - 2.0f * fVpX) / fVpW;
+            for (int i = 0; i < 4; ++i) {
+                ctx.leftMatrix[i] = ctx.leftMatrix[i] * sx + ox * ctx.leftMatrix[12 + i];
+                ctx.rightMatrix[i] = ctx.rightMatrix[i] * sx + ox * ctx.rightMatrix[12 + i];
+            }
+        }
+        if (subX || subY) {
+            static D3DVIEWPORT9 s_lastSubVp = {};
+            static UINT s_lastSubRtW = 0, s_lastSubRtH = 0;
+            if (s_lastSubVp.X != vpNow.X || s_lastSubVp.Y != vpNow.Y
+                || s_lastSubVp.Width != vpNow.Width || s_lastSubVp.Height != vpNow.Height
+                || s_lastSubRtW != rtW || s_lastSubRtH != rtH) {
+                s_lastSubVp = vpNow;
+                s_lastSubRtW = rtW;
+                s_lastSubRtH = rtH;
+                Log_Printf("StereoTest: compensated sub-RT viewport vp=(%lu,%lu %lux%lu) in rt0=%ux%u (inCutscene=%d)",
+                    static_cast<unsigned long>(vpNow.X), static_cast<unsigned long>(vpNow.Y),
+                    static_cast<unsigned long>(vpNow.Width), static_cast<unsigned long>(vpNow.Height),
+                    rtW, rtH, inCutscene ? 1 : 0);
+            }
+        }
+    }
+
     // Log the real per-eye angles once - these have never actually been
     // looked at, and the gap between the two eyes' frustum centres is the
     // exact convergence error the correction above removes.
@@ -1952,7 +2401,30 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     g_stereoCacheFrameFixes = g_frameFixes;
     g_stereoCacheResult = true;
     g_stereoCachePath = kStereoPathCamera;
+    g_stereoCacheVp = haveVpNow ? vpNow : D3DVIEWPORT9{};
+    g_stereoCacheRt0W = rtW;
+    g_stereoCacheRt0H = rtH;
     g_stereoCacheValid = true;
+    if (g_backBufferWidth > 0 && g_backBufferHeight > 0
+        && (!g_sceneDepthSurface || g_sceneDepthPresentCount != g_presentCount)) {
+        IDirect3DSurface9* ds = nullptr;
+        if (SUCCEEDED(pDevice->GetDepthStencilSurface(&ds)) && ds) {
+            D3DSURFACE_DESC dsDesc = {};
+            if (SUCCEEDED(ds->GetDesc(&dsDesc))
+                && dsDesc.Width == g_backBufferWidth && dsDesc.Height == g_backBufferHeight) {
+                if (ds != g_sceneDepthSurface) {
+                    if (g_sceneDepthSurface)
+                        g_sceneDepthSurface->Release();
+                    g_sceneDepthSurface = ds; // transfer ref
+                } else {
+                    ds->Release();
+                }
+                g_sceneDepthPresentCount = g_presentCount;
+            } else {
+                ds->Release();
+            }
+        }
+    }
     return true;
 }
 
@@ -1968,17 +2440,21 @@ void SetEyeState(IDirect3DDevice9* pDevice, const StereoDrawContext& ctx, bool l
             g_haveCachedViewport = true;
     }
     const D3DVIEWPORT9& vp = g_cachedViewport;
+    const UINT rtW = g_rt0Width ? g_rt0Width : g_backBufferWidth;
+    const LONG eyeLeft = leftEye ? 0 : static_cast<LONG>(rtW > 0 ? rtW / 2 : vp.X + vp.Width / 2);
+    const LONG eyeRight = leftEye
+        ? static_cast<LONG>(rtW > 0 ? rtW / 2 : vp.X + vp.Width / 2)
+        : static_cast<LONG>(rtW > 0 ? rtW : vp.X + vp.Width);
+    const LONG vpLeft = static_cast<LONG>(vp.X);
+    const LONG vpRight = static_cast<LONG>(vp.X + vp.Width);
 
     RECT r;
     r.top = static_cast<LONG>(vp.Y);
     r.bottom = static_cast<LONG>(vp.Y + vp.Height);
-    if (leftEye) {
-        r.left = static_cast<LONG>(vp.X);
-        r.right = static_cast<LONG>(vp.X + vp.Width / 2);
-    } else {
-        r.left = static_cast<LONG>(vp.X + vp.Width / 2);
-        r.right = static_cast<LONG>(vp.X + vp.Width);
-    }
+    r.left = (std::max)(vpLeft, eyeLeft);
+    r.right = (std::min)(vpRight, eyeRight);
+    if (r.right < r.left)
+        r.right = r.left;
 
     pDevice->SetScissorRect(&r);
     if (leftEye)
@@ -2228,14 +2704,17 @@ HRESULT DrawHudPerEye(IDirect3DDevice9* pDevice, UINT primCount, DrawFn draw)
     const float halfW = vp.Width * 0.5f;
     const float hudW = halfW * g_hudScale;
     const float hudH = vp.Height * g_hudScale * 0.5f; // keeps the full frame's aspect
+    const bool scopeHudLock = CameraRigHook_IsScopedSniperAiming();
+    const float hudDist = scopeHudLock ? 1000.0f : g_hudDistanceMeters;
 
     HRESULT hr = D3D_OK;
     for (int eye = 0; eye < 2; ++eye) {
         const float halfX0 = vp.X + (eye ? halfW : 0.0f);
         float tanOffX = 0.0f, tanOffY = 0.0f;
-        UpdateAndGetHudAngularOffset(views, haveViews, eye, tanOffX, tanOffY);
+        if (!scopeHudLock)
+            UpdateAndGetHudAngularOffset(views, haveViews, eye, tanOffX, tanOffY);
         float centreX = 0.0f, centreY = 0.0f;
-        EyeCentreForDistance(views, haveViews, ipd, eye, g_hudDistanceMeters, static_cast<float>(vp.X),
+        EyeCentreForDistance(views, haveViews, ipd, eye, hudDist, static_cast<float>(vp.X),
             static_cast<float>(vp.Y), static_cast<float>(vp.Width), static_cast<float>(vp.Height), centreX, centreY,
             tanOffX, tanOffY);
 
@@ -2620,13 +3099,26 @@ HudDrawClass ClassifyHudDraw(IDirect3DDevice9* pDevice, UINT prims)
     if (isHud) {
         if (!RenderTargetIsScreenShaped(pDevice))
             return kNotHud;
-        if (IsLaserGlowSprite(pDevice, prims)) {
-            static bool logged = false;
-            if (!logged) {
-                logged = true;
-                Log_Printf("StereoTest: laser glow sprite (HUD shader, 64x64 additive) kept off the HUD panel");
-            }
+        if (g_hidePauseMenu.load(std::memory_order_relaxed) && StereoTest_IsInPauseScreen())
             return kHudDrop;
+        if (HudShaders_IsLaserSpriteVs()) {
+            if (IsLaserGlowSprite(pDevice, prims)) {
+                static bool logged = false;
+                if (!logged) {
+                    logged = true;
+                    Log_Printf("StereoTest: laser glow sprite (HUD shader, 64x64 additive) kept off the HUD panel");
+                }
+                return kHudDrop;
+            }
+            DWORD zEnable = D3DZB_FALSE;
+            if (SUCCEEDED(pDevice->GetRenderState(D3DRS_ZENABLE, &zEnable)) && zEnable != D3DZB_FALSE) {
+                static bool loggedWorldSprite = false;
+                if (!loggedWorldSprite) {
+                    loggedWorldSprite = true;
+                    Log_Printf("StereoTest: depth-tested 0x1D73ACCB sprite (prims=%u) routed to 3D stereo instead of HUD panel", prims);
+                }
+                return kNotHud;
+            }
         }
         return kHudPanel;
     }
@@ -2745,8 +3237,21 @@ HRESULT WINAPI hkDrawIndexedPrimitive(IDirect3DDevice9* This, D3DPRIMITIVETYPE T
 #if RE5VR_DIAGNOSTICS
     HudProbe_OnDraw(This, 1, Type, primCount, g_stereoPath);
 #endif
+    const bool flipMirrorCull = ArmIk_IsIkMirrorEnabled() && CameraRigHook_IsLastBonePaletteMirror();
+    DWORD savedMirrorCull = D3DCULL_CCW;
+    if (flipMirrorCull) {
+        This->GetRenderState(D3DRS_CULLMODE, &savedMirrorCull);
+        if (savedMirrorCull == D3DCULL_CCW)
+            This->SetRenderState(D3DRS_CULLMODE, D3DCULL_CW);
+        else if (savedMirrorCull == D3DCULL_CW)
+            This->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+    }
+
     if (!stereo) {
-        return oDrawIndexedPrimitive(This, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
+        HRESULT hr = oDrawIndexedPrimitive(This, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
+        if (flipMirrorCull)
+            This->SetRenderState(D3DRS_CULLMODE, savedMirrorCull);
+        return hr;
     }
 
     SetEyeState(This, ctx, true);
@@ -2756,6 +3261,8 @@ HRESULT WINAPI hkDrawIndexedPrimitive(IDirect3DDevice9* This, D3DPRIMITIVETYPE T
     oDrawIndexedPrimitive(This, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
 
     EndStereoDraw(This, ctx);
+    if (flipMirrorCull)
+        This->SetRenderState(D3DRS_CULLMODE, savedMirrorCull);
     return hr;
 }
 
@@ -3274,6 +3781,7 @@ void StereoTest_ComposeTheatre(IDirect3DDevice9* pDevice)
     // rather than from a draw, so nothing upstream has already decided that VR
     // is running.
     if (!g_enabled || g_suppressed) {
+        g_hidePauseMenu.store(false, std::memory_order_release);
         if (g_inTheatre) {
             g_inTheatre = false;
             g_haveScreenAnchor = false;
@@ -3289,7 +3797,14 @@ void StereoTest_ComposeTheatre(IDirect3DDevice9* pDevice)
     UpdateHudGoneClock();
     if (g_inTheatre)
         ComposeTheatreNow(pDevice);
-    g_inTheatre = TheatreNow();
+    const bool nextTheatre = TheatreNow();
+    if (nextTheatre != g_inTheatre)
+        g_pausedLeanAnchorSet = false;
+    g_inTheatre = nextTheatre;
+    if (g_hidePauseMenu.load(std::memory_order_relaxed) && !StereoTest_IsInPauseScreen()) {
+        g_hidePauseMenu.store(false, std::memory_order_release);
+        Log_Printf("PauseMenu: auto-restored on exit from pause screen");
+    }
 }
 
 void StereoTest_ToggleTheatre()
@@ -3319,6 +3834,24 @@ bool StereoTest_IsInTheatre()
     return g_inTheatre;
 }
 
+bool StereoTest_IsInPauseScreen()
+{
+    return g_enabled && !g_inTheatre
+        && CameraRigHook_InScriptedCamera()
+        && !CameraRigHook_IsRoomscaleCapsuleActive()
+        && !CameraRigHook_IsCurrentPlayerAttacked();
+}
+
+void StereoTest_SetPauseMenuHidden(bool hidden)
+{
+    g_hidePauseMenu.store(hidden, std::memory_order_release);
+}
+
+bool StereoTest_IsPauseMenuHidden()
+{
+    return g_hidePauseMenu.load(std::memory_order_acquire);
+}
+
 unsigned StereoTest_GetPresentCount()
 {
     return g_presentCount;
@@ -3329,17 +3862,24 @@ void StereoTest_RecenterTheatre()
     g_haveScreenAnchor = false;
 }
 
+namespace {
+void ReleaseCapcomShellAssets();
+}
+
 void StereoTest_OnBeforeDeviceReset()
 {
     // A default-pool render target has to be gone before Reset, or Reset fails
     // and takes the device with it.
     ReleaseTheatreCopy();
+    ReleaseCapcomShellAssets();
 }
 
 void StereoTest_OnDeviceReset()
 {
     g_haveBackBufferSize = false;
     g_rt0ScreenShapedValid = false;
+    g_rt0Width = 0;
+    g_rt0Height = 0;
     g_haveCachedViewport = false;
     g_stereoCacheValid = false;
 }
@@ -3733,7 +4273,9 @@ void StereoTest_OnPresent()
             (latchedViews[0].positionMeters[1] + latchedViews[1].positionMeters[1]) * 0.5f,
             (latchedViews[0].positionMeters[2] + latchedViews[1].positionMeters[2]) * 0.5f
         };
-        const float scale = 100.0f * g_leanScale;
+        const float upmNow = ComputeStereoUnitsPerMetre(latchedViews[0], latchedViews[1]);
+        g_lastStereoUpm.store(upmNow, std::memory_order_relaxed);
+        const float scale = upmNow * g_leanScale;
         float trackFrame[9] = {};
         float relX = headMeters[0] - g_leanReference[0];
         float relY = headMeters[1] - g_leanReference[1];
@@ -3765,16 +4307,6 @@ void StereoTest_OnPresent()
             g_leanWorld[2] = g_leanRight[2] * neckDx + g_leanForward[2] * neckDz;
             g_leanRoomDx = neckDx;
             g_leanRoomDz = neckDz;
-            float rx = 0.0f, rz = 0.0f;
-            if (XrInput_GetSettings().roomStep && CameraRigHook_GetRoomscaleWorldXZ(&rx, &rz)
-                && CameraRigHook_IsEnabled() && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
-                && !g_inTheatre) {
-                const float eyeDiffX = dx - neckDx;
-                const float eyeDiffZ = dz - neckDz;
-                g_eyeShiftWorld[0] = g_leanRight[0] * eyeDiffX + g_leanForward[0] * eyeDiffZ;
-                g_eyeShiftWorld[1] = dy;
-                g_eyeShiftWorld[2] = g_leanRight[2] * eyeDiffX + g_leanForward[2] * eyeDiffZ;
-            }
         }
         ReleaseSRWLockExclusive(&s_leanLock);
     }
@@ -3942,6 +4474,28 @@ bool StereoTest_GetEyeShiftWorld(float out[3])
     return true;
 }
 
+bool StereoTest_GetStageStandingEyeCm(float* outCm)
+{
+    if (!outCm || !g_headPositionTracking || !VRBridge_IsStageSpace())
+        return false;
+    AcquireSRWLockShared(&s_leanLock);
+    const bool ok = g_leanReferenceSet && g_leanReference[1] >= 1.20f;
+    const float refY = g_leanReference[1];
+    ReleaseSRWLockShared(&s_leanLock);
+    if (!ok)
+        return false;
+    *outCm = refY * (g_lastStereoUpm.load(std::memory_order_relaxed) * g_leanScale);
+    return true;
+}
+
+float StereoTest_GetUnitsPerMetre()
+{
+    const float upm = g_lastStereoUpm.load(std::memory_order_relaxed);
+    if (!std::isfinite(upm) || upm < 50.0f || upm > 180.0f)
+        return 100.0f;
+    return upm;
+}
+
 
 
 
@@ -3958,8 +4512,35 @@ void StereoTest_RecentreLean()
     AcquireSRWLockExclusive(&s_leanLock);
     g_leanReferenceSet = false;
     g_haveLeanWorld = false;
+    g_pausedLeanAnchorSet = false;
+    s_resetTpEntryYaw.store(true, std::memory_order_release);
+    g_resetFloorAlign.store(true, std::memory_order_release);
     std::memset(g_eyeShiftWorld, 0, sizeof(g_eyeShiftWorld));
     ReleaseSRWLockExclusive(&s_leanLock);
+}
+
+bool StereoTest_IsHudVisible()
+{
+    return g_hudDrawsLastFrame >= 1;
+}
+
+float StereoTest_GetScopeZoom()
+{
+    return g_lastScopeZoom.load(std::memory_order_relaxed);
+}
+
+bool StereoTest_GetSniperAnchorRay(float outOrigin[3], float outDir[3])
+{
+    if (!outOrigin || !outDir)
+        return false;
+    AcquireSRWLockShared(&g_sniperRayLock);
+    const bool valid = g_sniperAnchorValid;
+    if (valid) {
+        std::memcpy(outOrigin, g_sniperAnchorOrigin, sizeof(g_sniperAnchorOrigin));
+        std::memcpy(outDir, g_sniperAnchorDir, sizeof(g_sniperAnchorDir));
+    }
+    ReleaseSRWLockShared(&g_sniperRayLock);
+    return valid;
 }
 
 bool StereoTest_IsEnabled()
@@ -4148,16 +4729,640 @@ void DrawThirdPersonAimReticle(IDirect3DDevice9* dev)
     bb->Release();
 }
 
+namespace {
+
+struct EjectedRoundState {
+    bool active = false;
+    bool isShotgunShell = false;
+    bool isLiveBullet = false;
+    bool hasFrame = false;
+    float pos[3] = {};
+    float vel[3] = {};
+    float axis[3] = {};
+    float right[3] = {};
+    float up[3] = {};
+    float spinAxis[3] = {};
+    float spinRate = 18.0f;
+    float upm = 85.8f;
+    float floorY = -1e9f;
+    int bounces = 0;
+    ULONGLONG spawnMs = 0;
+    ULONGLONG lastUpdateMs = 0;
+};
+constexpr int kMaxEjectedRounds = 8;
+SRWLOCK g_ejectedRoundLock = SRWLOCK_INIT;
+EjectedRoundState g_ejectedRounds[kMaxEjectedRounds] = {};
+int g_ejectedRoundNext = 0;
+
+struct CapcomTri {
+    float p[3][3];
+    float n[3][3];
+    float uv[3][2];
+};
+constexpr int kMaxCapcomShellTris = 128;
+bool g_capcomShellTried = false;
+bool g_capcomMeshReady = false;
+CapcomTri g_capcomShellTris[kMaxCapcomShellTris] = {};
+int g_capcomShellTriCount = 0;
+IDirect3DDevice9* g_capcomTexDev = nullptr;
+IDirect3DTexture9* g_capcomBrassTex = nullptr;
+IDirect3DTexture9* g_capcomShotgunTex = nullptr;
+bool g_capcomBulletTried = false;
+bool g_capcomBulletReady = false;
+CapcomTri g_capcomBulletTris[kMaxCapcomShellTris] = {};
+int g_capcomBulletTriCount = 0;
+IDirect3DTexture9* g_capcomBulletTex = nullptr;
+
+void ReleaseCapcomShellAssets()
+{
+    if (g_capcomBrassTex) {
+        g_capcomBrassTex->Release();
+        g_capcomBrassTex = nullptr;
+    }
+    if (g_capcomShotgunTex) {
+        g_capcomShotgunTex->Release();
+        g_capcomShotgunTex = nullptr;
+    }
+    if (g_capcomBulletTex) {
+        g_capcomBulletTex->Release();
+        g_capcomBulletTex = nullptr;
+    }
+    if (g_sceneDepthSurface) {
+        g_sceneDepthSurface->Release();
+        g_sceneDepthSurface = nullptr;
+    }
+    g_sceneDepthPresentCount = 0;
+    g_capcomTexDev = nullptr;
+}
+
+bool EnsureCapcomShellAssets(IDirect3DDevice9* dev)
+{
+    if (!dev)
+        return false;
+    if (g_capcomTexDev && g_capcomTexDev != dev)
+        ReleaseCapcomShellAssets();
+    if (g_capcomMeshReady && g_capcomBrassTex && g_capcomTexDev == dev
+        && (!g_capcomBulletReady || g_capcomBulletTex))
+        return true;
+    if (g_capcomShellTried && !g_capcomMeshReady)
+        return false;
+
+    auto readBinaryFile = [](const char* path, DWORD maxBytes, BYTE*& outBuf, DWORD& outSize) -> bool {
+        outBuf = nullptr;
+        outSize = 0;
+        HANDLE hf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE)
+            return false;
+        LARGE_INTEGER fsz = {};
+        if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 32 || fsz.QuadPart > static_cast<LONGLONG>(maxBytes)) {
+            CloseHandle(hf);
+            return false;
+        }
+        BYTE* buf = static_cast<BYTE*>(std::malloc(static_cast<size_t>(fsz.QuadPart)));
+        DWORD got = 0;
+        if (!buf || !ReadFile(hf, buf, static_cast<DWORD>(fsz.QuadPart), &got, nullptr)
+            || got != static_cast<DWORD>(fsz.QuadPart)) {
+            std::free(buf);
+            CloseHandle(hf);
+            return false;
+        }
+        CloseHandle(hf);
+        outBuf = buf;
+        outSize = got;
+        return true;
+    };
+    auto rd16 = [](const BYTE* p) -> unsigned short {
+        return static_cast<unsigned short>(p[0] | (p[1] << 8));
+    };
+    auto rd32 = [](const BYTE* p) -> DWORD {
+        return static_cast<DWORD>(p[0])
+            | (static_cast<DWORD>(p[1]) << 8)
+            | (static_cast<DWORD>(p[2]) << 16)
+            | (static_cast<DWORD>(p[3]) << 24);
+    };
+    auto halfToFloat = [](unsigned short h) -> float {
+        const unsigned sign = (h & 0x8000u) << 16;
+        unsigned exp = (h >> 10) & 0x1Fu;
+        unsigned mant = h & 0x03FFu;
+        unsigned bits = 0;
+        if (exp == 0) {
+            if (mant != 0) {
+                exp = 1;
+                while ((mant & 0x0400u) == 0) {
+                    mant <<= 1;
+                    --exp;
+                }
+                mant &= 0x03FFu;
+                bits = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+            } else {
+                bits = sign;
+            }
+        } else if (exp == 31) {
+            bits = sign | 0x7F800000u | (mant << 13);
+        } else {
+            bits = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+        }
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    };
+
+    char gameDir[MAX_PATH] = {};
+    if (!GetModuleFileNameA(nullptr, gameDir, MAX_PATH))
+        return false;
+    if (char* slash = std::strrchr(gameDir, '\\'))
+        slash[1] = 0;
+
+    if (!g_capcomShellTried) {
+        g_capcomShellTried = true;
+        char modPath[MAX_PATH] = {};
+        _snprintf_s(modPath, sizeof(modPath), _TRUNCATE, "%snativePC_MT\\effect\\mod\\0064\\md0064.mod", gameDir);
+        BYTE* raw = nullptr;
+        DWORD rawLen = 0;
+        if (readBinaryFile(modPath, 262144, raw, rawLen)) {
+            if (rawLen >= 0x48 && std::memcmp(raw, "MOD\0", 4) == 0) {
+                const DWORD vcnt = rd32(raw + 12);
+                const DWORD fcnt = rd32(raw + 16);
+                const DWORD vbufSz = rd32(raw + 24);
+                const DWORD vbOff = rd32(raw + 0x3C);
+                const DWORD ibOff = rd32(raw + 0x44);
+                if (vcnt >= 3 && vcnt <= 256 && vbufSz == vcnt * 32u
+                    && vbOff <= rawLen && vbufSz <= rawLen - vbOff
+                    && ibOff + 6u <= rawLen) {
+                    const DWORD nIdx = (std::min)(fcnt, (rawLen - ibOff) / 2u);
+                    g_capcomShellTriCount = 0;
+                    for (DWORD i = 0; i + 2u < nIdx && g_capcomShellTriCount < kMaxCapcomShellTris; ++i) {
+                        const WORD i0 = rd16(raw + ibOff + i * 2u);
+                        const WORD i1 = rd16(raw + ibOff + (i + 1u) * 2u);
+                        const WORD i2 = rd16(raw + ibOff + (i + 2u) * 2u);
+                        if (i0 == i1 || i1 == i2 || i0 == i2 || i0 >= vcnt || i1 >= vcnt || i2 >= vcnt)
+                            continue;
+                        const WORD vIdx[3] = { i0, (i & 1u) ? i2 : i1, (i & 1u) ? i1 : i2 };
+                        CapcomTri tri = {};
+                        for (int k = 0; k < 3; ++k) {
+                            const BYTE* vp = raw + vbOff + static_cast<DWORD>(vIdx[k]) * 32u;
+                            std::memcpy(tri.p[k], vp, sizeof(float) * 3);
+                            tri.n[k][0] = (static_cast<float>(vp[12]) - 127.5f) / 127.5f;
+                            tri.n[k][1] = (static_cast<float>(vp[13]) - 127.5f) / 127.5f;
+                            tri.n[k][2] = (static_cast<float>(vp[14]) - 127.5f) / 127.5f;
+                            const float nl = Length3(tri.n[k]);
+                            if (nl > 1e-4f) {
+                                tri.n[k][0] /= nl;
+                                tri.n[k][1] /= nl;
+                                tri.n[k][2] /= nl;
+                            } else {
+                                tri.n[k][1] = 1.0f;
+                            }
+                            tri.uv[k][0] = halfToFloat(rd16(vp + 24));
+                            tri.uv[k][1] = halfToFloat(rd16(vp + 26));
+                        }
+                        g_capcomShellTris[g_capcomShellTriCount++] = tri;
+                    }
+                    g_capcomMeshReady = (g_capcomShellTriCount > 0);
+                }
+            }
+            std::free(raw);
+        }
+        Log_Printf("ShellMesh: md0064.mod %s (%d tris)", g_capcomMeshReady ? "loaded" : "unavailable", g_capcomShellTriCount);
+    }
+
+    if (!g_capcomMeshReady)
+        return false;
+
+    if (!g_capcomBrassTex || !g_capcomShotgunTex) {
+        ReleaseCapcomShellAssets();
+        char texPath[MAX_PATH] = {};
+        _snprintf_s(texPath, sizeof(texPath), _TRUNCATE, "%snativePC_MT\\effect\\mod\\0064\\md0064_BM.tex", gameDir);
+        BYTE* texRaw = nullptr;
+        DWORD texLen = 0;
+        if (readBinaryFile(texPath, 524288, texRaw, texLen)) {
+            if (texLen >= 44 && std::memcmp(texRaw, "TEX\0", 4) == 0 && std::memcmp(texRaw + 20, "DXT1", 4) == 0) {
+                const DWORD w = rd16(texRaw + 12);
+                const DWORD h = rd16(texRaw + 14);
+                const DWORD mip0 = rd32(texRaw + 40);
+                const DWORD blocksX = w / 4u;
+                const DWORD blocksY = h / 4u;
+                if (w >= 4 && w <= 256 && h >= 4 && h <= 256 && (w % 4u) == 0 && (h % 4u) == 0
+                    && mip0 <= texLen && blocksX * blocksY * 8u <= texLen - mip0) {
+                    if (SUCCEEDED(dev->CreateTexture(w, h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_capcomBrassTex, nullptr))
+                        && SUCCEEDED(dev->CreateTexture(w, h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_capcomShotgunTex, nullptr))) {
+                        D3DLOCKED_RECT lrBrass = {}, lrShot = {};
+                        if (SUCCEEDED(g_capcomBrassTex->LockRect(0, &lrBrass, nullptr, 0))
+                            && SUCCEEDED(g_capcomShotgunTex->LockRect(0, &lrShot, nullptr, 0))) {
+                            const BYTE* src = texRaw + mip0;
+                            const DWORD hullSplitY = (h * 35u) / 100u;
+                            for (DWORD by = 0; by < blocksY; ++by) {
+                                for (DWORD bx = 0; bx < blocksX; ++bx) {
+                                    const BYTE* blk = src + (by * blocksX + bx) * 8u;
+                                    const WORD c0 = rd16(blk);
+                                    const WORD c1 = rd16(blk + 2);
+                                    const DWORD bits = rd32(blk + 4);
+                                    DWORD pal[4][3] = {};
+                                    pal[0][0] = ((c0 >> 11) & 31u) * 255u / 31u;
+                                    pal[0][1] = ((c0 >> 5) & 63u) * 255u / 63u;
+                                    pal[0][2] = (c0 & 31u) * 255u / 31u;
+                                    pal[1][0] = ((c1 >> 11) & 31u) * 255u / 31u;
+                                    pal[1][1] = ((c1 >> 5) & 63u) * 255u / 63u;
+                                    pal[1][2] = (c1 & 31u) * 255u / 31u;
+                                    if (c0 > c1) {
+                                        for (int c = 0; c < 3; ++c) {
+                                            pal[2][c] = (2u * pal[0][c] + pal[1][c]) / 3u;
+                                            pal[3][c] = (pal[0][c] + 2u * pal[1][c]) / 3u;
+                                        }
+                                    } else {
+                                        for (int c = 0; c < 3; ++c) {
+                                            pal[2][c] = (pal[0][c] + pal[1][c]) / 2u;
+                                            pal[3][c] = 0u;
+                                        }
+                                    }
+                                    for (DWORD py = 0; py < 4u; ++py) {
+                                        const DWORD yy = by * 4u + py;
+                                        if (yy >= h)
+                                            continue;
+                                        DWORD* rowB = reinterpret_cast<DWORD*>(static_cast<BYTE*>(lrBrass.pBits) + yy * lrBrass.Pitch);
+                                        DWORD* rowS = reinterpret_cast<DWORD*>(static_cast<BYTE*>(lrShot.pBits) + yy * lrShot.Pitch);
+                                        for (DWORD px = 0; px < 4u; ++px) {
+                                            const DWORD xx = bx * 4u + px;
+                                            if (xx >= w)
+                                                continue;
+                                            const DWORD code = (bits >> (2u * (py * 4u + px))) & 3u;
+                                            const DWORD r = pal[code][0], g = pal[code][1], b = pal[code][2];
+                                            rowB[xx] = D3DCOLOR_ARGB(255, r, g, b);
+                                            if (yy > hullSplitY) {
+                                                DWORD lum = (r * 77u + g * 150u + b * 29u) >> 8;
+                                                if (lum < 48u)
+                                                    lum = 48u;
+                                                DWORD sr = (lum * 255u) / 130u;
+                                                if (sr > 255u)
+                                                    sr = 255u;
+                                                const DWORD sg = (lum * 32u) / 130u;
+                                                const DWORD sb = (lum * 32u) / 130u;
+                                                rowS[xx] = D3DCOLOR_ARGB(255, sr, sg, sb);
+                                            } else {
+                                                rowS[xx] = D3DCOLOR_ARGB(255, r, g, b);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            g_capcomBrassTex->UnlockRect(0);
+                            g_capcomShotgunTex->UnlockRect(0);
+                            g_capcomTexDev = dev;
+                        } else {
+                            g_capcomBrassTex->UnlockRect(0);
+                            g_capcomShotgunTex->UnlockRect(0);
+                            ReleaseCapcomShellAssets();
+                        }
+                    } else {
+                        ReleaseCapcomShellAssets();
+                    }
+                }
+            }
+            std::free(texRaw);
+        }
+        Log_Printf("ShellTex: md0064_BM.tex %s", (g_capcomBrassTex && g_capcomShotgunTex) ? "loaded" : "unavailable");
+    }
+
+    if (!g_capcomBulletTried) {
+        g_capcomBulletTried = true;
+        char bulletModPath[MAX_PATH] = {};
+        _snprintf_s(bulletModPath, sizeof(bulletModPath), _TRUNCATE, "%snativePC_MT\\pawn\\wp\\wp02\\model\\wp0200.mod", gameDir);
+        BYTE* raw = nullptr;
+        DWORD rawLen = 0;
+        if (readBinaryFile(bulletModPath, 1048576, raw, rawLen)) {
+            if (rawLen >= 0x80 && std::memcmp(raw, "MOD\0", 4) == 0) {
+                const WORD meshCnt = rd16(raw + 8);
+                const DWORD vcnt = rd32(raw + 12);
+                const DWORD meshOff = rd32(raw + 0x38);
+                const DWORD vbOff = rd32(raw + 0x3C);
+                const DWORD ibOff = rd32(raw + 0x44);
+                float bmin[3] = {}, bmax[3] = {};
+                std::memcpy(bmin, raw + 0x60, sizeof(bmin));
+                std::memcpy(bmax, raw + 0x70, sizeof(bmax));
+                const float bext[3] = { bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2] };
+                const DWORD mo = meshOff + 10u * 52u;
+                if (10u < meshCnt && meshOff <= rawLen && mo + 52u <= rawLen
+                    && vbOff <= rawLen && vcnt <= 65536u && vcnt * 32u <= rawLen - vbOff
+                    && ibOff <= rawLen) {
+                    const DWORD iStart = rd32(raw + mo + 28);
+                    const DWORD iCnt = rd32(raw + mo + 32);
+                    const DWORD iBase = rd32(raw + mo + 36);
+                    if (iCnt >= 3u && iStart <= (rawLen - ibOff) / 2u && iCnt <= (rawLen - ibOff) / 2u - iStart) {
+                        auto decodePos = [&](DWORD vi, float outP[3]) {
+                            const BYTE* vp = raw + vbOff + vi * 32u;
+                            for (int c = 0; c < 3; ++c) {
+                                const short s16 = static_cast<short>(rd16(vp + static_cast<DWORD>(c) * 2u));
+                                outP[c] = bmin[c] + (static_cast<float>(s16) / 32767.0f) * bext[c];
+                            }
+                        };
+                        float minP[3] = { 1e9f, 1e9f, 1e9f };
+                        float maxP[3] = { -1e9f, -1e9f, -1e9f };
+                        int found = 0;
+                        for (DWORD k = 0; k + 2u < iCnt; ++k) {
+                            const WORD i0 = rd16(raw + ibOff + (iStart + k) * 2u);
+                            const WORD i1 = rd16(raw + ibOff + (iStart + k + 1u) * 2u);
+                            const WORD i2 = rd16(raw + ibOff + (iStart + k + 2u) * 2u);
+                            if (i0 == i1 || i1 == i2 || i0 == i2
+                                || i0 == 0xFFFFu || i1 == 0xFFFFu || i2 == 0xFFFFu)
+                                continue;
+                            const DWORD vi0 = iBase + i0, vi1 = iBase + i1, vi2 = iBase + i2;
+                            if (vi0 >= vcnt || vi1 >= vcnt || vi2 >= vcnt)
+                                continue;
+                            if (raw[vbOff + vi0 * 32u + 8u] != 4u
+                                || raw[vbOff + vi1 * 32u + 8u] != 4u
+                                || raw[vbOff + vi2 * 32u + 8u] != 4u)
+                                continue;
+                            const DWORD vs[3] = { vi0, vi1, vi2 };
+                            for (int v = 0; v < 3; ++v) {
+                                float p[3] = {};
+                                decodePos(vs[v], p);
+                                for (int c = 0; c < 3; ++c) {
+                                    if (p[c] < minP[c]) minP[c] = p[c];
+                                    if (p[c] > maxP[c]) maxP[c] = p[c];
+                                }
+                            }
+                            ++found;
+                        }
+                        if (found > 0) {
+                            const float ctr[3] = {
+                                0.5f * (minP[0] + maxP[0]),
+                                0.5f * (minP[1] + maxP[1]),
+                                0.5f * (minP[2] + maxP[2])
+                            };
+                            g_capcomBulletTriCount = 0;
+                            for (DWORD k = 0; k + 2u < iCnt && g_capcomBulletTriCount < kMaxCapcomShellTris; ++k) {
+                                const WORD i0 = rd16(raw + ibOff + (iStart + k) * 2u);
+                                const WORD i1 = rd16(raw + ibOff + (iStart + k + 1u) * 2u);
+                                const WORD i2 = rd16(raw + ibOff + (iStart + k + 2u) * 2u);
+                                if (i0 == i1 || i1 == i2 || i0 == i2
+                                    || i0 == 0xFFFFu || i1 == 0xFFFFu || i2 == 0xFFFFu)
+                                    continue;
+                                const DWORD vi0 = iBase + i0, vi1 = iBase + i1, vi2 = iBase + i2;
+                                if (vi0 >= vcnt || vi1 >= vcnt || vi2 >= vcnt)
+                                    continue;
+                                if (raw[vbOff + vi0 * 32u + 8u] != 4u
+                                    || raw[vbOff + vi1 * 32u + 8u] != 4u
+                                    || raw[vbOff + vi2 * 32u + 8u] != 4u)
+                                    continue;
+                                const DWORD vIdx[3] = { vi0, (k & 1u) ? vi2 : vi1, (k & 1u) ? vi1 : vi2 };
+                                CapcomTri tri = {};
+                                for (int v = 0; v < 3; ++v) {
+                                    float p[3] = {};
+                                    decodePos(vIdx[v], p);
+                                    tri.p[v][0] = -(p[0] - ctr[0]);
+                                    tri.p[v][1] = -(p[1] - ctr[1]);
+                                    tri.p[v][2] = (p[2] - ctr[2]);
+                                    const BYTE* vp = raw + vbOff + vIdx[v] * 32u;
+                                    tri.n[v][0] = -((static_cast<float>(vp[16]) - 127.5f) / 127.5f);
+                                    tri.n[v][1] = -((static_cast<float>(vp[17]) - 127.5f) / 127.5f);
+                                    tri.n[v][2] = (static_cast<float>(vp[18]) - 127.5f) / 127.5f;
+                                    const float nl = Length3(tri.n[v]);
+                                    if (nl > 1e-4f) {
+                                        tri.n[v][0] /= nl;
+                                        tri.n[v][1] /= nl;
+                                        tri.n[v][2] /= nl;
+                                    } else {
+                                        tri.n[v][1] = 1.0f;
+                                    }
+                                    tri.uv[v][0] = halfToFloat(rd16(vp + 24));
+                                    tri.uv[v][1] = halfToFloat(rd16(vp + 26));
+                                }
+                                g_capcomBulletTris[g_capcomBulletTriCount++] = tri;
+                            }
+                            g_capcomBulletReady = (g_capcomBulletTriCount > 0);
+                        }
+                    }
+                }
+            }
+            std::free(raw);
+        }
+        Log_Printf("BulletMesh: wp0200.mod %s (%d tris)", g_capcomBulletReady ? "loaded" : "unavailable", g_capcomBulletTriCount);
+    }
+
+    if (g_capcomBulletReady && !g_capcomBulletTex) {
+        char bulletTexPath[MAX_PATH] = {};
+        _snprintf_s(bulletTexPath, sizeof(bulletTexPath), _TRUNCATE, "%snativePC_MT\\pawn\\wp\\wp02\\model\\wp0202_BM.tex", gameDir);
+        BYTE* texRaw = nullptr;
+        DWORD texLen = 0;
+        if (readBinaryFile(bulletTexPath, 524288, texRaw, texLen)) {
+            if (texLen >= 44 && std::memcmp(texRaw, "TEX\0", 4) == 0 && std::memcmp(texRaw + 20, "DXT1", 4) == 0) {
+                const DWORD w = rd16(texRaw + 12);
+                const DWORD h = rd16(texRaw + 14);
+                const DWORD mip0 = rd32(texRaw + 40);
+                const DWORD blocksX = w / 4u;
+                const DWORD blocksY = h / 4u;
+                if (w >= 4 && w <= 256 && h >= 4 && h <= 256 && (w % 4u) == 0 && (h % 4u) == 0
+                    && mip0 <= texLen && blocksX * blocksY * 8u <= texLen - mip0) {
+                    if (SUCCEEDED(dev->CreateTexture(w, h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_capcomBulletTex, nullptr))) {
+                        D3DLOCKED_RECT lr = {};
+                        if (SUCCEEDED(g_capcomBulletTex->LockRect(0, &lr, nullptr, 0))) {
+                            const BYTE* src = texRaw + mip0;
+                            for (DWORD by = 0; by < blocksY; ++by) {
+                                for (DWORD bx = 0; bx < blocksX; ++bx) {
+                                    const BYTE* blk = src + (by * blocksX + bx) * 8u;
+                                    const WORD c0 = rd16(blk);
+                                    const WORD c1 = rd16(blk + 2);
+                                    const DWORD bits = rd32(blk + 4);
+                                    DWORD pal[4][3] = {};
+                                    pal[0][0] = ((c0 >> 11) & 31u) * 255u / 31u;
+                                    pal[0][1] = ((c0 >> 5) & 63u) * 255u / 63u;
+                                    pal[0][2] = (c0 & 31u) * 255u / 31u;
+                                    pal[1][0] = ((c1 >> 11) & 31u) * 255u / 31u;
+                                    pal[1][1] = ((c1 >> 5) & 63u) * 255u / 63u;
+                                    pal[1][2] = (c1 & 31u) * 255u / 31u;
+                                    if (c0 > c1) {
+                                        for (int c = 0; c < 3; ++c) {
+                                            pal[2][c] = (2u * pal[0][c] + pal[1][c]) / 3u;
+                                            pal[3][c] = (pal[0][c] + 2u * pal[1][c]) / 3u;
+                                        }
+                                    } else {
+                                        for (int c = 0; c < 3; ++c) {
+                                            pal[2][c] = (pal[0][c] + pal[1][c]) / 2u;
+                                            pal[3][c] = 0u;
+                                        }
+                                    }
+                                    for (DWORD py = 0; py < 4u; ++py) {
+                                        const DWORD yy = by * 4u + py;
+                                        if (yy >= h)
+                                            continue;
+                                        DWORD* row = reinterpret_cast<DWORD*>(static_cast<BYTE*>(lr.pBits) + yy * lr.Pitch);
+                                        for (DWORD px = 0; px < 4u; ++px) {
+                                            const DWORD xx = bx * 4u + px;
+                                            if (xx >= w)
+                                                continue;
+                                            const DWORD code = (bits >> (2u * (py * 4u + px))) & 3u;
+                                            row[xx] = D3DCOLOR_ARGB(255, pal[code][0], pal[code][1], pal[code][2]);
+                                        }
+                                    }
+                                }
+                            }
+                            g_capcomBulletTex->UnlockRect(0);
+                            g_capcomTexDev = dev;
+                        } else {
+                            g_capcomBulletTex->UnlockRect(0);
+                            g_capcomBulletTex->Release();
+                            g_capcomBulletTex = nullptr;
+                        }
+                    }
+                }
+            }
+            std::free(texRaw);
+        }
+        Log_Printf("BulletTex: wp0202_BM.tex %s", g_capcomBulletTex ? "loaded" : "unavailable");
+    }
+
+    return g_capcomMeshReady && g_capcomBrassTex && g_capcomTexDev == dev;
+}
+
+} // namespace
+
+void StereoTest_SpawnEjectedRound(const float pos[3], const float vel[3], const float axis[3],
+    float upm, bool isShotgunShell, bool isLiveBullet, float floorY)
+{
+    if (!pos || !vel || !axis
+        || !std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2]))
+        return;
+    const float al = Length3(axis);
+    float normAxis[3] = { al > 1e-4f ? axis[0] / al : 1.0f, al > 1e-4f ? axis[1] / al : 0.0f,
+        al > 1e-4f ? axis[2] / al : 0.0f };
+    float ref[3] = { std::fabs(normAxis[1]) < 0.9f ? 0.0f : 1.0f,
+        std::fabs(normAxis[1]) < 0.9f ? 1.0f : 0.0f, 0.0f };
+    float sAxis[3] = {
+        normAxis[1] * ref[2] - normAxis[2] * ref[1],
+        normAxis[2] * ref[0] - normAxis[0] * ref[2],
+        normAxis[0] * ref[1] - normAxis[1] * ref[0]
+    };
+    const float sl = Length3(sAxis);
+    if (sl > 1e-4f) {
+        sAxis[0] /= sl; sAxis[1] /= sl; sAxis[2] /= sl;
+    } else {
+        sAxis[0] = 0.0f; sAxis[1] = 0.0f; sAxis[2] = 1.0f;
+    }
+    const ULONGLONG now = GetTickCount64();
+    AcquireSRWLockExclusive(&g_ejectedRoundLock);
+    EjectedRoundState& slot = g_ejectedRounds[g_ejectedRoundNext];
+    g_ejectedRoundNext = (g_ejectedRoundNext + 1) % kMaxEjectedRounds;
+    slot.active = true;
+    slot.isShotgunShell = isShotgunShell;
+    slot.isLiveBullet = isLiveBullet;
+    slot.hasFrame = false;
+    std::memcpy(slot.pos, pos, sizeof(slot.pos));
+    std::memcpy(slot.vel, vel, sizeof(slot.vel));
+    std::memcpy(slot.axis, normAxis, sizeof(slot.axis));
+    std::memcpy(slot.spinAxis, sAxis, sizeof(slot.spinAxis));
+    slot.spinRate = isShotgunShell ? 14.0f : 22.0f;
+    slot.upm = (upm > 1.0f) ? upm : 85.8f;
+    slot.floorY = (floorY > -1e8f && std::isfinite(floorY)) ? floorY : (pos[1] - 1.35f * slot.upm);
+    slot.bounces = 0;
+    slot.spawnMs = now;
+    slot.lastUpdateMs = now;
+    ReleaseSRWLockExclusive(&g_ejectedRoundLock);
+}
+
+void StereoTest_ResetIkMirrorAnchor()
+{
+    CameraRigHook_ResetIkMirrorAnchor();
+}
+
 void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
 {
     if (!dev || !g_enabled || g_inTheatre || g_suppressed || !g_stereoCacheValid)
         return;
-    if (!XrInput_ShellInHand())
-        return;
 
-    float center[3] = {}, axis[3] = {}, up[3] = {}, right[3] = {};
-    float upm = 85.8f;
-    if (!ArmIk_GetOffHandShellPose(center, axis, up, right, &upm))
+    const bool hasHeldShell = XrInput_ShellInHand();
+    const ULONGLONG nowMs = GetTickCount64();
+    EjectedRoundState drawRounds[kMaxEjectedRounds + 1] = {};
+    int roundCount = 0;
+
+    if (hasHeldShell) {
+        float c[3] = {}, a[3] = {}, u[3] = {}, r[3] = {};
+        float upm = 85.8f;
+        if (ArmIk_GetOffHandShellPose(c, a, u, r, &upm)) {
+            EjectedRoundState& st = drawRounds[roundCount++];
+            st.active = true;
+            st.isShotgunShell = true;
+            st.isLiveBullet = false;
+            st.hasFrame = true;
+            std::memcpy(st.pos, c, sizeof(c));
+            std::memcpy(st.axis, a, sizeof(a));
+            std::memcpy(st.right, r, sizeof(r));
+            std::memcpy(st.up, u, sizeof(u));
+            st.upm = upm;
+        }
+    }
+
+    AcquireSRWLockExclusive(&g_ejectedRoundLock);
+    for (int i = 0; i < kMaxEjectedRounds; ++i) {
+        EjectedRoundState& e = g_ejectedRounds[i];
+        if (!e.active)
+            continue;
+        if (nowMs - e.spawnMs > 3600ull) {
+            e.active = false;
+            continue;
+        }
+        const float dt = std::clamp(static_cast<float>(nowMs - e.lastUpdateMs) * 0.001f, 0.0f, 0.05f);
+        e.lastUpdateMs = nowMs;
+        if (dt > 0.0f) {
+            const float cmToU = e.upm / 100.0f;
+            const float g = -980.0f * cmToU;
+            e.vel[1] += g * dt;
+            for (int k = 0; k < 3; ++k)
+                e.pos[k] += e.vel[k] * dt;
+            const float ang = e.spinRate * dt;
+            const float cs = std::cos(ang), sn = std::sin(ang);
+            const float kda = Dot3(e.spinAxis, e.axis);
+            const float cr[3] = {
+                e.spinAxis[1] * e.axis[2] - e.spinAxis[2] * e.axis[1],
+                e.spinAxis[2] * e.axis[0] - e.spinAxis[0] * e.axis[2],
+                e.spinAxis[0] * e.axis[1] - e.spinAxis[1] * e.axis[0]
+            };
+            float rotAxis[3];
+            for (int k = 0; k < 3; ++k)
+                rotAxis[k] = e.axis[k] * cs + cr[k] * sn + e.spinAxis[k] * kda * (1.0f - cs);
+            const float rl = Length3(rotAxis);
+            if (rl > 1e-4f) {
+                for (int k = 0; k < 3; ++k)
+                    e.axis[k] = rotAxis[k] / rl;
+            }
+            const float radiusU = (e.isShotgunShell ? 1.0f : 0.55f) * cmToU;
+            if (e.pos[1] <= e.floorY + radiusU) {
+                e.pos[1] = e.floorY + radiusU;
+                if (e.vel[1] < 0.0f) {
+                    e.vel[1] = -e.vel[1] * (e.isShotgunShell ? 0.44f : 0.50f);
+                    e.vel[0] *= 0.64f;
+                    e.vel[2] *= 0.64f;
+                    e.spinRate *= 0.65f;
+                    ++e.bounces;
+                    if (e.bounces >= 4 || e.vel[1] < 24.0f * cmToU) {
+                        e.vel[1] = 0.0f;
+                        e.vel[0] *= 0.3f;
+                        e.vel[2] *= 0.3f;
+                        e.spinRate = 0.0f;
+                        e.axis[1] = 0.0f;
+                        const float al = Length3(e.axis);
+                        if (al > 1e-4f) {
+                            for (int k = 0; k < 3; ++k)
+                                e.axis[k] /= al;
+                        } else {
+                            e.axis[0] = 1.0f;
+                            e.axis[1] = 0.0f;
+                            e.axis[2] = 0.0f;
+                        }
+                    }
+                }
+                if (e.vel[1] == 0.0f) {
+                    const float drag = (std::max)(0.0f, 1.0f - 6.0f * dt);
+                    e.vel[0] *= drag;
+                    e.vel[2] *= drag;
+                }
+            }
+        }
+        if (roundCount < kMaxEjectedRounds + 1)
+            drawRounds[roundCount++] = e;
+    }
+    ReleaseSRWLockExclusive(&g_ejectedRoundLock);
+
+    if (roundCount == 0)
         return;
 
     if (!IsPlausibleCameraMatrix(g_stereoCacheBaseMatrix))
@@ -4165,11 +5370,8 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     CameraBasis baseCam = {};
     DecomposeCameraMatrix(g_stereoCacheBaseMatrix, baseCam);
 
-    // Build a procedural 12-gauge shotgun shell in world space (total length ~6.8 cm).
-    const float s = upm / 100.0f;
-    constexpr int kSegs = 16;
+    constexpr int kSegs = 12;
     constexpr float kTwoPi = 6.28318530718f;
-
     float cosA[kSegs], sinA[kSegs];
     for (int i = 0; i < kSegs; ++i) {
         const float a = kTwoPi * static_cast<float>(i) / static_cast<float>(kSegs);
@@ -4177,10 +5379,13 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         sinA[i] = std::sin(a);
     }
 
+    constexpr int kMaxOverlayTris = 1024;
     struct WorldTri {
         float p[3][3];
         float n[3];
+        float uv[3][2];
         DWORD color;
+        int texKind;
     };
     struct SortTri {
         int idx;
@@ -4189,10 +5394,16 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     struct ShellVertex {
         float x, y, z, rhw;
         DWORD color;
+        float u, v;
     };
 
-    WorldTri tris[256];
+    static WorldTri tris[kMaxOverlayTris];
+    static ShellVertex projVerts[kMaxOverlayTris][3];
+    static SortTri order[kMaxOverlayTris];
+    static ShellVertex drawBuf[kMaxOverlayTris * 3];
     int triCount = 0;
+
+    const bool useCapcomShell = EnsureCapcomShellAssets(dev);
 
     float keyDir[3] = { 0.45f, 0.80f, 0.40f };
     float fillDir[3] = { -0.50f, 0.35f, -0.55f };
@@ -4260,88 +5471,184 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         return D3DCOLOR_ARGB(255, R, G, B);
     };
 
-    auto evalPt = [&](float zCm, float rCm, int seg, float out[3]) {
-        const float ca = cosA[seg % kSegs];
-        const float sa = sinA[seg % kSegs];
-        for (int k = 0; k < 3; ++k)
-            out[k] = center[k] + axis[k] * (zCm * s) + (right[k] * ca + up[k] * sa) * (rCm * s);
-    };
-
     auto pushTri = [&](const float p0[3], const float p1[3], const float p2[3], const float n[3],
-        float r, float g, float b, bool isBrass) {
-        if (triCount >= 256)
+        float r, float g, float b, bool isBrass, int texKind,
+        float u0 = 0.0f, float v0 = 0.0f, float u1 = 0.0f, float v1 = 0.0f, float u2 = 0.0f, float v2 = 0.0f) {
+        if (triCount >= kMaxOverlayTris)
             return;
         WorldTri& t = tris[triCount++];
         std::memcpy(t.p[0], p0, sizeof(float) * 3);
         std::memcpy(t.p[1], p1, sizeof(float) * 3);
         std::memcpy(t.p[2], p2, sizeof(float) * 3);
         std::memcpy(t.n, n, sizeof(float) * 3);
+        t.uv[0][0] = u0; t.uv[0][1] = v0;
+        t.uv[1][0] = u1; t.uv[1][1] = v1;
+        t.uv[2][0] = u2; t.uv[2][1] = v2;
         t.color = shadeColor(p0, p1, p2, n, r, g, b, isBrass);
+        t.texKind = texKind;
     };
 
-    auto pushBand = [&](float z0, float r0, float z1, float r1, float br, float bg, float bb,
-        bool isBrass, bool ribShade) {
-        const float dz = z1 - z0;
-        const float dr = r1 - r0;
-        for (int i = 0; i < kSegs; ++i) {
-            const int j = (i + 1) % kSegs;
-            float p00[3], p10[3], p01[3], p11[3];
-            evalPt(z0, r0, i, p00);
-            evalPt(z0, r0, j, p10);
-            evalPt(z1, r1, i, p01);
-            evalPt(z1, r1, j, p11);
-
-            const float aMid = kTwoPi * (static_cast<float>(i) + 0.5f) / static_cast<float>(kSegs);
-            const float cm = std::cos(aMid), sm = std::sin(aMid);
-            float n[3] = {};
-            if (std::fabs(dz) < 1e-4f) {
-                const float signZ = (dr < 0.0f) ? 1.0f : -1.0f;
-                for (int k = 0; k < 3; ++k)
-                    n[k] = axis[k] * signZ;
+    for (int ri = 0; ri < roundCount; ++ri) {
+        const EjectedRoundState& rs = drawRounds[ri];
+        const float s = rs.upm / 100.0f;
+        const float* center = rs.pos;
+        const float* axis = rs.axis;
+        float right[3], up[3];
+        if (rs.hasFrame) {
+            std::memcpy(right, rs.right, sizeof(right));
+            std::memcpy(up, rs.up, sizeof(up));
+        } else {
+            const float hint[3] = { std::fabs(axis[1]) < 0.9f ? 0.0f : 1.0f,
+                std::fabs(axis[1]) < 0.9f ? 1.0f : 0.0f, 0.0f };
+            right[0] = axis[1] * hint[2] - axis[2] * hint[1];
+            right[1] = axis[2] * hint[0] - axis[0] * hint[2];
+            right[2] = axis[0] * hint[1] - axis[1] * hint[0];
+            const float rl = Length3(right);
+            if (rl > 1e-4f) {
+                right[0] /= rl; right[1] /= rl; right[2] /= rl;
             } else {
-                for (int k = 0; k < 3; ++k)
-                    n[k] = (right[k] * cm + up[k] * sm) * dz - axis[k] * dr;
-                const float nl = Length3(n);
-                if (nl > 1e-5f) {
-                    n[0] /= nl; n[1] /= nl; n[2] /= nl;
-                }
+                right[0] = 1.0f; right[1] = 0.0f; right[2] = 0.0f;
             }
-
-            const float shadeMul = (ribShade && (i & 1)) ? 0.90f : 1.0f;
-            const float rr = br * shadeMul, gg = bg * shadeMul, bl = bb * shadeMul;
-            pushTri(p00, p10, p11, n, rr, gg, bl, isBrass);
-            pushTri(p00, p11, p01, n, rr, gg, bl, isBrass);
+            up[0] = right[1] * axis[2] - right[2] * axis[1];
+            up[1] = right[2] * axis[0] - right[0] * axis[2];
+            up[2] = right[0] * axis[1] - right[1] * axis[0];
         }
-    };
 
-    // Cylindrical profile segments (brass rim, brass head cup, red ribbed plastic hull, front crimp bevel).
-    pushBand(-3.40f, 1.08f, -3.12f, 1.08f, 230.0f, 195.0f, 90.0f, true, false);
-    pushBand(-3.12f, 1.08f, -3.12f, 0.98f, 212.0f, 169.0f, 56.0f, true, false);
-    pushBand(-3.12f, 0.98f, -1.60f, 0.98f, 212.0f, 169.0f, 56.0f, true, false);
-    pushBand(-1.60f, 0.98f, -1.55f, 0.94f, 165.0f, 24.0f, 24.0f, false, false);
-    pushBand(-1.55f, 0.94f, +3.10f, 0.94f, 204.0f, 30.0f, 30.0f, false, true);
-    pushBand(+3.10f, 0.94f, +3.40f, 0.66f, 158.0f, 21.0f, 21.0f, false, true);
-    // Rear brass annulus and silver primer disc.
-    pushBand(-3.40f, 0.30f, -3.40f, 1.08f, 207.0f, 164.0f, 52.0f, true, false);
+        if (rs.isLiveBullet && !rs.isShotgunShell && g_capcomBulletReady && g_capcomBulletTex) {
+            for (int ti = 0; ti < g_capcomBulletTriCount; ++ti) {
+                const CapcomTri& src = g_capcomBulletTris[ti];
+                float wp[3][3] = {};
+                float wn[3] = {};
+                for (int k = 0; k < 3; ++k) {
+                    const float ax = src.p[k][0] * s;
+                    const float rx = src.p[k][1] * s;
+                    const float ux = src.p[k][2] * s;
+                    for (int c = 0; c < 3; ++c) {
+                        wp[k][c] = center[c] + axis[c] * ax + right[c] * rx + up[c] * ux;
+                        wn[c] += axis[c] * src.n[k][0] + right[c] * src.n[k][1] + up[c] * src.n[k][2];
+                    }
+                }
+                const float wnl = Length3(wn);
+                if (wnl > 1e-5f) {
+                    wn[0] /= wnl; wn[1] /= wnl; wn[2] /= wnl;
+                } else {
+                    wn[0] = axis[0]; wn[1] = axis[1]; wn[2] = axis[2];
+                }
+                pushTri(wp[0], wp[1], wp[2], wn, 255.0f, 255.0f, 255.0f, true, 2,
+                    src.uv[0][0], src.uv[0][1], src.uv[1][0], src.uv[1][1], src.uv[2][0], src.uv[2][1]);
+            }
+            continue;
+        }
 
-    // Front star-crimp cap (+axis) and rear center primer fan (-axis).
-    float frontCtr[3], backCtr[3];
-    const float posAxis[3] = { axis[0], axis[1], axis[2] };
-    const float negAxis[3] = { -axis[0], -axis[1], -axis[2] };
-    for (int k = 0; k < 3; ++k) {
-        frontCtr[k] = center[k] + axis[k] * (3.28f * s);
-        backCtr[k] = center[k] + axis[k] * (-3.40f * s);
-    }
-    for (int i = 0; i < kSegs; ++i) {
-        const int j = (i + 1) % kSegs;
-        float f0[3], f1[3], b0[3], b1[3];
-        evalPt(3.40f, 0.66f, i, f0);
-        evalPt(3.40f, 0.66f, j, f1);
-        pushTri(f0, f1, frontCtr, posAxis, 124.0f, 16.0f, 16.0f, false);
+        if (useCapcomShell) {
+            const float scaleAxis = rs.isShotgunShell ? 2.70f : 0.90f;
+            const float scaleRad = rs.isShotgunShell ? 1.45f : 0.78f;
+            for (int ti = 0; ti < g_capcomShellTriCount; ++ti) {
+                const CapcomTri& src = g_capcomShellTris[ti];
+                float wp[3][3] = {};
+                float wn[3] = {};
+                for (int k = 0; k < 3; ++k) {
+                    const float ax = src.p[k][0] * scaleAxis * s;
+                    const float rx = src.p[k][1] * scaleRad * s;
+                    const float ux = src.p[k][2] * scaleRad * s;
+                    for (int c = 0; c < 3; ++c) {
+                        wp[k][c] = center[c] + axis[c] * ax + right[c] * rx + up[c] * ux;
+                        wn[c] += axis[c] * src.n[k][0] + right[c] * src.n[k][1] + up[c] * src.n[k][2];
+                    }
+                }
+                const float wnl = Length3(wn);
+                if (wnl > 1e-5f) {
+                    wn[0] /= wnl; wn[1] /= wnl; wn[2] /= wnl;
+                } else {
+                    wn[0] = axis[0]; wn[1] = axis[1]; wn[2] = axis[2];
+                }
+                pushTri(wp[0], wp[1], wp[2], wn, 255.0f, 255.0f, 255.0f, true, rs.isShotgunShell ? 1 : 0,
+                    src.uv[0][0], src.uv[0][1], src.uv[1][0], src.uv[1][1], src.uv[2][0], src.uv[2][1]);
+            }
+            continue;
+        }
 
-        evalPt(-3.40f, 0.30f, i, b0);
-        evalPt(-3.40f, 0.30f, j, b1);
-        pushTri(b1, b0, backCtr, negAxis, 220.0f, 224.0f, 230.0f, true);
+        auto evalPt = [&](float zCm, float rCm, int seg, float out[3]) {
+            const float ca = cosA[seg % kSegs];
+            const float sa = sinA[seg % kSegs];
+            for (int k = 0; k < 3; ++k)
+                out[k] = center[k] + axis[k] * (zCm * s) + (right[k] * ca + up[k] * sa) * (rCm * s);
+        };
+
+        auto pushBand = [&](float z0, float r0, float z1, float r1, float br, float bg, float bb,
+            bool isBrass, bool ribShade) {
+            const float dz = z1 - z0;
+            const float dr = r1 - r0;
+            for (int i = 0; i < kSegs; ++i) {
+                const int j = (i + 1) % kSegs;
+                float p00[3], p10[3], p01[3], p11[3];
+                evalPt(z0, r0, i, p00);
+                evalPt(z0, r0, j, p10);
+                evalPt(z1, r1, i, p01);
+                evalPt(z1, r1, j, p11);
+
+                const float aMid = kTwoPi * (static_cast<float>(i) + 0.5f) / static_cast<float>(kSegs);
+                const float cm = std::cos(aMid), sm = std::sin(aMid);
+                float n[3] = {};
+                if (std::fabs(dz) < 1e-4f) {
+                    const float signZ = (dr < 0.0f) ? 1.0f : -1.0f;
+                    for (int k = 0; k < 3; ++k)
+                        n[k] = axis[k] * signZ;
+                } else {
+                    for (int k = 0; k < 3; ++k)
+                        n[k] = (right[k] * cm + up[k] * sm) * dz - axis[k] * dr;
+                    const float nl = Length3(n);
+                    if (nl > 1e-5f) {
+                        n[0] /= nl; n[1] /= nl; n[2] /= nl;
+                    }
+                }
+
+                const float shadeMul = (ribShade && (i & 1)) ? 0.90f : 1.0f;
+                const float rr = br * shadeMul, gg = bg * shadeMul, bl = bb * shadeMul;
+                pushTri(p00, p10, p11, n, rr, gg, bl, isBrass, 0);
+                pushTri(p00, p11, p01, n, rr, gg, bl, isBrass, 0);
+            }
+        };
+
+        const float posAxis[3] = { axis[0], axis[1], axis[2] };
+        const float negAxis[3] = { -axis[0], -axis[1], -axis[2] };
+        if (rs.isShotgunShell) {
+            pushBand(-3.40f, 1.08f, -3.12f, 1.08f, 230.0f, 195.0f, 90.0f, true, false);
+            pushBand(-3.12f, 1.08f, -3.12f, 0.98f, 212.0f, 169.0f, 56.0f, true, false);
+            pushBand(-3.12f, 0.98f, -1.60f, 0.98f, 212.0f, 169.0f, 56.0f, true, false);
+            pushBand(-1.60f, 0.98f, -1.55f, 0.94f, 165.0f, 24.0f, 24.0f, false, false);
+            pushBand(-1.55f, 0.94f, +3.10f, 0.94f, 204.0f, 30.0f, 30.0f, false, true);
+            pushBand(+3.10f, 0.94f, +3.40f, 0.66f, 158.0f, 21.0f, 21.0f, false, true);
+            pushBand(-3.40f, 0.30f, -3.40f, 1.08f, 207.0f, 164.0f, 52.0f, true, false);
+
+            float frontCtr[3], backCtr[3];
+            for (int k = 0; k < 3; ++k) {
+                frontCtr[k] = center[k] + axis[k] * (3.28f * s);
+                backCtr[k] = center[k] + axis[k] * (-3.40f * s);
+            }
+            for (int i = 0; i < kSegs; ++i) {
+                const int j = (i + 1) % kSegs;
+                float f0[3], f1[3], b0[3], b1[3];
+                evalPt(3.40f, 0.66f, i, f0);
+                evalPt(3.40f, 0.66f, j, f1);
+                pushTri(f0, f1, frontCtr, posAxis, 124.0f, 16.0f, 16.0f, false, 0);
+
+                evalPt(-3.40f, 0.30f, i, b0);
+                evalPt(-3.40f, 0.30f, j, b1);
+                pushTri(b1, b0, backCtr, negAxis, 220.0f, 224.0f, 230.0f, true, 0);
+            }
+        } else {
+            // Brass cartridge case + optional copper-jacketed live bullet ogive tip.
+            pushBand(-1.80f, 0.56f, -1.62f, 0.56f, 228.0f, 192.0f, 82.0f, true, false);
+            pushBand(-1.62f, 0.50f, +0.45f, 0.50f, 218.0f, 174.0f, 58.0f, true, false);
+            pushBand(-1.80f, 0.18f, -1.80f, 0.56f, 210.0f, 168.0f, 54.0f, true, false);
+            if (rs.isLiveBullet) {
+                pushBand(+0.45f, 0.48f, +1.15f, 0.34f, 206.0f, 112.0f, 58.0f, true, false);
+                pushBand(+1.15f, 0.34f, +1.55f, 0.08f, 192.0f, 98.0f, 48.0f, true, false);
+            } else {
+                pushBand(+0.45f, 0.50f, +0.45f, 0.25f, 65.0f, 52.0f, 28.0f, false, false);
+            }
+        }
     }
 
     IDirect3DSurface9* bb = nullptr;
@@ -4356,12 +5663,46 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     IDirect3DStateBlock9* saved = nullptr;
     if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &saved)))
         saved = nullptr;
+    IDirect3DBaseTexture9* oldTex0 = nullptr;
+    DWORD oldColorOp0 = D3DTOP_MODULATE, oldColorArg1 = D3DTA_TEXTURE, oldColorArg2 = D3DTA_CURRENT, oldAlphaOp0 = D3DTOP_SELECTARG1;
+    DWORD oldMinFilter0 = D3DTEXF_POINT, oldMagFilter0 = D3DTEXF_POINT, oldCullMode = D3DCULL_CCW;
+    DWORD oldZEnable = D3DZB_TRUE, oldZWrite = TRUE, oldZFunc = D3DCMP_LESSEQUAL;
+    dev->GetTexture(0, &oldTex0);
+    dev->GetTextureStageState(0, D3DTSS_COLOROP, &oldColorOp0);
+    dev->GetTextureStageState(0, D3DTSS_COLORARG1, &oldColorArg1);
+    dev->GetTextureStageState(0, D3DTSS_COLORARG2, &oldColorArg2);
+    dev->GetTextureStageState(0, D3DTSS_ALPHAOP, &oldAlphaOp0);
+    dev->GetSamplerState(0, D3DSAMP_MINFILTER, &oldMinFilter0);
+    dev->GetSamplerState(0, D3DSAMP_MAGFILTER, &oldMagFilter0);
+    dev->GetRenderState(D3DRS_CULLMODE, &oldCullMode);
+    dev->GetRenderState(D3DRS_ZENABLE, &oldZEnable);
+    dev->GetRenderState(D3DRS_ZWRITEENABLE, &oldZWrite);
+    dev->GetRenderState(D3DRS_ZFUNC, &oldZFunc);
+
     IDirect3DSurface9* oldRt = nullptr;
     IDirect3DSurface9* oldDs = nullptr;
     dev->GetRenderTarget(0, &oldRt);
     dev->GetDepthStencilSurface(&oldDs);
     dev->SetRenderTarget(0, bb);
-    dev->SetDepthStencilSurface(nullptr);
+    IDirect3DSurface9* zSurf = (g_sceneDepthSurface && g_sceneDepthPresentCount == g_presentCount) ? g_sceneDepthSurface : oldDs;
+    bool useSceneDepth = false;
+    if (zSurf) {
+        D3DSURFACE_DESC zDesc = {};
+        if (SUCCEEDED(zSurf->GetDesc(&zDesc))
+            && zDesc.Width == desc.Width && zDesc.Height == desc.Height
+            && zDesc.MultiSampleType == desc.MultiSampleType) {
+            if (SUCCEEDED(dev->SetDepthStencilSurface(zSurf)))
+                useSceneDepth = true;
+        }
+    }
+    if (!useSceneDepth)
+        dev->SetDepthStencilSurface(nullptr);
+    static bool s_loggedOverlayDepth = false;
+    if (useSceneDepth && !s_loggedOverlayDepth) {
+        s_loggedOverlayDepth = true;
+        Log_Printf("OverlayDepth: bound scene depth surface %ux%u for hardware shell/bullet occlusion",
+            desc.Width, desc.Height);
+    }
 
     g_overlayDrawing.store(true, std::memory_order_release);
     StereoTest_SetSuppressed(true);
@@ -4369,11 +5710,13 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
 
     dev->SetVertexShader(nullptr);
     dev->SetPixelShader(nullptr);
-    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
-    dev->SetTexture(0, nullptr);
+    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+    dev->SetTexture(0, useCapcomShell ? g_capcomBrassTex : nullptr);
     dev->SetRenderState(D3DRS_LIGHTING, FALSE);
-    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
-    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZENABLE, useSceneDepth ? D3DZB_TRUE : D3DZB_FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, useSceneDepth ? TRUE : FALSE);
+    if (useSceneDepth)
+        dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
     dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
     dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
     dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
@@ -4383,8 +5726,16 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     dev->SetRenderState(D3DRS_COLORWRITEENABLE,
         D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE
             | D3DCOLORWRITEENABLE_ALPHA);
-    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
-    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    if (useCapcomShell) {
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+        dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+        dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    } else {
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    }
     dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
     dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
     dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
@@ -4401,8 +5752,6 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
 
     for (int eye = 0; eye < 2; ++eye) {
         const float* m = (eye == 0) ? g_stereoCacheLeftMatrix : g_stereoCacheRightMatrix;
-        ShellVertex projVerts[256][3];
-        SortTri order[256];
         int visCount = 0;
 
         for (int ti = 0; ti < triCount; ++ti) {
@@ -4431,11 +5780,14 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
                 }
                 const float cx = m[0] * x + m[1] * y + m[2] * z + m[3];
                 const float cy = m[4] * x + m[5] * y + m[6] * z + m[7];
+                const float cz = m[8] * x + m[9] * y + m[10] * z + m[11];
                 projVerts[ti][v].x = (cx / cw + 1.0f) * 0.5f * fullW - 0.5f;
                 projVerts[ti][v].y = (1.0f - cy / cw) * 0.5f * fullH - 0.5f;
-                projVerts[ti][v].z = 0.5f;
+                projVerts[ti][v].z = useSceneDepth ? std::clamp(cz / cw, 0.0f, 1.0f) : 0.5f;
                 projVerts[ti][v].rhw = 1.0f / cw;
                 projVerts[ti][v].color = t.color;
+                projVerts[ti][v].u = t.uv[v][0];
+                projVerts[ti][v].v = t.uv[v][1];
                 sumCw += cw;
             }
             if (behind)
@@ -4452,7 +5804,6 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
             return a.depth > b.depth;
         });
 
-        ShellVertex drawBuf[256 * 3];
         for (int vi = 0; vi < visCount; ++vi) {
             const int ti = order[vi].idx;
             drawBuf[vi * 3 + 0] = projVerts[ti][0];
@@ -4469,7 +5820,31 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         };
         dev->SetScissorRect(&halfRect);
         dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
-        dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(visCount), drawBuf, sizeof(ShellVertex));
+        int runStart = 0;
+        while (runStart < visCount) {
+            const int runTexKind = tris[order[runStart].idx].texKind;
+            int runEnd = runStart + 1;
+            while (runEnd < visCount && tris[order[runEnd].idx].texKind == runTexKind)
+                ++runEnd;
+            if (runTexKind < 0) {
+                dev->SetTexture(0, nullptr);
+                dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+                dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+            } else if (useCapcomShell) {
+                IDirect3DTexture9* tex = g_capcomBrassTex;
+                if (runTexKind == 2 && g_capcomBulletTex)
+                    tex = g_capcomBulletTex;
+                else if (runTexKind == 1 && g_capcomShotgunTex)
+                    tex = g_capcomShotgunTex;
+                dev->SetTexture(0, tex);
+                dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+                dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+                dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+            }
+            dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(runEnd - runStart),
+                &drawBuf[runStart * 3], sizeof(ShellVertex));
+            runStart = runEnd;
+        }
     }
 
     dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
@@ -4477,6 +5852,20 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         dev->EndScene();
     StereoTest_SetSuppressed(false);
     g_overlayDrawing.store(false, std::memory_order_release);
+
+    dev->SetTexture(0, oldTex0);
+    if (oldTex0)
+        oldTex0->Release();
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, oldColorOp0);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, oldColorArg1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG2, oldColorArg2);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, oldAlphaOp0);
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, oldMinFilter0);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, oldMagFilter0);
+    dev->SetRenderState(D3DRS_CULLMODE, oldCullMode);
+    dev->SetRenderState(D3DRS_ZENABLE, oldZEnable);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, oldZWrite);
+    dev->SetRenderState(D3DRS_ZFUNC, oldZFunc);
 
     if (oldRt) {
         dev->SetRenderTarget(0, oldRt);

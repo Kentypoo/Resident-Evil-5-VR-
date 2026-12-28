@@ -61,6 +61,7 @@ bool CameraRigHook_IsDeathSequenceActive();
 // True while the player is executing an item pickup / drop / hand-to-partner animation.
 bool CameraRigHook_IsPlayerInPickupAction(const unsigned char* character);
 bool CameraRigHook_IsCurrentPlayerInPickupAction();
+bool CameraRigHook_IsRoomscaleCapsuleActive();
 // True while the player is in an action that should temporarily yield to 3rd-person camera & animation.
 bool CameraRigHook_IsThirdPersonAction(const unsigned char* character);
 bool CameraRigHook_IsCurrentPlayerInThirdPersonAction();
@@ -346,6 +347,7 @@ void CameraRigHook_ApplySettings(const CameraRigSettings& s);
 void CameraRigHook_SetFirstPerson(bool on);
 bool CameraRigHook_IsThirdPersonHeadAiming();
 bool CameraRigHook_IsScopedSniperAiming();
+bool CameraRigHook_IsInVehicleTurret();
 
 struct CameraRigStatus {
     int player = 0;             // 0 not identified yet, 1 Chris, 2 Sheva, 3 someone else
@@ -358,3 +360,7 @@ void CameraRigHook_GetStatus(CameraRigStatus& out);
 
 void CameraRigHook_StartGunMeleeFirstPerson(unsigned long long holdMs);
 bool CameraRigHook_IsGunMeleeFirstPersonActive();
+void CameraRigHook_ResetIkMirrorAnchor();
+bool CameraRigHook_IsMirrorPalettePtr(const void* ptr);
+void CameraRigHook_SetLastBonePaletteMirror(bool isMirror);
+bool CameraRigHook_IsLastBonePaletteMirror();
