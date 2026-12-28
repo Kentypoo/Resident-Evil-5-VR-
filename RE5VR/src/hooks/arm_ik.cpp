@@ -20322,7 +20322,7 @@ void ArmIk_UntwistTorso()
             s_smoothBodyLiftY = 0.0f;
             s_smoothBodyScale = 1.0f;
         } else {
-            const float liftGoalY = capcomWalkLegs ? 0.0f : targetBodyLiftY;
+            const float liftGoalY = targetBodyLiftY;
             const float alphaLift = 1.0f - std::exp(-8.0f * dtUntwist);
             s_smoothBodyLiftY += (liftGoalY - s_smoothBodyLiftY) * alphaLift;
             if (liftGoalY == 0.0f && s_smoothBodyLiftY < 0.05f)
@@ -20390,8 +20390,18 @@ void ArmIk_UntwistTorso()
                     ReleaseJointPos(g_body.joints, toeR);
             }
             const float shiftX = charPos[0] - rawModelX;
-            const float shiftY = floorShiftY - (walkDuckDrop * invS);
+            const float walkTargetJ0Y = charPos[1] + floorShiftY
+                + g_lowerBody.standingRootY + s_smoothBodyLiftY + appliedTiptoe - (duckDrop * invS);
+            const float desiredWalkShiftY = (haveCurJ0 && g_lowerBody.haveStandingRoot)
+                ? (walkTargetJ0Y - curJ0Pos[1])
+                : (floorShiftY + s_smoothBodyLiftY + appliedTiptoe);
+            // Never push boots below the floor; when player stands taller than Capcom's stride dip,
+            // shift all joints rigidly upward so shoulders stay 1:1 and boots lift cleanly off the floor.
+            const float shiftY = (std::max)(floorShiftY, desiredWalkShiftY);
             const float shiftZ = charPos[2] - rawModelZ;
+            const float clampedBelowFloorCm = (std::max)(0.0f, floorShiftY - desiredWalkShiftY) * g_halfBodyHeightScale;
+            const float actualWalkDuckDrop = (std::max)(0.0f, duckDrop - clampedBelowFloorCm);
+            g_currentDuckDrop.store(actualWalkDuckDrop, std::memory_order_relaxed);
             if (std::fabs(shiftX) > 0.05f || std::fabs(shiftY) > 0.05f || std::fabs(shiftZ) > 0.05f) {
                 const float delta[3] = { shiftX, shiftY, shiftZ };
                 for (int i = 0; i < count; ++i)
@@ -20407,7 +20417,7 @@ void ArmIk_UntwistTorso()
             }
             g_prevWrittenRootShiftY = 0.0f;
             g_suppressFootAdjust.store(detachLen > 0.5f || g_halfBodyScaleReady
-                || std::fabs(floorShiftY) > 0.05f || walkDuckDrop > 0.5f, std::memory_order_relaxed);
+                || std::fabs(shiftY) > 0.05f || std::fabs(floorShiftY) > 0.05f, std::memory_order_relaxed);
         } else {
             g_suppressFootAdjust.store(roomscaleDetached || wantDuckRoot || g_lowerBodyDriven || wantWalkHeightLift || wantBodyHeightLift, std::memory_order_relaxed);
             if (wantStandRootY || wantWalkHeightLift || wantBodyHeightLift || wantDetachRoot || wantFloorSmoothRoot) {
