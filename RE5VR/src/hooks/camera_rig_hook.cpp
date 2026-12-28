@@ -2551,7 +2551,7 @@ inline bool IsLowStanceActionName(const char* actName) {
         || ContainsCaseInsensitive(actName, "die_");
 }
 
-inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld[3], unsigned long long now) {
+inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld[3], unsigned long long now, bool allowConverge = true) {
     const unsigned char* controller = static_cast<const unsigned char*>(controller_in);
     if (!controller) controller = g_playerController;
     if (!controller) return;
@@ -2666,7 +2666,7 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         } else {
             s_stillWaitSinceMs = 0;
         }
-        if (settledUpright && !fbtActive) {
+        if (allowConverge && settledUpright && !fbtActive) {
             if (stillWait && s_stillWaitSinceMs != 0 && (now - s_stillWaitSinceMs) >= 350ull
                 && std::fabs(rigNow[1] - g_standingRigNeck[1]) > 2.0f) {
                 g_standingRigNeck[1] += (rigNow[1] - g_standingRigNeck[1]) * 0.10f;
@@ -4073,7 +4073,7 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     }
 
     if (vrActive && (!g_playerController || controller == g_playerController)) {
-        ApplyStandingRigNeckLock(controller, pivotWorld, now);
+        ApplyStandingRigNeckLock(controller, pivotWorld, now, false);
     }
 
     // Eye in rig space. VR gets its own forward offset (g_vrEyeAheadScale).

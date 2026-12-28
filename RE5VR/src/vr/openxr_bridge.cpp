@@ -450,7 +450,24 @@ void ComputeHandFingerCurlsFromJoints(const XrHandJointLocationEXT joints[XR_HAN
             if (palmLen > 0.03f) {
                 const float tipDist = std::sqrt((tt.x - m.x) * (tt.x - m.x) + (tt.y - m.y) * (tt.y - m.y) + (tt.z - m.z) * (tt.z - m.z));
                 const float oppCurl = std::clamp((1.05f - tipDist / palmLen) / 0.45f, 0.0f, 1.0f);
-                out.curl[0] = std::clamp(0.60f * bendCurl + 0.40f * oppCurl, 0.0f, 1.0f);
+                float thumbCurl = std::clamp(0.60f * bendCurl + 0.40f * oppCurl, 0.0f, 1.0f);
+                if ((joints[XR_HAND_JOINT_INDEX_PROXIMAL_EXT].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0) {
+                    const XrVector3f& idxP = joints[XR_HAND_JOINT_INDEX_PROXIMAL_EXT].pose.position;
+                    const float tipIdxDist = std::sqrt((tt.x - idxP.x) * (tt.x - idxP.x)
+                        + (tt.y - idxP.y) * (tt.y - idxP.y)
+                        + (tt.z - idxP.z) * (tt.z - idxP.z));
+                    const float idxCurl = std::clamp((0.97f - tipIdxDist / palmLen) / 0.16f, 0.0f, 1.0f);
+                    float palmDir[3] = {}, thumbAxis[3] = {};
+                    float ovCurl = 0.0f;
+                    if (segDir(XR_HAND_JOINT_WRIST_EXT, XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT, palmDir)
+                        && segDir(XR_HAND_JOINT_THUMB_METACARPAL_EXT, XR_HAND_JOINT_THUMB_TIP_EXT, thumbAxis)) {
+                        const float ovAng = angleBetween(thumbAxis, palmDir);
+                        ovCurl = std::clamp((0.73f - ovAng) / 0.18f, 0.0f, 1.0f);
+                    }
+                    const float restCurl = (0.45f * idxCurl + 0.55f * ovCurl) * 0.88f;
+                    thumbCurl = (std::max)(thumbCurl, restCurl);
+                }
+                out.curl[0] = std::clamp(thumbCurl, 0.0f, 1.0f);
             } else {
                 out.curl[0] = bendCurl;
             }
