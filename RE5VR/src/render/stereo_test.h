@@ -59,6 +59,9 @@ void StereoTest_SetSuppressed(bool suppressed);
 // Render VR-only 3D overlays (e.g. a shotgun shell held in the off-hand) directly
 // onto the backbuffer in both eye views right before Present / ComposeTheatre.
 void StereoTest_DrawOverlays(IDirect3DDevice9* pDevice);
+bool StereoTest_BeginPipScopePass(IDirect3DDevice9* pDevice);
+void StereoTest_EndPipScopePass(IDirect3DDevice9* pDevice);
+bool StereoTest_IsPipScopePass();
 void StereoTest_ResetIkMirrorAnchor();
 void StereoTest_SpawnEjectedRound(const float pos[3], const float vel[3], const float axis[3],
     float upm, bool isShotgunShell, bool isLiveBullet, float floorY = -1e9f);
@@ -172,6 +175,10 @@ bool StereoTest_GetLeanWorld(float out[3]);
 // (eye-to-neck orbit + vertical lean when roomscale capsule is active, or full lean
 // when roomStep is disabled). Keeps arm IK anchored to the exact rendered eyes.
 bool StereoTest_GetEyeShiftWorld(float out[3]);
+
+// World-space whole-body Jeep-hole shift (XZ, up to 55 cm radius) and excess upper-body
+// chest lean (XZ beyond the hole rim) during 1st-person vehicle turrets.
+bool StereoTest_GetTurretBodyShiftWorld(float outBodyShift[3], float outExtraLean[3] = nullptr);
 
 // Physical OpenXR STAGE standing eye height (cm, 100 units/m * leanScale), independent of
 // Chris's skeleton/bodyEye so half-body upright lift has zero circular camera feedback loop.

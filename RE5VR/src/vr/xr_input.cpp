@@ -58,7 +58,7 @@ bool IsMagazineWeapon(int wid)
     switch (wid) {
     case 0x03: case 0x13: // SMGs (VZ61 Scorpion, H&K MP5)
     case 0x09: case 0x1D: // Assault Rifles (AK-74, SIG 556)
-    case 0x05: case 0x1C: case 0x20: // Magazine-fed Sniper Rifles (S75, Dragunov SVD, H&K PSG-1)
+    case 0x1C: case 0x20: // Magazine-fed Sniper Rifles (Dragunov SVD, H&K PSG-1)
         return true;
     default:
         return false;
@@ -96,6 +96,16 @@ bool IsShotgunWeaponId(int wid)
 bool IsPumpShotgun(int wid)
 {
     return wid == 0x04 || wid == 0x16;
+}
+
+bool IsBoltActionSniper(int wid)
+{
+    return wid == 0x05;
+}
+
+bool IsSingleRoundLoadWeapon(int wid)
+{
+    return IsShotgunWeaponId(wid) || IsBoltActionSniper(wid);
 }
 
 void ApplyLocalPitchDeg(float m[9], float deg)
@@ -231,6 +241,22 @@ XrHandPose g_handPose[2] = {};
 // a gesture is to keep holding the button afterwards. See the holster block.
 bool g_knifeLatched = false;
 volatile bool g_twoHandHeld = false;
+std::atomic<bool> g_pipSniperScopes{ true };
+std::atomic<bool> g_firstPersonTurrets{ true };
+std::atomic<int> g_pipZoomIdxS75{ 0 };
+std::atomic<int> g_pipZoomIdxSvd{ 0 };
+std::atomic<int> g_pipZoomIdxPsg1{ 0 };
+
+namespace {
+constexpr float kS75Zooms[3]  = { 3.0f, 6.0f, 9.0f };
+constexpr float kSvdZooms[3]  = { 3.5f, 7.0f, 10.5f };
+constexpr float kPsg1Zooms[3] = { 4.0f, 8.0f, 12.0f };
+
+bool IsSniperRifleId(int wid)
+{
+    return wid == 0x05 || wid == 0x1C || wid == 0x20;
+}
+} // namespace
 volatile bool g_reloadCarrying = false;
 // Carrying and reloading are separate: the first ends when the magazine
 // touches the weapon, the second when the game has finished putting it in.
@@ -1259,7 +1285,30 @@ void XrInput_SetSettings(const XrInputSettings& s)
         g_settings.armIkScale = 0.5f;
     if (g_settings.armIkScale > 2.0f)
         g_settings.armIkScale = 2.0f;
+    g_pipSniperScopes.store(g_settings.pipSniperScopes, std::memory_order_release);
+    g_firstPersonTurrets.store(g_settings.firstPersonTurrets, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_lock);
+}
+
+bool XrInput_IsPipSniperScopesEnabled()
+{
+    return g_pipSniperScopes.load(std::memory_order_acquire);
+}
+
+bool XrInput_IsFirstPersonTurretsEnabled()
+{
+    return g_firstPersonTurrets.load(std::memory_order_acquire);
+}
+
+float XrInput_GetPipScopeZoom(int wid)
+{
+    if (wid == 0x05)
+        return kS75Zooms[std::clamp(g_pipZoomIdxS75.load(std::memory_order_relaxed), 0, 2)];
+    if (wid == 0x1C)
+        return kSvdZooms[std::clamp(g_pipZoomIdxSvd.load(std::memory_order_relaxed), 0, 2)];
+    if (wid == 0x20)
+        return kPsg1Zooms[std::clamp(g_pipZoomIdxPsg1.load(std::memory_order_relaxed), 0, 2)];
+    return 4.0f;
 }
 
 unsigned long long XrInput_LastShotMs()
@@ -2063,6 +2112,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // while it does, so the game never gets a direction and a push at once.
     // Steam Frame controllers have a native physical d-pad and skip stick emulation.
     const bool inVehicleTurret = CameraRigHook_IsInVehicleTurret();
+    const bool fpTurret = inVehicleTurret && settings.firstPersonTurrets;
+    const bool tpTurret = inVehicleTurret && !settings.firstPersonTurrets;
     bool dpadFromLook = false, dpadFromMove = false;
     if (!isFrameController) {
         switch (static_cast<XrDpadMethod>(settings.dpadMethod)) {
@@ -2088,7 +2139,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
         }
     }
 
-    if (inVehicleTurret)
+    if (tpTurret)
         dpadFromLook = false;
     if (dpadFromLook) {
         pad.wButtons |= DpadFrom(lookX, lookY);
@@ -2116,7 +2167,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // that looking around cannot be read as a d-pad direction, and added to
     // your thumb rather than replacing it.
     const bool bodyFollows = CameraRigHook_BodyFollowActive();
-    if (settings.headTurn && !bodyFollows && !inVehicleTurret) {
+    if (settings.headTurn && !bodyFollows && !tpTurret) {
         XRBridgeEyeView htL, htR;
         if (VRBridge_GetEyeViews(htL, htR)) {
             const float* look = &htL.rotationDelta[6];
@@ -2145,10 +2196,41 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
     // than the game's camera - the game would turn the body, and the body is
     // the head's now - so it goes to the playspace heading and the game sees
     // none of it. Aiming gives it straight back.
-    CameraRigHook_SetLookTurn((bodyFollows && !inVehicleTurret) ? lookX : 0.0f);
-    pad.sThumbRX = (bodyFollows && !inVehicleTurret) ? 0 : ToAxis(lookX);
-    // In Gamepad Mode (VR Third-Person) or mounted vehicle turrets, right-stick Y drives vertical aim/turret exclusively.
-    pad.sThumbRY = (settings.gamepadMode || inVehicleTurret) ? ToAxis(lookY) : 0;
+    CameraRigHook_SetLookTurn((bodyFollows && !tpTurret) ? lookX : 0.0f);
+    pad.sThumbRX = fpTurret ? 0 : ((bodyFollows && !tpTurret) ? 0 : ToAxis(lookX));
+    // In Gamepad Mode (VR Third-Person) or 3P mounted vehicle turrets, right-stick Y drives vertical aim/turret.
+    // In 1P VR turrets, hands aim the turret and right stick does not fight them.
+    pad.sThumbRY = (!fpTurret && (settings.gamepadMode || tpTurret)) ? ToAxis(lookY) : 0;
+
+    // PiP sniper scope zoom control: edge-triggered right stick up/down while aiming or two-handing.
+    {
+        static int s_lastZoomStickDir = 0;
+        const ArmIkWeaponGripInfo curGripZoom = ArmIk_GetWeaponGripInfo();
+        const bool canZoom = settings.pipSniperScopes && !dpadFromLook && !fpTurret
+            && IsSniperRifleId(curGripZoom.weaponId)
+            && (pad.bLeftTrigger > 128 || g_twoHandHeld);
+        int stickDir = 0;
+        if (canZoom) {
+            if (lookY > 0.65f)
+                stickDir = 1;
+            else if (lookY < -0.65f)
+                stickDir = -1;
+        }
+        if (stickDir != 0 && stickDir != s_lastZoomStickDir) {
+            std::atomic<int>* idxPtr = (curGripZoom.weaponId == 0x05) ? &g_pipZoomIdxS75
+                : ((curGripZoom.weaponId == 0x1C) ? &g_pipZoomIdxSvd : &g_pipZoomIdxPsg1);
+            const int curIdx = idxPtr->load(std::memory_order_relaxed);
+            const int nextIdx = std::clamp(curIdx + stickDir, 0, 2);
+            if (nextIdx != curIdx) {
+                idxPtr->store(nextIdx, std::memory_order_relaxed);
+                Sound_Play("laserclick");
+                XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.25f, 0.015f);
+                Log_Printf("PipScope: wid=0x%02X zoom -> %.1fx", curGripZoom.weaponId,
+                    XrInput_GetPipScopeZoom(curGripZoom.weaponId));
+            }
+        }
+        s_lastZoomStickDir = stickDir;
+    }
 
     // Where the gun hand points, for 3DOF aiming. Rotation only: the hand's
     // position in the room is deliberately ignored.
@@ -2474,7 +2556,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
 
         const bool pistolHandTooLow = !recordSlideGrip && isCuppedPistol && (s_autoCupped || l[1] < 0.032f);
         if (!s_racking && gripNow && !s_wasGrip
-            && settings.realisticReload && IsMagazineWeapon(gripInfo.weaponId)
+            && settings.realisticReload
+            && (IsMagazineWeapon(gripInfo.weaponId) || IsBoltActionSniper(gripInfo.weaponId))
             && tracked && dist > 0.01f && !pistolHandTooLow
             && !g_magInHand && !g_shellInHand && !g_reloadCarrying && !g_knifeLatched
             && !PartnerCollisionPatch_IsOffHandGrabbingProp()) {
@@ -2522,6 +2605,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             && (!gripInfo.equippedOwner || !mag.owner || mag.owner == gripInfo.equippedOwner)) {
                             unsigned char* magKey = mag.owner ? mag.owner : mag.mag;
                             auto lockSlideForRack = [&]() {
+                                if (IsBoltActionSniper(s_rackWid))
+                                    return;
                                 if (s_rackWid == 0x13) {
                                     g_mp5BoltLocked.store(true, std::memory_order_release);
                                 } else {
@@ -2673,17 +2758,20 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 const bool isShotgun = IsShotgunWeaponId(gripInfo.weaponId);
                 const bool isMp5 = (gripInfo.weaponId == 0x13);
                 const bool isVz61 = (gripInfo.weaponId == 0x03);
-                const float minAlong = isMp5 ? 0.17f : (isShotgun ? 0.18f : (isVz61 ? 0.10f : 0.08f));
-                const float sleeveRadius = isMp5 ? 0.13f : (isShotgun ? 0.12f : (isVz61 ? 0.085f : kSleeveRadius));
-                const float maxFar = isMp5
-                    ? 0.39f
-                    : (isVz61
-                        ? 0.28f
-                        : (gripInfo.barrelLenCm > 15.0f
-                            ? (isShotgun
-                                ? std::clamp(gripInfo.barrelLenCm * 0.01f + 0.08f, 0.35f, 0.65f)
-                                : std::clamp(gripInfo.barrelLenCm * 0.01f + 0.14f, 0.42f, 0.80f))
-                            : (isShotgun ? 0.60f : kSleeveFar)));
+                const bool isTurretWid = (gripInfo.weaponId == 0x2D || gripInfo.weaponId == 0x2E || gripInfo.weaponId == 0x2F);
+                const float minAlong = isTurretWid ? 0.08f : (isMp5 ? 0.17f : (isShotgun ? 0.18f : (isVz61 ? 0.10f : 0.08f)));
+                const float sleeveRadius = isTurretWid ? 0.28f : (isMp5 ? 0.13f : (isShotgun ? 0.12f : (isVz61 ? 0.085f : kSleeveRadius)));
+                const float maxFar = isTurretWid
+                    ? 0.78f
+                    : (isMp5
+                        ? 0.39f
+                        : (isVz61
+                            ? 0.28f
+                            : (gripInfo.barrelLenCm > 15.0f
+                                ? (isShotgun
+                                    ? std::clamp(gripInfo.barrelLenCm * 0.01f + 0.08f, 0.35f, 0.65f)
+                                    : std::clamp(gripInfo.barrelLenCm * 0.01f + 0.14f, 0.42f, 0.80f))
+                                : (isShotgun ? 0.60f : kSleeveFar))));
                 const bool mp5BelowHandle = !isMp5 || (perpY < 0.095f);
                 const bool vz61BelowBolt = !isVz61 || (perpY < 0.045f);
                 accept = along > minAlong && along < maxFar && lateral < sleeveRadius && mp5BelowHandle && vz61BelowBolt;
@@ -3043,6 +3131,159 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     }
                 }
             }
+        }
+    }
+
+    // Zoom-adaptive One-Euro stabilizer for PiP sniper scopes (0x05 S75, 0x1C SVD, 0x20 PSG-1).
+    // Smooths the final combined gun-hand pose BEFORE ArmIK / GunAttach / MuzzleMatHook / bullet
+    // raycast read it, so the 3D rifle, PiP lens image, and bullet impact stay 100% locked together.
+    {
+        static bool s_pipFilterValid = false;
+        static int s_pipFilterWid = -1;
+        static ULONGLONG s_pipFilterLastMs = 0;
+        static float s_pipFiltRot[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+        static float s_pipFiltPos[3] = {};
+        static float s_pipSpeedFiltDeg = 0.0f;
+        static float s_pipPosSpeedFilt = 0.0f;
+
+        const bool pipActive = settings.pipSniperScopes
+            && IsSniperRifleId(gripInfo.weaponId)
+            && !inVehicleTurret
+            && handPose[gunHand].tracked
+            && (g_twoHandHeld || pad.bLeftTrigger > 64);
+
+        const ULONGLONG nowPipMs = GetTickCount64();
+        if (!pipActive) {
+            s_pipFilterValid = false;
+            s_pipFilterWid = -1;
+            s_pipFilterLastMs = 0;
+            s_pipSpeedFiltDeg = 0.0f;
+            s_pipPosSpeedFilt = 0.0f;
+        } else {
+            auto mat3ToQuat = [](const float m[9], float q[4]) {
+                // handPose.rot uses mat3.h's QuaternionToMat3 convention (Row 2 = -Z forward, det = -1).
+                // Flip Row 2 back to +Z so we extract a true SO(3) (det = +1) unit quaternion.
+                const float r00 = m[0], r01 = m[1], r02 = m[2];
+                const float r10 = m[3], r11 = m[4], r12 = m[5];
+                const float r20 = -m[6], r21 = -m[7], r22 = -m[8];
+                const float trace = r00 + r11 + r22;
+                if (trace > 0.0f) {
+                    const float s = 0.5f / std::sqrt(trace + 1.0f);
+                    q[3] = 0.25f / s;
+                    q[0] = (r12 - r21) * s;
+                    q[1] = (r20 - r02) * s;
+                    q[2] = (r01 - r10) * s;
+                } else if (r00 > r11 && r00 > r22) {
+                    const float s = 2.0f * std::sqrt(1.0f + r00 - r11 - r22);
+                    q[3] = (r12 - r21) / s;
+                    q[0] = 0.25f * s;
+                    q[1] = (r10 + r01) / s;
+                    q[2] = (r20 + r02) / s;
+                } else if (r11 > r22) {
+                    const float s = 2.0f * std::sqrt(1.0f + r11 - r00 - r22);
+                    q[3] = (r20 - r02) / s;
+                    q[0] = (r10 + r01) / s;
+                    q[1] = 0.25f * s;
+                    q[2] = (r21 + r12) / s;
+                } else {
+                    const float s = 2.0f * std::sqrt(1.0f + r22 - r00 - r11);
+                    q[3] = (r01 - r10) / s;
+                    q[0] = (r20 + r02) / s;
+                    q[1] = (r21 + r12) / s;
+                    q[2] = 0.25f * s;
+                }
+                const float len = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+                if (len > 1e-6f) {
+                    q[0] /= len; q[1] /= len; q[2] /= len; q[3] /= len;
+                } else {
+                    q[0] = q[1] = q[2] = 0.0f; q[3] = 1.0f;
+                }
+            };
+            auto quatToMat3 = [](const float q[4], float m[9]) {
+                const Mat3 r = QuaternionToMat3(q[0], q[1], q[2], q[3]);
+                std::memcpy(m, r.m, sizeof(r.m));
+            };
+
+            const float dt = s_pipFilterLastMs ? (static_cast<float>(nowPipMs - s_pipFilterLastMs) * 0.001f) : 0.016f;
+            float qRaw[4] = {}, qFilt[4] = {};
+            mat3ToQuat(handPose[gunHand].rot, qRaw);
+
+            bool needReset = !s_pipFilterValid || gripInfo.weaponId != s_pipFilterWid || dt <= 0.0f || dt > 0.25f;
+            float angleDeg = 0.0f;
+            if (!needReset) {
+                mat3ToQuat(s_pipFiltRot, qFilt);
+                float dot = qFilt[0] * qRaw[0] + qFilt[1] * qRaw[1] + qFilt[2] * qRaw[2] + qFilt[3] * qRaw[3];
+                if (dot < 0.0f) {
+                    dot = -dot;
+                    qRaw[0] = -qRaw[0]; qRaw[1] = -qRaw[1]; qRaw[2] = -qRaw[2]; qRaw[3] = -qRaw[3];
+                }
+                dot = std::clamp(dot, 0.0f, 1.0f);
+                angleDeg = 2.0f * std::acos(dot) * (180.0f / 3.14159265358979f);
+                if (angleDeg > 35.0f)
+                    needReset = true;
+            }
+
+            if (needReset) {
+                std::memcpy(s_pipFiltRot, handPose[gunHand].rot, sizeof(s_pipFiltRot));
+                std::memcpy(s_pipFiltPos, handPose[gunHand].posMeters, sizeof(s_pipFiltPos));
+                s_pipSpeedFiltDeg = 0.0f;
+                s_pipPosSpeedFilt = 0.0f;
+                s_pipFilterWid = gripInfo.weaponId;
+                s_pipFilterValid = true;
+            } else {
+                const float dtSafe = std::clamp(dt, 0.001f, 0.1f);
+                const float instSpeedDeg = angleDeg / dtSafe;
+                const float alphaSpeed = 1.0f - std::exp(-2.0f * 3.14159265358979f * 8.0f * dtSafe);
+                s_pipSpeedFiltDeg += (instSpeedDeg - s_pipSpeedFiltDeg) * alphaSpeed;
+
+                const float zoom = std::clamp(XrInput_GetPipScopeZoom(gripInfo.weaponId), 2.0f, 16.0f);
+                const float zoomFactor = zoom / 4.0f;
+                const float minCutoffRot = std::clamp(2.4f / zoomFactor, 0.65f, 3.0f);
+                constexpr float kBetaRot = 0.55f;
+                const float cutoffRot = std::clamp(minCutoffRot + kBetaRot * s_pipSpeedFiltDeg, minCutoffRot, 30.0f);
+                const float alphaRot = std::clamp(1.0f - std::exp(-2.0f * 3.14159265358979f * cutoffRot * dtSafe), 0.0f, 1.0f);
+
+                float qOut[4] = {
+                    qFilt[0] + (qRaw[0] - qFilt[0]) * alphaRot,
+                    qFilt[1] + (qRaw[1] - qFilt[1]) * alphaRot,
+                    qFilt[2] + (qRaw[2] - qFilt[2]) * alphaRot,
+                    qFilt[3] + (qRaw[3] - qFilt[3]) * alphaRot
+                };
+                const float qLen = std::sqrt(qOut[0] * qOut[0] + qOut[1] * qOut[1] + qOut[2] * qOut[2] + qOut[3] * qOut[3]);
+                if (qLen > 1e-6f) {
+                    qOut[0] /= qLen; qOut[1] /= qLen; qOut[2] /= qLen; qOut[3] /= qLen;
+                    quatToMat3(qOut, s_pipFiltRot);
+                    std::memcpy(handPose[gunHand].rot, s_pipFiltRot, sizeof(s_pipFiltRot));
+                }
+
+                const float dxP = handPose[gunHand].posMeters[0] - s_pipFiltPos[0];
+                const float dyP = handPose[gunHand].posMeters[1] - s_pipFiltPos[1];
+                const float dzP = handPose[gunHand].posMeters[2] - s_pipFiltPos[2];
+                const float distP = std::sqrt(dxP * dxP + dyP * dyP + dzP * dzP);
+                if (distP > 0.35f) {
+                    std::memcpy(s_pipFiltPos, handPose[gunHand].posMeters, sizeof(s_pipFiltPos));
+                    s_pipPosSpeedFilt = 0.0f;
+                } else {
+                    const float instPosSpeed = distP / dtSafe;
+                    s_pipPosSpeedFilt += (instPosSpeed - s_pipPosSpeedFilt) * alphaSpeed;
+                    const float minCutoffPos = std::clamp(6.0f / std::sqrt(zoomFactor), 3.0f, 8.0f);
+                    const float cutoffPos = std::clamp(minCutoffPos + 25.0f * s_pipPosSpeedFilt, minCutoffPos, 35.0f);
+                    const float alphaPos = std::clamp(1.0f - std::exp(-2.0f * 3.14159265358979f * cutoffPos * dtSafe), 0.0f, 1.0f);
+                    for (int k = 0; k < 3; ++k) {
+                        s_pipFiltPos[k] += (handPose[gunHand].posMeters[k] - s_pipFiltPos[k]) * alphaPos;
+                        handPose[gunHand].posMeters[k] = s_pipFiltPos[k];
+                    }
+                }
+
+                if (gunAimed) {
+                    const float* f2 = handPose[gunHand].rot + 6;
+                    const float flat2 = std::sqrt(f2[0] * f2[0] + f2[2] * f2[2]);
+                    constexpr float kPi2 = 3.14159265358979f;
+                    gunPitchDeg = std::atan2(f2[1], flat2) * 180.0f / kPi2;
+                    gunYawDeg = std::atan2(-f2[0], -f2[2]) * 180.0f / kPi2;
+                }
+            }
+            s_pipFilterLastMs = nowPipMs;
         }
     }
 
@@ -3523,8 +3764,9 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
             const float offFwd = -offRef[0] * sb + offRef[2] * cb;
             // Your support side, whichever hand it happens to be.
             const bool isShotgun = IsShotgunWeaponId(gripInfo.weaponId);
+            const bool isSingleRound = isShotgun || IsBoltActionSniper(gripInfo.weaponId);
             const float ownSide = gunIsLeft ? offRight : -offRight;
-            const bool atThePouch = isShotgun
+            const bool atThePouch = isSingleRound
                 ? (offUp < -0.25f && ownSide > -0.15f && ownSide < 0.60f && offFwd > -0.35f && offFwd < 0.55f)
                 : (offUp < kPouchUp && ownSide > kPouchNear && ownSide < kPouchFar
                     && offFwd > kPouchBack && offFwd < kPouchFwd);
@@ -3572,17 +3814,17 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 if (offGrip && !s_wasOffGrip && !g_twoHandHeld
                     && !g_slideRacking.load(std::memory_order_acquire)
                     && !PartnerCollisionPatch_IsOffHandGrabbingProp()
-                    && atThePouch && (g_magOutAt != 0 || isShotgun)) {
+                    && atThePouch && (g_magOutAt != 0 || isSingleRound)) {
                     AmmoSlot mag;
                     if (!Ammo_Held(mag)
                         || (gripInfo.equippedOwner && mag.owner && mag.owner != gripInfo.equippedOwner)) {
                         Log_Printf("Reload: nothing in hand that takes a magazine");
                     } else if (mag.loaded >= mag.capacity) {
                         Log_Printf("Reload: already full, %d of %d", mag.loaded, mag.capacity);
-                    } else if (isShotgun) {
+                    } else if (isSingleRound) {
                         unsigned char* magKey = mag.owner ? mag.owner : mag.mag;
                         if (mag.reserve <= 0) {
-                            Log_Printf("Reload: no shotgun shells left");
+                            Log_Printf("Reload: no %s left", isShotgun ? "shotgun shells" : "S75 rifle rounds");
                             XrInput_Pulse(offIdx, 0.3f, 0.03f);
                         } else {
                             s_mag = mag.mag;
@@ -3596,7 +3838,8 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             g_magInHand = true;
                             g_reloadCarrying = true;
                             XrInput_Pulse(offIdx, 0.7f, 0.05f);
-                            Log_Printf("Reload: shotgun shell in hand (%d of %d, %d spare)",
+                            Log_Printf("Reload: %s in hand (%d of %d, %d spare)",
+                                isShotgun ? "shotgun shell" : "S75 rifle round",
                                 mag.loaded, mag.capacity, mag.reserve);
                         }
                     } else {
@@ -3638,17 +3881,18 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     float barrelLocal[3] = { 0.0f, 0.0f, 1.0f };
                     ArmIk_GetBarrelInController(barrelLocal);
                     const float* gr = handPose[gunIdx].rot;
+                    const float portAlongM = isShotgun ? 0.171f : 0.200f;
                     float portPos[3];
                     for (int k = 0; k < 3; ++k) {
                         const float bDir = gr[0 + k] * barrelLocal[0] + gr[3 + k] * barrelLocal[1] + gr[6 + k] * barrelLocal[2];
-                        portPos[k] = handPose[gunIdx].posMeters[k] + bDir * 0.171f;
+                        portPos[k] = handPose[gunIdx].posMeters[k] + bDir * portAlongM;
                     }
                     float portSpan[3];
                     for (int k = 0; k < 3; ++k)
                         portSpan[k] = handPose[offIdx].posMeters[k] - portPos[k];
                     distToSeat = std::sqrt(portSpan[0] * portSpan[0] + portSpan[1] * portSpan[1] + portSpan[2] * portSpan[2]);
                 }
-                const float seatMetres = s_shellMode ? 0.065f : kSeatMetres;
+                const float seatMetres = s_shellMode ? (isShotgun ? 0.065f : 0.090f) : kSeatMetres;
                 const ULONGLONG debounceMs = s_shellMode ? 120ull : 180ull;
                 if (!offGrip) {
                     dropIt("let go before it got there");
@@ -3656,8 +3900,20 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     dropIt("carried too long");
                 } else if ((nowHol - s_stageAt >= debounceMs) && distToSeat < seatMetres) {
                     if (s_shellMode) {
+                        const unsigned roundAmmoId = isShotgun ? 0x0203u : AmmoItemIdForWeapon(gripInfo.weaponId, 0u);
                         int newLoaded = 0, cap = 0, newReserve = 0;
-                        const int res = Ammo_LoadOneShell(s_mag, 0x0203u, &newLoaded, &cap, &newReserve);
+                        int res = Ammo_LoadOneShell(s_mag, roundAmmoId, &newLoaded, &cap, &newReserve);
+                        if (res == 0) {
+                            AmmoSlot curInf;
+                            if (((s_mag && Ammo_ReadSlot(s_mag, curInf)) || Ammo_Held(curInf))
+                                && curInf.reserve >= 999 && curInf.loaded < curInf.capacity
+                                && Ammo_SetLoadedFor(curInf.mag, curInf.loaded + 1)) {
+                                res = 1;
+                                newLoaded = curInf.loaded + 1;
+                                cap = curInf.capacity;
+                                newReserve = curInf.reserve;
+                            }
+                        }
                         if (res == 1) {
                             s_stage = 0;
                             s_mag = nullptr;
@@ -3672,10 +3928,12 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                                 Sound_Play("magin");
                             XrInput_Pulse(offIdx, 0.9f, 0.05f);
                             XrInput_Pulse(gunIdx, 0.9f, 0.05f);
-                            Log_Printf("Reload: shotgun shell in - %d of %d (%d spare)",
+                            Log_Printf("Reload: %s in - %d of %d (%d spare)",
+                                isShotgun ? "shotgun shell" : "S75 rifle round",
                                 newLoaded, cap, newReserve);
                         } else {
-                            Log_Printf("Reload: shotgun shell load failed (no matching shell stack found)");
+                            Log_Printf("Reload: %s load failed (no matching ammo stack found)",
+                                isShotgun ? "shotgun shell" : "S75 rifle round");
                             s_stage = 0;
                             s_mag = nullptr;
                             s_magKey = nullptr;
@@ -4186,7 +4444,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         st->slideLocked = false;
                         st->savedRounds = 0;
                     }
-                    if (beltReloadOn && st && st->magOut)
+                    if (beltReloadOn && st && st->magOut && !IsSingleRoundLoadWeapon(curGrip.weaponId))
                         SetMagOut(nowPad, curMag.mag, curGrip.weaponId, false);
                     else
                         ClearMagOut();
@@ -4207,7 +4465,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                         g_slideLockedWeaponId = -1;
                         g_mp5BoltLocked.store(false, std::memory_order_release);
                     }
-                    if (settings.realisticReload && IsMagazineWeapon(curGrip.weaponId)) {
+                    if (settings.realisticReload && (IsMagazineWeapon(curGrip.weaponId) || IsBoltActionSniper(curGrip.weaponId))) {
                         const bool ce = (st && st->chamberEmpty) || (curMag.loaded == 0);
                         if (ce)
                             SetWeaponChamberEmpty(curMagKey, true);
@@ -4254,7 +4512,7 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                             }
                         }
                     }
-                    if (settings.realisticReload && IsMagazineWeapon(curGrip.weaponId)) {
+                    if (settings.realisticReload && (IsMagazineWeapon(curGrip.weaponId) || IsBoltActionSniper(curGrip.weaponId))) {
                         if (curMag.loaded == 0 && !g_chamberEmpty.load(std::memory_order_relaxed) && !g_gameReloading) {
                             g_chamberEmpty.store(true, std::memory_order_release);
                             SetWeaponChamberEmpty(curMagKey, true);
@@ -4351,9 +4609,12 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.7f, 0.04f);
                     Log_Printf("Reload: MP5 bolt released (%d of %d, %s)", mag.loaded, mag.capacity,
                         chambered ? "ready" : "empty chamber");
-                } else if (IsShotgunWeaponId(gripInfo.weaponId)) {
+                } else if (IsSingleRoundLoadWeapon(gripInfo.weaponId)) {
                     XrInput_Pulse(gunIsLeft ? kLeft : kRight, 0.25f, 0.02f);
-                    Log_Printf("Reload: shotgun loads one shell at a time from your belt");
+                    Log_Printf("Reload: %s",
+                        IsBoltActionSniper(gripInfo.weaponId)
+                            ? "S75 loads individual rifle rounds from your belt"
+                            : "shotgun loads one shell at a time from your belt");
                 } else if (g_magOutAt != 0) {
                     unsigned char* magKey = mag.owner ? mag.owner : mag.mag;
                     Log_Printf("Reload: magazine is already out (%ld round(s) saved)",
@@ -4479,13 +4740,14 @@ void XrInput_Sync(XrSession session, XrSpace baseSpace, XrTime displayTime)
                 || g_mp5BoltLocked.load(std::memory_order_acquire);
             const bool shotgunUnpumped = IsPumpShotgun(gripInfo.weaponId)
                 && g_shotgunNeedsPump.load(std::memory_order_acquire);
-            const bool chamberBlock = settings.realisticReload && IsMagazineWeapon(gripInfo.weaponId)
+            const bool chamberBlock = settings.realisticReload
+                && (IsMagazineWeapon(gripInfo.weaponId) || IsBoltActionSniper(gripInfo.weaponId))
                 && g_chamberEmpty.load(std::memory_order_acquire);
             const bool canFireChambered = IsMagazineWeapon(gripInfo.weaponId) && !empty && !slideHeld && !chamberBlock;
             const bool emptyBlock = beltReloadOn && empty;
             const bool slideBlock = beltReloadOn && slideHeld;
             const bool magOutBlock = beltReloadOn && (g_magOutAt != 0 && !canFireChambered);
-            const bool blockTrigger = !holdingHealItem && (emptyBlock || slideBlock || chamberBlock || shotgunUnpumped || magOutBlock);
+            const bool blockTrigger = !holdingHealItem && !fpTurret && (emptyBlock || slideBlock || chamberBlock || shotgunUnpumped || magOutBlock);
             static bool s_wasDryPull = false;
             static ULONGLONG s_clickAgain = 0;
             if (blockTrigger && aiming) {

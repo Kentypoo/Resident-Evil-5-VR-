@@ -1046,6 +1046,9 @@ bool IsVrThirdPersonCameraOffsetActive()
 std::atomic<bool> g_tpHeadAimingNow{ false };
 std::atomic<bool> g_scopedSniperAiming{ false };
 std::atomic<bool> g_inVehicleTurret{ false };
+std::atomic<bool> g_turretMountYawValid{ false };
+std::atomic<float> g_turretMountYawDeg{ 0.0f };
+std::atomic<bool> g_scopeThirdPersonSetting{ true };
 std::atomic<float> g_tpHeadAimPitchVal{ 0.0f };
 std::atomic<unsigned long long> g_tpHeadAimPitchMs{ 0 };
 
@@ -1952,6 +1955,7 @@ const unsigned char* g_playerController = nullptr;
 
 // Standing neck pose in rig space (relative to kOffNormalTransform)
 // Shared across UpdateHead, ComputeBodyEye, PinCameraToBody, and BuildHeadLockedView
+static SRWLOCK g_standingRigLock = SRWLOCK_INIT;
 static float g_standingRigNeck[3] = { 0.0f, 160.0f, 0.0f };
 static bool g_haveStandingRig = false;
 static const unsigned char* g_lastRigController = nullptr;
@@ -2224,7 +2228,7 @@ bool IsActionSequenceName(const char* actName)
         || ContainsCaseInsensitive(actName, "grasp_")
         || ContainsCaseInsensitive(actName, "avoid_")
         || ContainsCaseInsensitive(actName, "wall_")
-        || ContainsCaseInsensitive(actName, "gunemp_")
+        || (!XrInput_IsFirstPersonTurretsEnabled() && ContainsCaseInsensitive(actName, "gunemp_"))
         || ContainsCaseInsensitive(actName, "boatair")
         || ContainsCaseInsensitive(actName, "lever_")
         || ContainsCaseInsensitive(actName, "switch_")
@@ -2281,7 +2285,7 @@ bool IsTraversalOrScriptedActionName(const char* actName)
         || ContainsCaseInsensitive(actName, "attack_")
         || ContainsCaseInsensitive(actName, "turn_180")
         || ContainsCaseInsensitive(actName, "wall_")
-        || ContainsCaseInsensitive(actName, "gunemp_")
+        || (!XrInput_IsFirstPersonTurretsEnabled() && ContainsCaseInsensitive(actName, "gunemp_"))
         || ContainsCaseInsensitive(actName, "boatair")
         || ContainsCaseInsensitive(actName, "evact")
         || ContainsCaseInsensitive(actName, "plevent");
@@ -2551,25 +2555,51 @@ inline bool IsLowStanceActionName(const char* actName) {
         || ContainsCaseInsensitive(actName, "die_");
 }
 
-inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld[3], unsigned long long now, bool allowConverge = true) {
+inline bool ReadJointWorldPosAndScale(const unsigned char* jointPtr, float outPos[3], float* outScale) {
+    float m[16] = {};
+    if (!jointPtr || !TryRead(m, jointPtr + kOffJointWorldMatrix, sizeof(m)))
+        return false;
+    outPos[0] = m[12];
+    outPos[1] = m[13];
+    outPos[2] = m[14];
+    if (outScale) {
+        const float s = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+        *outScale = (std::isfinite(s) && s > 0.1f) ? s : 1.0f;
+    }
+    return true;
+}
+
+inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld[3], unsigned long long now, bool allowConverge = false, float pivotWorldScale = 1.0f) {
+    if (CameraRigHook_IsInVehicleTurret())
+        return;
     const unsigned char* controller = static_cast<const unsigned char*>(controller_in);
     if (!controller) controller = g_playerController;
     if (!controller) return;
 
+    struct SrwExclusiveGuard {
+        SRWLOCK* l;
+        explicit SrwExclusiveGuard(SRWLOCK* p) : l(p) { AcquireSRWLockExclusive(l); }
+        ~SrwExclusiveGuard() { ReleaseSRWLockExclusive(l); }
+    } lock(&g_standingRigLock);
+
     static unsigned long long s_lastLowOrAttackedMs = 0;
     static unsigned long long s_lastDuckMs = 0;
     static unsigned long long s_stillWaitSinceMs = 0;
+    static int s_stillStableFrames = 0;
+    static float s_prevStillRigY = 0.0f;
 
     unsigned char* character = nullptr;
     TryRead(&character, controller + kOffControllerCharacter, sizeof(character));
     if (character && IsPlayerAttackedImpl(character)) {
         s_lastLowOrAttackedMs = now;
+        s_stillWaitSinceMs = 0;
+        s_stillStableFrames = 0;
         return;
     }
 
     const bool fbtActive = ArmIk_IsFbtActive();
     const float duckDropNow = ArmIk_GetCurrentDuckDrop();
-    const float bodyLiftNow = ArmIk_GetCurrentBodyHeightLift();
+    const float bodyLiftNow = ArmIk_GetBodyHeightLiftForScale(pivotWorldScale);
     if (duckDropNow > 0.05f)
         s_lastDuckMs = now;
     if (!fbtActive)
@@ -2586,6 +2616,8 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         s_lastLowOrAttackedMs = 0;
         s_lastDuckMs = 0;
         s_stillWaitSinceMs = 0;
+        s_stillStableFrames = 0;
+        s_prevStillRigY = 0.0f;
     }
 
     const bool isAiming = CameraRigHook_IsPlayerAiming(controller) || XrInput_IsAimHeld();
@@ -2595,8 +2627,10 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
     const bool isLowStance = haveActName && IsLowStanceActionName(actName);
     const bool isTraversal = haveActName && IsTraversalOrScriptedActionName(actName);
     const bool isTp = character && CameraRigHook_IsThirdPersonAction(character);
-    if (isLowStance || isTraversal || isTp) {
+    if (isLowStance || isTraversal || isTp || IsVehicleTurretActionName(actName)) {
         s_lastLowOrAttackedMs = now;
+        s_stillWaitSinceMs = 0;
+        s_stillStableFrames = 0;
         return;
     }
     const bool inWeaponAnim = haveActName && IsWeaponStanceActionName(actName);
@@ -2646,34 +2680,49 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
     }
 
     if (holdFullStanding) {
+        s_stillWaitSinceMs = 0;
+        s_stillStableFrames = 0;
         RigToWorld(controller, kOffNormalTransform, g_standingRigNeck, pivotWorld);
     } else if (inPickupAnim) {
+        s_stillWaitSinceMs = 0;
+        s_stillStableFrames = 0;
         // Keep current X/Z centered on Chris while holding standing eye height during pickups
         // (avoids snapping left/back to an older stale rig X/Z when grabbing items on crates/tables).
         rigNow[1] = g_standingRigNeck[1];
         RigToWorld(controller, kOffNormalTransform, rigNow, pivotWorld);
     } else if (!uprightNeutral && rigNow[1] < g_standingRigNeck[1] - 12.0f) {
+        s_stillWaitSinceMs = 0;
+        s_stillStableFrames = 0;
         // Non-standing animation (e.g. vault/crouch/climb): follow animation height without overwriting standing rig.
         return;
     } else {
         // Converge standing neck height gently ONLY during sustained idle wait (never snap up
-        // on walk/turn/partner-proximity stride peaks, which caused a 5 cm vertical bounce).
+        // on walk/turn/partner-proximity stride peaks, which caused a 5 cm vertical bounce),
+        // and ONLY from the single settled post-solve game-thread caller.
         const bool stillWait = haveActName
             && (std::strstr(actName, "pl_act_wait") != nullptr || std::strstr(actName, "pl_act_relax") != nullptr);
-        if (settledUpright && stillWait) {
-            if (s_stillWaitSinceMs == 0)
-                s_stillWaitSinceMs = now;
-        } else {
+        if (!settledUpright || !stillWait) {
             s_stillWaitSinceMs = 0;
-        }
-        if (allowConverge && settledUpright && !fbtActive) {
-            if (stillWait && s_stillWaitSinceMs != 0 && (now - s_stillWaitSinceMs) >= 350ull
+            s_stillStableFrames = 0;
+        } else if (allowConverge && !fbtActive) {
+            if (s_stillWaitSinceMs == 0) {
+                s_stillWaitSinceMs = now;
+                s_prevStillRigY = rigNow[1];
+                s_stillStableFrames = 1;
+            } else {
+                if (std::fabs(rigNow[1] - s_prevStillRigY) < 0.5f) {
+                    if (s_stillStableFrames < 1000)
+                        ++s_stillStableFrames;
+                } else {
+                    s_stillStableFrames = 1;
+                }
+                s_prevStillRigY = rigNow[1];
+            }
+            if (s_stillStableFrames >= 20 && (now - s_stillWaitSinceMs) >= 350ull
                 && std::fabs(rigNow[1] - g_standingRigNeck[1]) > 2.0f) {
                 g_standingRigNeck[1] += (rigNow[1] - g_standingRigNeck[1]) * 0.10f;
                 g_standingRigNeck[0] = rigNow[0];
                 g_standingRigNeck[2] = rigNow[2];
-            } else if (!stillWait && g_standingRigNeck[1] < 140.0f && rigNow[1] > g_standingRigNeck[1] + 10.0f) {
-                g_standingRigNeck[1] = rigNow[1];
             }
         }
         rigNow[1] = g_standingRigNeck[1];
@@ -3011,6 +3060,23 @@ struct MirrorDrawCtx {
     uint32_t handles[64];
 };
 thread_local MirrorDrawCtx t_mirrorCtx = {};
+
+struct TurretDrawCtx {
+    bool active;
+    void* model;
+    int wid;
+    int gunBoneIdx;
+    float A[3][3];       // column-vector rotation matrix: p' = A * p + b
+    float b[3];
+    float collapsePos[3];
+    uint32_t numEnv;
+    uint32_t handles[64];
+    const unsigned char* envTable;
+    bool isDesc[64];
+    bool isCollapse[64];
+};
+thread_local TurretDrawCtx t_turretCtx = {};
+
 bool g_haveMirrorAnchor = false;
 float g_mirrorPivot[3] = {};
 float g_mirrorNormal[2] = { 0.0f, -1.0f };
@@ -3020,6 +3086,12 @@ bool g_palIsMirror[kPalRingSlots] = {};
 bool IsReady()
 {
     return g_hooksOk.load(std::memory_order_acquire);
+}
+
+bool IsHiddenFor(void* model)
+{
+    return model != nullptr && g_hideActive.load(std::memory_order_acquire)
+        && g_hideModel.load(std::memory_order_relaxed) == model;
 }
 
 void RebuildMaskLocked(unsigned char* joints, int jointCount, int headIdx)
@@ -3234,8 +3306,149 @@ bool TrySetupMirrorCtx(void* model, void* renderCtx, MirrorDrawCtx& mctx)
     }
 }
 
+bool TrySetupTurretDrawCtx(void* model, const ArmIkTurretDrawTransform& tx, TurretDrawCtx& out)
+{
+    __try {
+        if (!model || !tx.valid || model != tx.turretModel)
+            return false;
+        const unsigned char* m = static_cast<const unsigned char*>(model);
+        const unsigned char* joints = *reinterpret_cast<const unsigned char* const*>(m + 0x318);
+        const uint32_t jointCount = *reinterpret_cast<const uint32_t*>(m + 0x314);
+        if (!joints || tx.gunBoneIdx < 0 || static_cast<uint32_t>(tx.gunBoneIdx) >= jointCount)
+            return false;
+
+        const float* origGunM = reinterpret_cast<const float*>(joints + tx.gunBoneIdx * kJointStride + kOffJointWorldMatrix);
+        if (!std::isfinite(origGunM[12]) || !std::isfinite(origGunM[13]) || !std::isfinite(origGunM[14]))
+            return false;
+
+        float origGunR[9] = {};
+        for (int r = 0; r < 3; ++r) {
+            const float vx = origGunM[r * 4 + 0];
+            const float vy = origGunM[r * 4 + 1];
+            const float vz = origGunM[r * 4 + 2];
+            const float len = std::sqrt(vx * vx + vy * vy + vz * vz);
+            if (!std::isfinite(len) || len < 1e-4f)
+                return false;
+            origGunR[r * 3 + 0] = vx / len;
+            origGunR[r * 3 + 1] = vy / len;
+            origGunR[r * 3 + 2] = vz / len;
+        }
+        const float origGunPos[3] = { origGunM[12], origGunM[13], origGunM[14] };
+
+        // Row-vector delta: moveR = Transpose(origGunR) * targetGunR.
+        float moveR[9] = {};
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                moveR[i * 3 + j] = origGunR[0 * 3 + i] * tx.targetGunR[0 * 3 + j]
+                    + origGunR[1 * 3 + i] * tx.targetGunR[1 * 3 + j]
+                    + origGunR[2 * 3 + i] * tx.targetGunR[2 * 3 + j];
+            }
+        }
+
+        // Convert to column-vector transform for D3D9 3x4 skinning palette: p' = A * p + b.
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c)
+                out.A[r][c] = moveR[c * 3 + r];
+            out.b[r] = tx.targetGunPos[r]
+                - (out.A[r][0] * origGunPos[0] + out.A[r][1] * origGunPos[1] + out.A[r][2] * origGunPos[2]);
+            out.collapsePos[r] = tx.targetGunPos[r];
+        }
+
+        const unsigned char* rModel = *reinterpret_cast<const unsigned char* const*>(m + 0xA80);
+        if (!rModel)
+            return false;
+        const unsigned char* envTable = *reinterpret_cast<const unsigned char* const*>(rModel + 0x80);
+        uint32_t numEnv = *reinterpret_cast<const uint32_t*>(m + 0x294);
+        if (!envTable || numEnv == 0)
+            return false;
+        if (numEnv > 64u)
+            numEnv = 64u;
+        const uint32_t* handles = reinterpret_cast<const uint32_t*>(m + 0x194);
+        out.model = model;
+        out.wid = tx.wid;
+        out.gunBoneIdx = tx.gunBoneIdx;
+        out.envTable = envTable;
+        out.numEnv = numEnv;
+        for (uint32_t i = 0; i < numEnv; ++i)
+            out.handles[i] = handles[i];
+        std::memcpy(out.isDesc, tx.isDesc, sizeof(out.isDesc));
+        std::memcpy(out.isCollapse, tx.isCollapse, sizeof(out.isCollapse));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void TransformPaletteTurretSafe(uint32_t* cmd, const uint8_t* envBoneIds, uint32_t envBoneCount, const TurretDrawCtx& tctx)
+{
+    __try {
+        if (!cmd)
+            return;
+        const uint32_t regCount = cmd[0];
+        const float* src = reinterpret_cast<const float*>(cmd[1]);
+        if (!src || regCount < 3u)
+            return;
+        uint32_t copyFloats = regCount * 4u;
+        if (copyFloats > kMaxPalBones * kPalFloatsPerBone)
+            copyFloats = kMaxPalBones * kPalFloatsPerBone;
+        const LONG rawIdx = InterlockedIncrement(&g_palRingCursor) - 1;
+        const int slot = static_cast<int>(static_cast<unsigned long>(rawIdx) % kPalRingSlots);
+        float* dst = g_palRing[slot];
+        std::memcpy(dst, src, copyFloats * sizeof(float));
+
+        const uint32_t cmdBones = copyFloats / kPalFloatsPerBone;
+        const uint32_t limit = envBoneCount < cmdBones ? envBoneCount : cmdBones;
+        for (uint32_t k = 0; k < limit; ++k) {
+            const uint8_t bone = envBoneIds[k];
+            if (bone >= 64)
+                continue;
+            float* m = dst + k * kPalFloatsPerBone;
+            if (tctx.isCollapse[bone]) {
+                m[0] = 0.0f; m[1] = 0.0f; m[2] = 0.0f; m[3] = tctx.collapsePos[0];
+                m[4] = 0.0f; m[5] = 0.0f; m[6] = 0.0f; m[7] = tctx.collapsePos[1];
+                m[8] = 0.0f; m[9] = 0.0f; m[10] = 0.0f; m[11] = tctx.collapsePos[2];
+            } else if (tctx.isDesc[bone]) {
+                for (int c = 0; c < 3; ++c) {
+                    const float x0 = m[c];
+                    const float y0 = m[4 + c];
+                    const float z0 = m[8 + c];
+                    m[c]     = tctx.A[0][0] * x0 + tctx.A[0][1] * y0 + tctx.A[0][2] * z0;
+                    m[4 + c] = tctx.A[1][0] * x0 + tctx.A[1][1] * y0 + tctx.A[1][2] * z0;
+                    m[8 + c] = tctx.A[2][0] * x0 + tctx.A[2][1] * y0 + tctx.A[2][2] * z0;
+                }
+                const float xt = m[3];
+                const float yt = m[7];
+                const float zt = m[11];
+                m[3]  = tctx.A[0][0] * xt + tctx.A[0][1] * yt + tctx.A[0][2] * zt + tctx.b[0];
+                m[7]  = tctx.A[1][0] * xt + tctx.A[1][1] * yt + tctx.A[1][2] * zt + tctx.b[1];
+                m[11] = tctx.A[2][0] * xt + tctx.A[2][1] * yt + tctx.A[2][2] * zt + tctx.b[2];
+            }
+        }
+        g_palIsMirror[slot] = false;
+        cmd[1] = reinterpret_cast<uint32_t>(dst);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 void __fastcall DrawModelHook(void* self, void* edxUnused, void* renderCtx)
 {
+    if (g_origModelDraw && self) {
+        ArmIkTurretDrawTransform ttx = {};
+        if (ArmIk_GetTurretDrawTransform(ttx) && self == ttx.turretModel) {
+            TurretDrawCtx nextCtx = {};
+            if (TrySetupTurretDrawCtx(self, ttx, nextCtx)) {
+                const TurretDrawCtx prevTurret = t_turretCtx;
+                t_turretCtx = nextCtx;
+                t_turretCtx.active = true;
+                InterlockedIncrement(&g_headShadowInDraw);
+                g_origModelDraw(self, edxUnused, renderCtx);
+                InterlockedDecrement(&g_headShadowInDraw);
+                t_turretCtx = prevTurret;
+                return;
+            }
+        }
+    }
+
     const bool mirrorOn = ArmIk_IsIkMirrorEnabled();
     if (mirrorOn && self == g_hideModel.load(std::memory_order_relaxed))
         MaybeRebuildDirtyCpuMorph(self);
@@ -3287,6 +3500,23 @@ void __fastcall DrawModelHook(void* self, void* edxUnused, void* renderCtx)
 
 bool __fastcall DrawBioModelHook(void* self, void* edxUnused, void* renderCtx, void* drawParams)
 {
+    if (g_origBioModelDraw && self) {
+        ArmIkTurretDrawTransform ttx = {};
+        if (ArmIk_GetTurretDrawTransform(ttx) && self == ttx.turretModel) {
+            TurretDrawCtx nextCtx = {};
+            if (TrySetupTurretDrawCtx(self, ttx, nextCtx)) {
+                const TurretDrawCtx prevTurret = t_turretCtx;
+                t_turretCtx = nextCtx;
+                t_turretCtx.active = true;
+                InterlockedIncrement(&g_headShadowInDraw);
+                const bool res = g_origBioModelDraw(self, edxUnused, renderCtx, drawParams);
+                InterlockedDecrement(&g_headShadowInDraw);
+                t_turretCtx = prevTurret;
+                return res;
+            }
+        }
+    }
+
     const bool mirrorOn = ArmIk_IsIkMirrorEnabled();
     if (mirrorOn && self == g_hideModel.load(std::memory_order_relaxed))
         MaybeRebuildDirtyCpuMorph(self);
@@ -3335,6 +3565,27 @@ bool __fastcall DrawBioModelHook(void* self, void* edxUnused, void* renderCtx, v
 
 void __stdcall DeferredAlphaDrawHook(void* drawCmd, void* renderCtx)
 {
+    if (g_origDeferredAlphaDraw && drawCmd) {
+        ArmIkTurretDrawTransform ttx = {};
+        if (ArmIk_GetTurretDrawTransform(ttx)) {
+            void* cmdModel = nullptr;
+            if (TryRead(&cmdModel, static_cast<const unsigned char*>(drawCmd) + 0x74, sizeof(cmdModel))
+                && cmdModel == ttx.turretModel) {
+                TurretDrawCtx nextCtx = {};
+                if (TrySetupTurretDrawCtx(cmdModel, ttx, nextCtx)) {
+                    const TurretDrawCtx prevTurret = t_turretCtx;
+                    t_turretCtx = nextCtx;
+                    t_turretCtx.active = true;
+                    InterlockedIncrement(&g_headShadowInDraw);
+                    g_origDeferredAlphaDraw(drawCmd, renderCtx);
+                    InterlockedDecrement(&g_headShadowInDraw);
+                    t_turretCtx = prevTurret;
+                    return;
+                }
+            }
+        }
+    }
+
     if (!g_hideActive.load(std::memory_order_acquire) || !g_origDeferredAlphaDraw) {
         if (g_origDeferredAlphaDraw)
             g_origDeferredAlphaDraw(drawCmd, renderCtx);
@@ -3477,6 +3728,43 @@ void PatchPaletteSlotSafe(uint32_t* cmd, const uint8_t* envBoneIds, uint32_t env
 
 void OnBindBonePalettePostImpl(void* renderCtx, uint32_t handle)
 {
+    if (t_turretCtx.active && renderCtx && g_exeBase && handle != 0xFFFFFFFFu) {
+        int matchedEnv = -1;
+        for (uint32_t e = 0; e < t_turretCtx.numEnv; ++e) {
+            if (t_turretCtx.handles[e] == handle) {
+                matchedEnv = static_cast<int>(e);
+                break;
+            }
+        }
+        if (matchedEnv >= 0 && t_turretCtx.envTable) {
+            __try {
+                const unsigned char* envPtr = t_turretCtx.envTable + matchedEnv * 0x24;
+                const uint32_t envBoneCount = *reinterpret_cast<const uint32_t*>(envPtr);
+                if (envBoneCount > 0 && envBoneCount <= kMaxPalBones) {
+                    const uint8_t* envBoneIds = envPtr + 4;
+                    unsigned char* rc = static_cast<unsigned char*>(renderCtx);
+                    uint32_t* const* stateArr = *reinterpret_cast<uint32_t* const* const*>(rc + 0x0C);
+                    if (stateArr) {
+                        const uint32_t curSlot = *reinterpret_cast<const uint32_t*>(g_exeBase + kOffSRenderCurPalSlot);
+                        const uint32_t prevSlot = *reinterpret_cast<const uint32_t*>(g_exeBase + kOffSRenderPrevPalSlot);
+                        TransformPaletteTurretSafe(stateArr[curSlot], envBoneIds, envBoneCount, t_turretCtx);
+                        if (prevSlot != curSlot)
+                            TransformPaletteTurretSafe(stateArr[prevSlot], envBoneIds, envBoneCount, t_turretCtx);
+                        static ULONGLONG s_lastTurretPalLogMs = 0;
+                        const ULONGLONG nowPal = GetTickCount64();
+                        if (!s_lastTurretPalLogMs || nowPal - s_lastTurretPalLogMs >= 5000ull) {
+                            s_lastTurretPalLogMs = nowPal;
+                            Log_Printf("VehicleTurret: GPU palette transformed (model=%p wid=0x%02X envs=%u gunBone=%d)",
+                                t_turretCtx.model, t_turretCtx.wid, t_turretCtx.numEnv, t_turretCtx.gunBoneIdx);
+                        }
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+        return;
+    }
+
     if (t_mirrorCtx.active && renderCtx && g_exeBase && handle != 0xFFFFFFFFu) {
         bool matched = false;
         for (uint32_t e = 0; e < t_mirrorCtx.numEnv; ++e) {
@@ -4029,7 +4317,9 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     // the running lead all went into a path the headset never uses. They live
     // here now, on the world position that becomes the eye.
     float pivotWorld[3];
+    float pivotScale = 1.0f;
     std::memcpy(pivotWorld, headWorld, sizeof(pivotWorld));
+    ReadJointWorldPosAndScale(head, pivotWorld, &pivotScale);
     float eyeUpUnits = -1.0f; // -1: use the skeleton's own measured eye height
     if (vrActive && g_vrEyeOnNeck.load(std::memory_order_relaxed) && joints) {
         // The neck: the head's parent. A head nods, rocks on every shot and
@@ -4039,12 +4329,14 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
             const int headIndex = static_cast<int>((head - joints) / kJointStride);
             const int neckIndex = links[1];
             float neckWorld[3];
+            float neckScale = 1.0f;
             if (neckIndex != headIndex && neckIndex < 200
-                && TryRead(neckWorld, joints + neckIndex * kJointStride + kOffJointWorldPos, sizeof(neckWorld))) {
+                && ReadJointWorldPosAndScale(joints + neckIndex * kJointStride, neckWorld, &neckScale)) {
                 const float gap[3] = { headWorld[0] - neckWorld[0], headWorld[1] - neckWorld[1],
                     headWorld[2] - neckWorld[2] };
                 if (Length3(gap) < 60.0f) {
                     std::memcpy(pivotWorld, neckWorld, sizeof(neckWorld));
+                    pivotScale = neckScale;
                     eyeUpUnits = g_vrEyeAboveNeck.load(std::memory_order_relaxed);
                 }
             }
@@ -4073,7 +4365,7 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
     }
 
     if (vrActive && (!g_playerController || controller == g_playerController)) {
-        ApplyStandingRigNeckLock(controller, pivotWorld, now, false);
+        ApplyStandingRigNeckLock(controller, pivotWorld, now, false, pivotScale);
     }
 
     // Eye in rig space. VR gets its own forward offset (g_vrEyeAheadScale).
@@ -4405,7 +4697,7 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
         unsigned char* headChar = nullptr;
         if (TryRead(&headChar, controller + kOffControllerCharacter, sizeof(headChar))
             && headChar && (CameraRigHook_IsThirdPersonAction(headChar)
-                || g_inVehicleTurret.load(std::memory_order_acquire)
+                || CameraRigHook_IsThirdPersonVehicleTurret()
                 || CameraRigHook_IsDeathSequenceActive())) {
             track->headShown = true;
             track->histDistance = track->distance;
@@ -4421,6 +4713,7 @@ void UpdateHead(unsigned char* controller, bool vrActive, float eyeNormal[3], fl
         } else if (IsVrFirstPersonLocked()) {
             const bool frozenOverlay = !CameraRigHook_IsRoomscaleCapsuleActive()
                 && !CameraRigHook_IsCurrentPlayerAttacked()
+                && !CameraRigHook_IsInVehicleTurret()
                 && (CameraRigHook_InScriptedCamera() || CameraRigHook_IsCurrentPlayerInPickupAction());
             if (frozenOverlay) {
                 // When the body is frozen (e.g. picking up/inspecting the 3-1 tablet piece or paused),
@@ -5628,6 +5921,8 @@ extern std::atomic<bool> g_keepCameraOnHead;
 
 bool HasLiveRoomscaleWorldXZ(float& outX, float& outZ)
 {
+    if (CameraRigHook_IsInVehicleTurret())
+        return false;
     if (!g_havePlayerWorld || !g_playerWorldActive.load(std::memory_order_acquire))
         return false;
     const unsigned long long now = GetTickCount64();
@@ -7178,7 +7473,7 @@ void UpdateVehicleTurretState(const unsigned char* controller, unsigned char* ch
     bool vehicleTurretNow = false;
     int reportWid = heldWid;
     char actName[96] = {};
-    if (controller && character && g_enabled && g_vrActive.load(std::memory_order_relaxed) && !inNonPlayOverlay) {
+    if (character && g_enabled && g_vrActive.load(std::memory_order_relaxed) && !inNonPlayOverlay) {
         ReadPlayerActionName(character, actName, sizeof(actName));
         const int equippedWid = ReadCharacterEquippedWeaponId(character);
         const bool isVehicleWid = IsVehicleTurretWeaponId(heldWid) || IsVehicleTurretWeaponId(equippedWid);
@@ -7187,6 +7482,15 @@ void UpdateVehicleTurretState(const unsigned char* controller, unsigned char* ch
         vehicleTurretNow = isVehicleWid || isVehicleAct;
     }
     g_inVehicleTurret.store(vehicleTurretNow, std::memory_order_release);
+    if (vehicleTurretNow && character) {
+        float mountDeg = 0.0f;
+        if (BodyFacingDegrees(character, &mountDeg)) {
+            g_turretMountYawDeg.store(mountDeg, std::memory_order_relaxed);
+            g_turretMountYawValid.store(true, std::memory_order_release);
+        }
+    } else {
+        g_turretMountYawValid.store(false, std::memory_order_release);
+    }
     if (vehicleTurretNow != s_wasVehicleTurret) {
         s_wasVehicleTurret = vehicleTurretNow;
         Log_Printf("VehicleTurret: %s (wid=0x%02X, act=%s)",
@@ -7221,7 +7525,9 @@ void UpdateScopedSniperHeadAim(const unsigned char* controller)
     unsigned char aimFlagHead = 0;
     const bool aimFlagOn = TryRead(&aimFlagHead, controller + kOffControllerAimFlag, sizeof(aimFlagHead)) && aimFlagHead == 1;
     const bool vrActive = g_vrActive.load(std::memory_order_relaxed);
+    const bool pipScopesOn = XrInput_IsPipSniperScopesEnabled();
     const bool isScopedSniper = g_enabled && vrActive && StereoTest_IsEnabled()
+        && !pipScopesOn
         && !inSceneOrTheatre && !CameraRigHook_IsDeathSequenceActive()
         && !g_inVehicleTurret.load(std::memory_order_relaxed)
         && (aimFlagOn || XrInput_IsAimHeld()) && IsSniperWeaponId(heldWid);
@@ -7233,6 +7539,16 @@ void UpdateScopedSniperHeadAim(const unsigned char* controller)
     }
 
     if (!isScopedSniper || !tpChar) {
+        if (tpChar && g_enabled && vrActive && StereoTest_IsEnabled()
+            && !inSceneOrTheatre && !CameraRigHook_IsDeathSequenceActive()
+            && !g_inVehicleTurret.load(std::memory_order_relaxed)
+            && !CameraRigHook_IsThirdPersonAction(tpChar)
+            && IsSniperWeaponId(heldWid)) {
+            const float zeroPitch = 0.0f;
+            TryWrite(tpChar + 0x2DC8, &zeroPitch, sizeof(zeroPitch));
+            TryWrite(tpChar + 0x2908, &zeroPitch, sizeof(zeroPitch));
+            TryWrite(tpChar + 0x290C, &zeroPitch, sizeof(zeroPitch));
+        }
         if (g_inVehicleTurret.load(std::memory_order_relaxed) && g_enabled
             && g_vrActive.load(std::memory_order_relaxed) && StereoTest_IsEnabled()
             && !inSceneOrTheatre && !CameraRigHook_IsDeathSequenceActive()) {
@@ -7321,7 +7637,8 @@ void UpdateScopedSniperHeadAim(const unsigned char* controller)
 void AimWalk(unsigned char* controller)
 {
     if (!kMoveWhileAiming || !IsPlayerController(controller)
-        || g_scopedSniperAiming.load(std::memory_order_relaxed))
+        || g_scopedSniperAiming.load(std::memory_order_relaxed)
+        || g_inVehicleTurret.load(std::memory_order_relaxed))
         return;
     // First person is what this was built for, but third person is how you
     // SEE it: whether the legs walk or the character slides is not a question
@@ -8163,6 +8480,32 @@ extern "C" void CameraRigHook_OnRigsReady(unsigned char* controller)
                 }
                 ReleaseSRWLockExclusive(&g_armIkPumpLock);
             }
+            if (vrActive && g_lastPlayerHead) {
+                float solvedPivot[3] = {};
+                float solvedScale = 1.0f;
+                if (ReadJointWorldPosAndScale(g_lastPlayerHead, solvedPivot, &solvedScale)) {
+                    if (g_vrEyeOnNeck.load(std::memory_order_relaxed) && g_lastPlayerJoints) {
+                        const ptrdiff_t off = g_lastPlayerHead - g_lastPlayerJoints;
+                        unsigned char links[4] = {};
+                        if (off >= 0 && off % kJointStride == 0
+                            && TryRead(links, g_lastPlayerHead + kOffJointLinks, sizeof(links))) {
+                            const int headIndex = static_cast<int>(off / kJointStride);
+                            const int neckIndex = links[1];
+                            float neckPos[3] = {};
+                            float neckScale = 1.0f;
+                            if (neckIndex != headIndex && neckIndex < 200
+                                && ReadJointWorldPosAndScale(g_lastPlayerJoints + neckIndex * kJointStride, neckPos, &neckScale)) {
+                                const float gap[3] = { solvedPivot[0] - neckPos[0], solvedPivot[1] - neckPos[1], solvedPivot[2] - neckPos[2] };
+                                if (Length3(gap) < 60.0f) {
+                                    std::memcpy(solvedPivot, neckPos, sizeof(neckPos));
+                                    solvedScale = neckScale;
+                                }
+                            }
+                        }
+                    }
+                    ApplyStandingRigNeckLock(controller, solvedPivot, GetTickCount64(), /*allowConverge=*/true, solvedScale);
+                }
+            }
         }
     }
 
@@ -8908,7 +9251,7 @@ bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[
 {
     if (!g_enabled || !g_keepCameraOnHead.load(std::memory_order_relaxed) || !forward
         || !outEye || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
-        || g_inVehicleTurret.load(std::memory_order_acquire))
+        || CameraRigHook_IsThirdPersonVehicleTurret())
         return false;
     if (g_lastPlayerHeadMs != 0 && (GetTickCount64() - g_lastPlayerHeadMs) > 150ull
         && !ArmIk_IsPlayerSkeletonActive(150ull))
@@ -8916,7 +9259,8 @@ bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[
     if (!g_lastPlayerHead)
         return false;
     float pivot[3];
-    if (!TryRead(pivot, g_lastPlayerHead + kOffJointWorldPos, sizeof(pivot)))
+    float pivotScale = 1.0f;
+    if (!ReadJointWorldPosAndScale(g_lastPlayerHead, pivot, &pivotScale))
         return false;
     // Pure first-person: always compute body eye unconditionally without 3rd-person dropouts
     (void)camPos;
@@ -8937,18 +9281,20 @@ bool ComputeBodyEye(const float forward[3], const float camPos[3], float outEye[
             const int headIndex = static_cast<int>(off / kJointStride);
             const int neckIndex = links[1];
             float neck[3];
+            float neckScale = 1.0f;
             if (neckIndex != headIndex && neckIndex < 200
-                && TryRead(neck, g_lastPlayerJoints + neckIndex * kJointStride + kOffJointWorldPos, sizeof(neck))) {
+                && ReadJointWorldPosAndScale(g_lastPlayerJoints + neckIndex * kJointStride, neck, &neckScale)) {
                 const float gap[3] = { pivot[0] - neck[0], pivot[1] - neck[1], pivot[2] - neck[2] };
                 if (Length3(gap) < 60.0f || !g_watchdogRestored) {
                     std::memcpy(pivot, neck, sizeof(neck));
+                    pivotScale = neckScale;
                     eyeAbove = g_vrEyeAboveNeck.load(std::memory_order_relaxed);
                 }
             }
         }
     }
 
-    ApplyStandingRigNeckLock(g_playerController, pivot, GetTickCount64());
+    ApplyStandingRigNeckLock(g_playerController, pivot, GetTickCount64(), false, pivotScale);
 
     float rsX = 0.0f, rsZ = 0.0f;
     if (HasLiveRoomscaleWorldXZ(rsX, rsZ)) {
@@ -8992,12 +9338,13 @@ void ViewRefused(const char* why)
 
 bool BuildHeadLockedView(void* self, float* out)
 {
+    const bool tpTurret = CameraRigHook_IsThirdPersonVehicleTurret();
     if (!g_enabled || CameraRigHook_IsCurrentPlayerInThirdPersonAction()
-        || g_inVehicleTurret.load(std::memory_order_acquire)
+        || tpTurret
         || (g_lastPlayerHeadMs != 0 && (GetTickCount64() - g_lastPlayerHeadMs) > 150ull
             && !ArmIk_IsPlayerSkeletonActive(150ull))) {
         ViewRefused(CameraRigHook_IsCurrentPlayerInThirdPersonAction() ? "3rd-person action active"
-            : (g_inVehicleTurret.load(std::memory_order_relaxed) ? "vehicle turret active" : "first person is off"));
+            : (tpTurret ? "vehicle turret active (3rd-person)" : "first person is off"));
         return false;
     }
     if (CameraRigHook_IsDeathSequenceActive()) {
@@ -9013,7 +9360,8 @@ bool BuildHeadLockedView(void* self, float* out)
         return false;
     }
     float pivot[3];
-    if (!TryRead(pivot, g_lastPlayerHead + kOffJointWorldPos, sizeof(pivot)))
+    float pivotScale = 1.0f;
+    if (!ReadJointWorldPosAndScale(g_lastPlayerHead, pivot, &pivotScale))
         return false;
     // On the neck instead, when asked for (2026-09-23). The head bone is a
     // head: it nods, it rocks on every shot, it swings on a run. The neck is
@@ -9031,14 +9379,15 @@ bool BuildHeadLockedView(void* self, float* out)
             const int headIndex = static_cast<int>(off / kJointStride);
             const int neckIndex = links[1];
             float neckPos[3];
+            float neckScale = 1.0f;
             if (neckIndex != headIndex && neckIndex < 200
-                && TryRead(neckPos, g_lastPlayerJoints + neckIndex * kJointStride + kOffJointWorldPos,
-                    sizeof(neckPos))) {
+                && ReadJointWorldPosAndScale(g_lastPlayerJoints + neckIndex * kJointStride, neckPos, &neckScale)) {
                 headAboveNeck = pivot[1] - neckPos[1];
                 // Only a neck: a joint a long way from the head is not one.
                 const float d[3] = { pivot[0] - neckPos[0], pivot[1] - neckPos[1], pivot[2] - neckPos[2] };
                 if (Length3(d) < 60.0f || !g_watchdogRestored) {
                     std::memcpy(pivot, neckPos, sizeof(neckPos));
+                    pivotScale = neckScale;
                     eyeAbove = g_vrEyeAboveNeck.load(std::memory_order_relaxed);
                     onNeck = true;
                 }
@@ -9110,7 +9459,7 @@ bool BuildHeadLockedView(void* self, float* out)
         }
     }
 
-    ApplyStandingRigNeckLock(CameraRigHook_GetPlayerController(), pivot, GetTickCount64());
+    ApplyStandingRigNeckLock(CameraRigHook_GetPlayerController(), pivot, GetTickCount64(), false, pivotScale);
 
     // Running lead (2026-09-22, user: "keeping the head with the body at all
     // times, no breakouts"). At a run the view lands in Chris's neck: the head
@@ -10791,13 +11140,12 @@ void AimAnglesWritten(unsigned char* aimStruct)
 
     const unsigned long long tpMs = g_tpHeadAimPitchMs.load(std::memory_order_relaxed);
     const bool scopedSniperNow = g_scopedSniperAiming.load(std::memory_order_relaxed);
-    const bool vehicleTurretNow = g_inVehicleTurret.load(std::memory_order_relaxed);
+    const bool vehicleTurretNow = CameraRigHook_IsThirdPersonVehicleTurret();
     if (!vehicleTurretNow && tpMs && GetTickCount64() - tpMs <= 200 && (!g_enabled || scopedSniperNow)
         && g_vrActive.load(std::memory_order_relaxed) && StereoTest_IsEnabled()) {
         const float v = g_tpHeadAimPitchVal.load(std::memory_order_relaxed);
         TryWrite(aimStruct + 0x4B8, &v, sizeof(v));
     }
-#if RE5VR_DIAGNOSTICS
     if (g_enabled && !scopedSniperNow && !vehicleTurretNow) {
         // Absolute pitch (2026-09-17). The run paired the stored value against the
         // angle it produces: it is linear and inverted, saturating at exactly
@@ -10809,7 +11157,6 @@ void AimAnglesWritten(unsigned char* aimStruct)
         const float value = 0.0f;
         TryWrite(aimStruct + 0x4B8, &value, sizeof(value));
     }
-#endif
 
     // Yaw's number is not an angle at all - see the log run - so it is only
     // watched here, paired with how far the gun's bearing moved in the same
@@ -10823,9 +11170,9 @@ void AimAnglesWritten(unsigned char* aimStruct)
 // to find the end of the build and solves there, ahead of the weapon attach.
 void* g_skeletonTrampoline = nullptr;
 
-void SkeletonJointBuilt(unsigned char* joint)
+float* __cdecl SkeletonJointBuilt(unsigned char* joint, float* srcMat)
 {
-    ArmIk_OnJointBuilt(joint);
+    return ArmIk_OnJointBuilt(joint, srcMat);
 }
 
 // The animation finishing a joint's rotation (2026-09-18). Three nested
@@ -10907,7 +11254,7 @@ __declspec(naked) void HandReaderHook_Stub()
     }
 }
 
-typedef void(__cdecl* CallSkeletonJointBuilt_t)(unsigned char*);
+typedef float*(__cdecl* CallSkeletonJointBuilt_t)(unsigned char*, float*);
 CallSkeletonJointBuilt_t g_callSkeletonJointBuilt = &SkeletonJointBuilt;
 
 __declspec(naked) void SkeletonHook_Stub()
@@ -10915,9 +11262,17 @@ __declspec(naked) void SkeletonHook_Stub()
     __asm {
         pushad
         pushfd
+        mov ebp, esp
+        sub esp, 512
+        and esp, 0FFFFFFF0h
+        fxsave [esp]
+        push eax
         push ecx
         call g_callSkeletonJointBuilt
-        add esp, 4
+        add esp, 8
+        mov [ebp + 32], eax
+        fxrstor [esp]
+        mov esp, ebp
         popfd
         popad
         jmp g_skeletonTrampoline
@@ -11021,7 +11376,7 @@ void HeadWatchdog_Tick()
     static unsigned long long s_awaySinceMs = 0;
     const unsigned long long now = GetTickCount64();
     const bool forceTpVisible = CameraRigHook_IsCurrentPlayerInThirdPersonAction()
-        || g_inVehicleTurret.load(std::memory_order_acquire)
+        || CameraRigHook_IsThirdPersonVehicleTurret()
         || CameraRigHook_IsDeathSequenceActive();
     const bool vr1pLocked = !forceTpVisible && IsVrFirstPersonLocked();
     const bool hookQuiet = (now - g_lastPlayerHeadMs >= kHookQuietMs);
@@ -11062,7 +11417,8 @@ void HeadWatchdog_Tick()
     } else if (vr1pLocked) {
         if ((CameraRigHook_InScriptedCamera() || CameraRigHook_IsCurrentPlayerInPickupAction())
             && !CameraRigHook_IsRoomscaleCapsuleActive()
-            && !CameraRigHook_IsCurrentPlayerAttacked()) {
+            && !CameraRigHook_IsCurrentPlayerAttacked()
+            && !CameraRigHook_IsInVehicleTurret()) {
             // While paused or inspecting a pickup (hook quiet), let Chris's head appear as soon as the player's
             // 6DOF headset view moves away from inside his head, with hysteresis to prevent clipping.
             float shift[3] = {};
@@ -13840,7 +14196,7 @@ struct Site {
 Site g_sites[] = {
     { "the action camera gate at exe+7563AB", 0x7563AB, kForceJump, {}, {}, 0, 0, false, false },
     { "the camera following your partner at exe+7743C8", 0x7743C8, kZeroTheOne, {}, {}, 0, 0, false, false },
-    { "scoped weapons in third person at exe+75AF53", 0x75AF53, kForceJump, {}, {}, 0, 0, false, false },
+    { "scoped weapons in third person at exe+75AF5A", 0x75AF5A, kForceJump, {}, {}, 0, 0, false, false },
 };
 constexpr int kCount = sizeof(g_sites) / sizeof(g_sites[0]);
 
@@ -14052,6 +14408,11 @@ void CameraRigHook_OnPresent()
         return;
     }
     UpdateScopedSniperHeadAim(g_playerController);
+    {
+        const bool wantPipScopeBlock = g_enabled && g_vrActive.load(std::memory_order_relaxed)
+            && XrInput_IsPipSniperScopesEnabled() && !StereoTest_IsInTheatre();
+        actioncam::Set(2, wantPipScopeBlock || g_scopeThirdPersonSetting.load(std::memory_order_relaxed));
+    }
     KeepTheRigCollapsed();
     TraceTheCamera();
     PinCameraToBody();
@@ -14079,27 +14440,100 @@ void CameraRigHook_OnEndScene()
     // and 6DOF upper-body/arm IK pumping even when the gameplay camera hook pauses briefly
     // (e.g., scripted enemy reveals), while leaving Pause Screen inspection free; then tick
     // the head watchdog.
+    unsigned char* rsChar = ReadSUnitPlayerSlot(0);
+    if (g_enabled && g_vrActive.load(std::memory_order_relaxed))
+        UpdateVehicleTurretState(g_playerController, rsChar, -1);
+    const bool inTurretNow = g_inVehicleTurret.load(std::memory_order_acquire);
+    const bool tpTurretNow = CameraRigHook_IsThirdPersonVehicleTurret();
+    if (inTurretNow)
+        g_playerWorldActive.store(false, std::memory_order_release);
     if (g_enabled && g_vrActive.load(std::memory_order_relaxed)
-        && !g_inVehicleTurret.load(std::memory_order_acquire)
+        && !tpTurretNow
         && !StereoTest_IsInPauseScreen()
         && !StereoTest_IsInTheatre() && !FilterPatch_IsCinemaScopeActive() && !FilterPatch_IsMoviePlaying()
         && !CameraRigHook_IsDeathSequenceActive()) {
-        unsigned char* rsChar = ReadSUnitPlayerSlot(0);
         if (rsChar) {
             SuppressFirstPersonIdleRelax(rsChar);
             const unsigned long long nowEnd = GetTickCount64();
             const bool fbtCal = ArmIk_IsFbtCalibrating();
             const bool skelActive = ArmIk_IsPlayerSkeletonActive(60ull);
             const unsigned long long curBuildGen = ArmIk_GetPlayerSkeletonBuildGen();
-            const bool hookQuiet = CameraRigHook_InScriptedCamera();
+            const bool hookQuiet = inTurretNow || CameraRigHook_InScriptedCamera();
             const unsigned long long rsFallbackMs = hookQuiet ? 8ull : 25ull;
             const unsigned long long ikFallbackMs = hookQuiet ? 6ull : 25ull;
             static unsigned long long s_lastPumpedRsGen = 0;
-            if (skelActive && XrInput_GetSettings().roomStep && !fbtCal
+            if (!inTurretNow && skelActive && XrInput_GetSettings().roomStep && !fbtCal
                 && curBuildGen != 0 && curBuildGen != s_lastPumpedRsGen
                 && (nowEnd - g_rsHookTickMs.load(std::memory_order_relaxed) >= rsFallbackMs)) {
                 UpdateRoomscaleCapsule(rsChar);
                 s_lastPumpedRsGen = curBuildGen;
+            }
+            if (inTurretNow && !tpTurretNow) {
+                float row0W[4] = {};
+                if (TryRead(row0W, rsChar + kOffBodyTransform[1], sizeof(row0W))
+                    && (row0W[0] * row0W[0] + row0W[2] * row0W[2]) > 1e-6f) {
+                    const float mountDeg = std::atan2(row0W[0], row0W[2]) * 180.0f / kPi;
+                    g_turretMountYawDeg.store(mountDeg, std::memory_order_relaxed);
+                    g_turretMountYawValid.store(true, std::memory_order_release);
+                }
+                unsigned char* tJoints = nullptr;
+                if (TryRead(&tJoints, rsChar + kOffCharacterJoints, sizeof(tJoints))
+                    && reinterpret_cast<uintptr_t>(tJoints) >= 0x10000) {
+                    static ULONGLONG s_lastTurretFindArmsMs = 0;
+                    const bool needInit = !g_haveLastPlayerIkBody
+                        || g_lastPlayerIkBody.character != rsChar
+                        || g_lastPlayerIkBody.joints != tJoints;
+                    if (needInit && (!s_lastTurretFindArmsMs || nowEnd - s_lastTurretFindArmsMs >= 250ull)) {
+                        s_lastTurretFindArmsMs = nowEnd;
+                        const ArmChains arms = FindArms(tJoints, rsChar);
+                        if (arms.valid && arms.head >= 0 && arms.count > 8) {
+                            AcquireSRWLockExclusive(&g_armIkPumpLock);
+                            ArmIkBody b = {};
+                            b.joints = tJoints;
+                            b.character = rsChar;
+                            b.jointCount = arms.count;
+                            b.head = arms.head;
+                            b.left.shoulder = arms.left.shoulder;
+                            b.left.elbow = arms.left.elbow;
+                            b.left.wrist = arms.left.wrist;
+                            b.left.valid = arms.left.valid;
+                            b.right.shoulder = arms.right.shoulder;
+                            b.right.elbow = arms.right.elbow;
+                            b.right.wrist = arms.right.wrist;
+                            b.right.valid = arms.right.valid;
+                            b.aiming = true;
+                            g_lastPlayerIkBody = b;
+                            g_haveLastPlayerIkBody = true;
+                            ReleaseSRWLockExclusive(&g_armIkPumpLock);
+                            g_lastPlayerHead = tJoints + arms.head * kJointStride;
+                            g_lastPlayerJoints = tJoints;
+                            g_lastPlayerChar = rsChar;
+                            g_lastPlayerJointCount = arms.count;
+                            g_lastPlayerHeadIdx = arms.head;
+                            if (!g_lastPlayerHeadMs)
+                                g_lastPlayerHeadMs = nowEnd;
+                            ApplyPlayerHeadVisibility(rsChar, g_lastPlayerHead, tJoints, arms.count, arms.head, false);
+                            g_watchdogRestored = false;
+                            Log_Printf("VehicleTurret: initialized player IK body directly for char=%p joints=%p",
+                                rsChar, tJoints);
+                        }
+                    }
+                    if (g_haveLastPlayerIkBody && g_lastPlayerIkBody.character == rsChar
+                        && g_lastPlayerIkBody.joints == tJoints && g_lastPlayerIkBody.head >= 0) {
+                        g_lastPlayerHead = tJoints + g_lastPlayerIkBody.head * kJointStride;
+                        g_lastPlayerJoints = tJoints;
+                        g_lastPlayerChar = rsChar;
+                        g_lastPlayerJointCount = g_lastPlayerIkBody.jointCount;
+                        g_lastPlayerHeadIdx = g_lastPlayerIkBody.head;
+                        if (skelActive)
+                            g_lastPlayerHeadMs = nowEnd;
+                        if (!headshadow::IsHiddenFor(rsChar) || g_watchdogRestored) {
+                            ApplyPlayerHeadVisibility(rsChar, g_lastPlayerHead, tJoints,
+                                g_lastPlayerIkBody.jointCount, g_lastPlayerIkBody.head, false);
+                            g_watchdogRestored = false;
+                        }
+                    }
+                }
             }
             if (skelActive && !fbtCal && curBuildGen != 0
                 && curBuildGen != g_lastPumpedBuildGen.load(std::memory_order_relaxed)
@@ -14507,7 +14941,7 @@ void FindTheRotation(unsigned char* camera)
 void PinCameraToBody()
 {
     if (CameraRigHook_IsCurrentPlayerInThirdPersonAction()
-        || g_inVehicleTurret.load(std::memory_order_acquire)
+        || CameraRigHook_IsThirdPersonVehicleTurret()
         || g_scopedSniperAiming.load(std::memory_order_relaxed)) {
         g_killDelta = 0u;
         return;
@@ -14639,7 +15073,8 @@ void PinCameraToBody()
     // raises it, plus the running lead, which comes from the character's own
     // travel rather than from any view.
     float head[3];
-    if (!g_lastPlayerHead || !TryRead(head, g_lastPlayerHead + kOffJointWorldPos, sizeof(head)))
+    float headScale = 1.0f;
+    if (!g_lastPlayerHead || !ReadJointWorldPosAndScale(g_lastPlayerHead, head, &headScale))
         return;
     float eyeAbove = kEyeAbovePivot;
     if (g_vrEyeOnNeck.load(std::memory_order_relaxed) && g_lastPlayerJoints) {
@@ -14650,18 +15085,20 @@ void PinCameraToBody()
             const int headIndex = static_cast<int>(off / kJointStride);
             const int neckIndex = links[1];
             float neck[3];
+            float neckScale = 1.0f;
             if (neckIndex != headIndex && neckIndex < 200
-                && TryRead(neck, g_lastPlayerJoints + neckIndex * kJointStride + kOffJointWorldPos, sizeof(neck))) {
+                && ReadJointWorldPosAndScale(g_lastPlayerJoints + neckIndex * kJointStride, neck, &neckScale)) {
                 const float gap[3] = { head[0] - neck[0], head[1] - neck[1], head[2] - neck[2] };
                 if (Length3(gap) < 60.0f) {
                     std::memcpy(head, neck, sizeof(neck));
+                    headScale = neckScale;
                     eyeAbove = g_vrEyeAboveNeck.load(std::memory_order_relaxed);
                 }
             }
         }
     }
 
-    ApplyStandingRigNeckLock(CameraRigHook_GetPlayerController(), head, GetTickCount64());
+    ApplyStandingRigNeckLock(CameraRigHook_GetPlayerController(), head, GetTickCount64(), false, headScale);
 
     float rsX = 0.0f, rsZ = 0.0f;
     const bool usedRoomscaleXZ = HasLiveRoomscaleWorldXZ(rsX, rsZ);
@@ -15455,7 +15892,8 @@ void CameraRigHook_ApplySettings(const CameraRigSettings& in)
     meleecam::SetOn(refuseMelee);
     actioncam::Set(0, refuseMelee || CameraRigHook_IsGunMeleeFirstPersonActive());
     actioncam::Set(1, s.partnerNoCamera);
-    actioncam::Set(2, s.scopeThirdPerson);
+    g_scopeThirdPersonSetting.store(s.scopeThirdPerson, std::memory_order_release);
+    actioncam::Set(2, s.scopeThirdPerson || (g_enabled && g_vrActive.load(std::memory_order_relaxed) && XrInput_IsPipSniperScopesEnabled() && !StereoTest_IsInTheatre()));
     flag(g_keepCameraOnHead, s.headLock, old.headLock, "keeping the view on your head during action cameras");
     s.headLockReach = Clamp(s.headLockReach, 100.0f, 4000.0f);
     g_headLockMaxDistance.store(s.headLockReach, std::memory_order_relaxed);
@@ -15549,4 +15987,17 @@ bool CameraRigHook_IsScopedSniperAiming()
 bool CameraRigHook_IsInVehicleTurret()
 {
     return g_inVehicleTurret.load(std::memory_order_acquire);
+}
+
+bool CameraRigHook_IsThirdPersonVehicleTurret()
+{
+    return g_inVehicleTurret.load(std::memory_order_acquire) && !XrInput_IsFirstPersonTurretsEnabled();
+}
+
+bool CameraRigHook_GetTurretMountYawDeg(float* outDeg)
+{
+    if (!outDeg || !g_turretMountYawValid.load(std::memory_order_acquire))
+        return false;
+    *outDeg = g_turretMountYawDeg.load(std::memory_order_relaxed);
+    return true;
 }

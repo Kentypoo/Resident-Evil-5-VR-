@@ -59,7 +59,7 @@ void ArmIk_SetBody(const ArmIkBody& body);
 // From the skeleton-build hook, once for every joint the game composes. Solves
 // on the last one of each frame, which is after the arm is built and before
 // the weapon is attached to the hand.
-void ArmIk_OnJointBuilt(unsigned char* joint);
+float* ArmIk_OnJointBuilt(unsigned char* joint, float* srcMat);
 
 // Whether that hook is installed and switched on. When it is not, the solve
 // falls back to the camera hook: the arms still follow, the gun does not.
@@ -219,6 +219,9 @@ float ArmIk_GetRoomscaleWalkAnimRate();
 // to match the player's real standing VR eye height. Subtracted in ApplyStandingRigNeckLock
 // so lifting Chris's body never pushes the VR camera upward or creates a feedback loop.
 float ArmIk_GetCurrentBodyHeightLift();
+// Returns the exact body height lift matching a neck/head joint whose world matrix
+// row-0 length is `neckWorldScale` (eliminates cross-thread/multi-pass buildGen races).
+float ArmIk_GetBodyHeightLiftForScale(float neckWorldScale);
 
 // After the arm is posed each frame: puts the weapon's attach transforms back
 // toward where they sit on the hand between shots, letting only the chosen
@@ -460,6 +463,37 @@ struct ArmIkMirrorPose {
     float toe[2][3] = {};
     float kneeFwd[2][3] = {};
 };
+
+struct ArmIkPipScopePose {
+    bool valid = false;
+    int weaponId = -1;       // 0x05 (S75), 0x1C (SVD), 0x20 (PSG-1)
+    int reticleType = 0;     // 0=S75 duplex/mil-dot, 1=SVD PSO-1, 2=PSG-1 precision
+    float ocularPos[3] = {}; // World-space center of ocular lens disc
+    float ocularRadius = 2.0f; // World-space radius (scaled by bone0Scale)
+    float lensNormal[3] = {};  // Points from ocular lens back toward shooter eye (-boreDir)
+    float lensRight[3] = {};   // Orthonormal right in ocular plane
+    float lensUp[3] = {};      // Orthonormal up in ocular plane
+    float camPos[3] = {};      // Zero-parallax telephoto camera pos (collinear with bullet ray)
+    float camForward[3] = {};  // Exact bullet boreDir from ReadWeaponLaserRay
+    float camNearDist = 30.0f; // Clears rifle barrel/front sight cleanly
+};
+bool ArmIk_GetPipScopePose(ArmIkPipScopePose& out);
+
+struct ArmIkTurretDrawTransform {
+    bool valid = false;
+    void* turretModel = nullptr;
+    int wid = -1;
+    int gunBoneIdx = -1;
+    bool isDesc[64] = {};
+    bool isCollapse[64] = {};
+    float targetGunPos[3] = {};
+    float targetGunR[9] = {};
+};
+bool ArmIk_GetTurretDrawTransform(ArmIkTurretDrawTransform& out);
+
+// Exact world-space whole-body shift currently applied to Chris inside the Jeep turret hole
+// so StereoTest subtracts it for zero-feedback 1:1 6DOF leaning.
+void ArmIk_GetAppliedTurretBodyShift(float outShift[3]);
 
 void ArmIk_SetIkMirrorEnabled(bool enabled);
 bool ArmIk_IsIkMirrorEnabled();

@@ -678,10 +678,69 @@ void EnsureTimingHookInstalled()
     }
 }
 
+// ---- sRender::execute (re5dx9.exe+55DC0): mono scissored PiP sniper scope pass ----
+typedef void(__stdcall* SRenderExecute_t)(void* sRender);
+SRenderExecute_t oSRenderExecute = nullptr;
+bool g_srenderExecHooked = false;
+int g_srenderExecAttempts = 0;
+
+void __stdcall hkSRenderExecute(void* sRender)
+{
+    IDirect3DDevice9* pDev = nullptr;
+    if (sRender && ReadBytesSafe(static_cast<unsigned char*>(sRender) + 0x34, &pDev, sizeof(pDev))
+        && reinterpret_cast<uintptr_t>(pDev) >= 0x10000) {
+        if (StereoTest_BeginPipScopePass(pDev)) {
+            oSRenderExecute(sRender);
+            StereoTest_EndPipScopePass(pDev);
+        }
+    }
+    oSRenderExecute(sRender);
+}
+
+void EnsureSRenderExecuteHookInstalled()
+{
+    if (g_srenderExecHooked || g_srenderExecAttempts >= 60)
+        return;
+    static ULONGLONG s_lastTryMs = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (s_lastTryMs && now - s_lastTryMs < 500)
+        return;
+    s_lastTryMs = now;
+    ++g_srenderExecAttempts;
+
+    const uintptr_t exeBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (!exeBase)
+        return;
+    void* target = reinterpret_cast<void*>(exeBase + 0x55DC0);
+    static const unsigned char kExpected[12] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0xB8, 0x74, 0x11, 0x00, 0x00, 0xE8
+    };
+    unsigned char seen[sizeof(kExpected)] = {};
+    if (!ReadBytesSafe(target, seen, sizeof(seen)))
+        return;
+    if (std::memcmp(seen, kExpected, sizeof(kExpected)) != 0) {
+        if (g_srenderExecAttempts == 1 || g_srenderExecAttempts == 60) {
+            Log_Printf("PipScope: exe+55DC0 bytes %02X %02X %02X %02X - waiting for unpacker (attempt %d)",
+                seen[0], seen[1], seen[2], seen[3], g_srenderExecAttempts);
+        }
+        return;
+    }
+
+    MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&hkSRenderExecute),
+        reinterpret_cast<void**>(&oSRenderExecute));
+    if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+        st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
+    if (st == MH_OK) {
+        g_srenderExecHooked = true;
+        Log_Printf("PipScope: sRender::execute hook at exe+55DC0 enabled (attempt %d)", g_srenderExecAttempts);
+    }
+}
+
 HRESULT WINAPI hkPresent(IDirect3DDevice9* This, const RECT* pSourceRect, const RECT* pDestRect,
     HWND hDestWindowOverride, const RGNDATA* pDirtyRegion)
 {
     EnsureTimingHookInstalled();
+    EnsureSRenderExecuteHookInstalled();
     SyncVrBrightnessFromSRender(This);
 
     // How many frames a second this machine is actually drawing (2026-09-24,
@@ -748,8 +807,8 @@ HRESULT WINAPI hkPresent(IDirect3DDevice9* This, const RECT* pSourceRect, const 
 
 HRESULT WINAPI hkEndScene(IDirect3DDevice9* This)
 {
-    // The menu's / overlay's own scene: none of the per-frame work below belongs to it.
-    if (Menu_IsDrawing() || StereoTest_IsOverlayDrawing())
+    // The menu's / overlay's / PiP scope's own scene: none of the per-frame work below belongs to it.
+    if (Menu_IsDrawing() || StereoTest_IsOverlayDrawing() || StereoTest_IsPipScopePass())
         return oEndScene(This);
     ++g_frameCounter;
 
@@ -915,6 +974,7 @@ void Hooks_OnDeviceCreated(IDirect3DDevice9* pDevice)
     VRBridge_Install();
     CameraRigHook_Install();
     EnsureTimingHookInstalled();
+    EnsureSRenderExecuteHookInstalled();
     FadePatch_Install();
     CullingPatch_Install();
     PartnerCollisionPatch_Install();

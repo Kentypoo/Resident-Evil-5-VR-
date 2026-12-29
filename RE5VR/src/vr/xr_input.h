@@ -209,6 +209,10 @@ struct XrInputSettings {
     // sensors on the controller handle. When enabled (default ON), boosts ring & pinky
     // curl sensitivity on Steam Frame controllers so they curl easily into a full fist.
     bool steamFrameProTubeFingers = true;
+    // True 3D Picture-in-Picture (PiP) sniper scopes (0x05 S75, 0x1C SVD, 0x20 PSG-1).
+    bool pipSniperScopes = true;
+    // Keep mounted/vehicle turrets (0x2D, 0x2E, 0x2F) in 1st-person VR held like a 2-handed MP5/rifle.
+    bool firstPersonTurrets = true;
     // Holsters (2026-09-19). Reach to a place on your body and squeeze the gun
     // hand's grip, and that place is a weapon: over the left shoulder is the
     // knife, the two hips and the right shoulder and the lower back are the
@@ -625,6 +629,9 @@ bool XrInput_ShotgunNeedsPump();
 float XrInput_ShotgunPumpFrac();
 bool XrInput_IsShotgunPumping();
 bool XrInput_IsAimHeld();
+bool XrInput_IsPipSniperScopesEnabled();
+bool XrInput_IsFirstPersonTurretsEnabled();
+float XrInput_GetPipScopeZoom(int wid);
 unsigned long long XrInput_ShotgunPumpAnimStartMs();
 // Monotonic counter incremented only when a magazine is freshly ejected/dropped,
 // so switching back to an already-magless weapon hides the mag without re-dropping it.
