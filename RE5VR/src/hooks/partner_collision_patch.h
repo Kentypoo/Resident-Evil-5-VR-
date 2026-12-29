@@ -10,3 +10,4 @@ bool PartnerCollision_GetDisabled();
 void PartnerCollision_SetDisabled(bool disabled);
 bool PartnerCollisionPatch_IsOffHandGrabbingProp();
 float PartnerCollisionPatch_GetSniperRayDistCm();
+bool PartnerCollision_QueryGroundY(float x, float refY, float z, float* outGroundY);

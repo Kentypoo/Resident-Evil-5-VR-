@@ -622,6 +622,10 @@ HRESULT ExecutePipScopeDraw(IDirect3DDevice9* dev, DrawFn draw)
 {
     if (ShouldSuppressHazeRefractDraw(dev))
         return D3D_OK;
+    if (g_rt0Width > 0 && g_rt0Width == g_rt0Height && g_rt0Width <= 128u) {
+        ++g_pipScopePass1SkipOff;
+        return D3D_OK;
+    }
     if (!RenderTargetIsScreenShaped(dev)) {
         ++g_pipScopePass1SkipOff;
         return draw();
@@ -2326,14 +2330,14 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 float holeDx = rawRelNeckDx;
                 float holeDz = rawRelNeckDz;
                 const float holeDist = std::sqrt(holeDx * holeDx + holeDz * holeDz);
-                constexpr float kMaxJeepHoleCm = 55.0f;
+                constexpr float kMaxJeepHoleCm = 22.0f;
                 if (holeDist > kMaxJeepHoleCm && holeDist > 1e-4f) {
                     const float s = kMaxJeepHoleCm / holeDist;
                     holeDx *= s;
                     holeDz *= s;
                 }
-                const float extraDx = std::clamp(rawRelNeckDx - holeDx, -45.0f, 45.0f);
-                const float extraDz = std::clamp(rawRelNeckDz - holeDz, -45.0f, 45.0f);
+                const float extraDx = std::clamp(rawRelNeckDx - holeDx, -55.0f, 55.0f);
+                const float extraDz = std::clamp(rawRelNeckDz - holeDz, -55.0f, 55.0f);
 
                 float appliedShift[3] = {};
                 ArmIk_GetAppliedTurretBodyShift(appliedShift);
