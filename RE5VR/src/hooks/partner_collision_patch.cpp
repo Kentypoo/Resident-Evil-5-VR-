@@ -232,15 +232,35 @@ static bool IsFinite3(const float v[3])
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
 }
 
-static const char* GetUnitDtiName(void* unit)
+static const unsigned char* ReadUnitDtiPtrSafe(const void* unit)
 {
     if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
         return nullptr;
-    const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
-    if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000 || !IsValidHavokCodePtr(vtbl[4]))
+    __try {
+        const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
+        const uintptr_t vtblAddr = reinterpret_cast<uintptr_t>(vtbl);
+        if (vtblAddr < g_moduleBase + 0x1000u || vtblAddr >= g_moduleBase + 0x1900000u || (vtblAddr & 3u) != 0)
+            return nullptr;
+        const uintptr_t getDtiAddr = vtbl[4];
+        if (!IsValidHavokCodePtr(getDtiAddr))
+            return nullptr;
+        const unsigned char* code = reinterpret_cast<const unsigned char*>(getDtiAddr);
+        if (code[0] != 0xB8u || code[5] != 0xC3u)
+            return nullptr;
+        uintptr_t dtiAddr = 0;
+        std::memcpy(&dtiAddr, code + 1, sizeof(dtiAddr));
+        if (dtiAddr < g_moduleBase + 0xB4A000u || dtiAddr >= g_moduleBase + 0x1900000u)
+            return nullptr;
+        return reinterpret_cast<const unsigned char*>(dtiAddr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
-    const unsigned char* dti = reinterpret_cast<MtObjGetDti_t>(vtbl[4])(unit, nullptr);
-    if (!dti || reinterpret_cast<uintptr_t>(dti) < 0x10000)
+    }
+}
+
+static const char* GetUnitDtiName(void* unit)
+{
+    const unsigned char* dti = ReadUnitDtiPtrSafe(unit);
+    if (!dti)
         return nullptr;
     const char* name = *reinterpret_cast<const char* const*>(dti + 4);
     if (!name || reinterpret_cast<uintptr_t>(name) < 0x10000)
@@ -255,10 +275,7 @@ static bool UnitInheritsFromDtiNamePtr(void* unit, uintptr_t dtiNamePtrRva)
     const void* targetName = *reinterpret_cast<const void* const*>(g_moduleBase + dtiNamePtrRva);
     if (!targetName || reinterpret_cast<uintptr_t>(targetName) < 0x10000)
         return false;
-    const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
-    if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000 || !IsValidHavokCodePtr(vtbl[4]))
-        return false;
-    const unsigned char* dti = reinterpret_cast<MtObjGetDti_t>(vtbl[4])(unit, nullptr);
+    const unsigned char* dti = ReadUnitDtiPtrSafe(unit);
     for (int hop = 0; hop < 16 && dti && reinterpret_cast<uintptr_t>(dti) >= 0x10000; ++hop) {
         if (*reinterpret_cast<const void* const*>(dti + 4) == targetName)
             return true;
@@ -279,10 +296,10 @@ static bool IsUnbrokenUOmBreak(void* unit, UOmBreakHit_t* outBreakFn, const char
     const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
     if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000)
         return false;
-    if (!IsValidHavokCodePtr(vtbl[4]) || vtbl[65] != (g_moduleBase + kOffUOmBreakHit))
+    if (vtbl[65] != (g_moduleBase + kOffUOmBreakHit))
         return false;
 
-    const unsigned char* dti = reinterpret_cast<MtObjGetDti_t>(vtbl[4])(unit, nullptr);
+    const unsigned char* dti = ReadUnitDtiPtrSafe(unit);
     const char* dtiName = nullptr;
     if (dti && reinterpret_cast<uintptr_t>(dti) >= 0x10000)
         dtiName = *reinterpret_cast<const char* const*>(dti + 4);
@@ -328,7 +345,6 @@ static bool IsNonMovableArchitecturalUnit(void* unit)
     return IsDoorOrGateUnit(unit)
         || UnitInheritsFromDtiNamePtr(unit, kOffUOmWindowDtiNamePtr)
         || UnitInheritsFromDtiNamePtr(unit, kOffUOmLockDtiNamePtr)
-        || UnitInheritsFromDtiNamePtr(unit, kOffUOmChainDtiNamePtr)
         || UnitInheritsFromDtiNamePtr(unit, kOffUOmExplosiveDtiNamePtr)
         || UnitInheritsFromDtiNamePtr(unit, kOffUOmFenceDtiNamePtr)
         || UnitInheritsFromDtiNamePtr(unit, kOffUOm0941DtiNamePtr);
@@ -357,6 +373,8 @@ static bool IsPhysicsPropUnit(void* unit)
     if (!unit || reinterpret_cast<uintptr_t>(unit) < 0x10000 || g_moduleBase == 0)
         return false;
     if (IsNonMovableArchitecturalUnit(unit))
+        return false;
+    if (UnitInheritsFromDtiNamePtr(unit, kOffUOmChainDtiNamePtr))
         return false;
     return IsPushableUOmHavok(unit)
         || UnitInheritsFromDtiNamePtr(unit, kOffUOmHavokDtiNamePtr)
@@ -400,11 +418,10 @@ static int DropAttachedSkullGems(void* unit)
             return 0;
         const uintptr_t* vtbl = *reinterpret_cast<const uintptr_t* const*>(unit);
         if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000
-            || !IsValidHavokCodePtr(vtbl[4])
             || vtbl[65] != (g_moduleBase + kOffUOmRollHit))
             return 0;
-        const unsigned char* dti = reinterpret_cast<MtObjGetDti_t>(vtbl[4])(unit, nullptr);
-        if (!dti || reinterpret_cast<uintptr_t>(dti) < 0x10000)
+        const unsigned char* dti = ReadUnitDtiPtrSafe(unit);
+        if (!dti)
             return 0;
         if (*reinterpret_cast<const uint8_t*>(dti + 0x20) != 0x15u) // uOm087e (skulls holding gems)
             return 0;
@@ -1036,7 +1053,11 @@ static int TryPushDynamicBodiesLocked(void* world, void* attacker, const PushPri
     return hitCount;
 }
 
-static bool SpawnGunWorldImpactVfxAndSe(const float hitPos[3], const float hitNormal[3], uint32_t matFlags)
+static constexpr uint32_t kWaterMatMask = 0x000C0000u;
+static constexpr uint32_t kWaterStageRayMask = 0x3FFFFF00u;
+
+static bool SpawnGunWorldImpactVfxAndSe(const float hitPos[3], const float hitNormal[3], uint32_t matFlags,
+    uint32_t effId = 0x38u, uint32_t seId = 0x0Fu)
 {
     __try {
         if (!g_worldImpactReady || g_moduleBase == 0 || !g_spawnStageEff || !g_playMaterialSe || matFlags == 0u)
@@ -1097,7 +1118,7 @@ static bool SpawnGunWorldImpactVfxAndSe(const float hitPos[3], const float hitNo
         // Effect cr0038 (0x38) with spawnParam+0x04 = matFlags matches Capcom's
         // exact knife world-impact filter (re5dx9.exe+79F172): sparks on metal,
         // dust/smoke on stone/dirt, wood chips on wood, etc.
-        const uint32_t effKey[4] = { 0u, 0u, 0u, 0x38u };
+        const uint32_t effKey[4] = { 0u, 0u, 0u, effId };
         alignas(16) unsigned char spawnParam[40] = {};
         *reinterpret_cast<uint32_t*>(spawnParam + 0x00) = 0xFFFFFFFFu;
         *reinterpret_cast<uint32_t*>(spawnParam + 0x04) = matFlags;
@@ -1107,11 +1128,11 @@ static bool SpawnGunWorldImpactVfxAndSe(const float hitPos[3], const float hitNo
         *reinterpret_cast<float*>(spawnParam + 0x20) = 1.0f;
         g_spawnStageEff(sEffMgr, nullptr, effKey, hitMat, spawnParam);
 
-        // seId 0x0F = exact knife world-impact material clunk/clank at hitPos.
+        // seId 0x0F = exact knife world-impact material clunk/clank at hitPos; 9 = water footstep/wading.
         // Slot bit 0 (0x01) is NULL in sMatSe+0x588; fall back to bit 4 (0x10) if no valid bit is set.
-        constexpr uint32_t kValidMatSeBits = 0x0414E3F6u;
+        constexpr uint32_t kValidMatSeBits = 0x041CE3F6u;
         const uint32_t seMatFlags = (matFlags & kValidMatSeBits) ? matFlags : (matFlags | 0x10u);
-        g_playMaterialSe(sMatSe, nullptr, seMatFlags, 0x0Fu, hitPos);
+        g_playMaterialSe(sMatSe, nullptr, seMatFlags, seId, hitPos);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -1119,7 +1140,7 @@ static bool SpawnGunWorldImpactVfxAndSe(const float hitPos[3], const float hitNo
 }
 
 static bool RaycastStageWorld(const float startPos[3], const float endPos[3], float outHitPos[3],
-    float outHitNormal[3], uint32_t* outMatFlags)
+    float outHitNormal[3], uint32_t* outMatFlags, uint32_t rayMask = 0x80005C00u)
 {
     *outMatFlags = 0;
     __try {
@@ -1138,7 +1159,7 @@ static bool RaycastStageWorld(const float startPos[3], const float endPos[3], fl
         };
 
         *reinterpret_cast<uint32_t*>(queryParam + 0x00) = 2u;
-        *reinterpret_cast<uint32_t*>(queryParam + 0x04) = 0x80005C00u; // stage geometry mask (0x80005400 | 0x80005800)
+        *reinterpret_cast<uint32_t*>(queryParam + 0x04) = rayMask; // stage geometry mask (default 0x80005C00, water 0x3FFFFF00)
         *reinterpret_cast<uint32_t*>(queryParam + 0x08) = 0xFFFFFFFFu;
         *reinterpret_cast<uint32_t*>(queryParam + 0x0C) = 0xFFFFFFFFu;
         *reinterpret_cast<uint8_t*>(queryParam + 0x10) = 1u;
@@ -3162,7 +3183,7 @@ static void TryGunWorldImpact(const ArmIkPushGeometry& geom, bool swapHands)
     };
     const float midSpeed = std::sqrt(midV[0] * midV[0] + midV[1] * midV[1] + midV[2] * midV[2]);
     const float peakSpeed = (std::max)(tipSpeed, midSpeed);
-    if (peakSpeed < 135.0f) {
+    if (peakSpeed < 75.0f) {
         s_wasEmbedded = false;
         return;
     }
@@ -3170,6 +3191,7 @@ static void TryGunWorldImpact(const ArmIkPushGeometry& geom, bool swapHands)
     float hitPos[3] = {}, hitNormal[3] = {}, hitVel[3] = {};
     uint32_t matFlags = 0;
     bool hit = false;
+    bool isWaterHit = false;
 
     const float sweepD[3] = {
         geom.gunEnd[0] - prevEnd[0],
@@ -3177,20 +3199,23 @@ static void TryGunWorldImpact(const ArmIkPushGeometry& geom, bool swapHands)
         geom.gunEnd[2] - prevEnd[2]
     };
     const float sweepLen = std::sqrt(sweepD[0] * sweepD[0] + sweepD[1] * sweepD[1] + sweepD[2] * sweepD[2]);
-    if (sweepLen >= 1.0f && sweepLen < 120.0f) {
-        if (RaycastStageWorld(prevEnd, geom.gunEnd, hitPos, hitNormal, &matFlags)) {
-            hit = true;
-            std::memcpy(hitVel, geom.gunEndVel, sizeof(hitVel));
+    const float barrelD[3] = {
+        geom.gunEnd[0] - geom.gunStart[0],
+        geom.gunEnd[1] - geom.gunStart[1],
+        geom.gunEnd[2] - geom.gunStart[2]
+    };
+    const float barrelLenSq = barrelD[0] * barrelD[0] + barrelD[1] * barrelD[1] + barrelD[2] * barrelD[2];
+
+    // Solid stage impacts still require a brisk swing (>= 135 cm/s).
+    if (peakSpeed >= 135.0f) {
+        if (sweepLen >= 1.0f && sweepLen < 120.0f) {
+            if (RaycastStageWorld(prevEnd, geom.gunEnd, hitPos, hitNormal, &matFlags)) {
+                hit = true;
+                std::memcpy(hitVel, geom.gunEndVel, sizeof(hitVel));
+            }
         }
-    }
-    if (!hit) {
-        const float barrelD[3] = {
-            geom.gunEnd[0] - geom.gunStart[0],
-            geom.gunEnd[1] - geom.gunStart[1],
-            geom.gunEnd[2] - geom.gunStart[2]
-        };
-        const float barrelLenSq = barrelD[0] * barrelD[0] + barrelD[1] * barrelD[1] + barrelD[2] * barrelD[2];
-        if (barrelLenSq > 4.0f && RaycastStageWorld(geom.gunStart, geom.gunEnd, hitPos, hitNormal, &matFlags)) {
+        if (!hit && barrelLenSq > 4.0f
+            && RaycastStageWorld(geom.gunStart, geom.gunEnd, hitPos, hitNormal, &matFlags)) {
             hit = true;
             float t = ((hitPos[0] - geom.gunStart[0]) * barrelD[0]
                 + (hitPos[1] - geom.gunStart[1]) * barrelD[1]
@@ -3198,6 +3223,46 @@ static void TryGunWorldImpact(const ArmIkPushGeometry& geom, bool swapHands)
             t = std::clamp(t, 0.0f, 1.0f);
             for (int k = 0; k < 3; ++k)
                 hitVel[k] = geom.gunStartVel[k] + (geom.gunEndVel[k] - geom.gunStartVel[k]) * t;
+        }
+        if (hit && (matFlags & kWaterMatMask) != 0u)
+            isWaterHit = true;
+    }
+
+    // Water-only checks (gun whip / pistol whip across or into shallow/deep water at >= 75 cm/s).
+    if (!hit) {
+        uint32_t wMat = 0;
+        float wPos[3] = {}, wNorm[3] = {};
+        if (sweepLen >= 1.0f && sweepLen < 120.0f
+            && RaycastStageWorld(prevEnd, geom.gunEnd, wPos, wNorm, &wMat, kWaterStageRayMask)
+            && (wMat & kWaterMatMask) != 0u) {
+            hit = true;
+            isWaterHit = true;
+            matFlags = wMat;
+            std::memcpy(hitPos, wPos, sizeof(hitPos));
+            std::memcpy(hitNormal, wNorm, sizeof(hitNormal));
+            std::memcpy(hitVel, geom.gunEndVel, sizeof(hitVel));
+        } else if (barrelLenSq > 4.0f
+            && RaycastStageWorld(geom.gunStart, geom.gunEnd, wPos, wNorm, &wMat, kWaterStageRayMask)
+            && (wMat & kWaterMatMask) != 0u) {
+            hit = true;
+            isWaterHit = true;
+            matFlags = wMat;
+            std::memcpy(hitPos, wPos, sizeof(hitPos));
+            std::memcpy(hitNormal, wNorm, sizeof(hitNormal));
+            std::memcpy(hitVel, geom.gunEndVel, sizeof(hitVel));
+        } else {
+            const float probeTop[3] = { geom.gunEnd[0], geom.gunEnd[1] + 20.0f, geom.gunEnd[2] };
+            const float probeBot[3] = { geom.gunEnd[0], geom.gunEnd[1] - 12.0f, geom.gunEnd[2] };
+            if (RaycastStageWorld(probeTop, probeBot, wPos, wNorm, &wMat, kWaterStageRayMask)
+                && (wMat & kWaterMatMask) != 0u
+                && geom.gunEnd[1] >= wPos[1] - 35.0f && geom.gunEnd[1] <= wPos[1] + 8.0f) {
+                hit = true;
+                isWaterHit = true;
+                matFlags = wMat;
+                std::memcpy(hitPos, wPos, sizeof(hitPos));
+                std::memcpy(hitNormal, wNorm, sizeof(hitNormal));
+                std::memcpy(hitVel, geom.gunEndVel, sizeof(hitVel));
+            }
         }
     }
 
@@ -3208,31 +3273,172 @@ static void TryGunWorldImpact(const ArmIkPushGeometry& geom, bool swapHands)
 
     float playerPos[3] = {};
     const bool havePlayer = CameraRigHook_GetPlayerWorldPos(playerPos);
-    if (hitNormal[1] > 0.60f || (hitNormal[1] > 0.35f && havePlayer && hitPos[1] <= playerPos[1] + 25.0f)) {
+    if (!isWaterHit && (hitNormal[1] > 0.60f || (hitNormal[1] > 0.35f && havePlayer && hitPos[1] <= playerPos[1] + 25.0f))) {
         s_wasEmbedded = false;
         return;
     }
 
-    const float vDotN = hitVel[0] * hitNormal[0] + hitVel[1] * hitNormal[1] + hitVel[2] * hitNormal[2];
-    if (vDotN >= -35.0f && peakSpeed < 165.0f)
-        return;
+    if (!isWaterHit) {
+        const float vDotN = hitVel[0] * hitNormal[0] + hitVel[1] * hitNormal[1] + hitVel[2] * hitNormal[2];
+        if (vDotN >= -35.0f && peakSpeed < 165.0f)
+            return;
+    }
 
     const float distPrev = std::sqrt((hitPos[0] - g_lastGunWorldImpactPos[0]) * (hitPos[0] - g_lastGunWorldImpactPos[0])
         + (hitPos[1] - g_lastGunWorldImpactPos[1]) * (hitPos[1] - g_lastGunWorldImpactPos[1])
         + (hitPos[2] - g_lastGunWorldImpactPos[2]) * (hitPos[2] - g_lastGunWorldImpactPos[2]));
-    if ((now - g_lastGunWorldImpactMs) < 190ull || (s_wasEmbedded && distPrev < 6.0f))
+    const ULONGLONG minCooldown = isWaterHit ? 160ull : 190ull;
+    if ((now - g_lastGunWorldImpactMs) < minCooldown || (!isWaterHit && s_wasEmbedded && distPrev < 6.0f))
         return;
 
-    if (SpawnGunWorldImpactVfxAndSe(hitPos, hitNormal, matFlags)) {
+    if (SpawnGunWorldImpactVfxAndSe(hitPos, hitNormal, matFlags, 0x38u, 0x0Fu)) {
         g_lastGunWorldImpactMs = now;
         std::memcpy(g_lastGunWorldImpactPos, hitPos, sizeof(g_lastGunWorldImpactPos));
-        s_wasEmbedded = true;
+        s_wasEmbedded = !isWaterHit;
         int gunCtrl = swapHands ? (1 - geom.gunHandIdx) : geom.gunHandIdx;
         if (gunCtrl < 0 || gunCtrl > 1)
             gunCtrl = 1;
-        XrInput_Pulse(gunCtrl, 0.55f, 0.045f);
-        Log_Printf("HandPhysics: GUN WORLD HIT wid=0x%02X mat=0x%08X spd=%.2f m/s",
-            weaponId, static_cast<unsigned>(matFlags), peakSpeed * 0.01f);
+        XrInput_Pulse(gunCtrl, isWaterHit ? 0.38f : 0.55f, isWaterHit ? 0.040f : 0.045f);
+        Log_Printf("HandPhysics: GUN %s HIT wid=0x%02X mat=0x%08X spd=%.2f m/s",
+            isWaterHit ? "WATER" : "WORLD", weaponId, static_cast<unsigned>(matFlags), peakSpeed * 0.01f);
+    }
+}
+
+static void TryHandWaterImpact(const ArmIkPushGeometry& geom, bool swapHands, bool charLeftHanded)
+{
+    if (!g_worldImpactReady || CameraRigHook_IsGunMeleeFirstPersonActive())
+        return;
+    static bool s_prevValid[2] = {};
+    static ULONGLONG s_prevMs[2] = {};
+    static float s_prevPos[2][3] = {};
+    static ULONGLONG s_lastSplashMs[2] = {};
+
+    const ULONGLONG now = GetTickCount64();
+    const int gunArmIdx = charLeftHanded ? 0 : 1;
+    void* player = nullptr;
+    void* weapon = nullptr;
+    int weaponId = -1;
+    const bool hasActiveWeapon = ArmIk_GetLocalPlayerAndWeapon(&player, &weapon, &weaponId) && weapon != nullptr;
+
+    for (int arm = 0; arm < 2; ++arm) {
+        if (!geom.handValid[arm] || !IsFinite3(geom.handPos[arm]) || !IsFinite3(geom.handVel[arm])) {
+            s_prevValid[arm] = false;
+            continue;
+        }
+        // When holding a weapon in the gun hand, TryGunWorldImpact handles that arm.
+        if (hasActiveWeapon && arm == gunArmIdx && geom.gunValid) {
+            s_prevValid[arm] = false;
+            continue;
+        }
+        if (!s_prevValid[arm] || (now - s_prevMs[arm]) > 120ull) {
+            s_prevValid[arm] = true;
+            s_prevMs[arm] = now;
+            std::memcpy(s_prevPos[arm], geom.handPos[arm], sizeof(s_prevPos[arm]));
+            continue;
+        }
+        const float prevP[3] = { s_prevPos[arm][0], s_prevPos[arm][1], s_prevPos[arm][2] };
+        const float curP[3] = { geom.handPos[arm][0], geom.handPos[arm][1], geom.handPos[arm][2] };
+        std::memcpy(s_prevPos[arm], curP, sizeof(curP));
+        s_prevMs[arm] = now;
+
+        const float speed = std::sqrt(geom.handVel[arm][0] * geom.handVel[arm][0]
+            + geom.handVel[arm][1] * geom.handVel[arm][1]
+            + geom.handVel[arm][2] * geom.handVel[arm][2]);
+        if (speed < 70.0f || (now - s_lastSplashMs[arm]) < 180ull)
+            continue;
+
+        float hitPos[3] = {}, hitNormal[3] = {};
+        uint32_t matFlags = 0;
+        bool waterHit = false;
+        const float dx = curP[0] - prevP[0];
+        const float dy = curP[1] - prevP[1];
+        const float dz = curP[2] - prevP[2];
+        const float sweepLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (sweepLen >= 1.0f && sweepLen < 120.0f
+            && RaycastStageWorld(prevP, curP, hitPos, hitNormal, &matFlags, kWaterStageRayMask)
+            && (matFlags & kWaterMatMask) != 0u) {
+            waterHit = true;
+        } else {
+            const float probeTop[3] = { curP[0], curP[1] + 20.0f, curP[2] };
+            const float probeBot[3] = { curP[0], curP[1] - 12.0f, curP[2] };
+            if (RaycastStageWorld(probeTop, probeBot, hitPos, hitNormal, &matFlags, kWaterStageRayMask)
+                && (matFlags & kWaterMatMask) != 0u
+                && curP[1] >= hitPos[1] - 32.0f && curP[1] <= hitPos[1] + 8.0f) {
+                waterHit = true;
+            }
+        }
+        if (waterHit && SpawnGunWorldImpactVfxAndSe(hitPos, hitNormal, matFlags, 0x38u, 0x0Fu)) {
+            s_lastSplashMs[arm] = now;
+            const int ctrl = swapHands ? (1 - arm) : arm;
+            XrInput_Pulse(ctrl, 0.32f, 0.035f);
+        }
+    }
+}
+
+static void TryRoomscaleWaterWading(const ArmIkPushGeometry& geom)
+{
+    if (!g_worldImpactReady)
+        return;
+    float rsX = 0.0f, rsZ = 0.0f;
+    float playerPos[3] = {};
+    if (!CameraRigHook_GetRoomscaleWorldXZ(&rsX, &rsZ) || !CameraRigHook_GetPlayerWorldPos(playerPos))
+        return;
+
+    static bool s_haveLast = false;
+    static float s_lastX = 0.0f, s_lastZ = 0.0f;
+    static float s_accumCm = 0.0f;
+    static ULONGLONG s_lastSplashMs = 0;
+    static int s_footToggle = 0;
+
+    if (!s_haveLast) {
+        s_haveLast = true;
+        s_lastX = rsX;
+        s_lastZ = rsZ;
+        return;
+    }
+
+    const float dx = rsX - s_lastX;
+    const float dz = rsZ - s_lastZ;
+    s_lastX = rsX;
+    s_lastZ = rsZ;
+    const float step = std::sqrt(dx * dx + dz * dz);
+    if (!std::isfinite(step) || step > 80.0f) {
+        s_accumCm = 0.0f;
+        return;
+    }
+    s_accumCm += step;
+    if (s_accumCm < 34.0f)
+        return;
+
+    const ULONGLONG now = GetTickCount64();
+    if ((now - s_lastSplashMs) < 240ull)
+        return;
+    const ULONGLONG lastNativeWaterMs = CameraRigHook_GetLastNativeWaterFootstepMs();
+    if (lastNativeWaterMs != 0 && (now - lastNativeWaterMs) < 320ull) {
+        s_accumCm = 0.0f;
+        return;
+    }
+
+    float footX = rsX, footZ = rsZ;
+    const int fi = s_footToggle & 1;
+    if (geom.footValid[fi] && IsFinite3(geom.footStart[fi])) {
+        footX = geom.footStart[fi][0];
+        footZ = geom.footStart[fi][2];
+    }
+    const float probeTop[3] = { footX, playerPos[1] + 95.0f, footZ };
+    const float probeBot[3] = { footX, playerPos[1] - 25.0f, footZ };
+    float hitPos[3] = {}, hitNormal[3] = {};
+    uint32_t matFlags = 0;
+    if (RaycastStageWorld(probeTop, probeBot, hitPos, hitNormal, &matFlags, kWaterStageRayMask)
+        && (matFlags & kWaterMatMask) != 0u
+        && hitPos[1] >= playerPos[1] - 15.0f) {
+        if (SpawnGunWorldImpactVfxAndSe(hitPos, hitNormal, matFlags, 0x34u, 9u)) {
+            s_lastSplashMs = now;
+            s_accumCm = 0.0f;
+            ++s_footToggle;
+        }
+    } else {
+        s_accumCm = 0.0f;
     }
 }
 
@@ -3307,9 +3513,11 @@ void __fastcall hkHavokUpdate(void* sHavok, void* edxUnused)
                     }
                 }
                 TryGunWorldImpact(geom, settings.swapHands);
+                TryHandWaterImpact(geom, settings.swapHands, settings.characterLeftHanded);
             } else {
                 ClearOffHandHeldProp();
             }
+            TryRoomscaleWaterWading(geom);
             if (settings.gunBashEnemies) {
                 TryGunBashEnemies(geom, settings.swapHands);
                 TryFootKickEnemies(geom);
@@ -3745,4 +3953,21 @@ void PartnerCollisionPatch_Install()
             Log_Printf("PartnerCollisionPatch_Install: stage impact prologue mismatch - gun world impact VFX/SE disabled");
         }
     }
+}
+
+bool PartnerCollision_QueryGroundY(float x, float refY, float z, float* outGroundY)
+{
+    if (!outGroundY || !g_worldImpactReady || !std::isfinite(x) || !std::isfinite(refY) || !std::isfinite(z))
+        return false;
+    const float startPos[3] = { x, refY + 55.0f, z };
+    const float endPos[3] = { x, refY - 50.0f, z };
+    float hitPos[3] = {}, hitNormal[3] = {};
+    uint32_t matFlags = 0;
+    if (!RaycastStageWorld(startPos, endPos, hitPos, hitNormal, &matFlags, 0x80005C00u))
+        return false;
+    if (hitNormal[1] > 0.55f && std::fabs(hitPos[1] - refY) <= 50.0f) {
+        *outGroundY = hitPos[1];
+        return true;
+    }
+    return false;
 }

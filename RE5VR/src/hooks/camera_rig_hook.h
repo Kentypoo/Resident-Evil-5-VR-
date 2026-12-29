@@ -350,6 +350,7 @@ bool CameraRigHook_IsScopedSniperAiming();
 bool CameraRigHook_IsInVehicleTurret();
 bool CameraRigHook_IsThirdPersonVehicleTurret();
 bool CameraRigHook_GetTurretMountYawDeg(float* outDeg);
+unsigned long long CameraRigHook_GetLastNativeWaterFootstepMs();
 
 struct CameraRigStatus {
     int player = 0;             // 0 not identified yet, 1 Chris, 2 Sheva, 3 someone else

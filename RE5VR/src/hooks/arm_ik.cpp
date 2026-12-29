@@ -7,6 +7,7 @@
 #include "camera_rig_hook.h"
 #include "filter_patch.h"
 #include "laser_patch.h"
+#include "partner_collision_patch.h"
 #include "pose_guard.h"
 #include "../util/build_config.h"
 #include "../util/log.h"
@@ -835,6 +836,7 @@ float g_currentHipBack = 0.0f;
 float g_currentStandRootLiftUnscaled = 0.0f;
 constexpr float kHalfBodyStandFootBackCm = 11.5f;
 float g_smoothFloorShiftY = 0.0f;
+std::atomic<float> g_smoothFloorShiftYAtomic{ 0.0f };
 float g_prevWrittenRootShiftY = 0.0f;
 float g_rigidPelvisLiftY = 0.0f;
 float g_currentTorsoPitchRad = 0.0f;
@@ -951,11 +953,15 @@ struct TurretBoneTransformState {
     bool valid = false;
     unsigned char* turret = nullptr;
     int gunBoneIdx = -1;
+    int mountBoneIdx = -1;
+    bool hasMountRel = false;
     int wid = -1;
     float origGunPos[3] = {};
     float origGunR[9] = {};
     float moveR[9] = {};
     bool isDesc[kMaxGunJoints] = {};
+    float relGunPos[3] = {};
+    float relGunR[9] = {};
     float targetGunPos[3] = {};
     float targetGunR[9] = {};
     float targetGunLen[3] = { 1.0f, 1.0f, 1.0f };
@@ -991,30 +997,32 @@ bool TryReadTurretObjId(unsigned char* wp, unsigned int* outObjId)
 {
     if (!wp || !outObjId || reinterpret_cast<uintptr_t>(wp) < 0x10000)
         return false;
-    void** vtbl = nullptr;
-    if (!TryRead(&vtbl, wp, sizeof(vtbl)) || reinterpret_cast<uintptr_t>(vtbl) < 0x10000)
-        return false;
-    void* getInfoPtr = nullptr;
-    if (!TryRead(&getInfoPtr, vtbl + 4, sizeof(getInfoPtr)))
-        return false;
     static uintptr_t s_exeBase = 0;
     if (!s_exeBase)
         s_exeBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
-    const uintptr_t fnAddr = reinterpret_cast<uintptr_t>(getInfoPtr);
-    if (!s_exeBase || fnAddr < s_exeBase || fnAddr >= s_exeBase + 0x1000000u)
+    if (!s_exeBase)
         return false;
-    void* info = nullptr;
-    __try {
-        using GetInfoFn = void* (__thiscall*)(void*);
-        GetInfoFn getInfo = reinterpret_cast<GetInfoFn>(getInfoPtr);
-        info = getInfo(wp);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+
+    // Pure read-only MT Framework GetDTI() decoder: never invoke arbitrary vtable slots!
+    // Every RE5 cDTI getter is `B8 <imm32> C3` (mov eax, &s_cDTI; ret).
+    uintptr_t vtbl = 0;
+    if (!TryRead(&vtbl, wp, sizeof(vtbl))
+        || vtbl < s_exeBase + 0x1000u || vtbl >= s_exeBase + 0x1900000u || (vtbl & 3u) != 0)
         return false;
-    }
-    if (!info || reinterpret_cast<uintptr_t>(info) < 0x10000)
+    uintptr_t getInfoPtr = 0;
+    if (!TryRead(&getInfoPtr, reinterpret_cast<void*>(vtbl + 4u * sizeof(uintptr_t)), sizeof(getInfoPtr))
+        || getInfoPtr < s_exeBase + 0x1000u || getInfoPtr >= s_exeBase + 0xB4A000u)
+        return false;
+    unsigned char code[6] = {};
+    if (!TryRead(code, reinterpret_cast<void*>(getInfoPtr), sizeof(code))
+        || code[0] != 0xB8u || code[5] != 0xC3u)
+        return false;
+    uintptr_t dtiAddr = 0;
+    std::memcpy(&dtiAddr, code + 1, sizeof(dtiAddr));
+    if (dtiAddr < s_exeBase + 0xB4A000u || dtiAddr >= s_exeBase + 0x1900000u)
         return false;
     unsigned int rawId = 0;
-    if (!TryRead(&rawId, static_cast<unsigned char*>(info) + 0x20, sizeof(rawId)))
+    if (!TryRead(&rawId, reinterpret_cast<void*>(dtiAddr + 0x20u), sizeof(rawId)))
         return false;
     *outObjId = (rawId >> 8) & 0xFFFFu;
     return true;
@@ -1456,6 +1464,7 @@ struct FbtCalibration {
 };
 FbtCalibration g_fbtCal = {};
 float g_fbtLivePelvisPos[3] = {};
+float g_fbtLivePelvisFloorY = 0.0f;
 float g_fbtLiveRawPelvisY = 0.0f;
 float g_fbtLivePelvisRot[9] = { 1,0,0, 0,1,0, 0,0,1 };
 ULONGLONG g_fbtLivePelvisMs = 0;
@@ -3240,7 +3249,7 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
         float tt = (frac - kClavSwingOnset) / (1.0f - kClavSwingOnset);
         tt = tt < 0.0f ? 0.0f : (tt > 1.35f ? 1.35f : tt);
         const float shDial = (XrInput_GetSettings().armIkShoulder > 0.05f) ? XrInput_GetSettings().armIkShoulder : 0.35f;
-        const float clavShare = (std::min)(0.26f, shDial * tt * 0.90f);
+        const float clavShare = (std::min)(0.32f, shDial * tt * 1.05f);
         if (hand >= 0 && hand < 2) {
             g_lastReachFrac[hand] = frac;
             g_lastClavShare[hand] = clavShare;
@@ -3272,13 +3281,13 @@ bool SolveArm(unsigned char* joints, const unsigned char* parents, int count, co
                     else
                         delta *= horizReachW;
                 } else if (i == 1) {
-                    delta *= 0.55f;
-                    share = (std::max)(clavShare, 0.26f * handAbove);
+                    delta *= 0.65f;
+                    share = (std::max)(clavShare, 0.32f * handAbove);
                 }
                 clavDir[i] = baseClavDir[i] + delta * share;
             }
             if (Normalise3(clavDir)) {
-                const float maxClavDeg = 8.0f + 2.5f * handAbove;
+                const float maxClavDeg = 10.0f + 4.0f * handAbove;
                 const float kMaxClavSwingRad = maxClavDeg * (3.1415926535f / 180.0f);
                 const float kMinClavCos = std::cos(kMaxClavSwingRad);
                 const float dRest = Dot3(clavDir, restDir);
@@ -6012,6 +6021,7 @@ void SolveLowerBody(const ArmIkBody& body, const unsigned char* parents, int cou
                 }
             }
             std::memcpy(g_fbtLivePelvisPos, pelvisWorldPos, sizeof(g_fbtLivePelvisPos));
+            g_fbtLivePelvisFloorY = charPos[1];
             std::memcpy(g_fbtLivePelvisRot, wantPelvis, sizeof(g_fbtLivePelvisRot));
             g_fbtLivePelvisMs = GetTickCount64();
             wroteCalWaist = true;
@@ -9207,10 +9217,19 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                 if (!remote && hand >= 0 && hand < 2 && upm > 1.0f) {
                     const float shScale = (g_halfBodyScaleReady && !g_fbtActive.load(std::memory_order_relaxed)
                         && !g_fbtCalibrating.load(std::memory_order_relaxed)) ? g_halfBodyHeightScale : 1.0f;
+                    float fwdRef[3] = { forward[0], forward[1], forward[2] };
+                    if (CameraRigHook_IsInVehicleTurret() && XrInput_IsFirstPersonTurretsEnabled()) {
+                        float liveHmdF[3] = {};
+                        if (StereoTest_GetLiveHmdWorldForward(liveHmdF)) {
+                            liveHmdF[1] = 0.0f;
+                            if (Normalise3(liveHmdF))
+                                std::memcpy(fwdRef, liveHmdF, sizeof(fwdRef));
+                        }
+                    }
                     const float unglidedSh[3] = {
-                        poleShoulder[0] - forward[0] * (g_clavGlideCm[hand][1] * shScale),
+                        poleShoulder[0] - fwdRef[0] * (g_clavGlideCm[hand][1] * shScale),
                         poleShoulder[1] - g_clavGlideCm[hand][0] * shScale,
-                        poleShoulder[2] - forward[2] * (g_clavGlideCm[hand][1] * shScale)
+                        poleShoulder[2] - fwdRef[2] * (g_clavGlideCm[hand][1] * shScale)
                     };
                     const float shRel[3] = {
                         target[0] - unglidedSh[0],
@@ -9218,10 +9237,10 @@ void RunSolve(const ArmIkBody& body, const IkSyncHands* remote = nullptr)
                         target[2] - unglidedSh[2]
                     };
                     handAboveShM = shRel[1] / upm;
-                    handFwdShM = Dot3(shRel, forward) / upm;
+                    handFwdShM = Dot3(shRel, fwdRef) / upm;
                     handLocalY = -0.24f + handAboveShM;
-                    const float targetUp = std::clamp((handAboveShM - 0.16f) * 5.0f, 0.0f, 2.0f);
-                    const float targetFwd = std::clamp((handFwdShM - 0.34f) * 8.0f, 0.0f, 1.9f);
+                    const float targetUp = std::clamp((handAboveShM - 0.14f) * 11.5f, 0.0f, 5.8f);
+                    const float targetFwd = std::clamp((handFwdShM - 0.30f) * 15.0f, 0.0f, 5.7f);
                     g_clavGlideCm[hand][0] += (targetUp - g_clavGlideCm[hand][0]) * 0.25f;
                     g_clavGlideCm[hand][1] += (targetFwd - g_clavGlideCm[hand][1]) * 0.25f;
                     if (targetUp == 0.0f && g_clavGlideCm[hand][0] < 0.05f)
@@ -14277,7 +14296,8 @@ void PublishVrHandAttachState()
     const bool tpAction = g_playerTpAction.load(std::memory_order_relaxed);
     const bool scripted = IsTrueCutsceneYield()
         || CameraRigHook_IsDeathSequenceActive();
-    if (!settings.armIk || attacked || tpAction || scripted || !g_haveBody || !g_body.joints
+    const bool inFpTurret = CameraRigHook_IsInVehicleTurret() && settings.firstPersonTurrets;
+    if (!settings.armIk || (attacked && !inFpTurret) || tpAction || scripted || !g_haveBody || !g_body.joints
         || !g_body.character || !g_body.left.valid || !g_body.right.valid || g_body.jointCount < 8) {
         ClearVrHandAttachState();
         return;
@@ -14971,7 +14991,7 @@ float* __fastcall GetJointMatrixByRemap_Hook(void* thisPtr, void* edxUnused, int
             TurretBoneTransformState tx = {};
             const ULONGLONG nowT = GetTickCount64();
             AcquireSRWLockShared(&g_turretBoneLock);
-            if (g_turretBoneXform.valid && g_turretBoneXform.turret == thisPtr && (nowT - g_turretBoneXform.ms) <= 150ull)
+            if (g_turretBoneXform.valid && g_turretBoneXform.turret == thisPtr && (nowT - g_turretBoneXform.ms) <= 500ull)
                 tx = g_turretBoneXform;
             ReleaseSRWLockShared(&g_turretBoneLock);
             if (tx.valid) {
@@ -16701,7 +16721,7 @@ void __cdecl SpawnBullet_Hook(void* wp, void* bullet, void* param, int arg3, int
     TurretBoneTransformState tx = {};
     const ULONGLONG nowT = GetTickCount64();
     AcquireSRWLockShared(&g_turretBoneLock);
-    if (g_turretBoneXform.valid && g_turretBoneXform.turret == wp && (nowT - g_turretBoneXform.ms) <= 250ull)
+    if (g_turretBoneXform.valid && g_turretBoneXform.turret == wp && (nowT - g_turretBoneXform.ms) <= 500ull)
         tx = g_turretBoneXform;
     ReleaseSRWLockShared(&g_turretBoneLock);
     if (!tx.valid) {
@@ -17529,7 +17549,8 @@ void SteadyGunNow()
     const bool scripted = IsTrueCutsceneYield()
         || CameraRigHook_IsDeathSequenceActive();
 
-    if (!settings.armIk || attacked || tpAction || scripted || !g_haveBody || !g_body.joints
+    const bool inFpTurret = CameraRigHook_IsInVehicleTurret() && settings.firstPersonTurrets;
+    if (!settings.armIk || (attacked && !inFpTurret) || tpAction || scripted || !g_haveBody || !g_body.joints
         || !g_body.character || !g_body.left.valid || !g_body.right.valid) {
         ClearVrHandAttachState();
         AcquireSRWLockExclusive(&g_pipScopeLock);
@@ -18603,6 +18624,33 @@ void SteadyGunNow()
                                         newTx.turret = turret;
                                         newTx.gunBoneIdx = gunBoneIdx;
                                         newTx.wid = turretWid;
+                                        newTx.mountBoneIdx = -1;
+                                        newTx.hasMountRel = false;
+                                        int mountIdx = -1;
+                                        if (gunBoneIdx >= 0 && static_cast<unsigned int>(gunBoneIdx) < tCount
+                                            && parentIds[gunBoneIdx] < tCount && !isDesc[parentIds[gunBoneIdx]]) {
+                                            mountIdx = static_cast<int>(parentIds[gunBoneIdx]);
+                                        } else if (gunBoneIdx > 0 && !isDesc[0]) {
+                                            mountIdx = 0;
+                                        }
+                                        if (mountIdx >= 0) {
+                                            float curMountM[16] = {}, curMountR[9] = {}, curMountLen[3] = {};
+                                            if (TryRead(curMountM, tJoints + mountIdx * kJointStride + kOffJointWorldMatrix, sizeof(curMountM))
+                                                && ExtractBasisAndLen(curMountM, curMountR, curMountLen)) {
+                                                const float dMount[3] = {
+                                                    targetGunPos[0] - curMountM[12],
+                                                    targetGunPos[1] - curMountM[13],
+                                                    targetGunPos[2] - curMountM[14]
+                                                };
+                                                for (int r = 0; r < 3; ++r)
+                                                    newTx.relGunPos[r] = Dot3(dMount, curMountR + r * 3);
+                                                float curMountRT[9] = {};
+                                                Transpose3(curMountR, curMountRT);
+                                                Mul3(targetGunR, curMountRT, newTx.relGunR);
+                                                newTx.mountBoneIdx = mountIdx;
+                                                newTx.hasMountRel = true;
+                                            }
+                                        }
                                         std::memcpy(newTx.origGunPos, curGunPos, sizeof(curGunPos));
                                         std::memcpy(newTx.origGunR, curGunR, sizeof(curGunR));
                                         std::memcpy(newTx.moveR, move, sizeof(move));
@@ -20353,14 +20401,15 @@ void ArmIk_UntwistTorso()
     float lookDownPitchRad = 0.0f;
     float lookDownBackCm = 0.0f;
     float lookUpBackCm = 0.0f;
+    float lookDownT = 0.0f;
     if (applyVrShoulderAlign) {
         XRBridgeEyeView lvLook = {}, rvLook = {};
         if (VRBridge_GetEyeViews(lvLook, rvLook)) {
             const float fwdYLook = (lvLook.rotationDelta[7] + rvLook.rotationDelta[7]) * 0.5f;
-            const float lookDownRaw = std::clamp((-fwdYLook - 0.35f) / 0.55f, 0.0f, 1.0f);
-            const float lookDownT = lookDownRaw * lookDownRaw * (3.0f - 2.0f * lookDownRaw);
+            const float lookDownRaw = std::clamp((-fwdYLook - 0.25f) / 0.65f, 0.0f, 1.0f);
+            lookDownT = lookDownRaw * lookDownRaw * (3.0f - 2.0f * lookDownRaw);
             lookDownPitchRad = 0.0f;
-            lookDownBackCm = lookDownT * 1.5f;
+            lookDownBackCm = lookDownT * 9.5f;
 
             // Also pull back smoothly when looking UP so the chest stays anchored under the
             // neck pivot instead of sliding forward relative to the backward-tilting eyes.
@@ -20370,9 +20419,16 @@ void ArmIk_UntwistTorso()
         }
     }
 
-    // Dedicated 1st-person vehicle turret whole-body movement inside the Jeep hole & 360 deg upright chest IK.
+    // Dedicated 1st-person vehicle turret whole-body movement inside the Jeep hole & 360 deg leaning chest IK.
+    const bool inFpTurret = CameraRigHook_IsInVehicleTurret() && settings.firstPersonTurrets;
+    float chestWantBasis[9] = {
+        charBasis[0], charBasis[1], charBasis[2],
+        charBasis[3], charBasis[4], charBasis[5],
+        charBasis[6], charBasis[7], charBasis[8]
+    };
+    float turretHmdFwd[3] = { charForward[0], 0.0f, charForward[2] };
+    bool fbtCleanReset = false;
     {
-        const bool inFpTurret = CameraRigHook_IsInVehicleTurret() && settings.firstPersonTurrets;
         if (!inFpTurret) {
             g_turretBodyShiftActive.store(false, std::memory_order_release);
             g_turretBodyShiftX.store(0.0f, std::memory_order_relaxed);
@@ -20387,11 +20443,14 @@ void ArmIk_UntwistTorso()
             ReleaseJointPos(g_body.joints, 0);
 
             float desiredShift[3] = {};
-            StereoTest_GetTurretBodyShiftWorld(desiredShift, nullptr);
+            float extraLean[3] = {};
+            StereoTest_GetTurretBodyShiftWorld(desiredShift, extraLean);
             if (!std::isfinite(desiredShift[0])) desiredShift[0] = 0.0f;
             if (!std::isfinite(desiredShift[2])) desiredShift[2] = 0.0f;
+            if (!std::isfinite(extraLean[0])) extraLean[0] = 0.0f;
+            if (!std::isfinite(extraLean[2])) extraLean[2] = 0.0f;
             const float xzLen = std::sqrt(desiredShift[0] * desiredShift[0] + desiredShift[2] * desiredShift[2]);
-            constexpr float kMaxHoleRadiusCm = 55.0f;
+            constexpr float kMaxHoleRadiusCm = 22.0f;
             if (xzLen > kMaxHoleRadiusCm && xzLen > 1e-4f) {
                 const float sc = kMaxHoleRadiusCm / xzLen;
                 desiredShift[0] *= sc;
@@ -20414,7 +20473,7 @@ void ArmIk_UntwistTorso()
                     g_turretRootShiftHits.exchange(0, std::memory_order_relaxed));
             }
 
-            // Orient waist & chest upright and smoothly facing the live headset direction around the 360° Jeep ring.
+            // Orient waist & chest facing live HMD direction with tilted upper-body lean around the Jeep ring.
             float hmdFwd[3] = { charForward[0], 0.0f, charForward[2] };
             float liveHmd[3] = {};
             if (StereoTest_GetLiveHmdWorldForward(liveHmd)) {
@@ -20424,18 +20483,67 @@ void ArmIk_UntwistTorso()
                     hmdFwd[2] = liveHmd[2];
                 }
             }
-            const float turretChestBasis[9] = {
-                hmdFwd[2], 0.0f, -hmdFwd[0],
-                0.0f,      1.0f,  0.0f,
-                hmdFwd[0], 0.0f,  hmdFwd[2]
+            turretHmdFwd[0] = hmdFwd[0];
+            turretHmdFwd[1] = 0.0f;
+            turretHmdFwd[2] = hmdFwd[2];
+
+            const float leanScale = 1.0f - 0.5f * lookDownT;
+            const float leanX = (extraLean[0] + desiredShift[0] * 0.45f) * leanScale;
+            const float leanZ = (extraLean[2] + desiredShift[2] * 0.45f) * leanScale;
+            const float leanLen = std::sqrt(leanX * leanX + leanZ * leanZ);
+            float chestUp[3] = { 0.0f, 1.0f, 0.0f };
+            if (leanLen > 0.5f) {
+                constexpr float kMaxLeanRad = 32.0f * 3.1415926535f / 180.0f;
+                const float leanAngle = (std::min)(std::atan2(leanLen, 58.0f), kMaxLeanRad);
+                const float sA = std::sin(leanAngle);
+                const float cA = std::cos(leanAngle);
+                chestUp[0] = (leanX / leanLen) * sA;
+                chestUp[1] = cA;
+                chestUp[2] = (leanZ / leanLen) * sA;
+            }
+            const float fwdDotUp = Dot3(hmdFwd, chestUp);
+            float chestFwd[3] = {
+                hmdFwd[0] - chestUp[0] * fwdDotUp,
+                hmdFwd[1] - chestUp[1] * fwdDotUp,
+                hmdFwd[2] - chestUp[2] * fwdDotUp
             };
+            if (!Normalise3(chestFwd)) {
+                const float cfDotUp = Dot3(charForward, chestUp);
+                chestFwd[0] = charForward[0] - chestUp[0] * cfDotUp;
+                chestFwd[1] = charForward[1] - chestUp[1] * cfDotUp;
+                chestFwd[2] = charForward[2] - chestUp[2] * cfDotUp;
+                if (!Normalise3(chestFwd)) {
+                    chestFwd[0] = 0.0f; chestFwd[1] = 0.0f; chestFwd[2] = 1.0f;
+                }
+            }
+            float chestRight[3] = {
+                chestUp[1] * chestFwd[2] - chestUp[2] * chestFwd[1],
+                chestUp[2] * chestFwd[0] - chestUp[0] * chestFwd[2],
+                chestUp[0] * chestFwd[1] - chestUp[1] * chestFwd[0]
+            };
+            if (!Normalise3(chestRight)) {
+                chestRight[0] = hmdFwd[2]; chestRight[1] = 0.0f; chestRight[2] = -hmdFwd[0];
+            }
+            const float turretChestBasis[9] = {
+                chestRight[0], chestRight[1], chestRight[2],
+                chestUp[0],    chestUp[1],    chestUp[2],
+                chestFwd[0],   chestFwd[1],   chestFwd[2]
+            };
+            std::memcpy(chestWantBasis, turretChestBasis, sizeof(chestWantBasis));
+
+            float j0Rot[9] = {};
+            if (!WorldRot(g_body.joints, 0, j0Rot))
+                std::memcpy(j0Rot, charBasis, sizeof(j0Rot));
+
+            float waistTargetBasis[9] = {};
+            BlendBasis3(j0Rot, turretChestBasis, 0.35f, waistTargetBasis);
             float waistPos[3] = {}, curWaistRot[9] = {};
             if (count > 2 && JointWorldPos(g_body.joints, 1, waistPos) && WorldRot(g_body.joints, 1, curWaistRot)) {
                 static int s_turretWaistSub[kMaxJoints];
                 const int nWaistSub = Subtree(s_parent, count, 1, s_turretWaistSub);
                 float curWaistT[9] = {}, Mw[9] = {};
                 Transpose3(curWaistRot, curWaistT);
-                Mul3(curWaistT, turretChestBasis, Mw);
+                Mul3(curWaistT, waistTargetBasis, Mw);
                 for (int i = 0; i < nWaistSub; ++i)
                     LeanOneJoint(g_body.joints + s_turretWaistSub[i] * kJointStride, Mw, waistPos);
                 if (settings.armIkWriteLocal) {
@@ -20444,11 +20552,7 @@ void ArmIk_UntwistTorso()
                     unsigned char* const prevSolvingJoints = g_solvingJoints;
                     g_solvingBody = kPlayerBody;
                     g_solvingJoints = g_body.joints;
-                    float j0Rot[9] = {};
-                    if (WorldRot(g_body.joints, 0, j0Rot))
-                        WriteLocalRotation(g_body.joints, 1, turretChestBasis, j0Rot);
-                    else
-                        WriteLocalRotation(g_body.joints, 1, turretChestBasis, charBasis);
+                    WriteLocalRotation(g_body.joints, 1, waistTargetBasis, j0Rot);
                     g_solvingBody = prevSolvingBody;
                     g_solvingJoints = prevSolvingJoints;
                 }
@@ -20466,20 +20570,33 @@ void ArmIk_UntwistTorso()
                     g_solvingBody = kPlayerBody;
                     g_solvingJoints = g_body.joints;
                 }
+                float prevParentRot[9] = {};
+                std::memcpy(prevParentRot, waistTargetBasis, sizeof(prevParentRot));
                 for (int si = 0; si < turretSpineLen; ++si) {
                     const int spIdx = turretSpine[si];
+                    const float frac = 0.35f + 0.65f * (static_cast<float>(si + 1) / static_cast<float>(turretSpineLen));
+                    float spTargetBasis[9] = {};
+                    BlendBasis3(j0Rot, turretChestBasis, frac, spTargetBasis);
                     float spPos[3] = {}, curSpRot[9] = {};
                     if (JointWorldPos(g_body.joints, spIdx, spPos) && WorldRot(g_body.joints, spIdx, curSpRot)) {
                         static int s_turretSpSub[kMaxJoints];
                         const int nSpSub = Subtree(s_parent, count, spIdx, s_turretSpSub);
                         float curSpT[9] = {}, Ms[9] = {};
                         Transpose3(curSpRot, curSpT);
-                        Mul3(curSpT, turretChestBasis, Ms);
+                        Mul3(curSpT, spTargetBasis, Ms);
                         for (int i = 0; i < nSpSub; ++i)
                             LeanOneJoint(g_body.joints + s_turretSpSub[i] * kJointStride, Ms, spPos);
-                        if (settings.armIkWriteLocal)
-                            WriteLocalRotation(g_body.joints, spIdx, turretChestBasis, turretChestBasis);
+                        if (settings.armIkWriteLocal) {
+                            WriteLocalRotation(g_body.joints, spIdx, spTargetBasis, prevParentRot);
+                            float spBind[3] = {};
+                            if (TryRead(spBind, g_body.joints + spIdx * kJointStride + kOffJointBindOffset, sizeof(spBind))
+                                && std::isfinite(spBind[0]) && std::isfinite(spBind[1]) && std::isfinite(spBind[2])
+                                && Length3(spBind) < 50.0f) {
+                                WriteLocalPos(g_body.joints, spIdx, spBind);
+                            }
+                        }
                     }
+                    std::memcpy(prevParentRot, spTargetBasis, sizeof(prevParentRot));
                 }
                 if (settings.armIkWriteLocal) {
                     g_solvingBody = prevSolvingBody;
@@ -20487,19 +20604,21 @@ void ArmIk_UntwistTorso()
                 }
             }
             g_currentDuckDrop.store(0.0f, std::memory_order_relaxed);
-            return;
         }
     }
 
+    if (!inFpTurret) {
     const float chestPitchRad = torsoPitchRad - lookDownPitchRad;
     const float cp = std::cos(chestPitchRad), sp = std::sin(chestPitchRad);
-    float chestWantBasis[9] = {
-        charBasis[0], charBasis[1], charBasis[2],
-        charBasis[3] * cp + charBasis[6] * sp, charBasis[4] * cp + charBasis[7] * sp, charBasis[5] * cp + charBasis[8] * sp,
-        charBasis[6] * cp - charBasis[3] * sp, charBasis[7] * cp - charBasis[4] * sp, charBasis[8] * cp - charBasis[5] * sp
-    };
+    chestWantBasis[0] = charBasis[0]; chestWantBasis[1] = charBasis[1]; chestWantBasis[2] = charBasis[2];
+    chestWantBasis[3] = charBasis[3] * cp + charBasis[6] * sp;
+    chestWantBasis[4] = charBasis[4] * cp + charBasis[7] * sp;
+    chestWantBasis[5] = charBasis[5] * cp + charBasis[8] * sp;
+    chestWantBasis[6] = charBasis[6] * cp - charBasis[3] * sp;
+    chestWantBasis[7] = charBasis[7] * cp - charBasis[4] * sp;
+    chestWantBasis[8] = charBasis[8] * cp - charBasis[5] * sp;
 
-    const bool fbtCleanReset = !fbtMode && !fbtCalib
+    fbtCleanReset = !fbtMode && !fbtCalib
         && g_fbtCleanupPending.exchange(false, std::memory_order_acquire);
     if (fbtCleanReset) {
         RestoreWrittenLocalPosToBind(g_body.joints, count);
@@ -21079,7 +21198,7 @@ void ArmIk_UntwistTorso()
         static bool s_haveSmoothFloorY = false;
         static unsigned char* s_lastFloorChar = nullptr;
         static unsigned char* s_lastFloorJoints = nullptr;
-        if (g_body.character != s_lastFloorChar || g_body.joints != s_lastFloorJoints || !s_haveSmoothFloorY
+        if (fbtMode || fbtCalib || g_body.character != s_lastFloorChar || g_body.joints != s_lastFloorJoints || !s_haveSmoothFloorY
             || std::fabs(charPos[1] - s_smoothFloorY) > 25.0f) {
             s_lastFloorChar = g_body.character;
             s_lastFloorJoints = g_body.joints;
@@ -21098,8 +21217,9 @@ void ArmIk_UntwistTorso()
                 s_smoothFloorY += dyFloor * floorAlpha;
             }
         }
-        const float floorShiftY = std::clamp(s_smoothFloorY - charPos[1], -15.0f, 15.0f);
+        const float floorShiftY = (fbtMode || fbtCalib) ? 0.0f : std::clamp(s_smoothFloorY - charPos[1], -15.0f, 15.0f);
         g_smoothFloorShiftY = floorShiftY;
+        g_smoothFloorShiftYAtomic.store(floorShiftY, std::memory_order_relaxed);
 
         // In FBT mode or during FBT T-pose calibration, keep 100% locked upright/tracked pose with zero 1P animation bleed.
         // Only lock Joint 1 (waist) for FBT, FBT calibration, 1P pickups, ducking, or stationary
@@ -21283,6 +21403,15 @@ void ArmIk_UntwistTorso()
             g_clampedCharWorldXZ[0] = charPos[0];
             g_clampedCharWorldXZ[1] = charPos[2];
             g_haveClampedCharWorldXZ = true;
+            if (fbtMode && !fbtCalib) {
+                float fbtGroundY = 0.0f;
+                if (PartnerCollision_QueryGroundY(charPos[0], charPos[1], charPos[2], &fbtGroundY)
+                    && std::fabs(fbtGroundY - charPos[1]) <= 45.0f) {
+                    s_smoothFloorY = fbtGroundY;
+                    g_smoothFloorShiftY = std::clamp(fbtGroundY - charPos[1], -45.0f, 45.0f);
+                    g_smoothFloorShiftYAtomic.store(g_smoothFloorShiftY, std::memory_order_relaxed);
+                }
+            }
             g_roomscaleDetached = stickCoastGrace ? false
                 : (g_roomscaleDetached ? (rawDetachLen > 6.0f) : (rawDetachLen > 12.0f));
         } else {
@@ -21676,6 +21805,7 @@ void ArmIk_UntwistTorso()
                 std::memcpy(waistBasis, chestWantBasis, sizeof(waistBasis));
                 if (useFbtPelvis) {
                     std::memcpy(lockedWaistPos, g_fbtLivePelvisPos, sizeof(lockedWaistPos));
+                    lockedWaistPos[1] += (torsoCharPos[1] - g_fbtLivePelvisFloorY);
                     std::memcpy(waistBasis, g_fbtLivePelvisRot, sizeof(waistBasis));
                 } else {
                     for (int k = 0; k < 3; ++k) {
@@ -22160,6 +22290,7 @@ void ArmIk_UntwistTorso()
         g_solvingBody = prevSolvingBody;
         g_solvingJoints = prevSolvingJoints;
     }
+    } // end if (!inFpTurret)
 
     // Lock clavicles to standing rest orientation relative to chestWantBasis
     // so weapon aim/grip animations cannot blade or lift Chris's shoulders:
@@ -22170,13 +22301,16 @@ void ArmIk_UntwistTorso()
 
     static float s_standClavRel[2][9] = {};
     static bool s_haveStandClav = false;
+    static bool s_wasInFpTurret = false;
     static unsigned char* s_lastClavChar = nullptr;
     static unsigned char* s_lastClavJoints = nullptr;
-    if (fbtCleanReset || g_body.character != s_lastClavChar || g_body.joints != s_lastClavJoints) {
+    if (fbtCleanReset || g_body.character != s_lastClavChar || g_body.joints != s_lastClavJoints
+        || (s_wasInFpTurret && !inFpTurret)) {
         s_lastClavChar = g_body.character;
         s_lastClavJoints = g_body.joints;
         s_haveStandClav = false;
     }
+    s_wasInFpTurret = inFpTurret;
 
     float chestWantBasisT[9];
     Transpose3(chestWantBasis, chestWantBasisT);
@@ -22184,7 +22318,14 @@ void ArmIk_UntwistTorso()
     if (leftClav >= 0 && rightClav >= 0) {
         float lClavW[9], rClavW[9];
         if (WorldRot(g_body.joints, leftClav, lClavW) && WorldRot(g_body.joints, rightClav, rClavW)) {
-            if (!s_haveStandClav && !inAim && duckDrop < 1.0f) {
+            if (!s_haveStandClav && inFpTurret) {
+                // Cold start directly in vehicle turret: initialize neutral symmetric identity clavicle rest
+                // so shoulders are never twisted by the turret grip animation.
+                static constexpr float kIdent[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+                std::memcpy(s_standClavRel[0], kIdent, sizeof(kIdent));
+                std::memcpy(s_standClavRel[1], kIdent, sizeof(kIdent));
+                s_haveStandClav = true;
+            } else if (!s_haveStandClav && !inAim && duckDrop < 1.0f) {
                 Mul3(lClavW, chestWantBasisT, s_standClavRel[0]);
                 Mul3(rClavW, chestWantBasisT, s_standClavRel[1]);
                 s_haveStandClav = true;
@@ -22226,10 +22367,11 @@ void ArmIk_UntwistTorso()
                         const float glideUp = g_clavGlideCm[h][0];
                         const float glideFwd = g_clavGlideCm[h][1];
                         const bool hasGlide = (glideUp > 0.05f || glideFwd > 0.05f);
+                        const float* glideFwdDir = inFpTurret ? turretHmdFwd : charForward;
                         const float glideW[3] = {
-                            hasGlide ? (charForward[0] * glideFwd) : 0.0f,
+                            hasGlide ? (glideFwdDir[0] * glideFwd) : 0.0f,
                             hasGlide ? glideUp : 0.0f,
-                            hasGlide ? (charForward[2] * glideFwd) : 0.0f
+                            hasGlide ? (glideFwdDir[2] * glideFwd) : 0.0f
                         };
                         float bindPos[3] = {};
                         if (TryRead(bindPos, g_body.joints + cJoint * kJointStride + kOffJointBindOffset, sizeof(bindPos))
@@ -22285,7 +22427,7 @@ void ArmIk_UntwistTorso()
     // Pass 1 of uniform floor-anchored half-body height scaling: scale torso/neck/head/clavicles
     // around (charPos.x, smoothFloorY, charPos.z) and translate unscaled arm subtrees to match
     // their exact scaled shoulder sockets so SolveArm keeps wrists 1:1 with real VR controllers.
-    if (g_halfBodyScaleReady && !fbtMode && !fbtCalib && std::fabs(g_halfBodyHeightScale - 1.0f) > 0.003f) {
+    if (g_halfBodyScaleReady && !fbtMode && !fbtCalib && !inFpTurret && std::fabs(g_halfBodyHeightScale - 1.0f) > 0.003f) {
         auto isDescendantOf = [&](int j, int rootIdx) -> bool {
             if (rootIdx < 0 || rootIdx >= count)
                 return false;
@@ -23891,21 +24033,30 @@ bool ArmIk_GetTurretDrawTransform(ArmIkTurretDrawTransform& out)
 {
     out = ArmIkTurretDrawTransform{};
     AcquireSRWLockShared(&g_turretBoneLock);
-    const bool fresh = g_turretBoneXform.valid && (GetTickCount64() - g_turretBoneXform.ms) <= 250ull;
+    const bool fresh = g_turretBoneXform.valid && (GetTickCount64() - g_turretBoneXform.ms) <= 500ull;
     if (fresh) {
         out.valid = true;
         out.turretModel = g_turretBoneXform.turret;
         out.wid = g_turretBoneXform.wid;
         out.gunBoneIdx = g_turretBoneXform.gunBoneIdx;
+        out.mountBoneIdx = g_turretBoneXform.mountBoneIdx;
+        out.hasMountRel = g_turretBoneXform.hasMountRel;
         for (int i = 0; i < 64 && i < kMaxGunJoints; ++i) {
             out.isDesc[i] = g_turretBoneXform.isDesc[i];
             out.isCollapse[i] = IsTurretAmmoStripBone(g_turretBoneXform.wid, i);
         }
+        std::memcpy(out.relGunPos, g_turretBoneXform.relGunPos, sizeof(out.relGunPos));
+        std::memcpy(out.relGunR, g_turretBoneXform.relGunR, sizeof(out.relGunR));
         std::memcpy(out.targetGunPos, g_turretBoneXform.targetGunPos, sizeof(out.targetGunPos));
         std::memcpy(out.targetGunR, g_turretBoneXform.targetGunR, sizeof(out.targetGunR));
     }
     ReleaseSRWLockShared(&g_turretBoneLock);
     return fresh;
+}
+
+float ArmIk_GetSmoothFloorShiftY()
+{
+    return g_smoothFloorShiftYAtomic.load(std::memory_order_relaxed);
 }
 
 void ArmIk_GetAppliedTurretBodyShift(float outShift[3])

@@ -25,6 +25,8 @@ bool IsFatalCode(DWORD code)
     case EXCEPTION_IN_PAGE_ERROR:
     case EXCEPTION_INT_DIVIDE_BY_ZERO:
     case EXCEPTION_NONCONTINUABLE_EXCEPTION:
+    case 0xC0000409u: // STATUS_STACK_BUFFER_OVERRUN (__fastfail)
+    case 0xC0000028u: // STATUS_BAD_STACK
         return true;
     default:
         return false;
@@ -96,13 +98,33 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* info)
     char where[MAX_PATH + 64] = {};
     DescribeAddress(rec->ExceptionAddress, where, sizeof(where));
 
+    char crashPath[MAX_PATH] = {};
+    FILE* cf = nullptr;
+    if (GetModuleFileNameA(nullptr, crashPath, MAX_PATH) > 0) {
+        char* slash = std::strrchr(crashPath, '\\');
+        if (slash)
+            strcpy_s(slash + 1, sizeof(crashPath) - static_cast<size_t>((slash + 1) - crashPath), "re5vr_crash.log");
+        else
+            strcpy_s(crashPath, sizeof(crashPath), "re5vr_crash.log");
+        fopen_s(&cf, crashPath, "a");
+    }
+
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
     Log_Printf("*** CRASH: code 0x%08lX at %s (thread %lu)", rec->ExceptionCode, where, GetCurrentThreadId());
+    if (cf) {
+        std::fprintf(cf, "\n[%04u-%02u-%02u %02u:%02u:%02u.%03u] *** CRASH: code 0x%08lX at %s (thread %lu)\n",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+            rec->ExceptionCode, where, GetCurrentThreadId());
+    }
 
     if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2) {
         const ULONG_PTR kind = rec->ExceptionInformation[0];
-        Log_Printf("*** CRASH: %s address %p",
-            kind == 0 ? "reading" : (kind == 1 ? "writing" : "executing"),
-            reinterpret_cast<void*>(rec->ExceptionInformation[1]));
+        const char* action = kind == 0 ? "reading" : (kind == 1 ? "writing" : "executing");
+        void* faultAddr = reinterpret_cast<void*>(rec->ExceptionInformation[1]);
+        Log_Printf("*** CRASH: %s address %p", action, faultAddr);
+        if (cf)
+            std::fprintf(cf, "*** CRASH: %s address %p\n", action, faultAddr);
     }
 
     // Return addresses off the stack, named the same way. Not a real stack
@@ -112,10 +134,17 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* info)
         const CONTEXT* ctx = info->ContextRecord;
         Log_Printf("*** CRASH: eip=%p esp=%p ebp=%p", reinterpret_cast<void*>(ctx->Eip),
             reinterpret_cast<void*>(ctx->Esp), reinterpret_cast<void*>(ctx->Ebp));
+        if (cf) {
+            std::fprintf(cf, "*** CRASH: eip=%p esp=%p ebp=%p eax=%p ecx=%p edx=%p esi=%p edi=%p\n",
+                reinterpret_cast<void*>(ctx->Eip), reinterpret_cast<void*>(ctx->Esp),
+                reinterpret_cast<void*>(ctx->Ebp), reinterpret_cast<void*>(ctx->Eax),
+                reinterpret_cast<void*>(ctx->Ecx), reinterpret_cast<void*>(ctx->Edx),
+                reinterpret_cast<void*>(ctx->Esi), reinterpret_cast<void*>(ctx->Edi));
+        }
 
         const void** sp = reinterpret_cast<const void**>(ctx->Esp);
         int printed = 0;
-        for (int i = 0; i < 256 && printed < 8; ++i) {
+        for (int i = 0; i < 256 && printed < 12; ++i) {
             const void* candidate = nullptr;
             if (IsBadReadPtr(sp + i, sizeof(void*)))
                 break;
@@ -129,9 +158,17 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* info)
                 continue;
             char frame[MAX_PATH + 64] = {};
             DescribeAddress(const_cast<void*>(candidate), frame, sizeof(frame));
-            Log_Printf("*** CRASH:   stack[%d] %s", i, frame);
+            if (printed < 8)
+                Log_Printf("*** CRASH:   stack[%d] %s", i, frame);
+            if (cf)
+                std::fprintf(cf, "*** CRASH:   stack[%d] %s\n", i, frame);
             ++printed;
         }
+    }
+
+    if (cf) {
+        std::fflush(cf);
+        std::fclose(cf);
     }
 
     // Logging is queued to a writer thread now, and that thread will not get

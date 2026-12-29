@@ -318,6 +318,68 @@ bool __fastcall hkUOmHavokIsVisible(void* self, void* edxUnused, void* renderCtx
     return g_origUOmHavokIsVisible(self, edxUnused, renderCtx, arg2);
 }
 
+bool g_chestHidePatched[2] = { false, false };
+
+void ApplyChestHidePatches()
+{
+    if (!g_moduleBase)
+        g_moduleBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (!g_moduleBase)
+        return;
+
+    struct ChestPatch {
+        uintptr_t checkRva;
+        uintptr_t patchRva;
+        unsigned char expected[14];
+        const char* label;
+    };
+    static const ChestPatch kPatches[2] = {
+        {
+            0x7447BEu,
+            0x7447C0u,
+            { 0x8B, 0x16, 0xF7, 0xD0, 0x83, 0xE0, 0x0F, 0x50, 0x8B, 0x82, 0xCC, 0x00, 0x00, 0x00 },
+            "uOmTreasureBox::cEventOpen"
+        },
+        {
+            0x6C37C0u,
+            0x6C37C2u,
+            { 0x8B, 0x11, 0xF7, 0xD0, 0x83, 0xE0, 0x0F, 0x50, 0x8B, 0x82, 0xCC, 0x00, 0x00, 0x00 },
+            "container::cEventOpen"
+        }
+    };
+    static const unsigned char kMovEax0F[5] = { 0xB8, 0x0F, 0x00, 0x00, 0x00 };
+
+    for (int i = 0; i < 2; ++i) {
+        if (g_chestHidePatched[i])
+            continue;
+        const ChestPatch& cp = kPatches[i];
+        unsigned char* checkAddr = reinterpret_cast<unsigned char*>(g_moduleBase + cp.checkRva);
+        unsigned char* patchAddr = reinterpret_cast<unsigned char*>(g_moduleBase + cp.patchRva);
+        unsigned char seen[sizeof(cp.expected)] = {};
+        __try {
+            std::memcpy(seen, checkAddr, sizeof(seen));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            continue;
+        }
+        if (std::memcmp(seen + 2, kMovEax0F, sizeof(kMovEax0F)) == 0) {
+            g_chestHidePatched[i] = true;
+            continue;
+        }
+        if (std::memcmp(seen, cp.expected, sizeof(cp.expected)) != 0)
+            continue;
+        DWORD oldProt = 0;
+        if (VirtualProtect(patchAddr, sizeof(kMovEax0F), PAGE_EXECUTE_READWRITE, &oldProt)) {
+            std::memcpy(patchAddr, kMovEax0F, sizeof(kMovEax0F));
+            FlushInstructionCache(GetCurrentProcess(), patchAddr, sizeof(kMovEax0F));
+            DWORD dummy = 0;
+            VirtualProtect(patchAddr, sizeof(kMovEax0F), oldProt, &dummy);
+            g_chestHidePatched[i] = true;
+            Log_Printf("FadePatch: patched %s at exe+%lX (keep player visible opening chests)",
+                cp.label, static_cast<unsigned long>(cp.patchRva));
+        }
+    }
+}
+
 } // namespace
 
 void FadePatch_Install()
@@ -401,6 +463,8 @@ void FadePatch_Install()
     } else {
         Log_Printf("FadePatch_Install: uOmHavok::IsVisibleInView prologue mismatch - skipping");
     }
+
+    ApplyChestHidePatches();
 }
 
 void FadePatch_SetEnabled(bool enabled)
@@ -411,6 +475,8 @@ void FadePatch_SetEnabled(bool enabled)
 
 void FadePatch_OnEndScene()
 {
+    if (!g_chestHidePatched[0] || !g_chestHidePatched[1])
+        ApplyChestHidePatches();
     const unsigned long long now = GetTickCount64();
     if (now - g_lastReportMs < 3000)
         return;

@@ -8,6 +8,7 @@
 #include "constant_probe.h"
 #include "fade_patch.h"
 #include "filter_patch.h"
+#include "partner_collision_patch.h"
 #include "../render/stereo_test.h"
 #include "../vr/openxr_bridge.h"
 #include "../vr/xr_input.h"
@@ -97,6 +98,7 @@ void CameraRigHook_SetPoseFastRanges(const void* joints0, size_t bytes0, const v
 }
 
 extern "C" volatile LONG g_headShadowInDraw = 0;
+extern "C" volatile LONG g_turretPalActive = 0;
 extern "C" void* g_headShadowOrigBindPalette = nullptr;
 extern "C" void __stdcall HeadShadow_OnBindBonePalettePost(void* renderCtx, uint32_t handle, void* paletteMgr);
 
@@ -109,7 +111,10 @@ __declspec(naked) void HeadShadow_BindBonePaletteStub()
         call g_headShadowOrigBindPalette
         pushfd
         cmp dword ptr [g_headShadowInDraw], 0
+        jne do_post
+        cmp dword ptr [g_turretPalActive], 0
         je skip_post
+    do_post:
         push eax
         push ecx
         push edx
@@ -2670,6 +2675,8 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
                 : 155.0f;
             rigNow[1] = fallbackY;
             RigToWorld(controller, kOffNormalTransform, rigNow, pivotWorld);
+            if (haveCharY)
+                pivotWorld[1] = (charPos[1] + ArmIk_GetSmoothFloorShiftY()) + fallbackY;
             return;
         }
         if (settledUpright) {
@@ -2683,6 +2690,8 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         s_stillWaitSinceMs = 0;
         s_stillStableFrames = 0;
         RigToWorld(controller, kOffNormalTransform, g_standingRigNeck, pivotWorld);
+        if (fbtActive && haveCharY)
+            pivotWorld[1] = (charPos[1] + ArmIk_GetSmoothFloorShiftY()) + g_standingRigNeck[1];
     } else if (inPickupAnim) {
         s_stillWaitSinceMs = 0;
         s_stillStableFrames = 0;
@@ -2690,6 +2699,8 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         // (avoids snapping left/back to an older stale rig X/Z when grabbing items on crates/tables).
         rigNow[1] = g_standingRigNeck[1];
         RigToWorld(controller, kOffNormalTransform, rigNow, pivotWorld);
+        if (fbtActive && haveCharY)
+            pivotWorld[1] = (charPos[1] + ArmIk_GetSmoothFloorShiftY()) + g_standingRigNeck[1];
     } else if (!uprightNeutral && rigNow[1] < g_standingRigNeck[1] - 12.0f) {
         s_stillWaitSinceMs = 0;
         s_stillStableFrames = 0;
@@ -2727,6 +2738,8 @@ inline void ApplyStandingRigNeckLock(const void* controller_in, float pivotWorld
         }
         rigNow[1] = g_standingRigNeck[1];
         RigToWorld(controller, kOffNormalTransform, rigNow, pivotWorld);
+        if (fbtActive && haveCharY)
+            pivotWorld[1] = (charPos[1] + ArmIk_GetSmoothFloorShiftY()) + g_standingRigNeck[1];
     }
 }
 
@@ -3066,6 +3079,16 @@ struct TurretDrawCtx {
     void* model;
     int wid;
     int gunBoneIdx;
+    int mountBoneIdx;
+    bool hasMountRel;
+    bool hasGunBind;
+    bool hasMountBind;
+    float gunBind[16];
+    float mountBind[16];
+    float relGunPos[3];
+    float relGunR[9];
+    float targetGunPos[3];
+    float targetGunR[9];
     float A[3][3];       // column-vector rotation matrix: p' = A * p + b
     float b[3];
     float collapsePos[3];
@@ -3076,6 +3099,58 @@ struct TurretDrawCtx {
     bool isCollapse[64];
 };
 thread_local TurretDrawCtx t_turretCtx = {};
+SRWLOCK g_globalTurretLock = SRWLOCK_INIT;
+TurretDrawCtx g_globalTurretCtx = {};
+
+bool InverseAffineRowMajor4x4(const float I[16], float B[16])
+{
+    const float a00 = I[0], a01 = I[1], a02 = I[2];
+    const float a10 = I[4], a11 = I[5], a12 = I[6];
+    const float a20 = I[8], a21 = I[9], a22 = I[10];
+    const float c00 = a11 * a22 - a12 * a21;
+    const float c01 = a12 * a20 - a10 * a22;
+    const float c02 = a10 * a21 - a11 * a20;
+    const float det = a00 * c00 + a01 * c01 + a02 * c02;
+    if (!std::isfinite(det) || std::fabs(det) < 1e-6f)
+        return false;
+    const float invDet = 1.0f / det;
+    const float m00 = c00 * invDet;
+    const float m01 = (a02 * a21 - a01 * a22) * invDet;
+    const float m02 = (a01 * a12 - a02 * a11) * invDet;
+    const float m10 = c01 * invDet;
+    const float m11 = (a00 * a22 - a02 * a20) * invDet;
+    const float m12 = (a02 * a10 - a00 * a12) * invDet;
+    const float m20 = c02 * invDet;
+    const float m21 = (a01 * a20 - a00 * a21) * invDet;
+    const float m22 = (a00 * a11 - a01 * a10) * invDet;
+    B[0] = m00; B[1] = m01; B[2] = m02; B[3] = 0.0f;
+    B[4] = m10; B[5] = m11; B[6] = m12; B[7] = 0.0f;
+    B[8] = m20; B[9] = m21; B[10] = m22; B[11] = 0.0f;
+    B[12] = -(I[12] * m00 + I[13] * m10 + I[14] * m20);
+    B[13] = -(I[12] * m01 + I[13] * m11 + I[14] * m21);
+    B[14] = -(I[12] * m02 + I[13] * m12 + I[14] * m22);
+    B[15] = 1.0f;
+    return true;
+}
+
+bool ReconstructWorldFromPal(const float* P, const float B[16], float outR[9], float outPos[3])
+{
+    for (int r = 0; r < 3; ++r) {
+        const float vx = B[r * 4 + 0] * P[0] + B[r * 4 + 1] * P[1] + B[r * 4 + 2] * P[2];
+        const float vy = B[r * 4 + 0] * P[4] + B[r * 4 + 1] * P[5] + B[r * 4 + 2] * P[6];
+        const float vz = B[r * 4 + 0] * P[8] + B[r * 4 + 1] * P[9] + B[r * 4 + 2] * P[10];
+        const float len = std::sqrt(vx * vx + vy * vy + vz * vz);
+        if (!std::isfinite(len) || len < 1e-4f)
+            return false;
+        outR[r * 3 + 0] = vx / len;
+        outR[r * 3 + 1] = vy / len;
+        outR[r * 3 + 2] = vz / len;
+    }
+    outPos[0] = B[12] * P[0] + B[13] * P[1] + B[14] * P[2] + P[3];
+    outPos[1] = B[12] * P[4] + B[13] * P[5] + B[14] * P[6] + P[7];
+    outPos[2] = B[12] * P[8] + B[13] * P[9] + B[14] * P[10] + P[11];
+    return std::isfinite(outPos[0]) && std::isfinite(outPos[1]) && std::isfinite(outPos[2]);
+}
 
 bool g_haveMirrorAnchor = false;
 float g_mirrorPivot[3] = {};
@@ -3367,6 +3442,20 @@ bool TrySetupTurretDrawCtx(void* model, const ArmIkTurretDrawTransform& tx, Turr
         out.model = model;
         out.wid = tx.wid;
         out.gunBoneIdx = tx.gunBoneIdx;
+        out.mountBoneIdx = tx.mountBoneIdx;
+        out.hasMountRel = tx.hasMountRel;
+        out.hasGunBind = false;
+        out.hasMountBind = false;
+        std::memcpy(out.relGunPos, tx.relGunPos, sizeof(out.relGunPos));
+        std::memcpy(out.relGunR, tx.relGunR, sizeof(out.relGunR));
+        std::memcpy(out.targetGunPos, tx.targetGunPos, sizeof(out.targetGunPos));
+        std::memcpy(out.targetGunR, tx.targetGunR, sizeof(out.targetGunR));
+        const float* invBindArr = *reinterpret_cast<const float* const*>(rModel + 0x6C);
+        if (invBindArr && reinterpret_cast<uintptr_t>(invBindArr) >= 0x10000) {
+            out.hasGunBind = InverseAffineRowMajor4x4(invBindArr + tx.gunBoneIdx * 16, out.gunBind);
+            if (tx.hasMountRel && tx.mountBoneIdx >= 0 && static_cast<uint32_t>(tx.mountBoneIdx) < jointCount)
+                out.hasMountBind = InverseAffineRowMajor4x4(invBindArr + tx.mountBoneIdx * 16, out.mountBind);
+        }
         out.envTable = envTable;
         out.numEnv = numEnv;
         for (uint32_t i = 0; i < numEnv; ++i)
@@ -3377,6 +3466,31 @@ bool TrySetupTurretDrawCtx(void* model, const ArmIkTurretDrawTransform& tx, Turr
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+void PublishGlobalTurretCtx(const TurretDrawCtx& ctx)
+{
+    AcquireSRWLockExclusive(&g_globalTurretLock);
+    g_globalTurretCtx = ctx;
+    g_globalTurretCtx.active = true;
+    ReleaseSRWLockExclusive(&g_globalTurretLock);
+    InterlockedExchange(&g_turretPalActive, 1);
+}
+
+void SyncGlobalTurretCtx()
+{
+    ArmIkTurretDrawTransform ttx = {};
+    if (ArmIk_GetTurretDrawTransform(ttx) && ttx.turretModel) {
+        TurretDrawCtx nextCtx = {};
+        if (TrySetupTurretDrawCtx(ttx.turretModel, ttx, nextCtx)) {
+            PublishGlobalTurretCtx(nextCtx);
+            return;
+        }
+    }
+    InterlockedExchange(&g_turretPalActive, 0);
+    AcquireSRWLockExclusive(&g_globalTurretLock);
+    g_globalTurretCtx.active = false;
+    ReleaseSRWLockExclusive(&g_globalTurretLock);
 }
 
 void TransformPaletteTurretSafe(uint32_t* cmd, const uint8_t* envBoneIds, uint32_t envBoneCount, const TurretDrawCtx& tctx)
@@ -3391,37 +3505,103 @@ void TransformPaletteTurretSafe(uint32_t* cmd, const uint8_t* envBoneIds, uint32
         uint32_t copyFloats = regCount * 4u;
         if (copyFloats > kMaxPalBones * kPalFloatsPerBone)
             copyFloats = kMaxPalBones * kPalFloatsPerBone;
+        const uint32_t cmdBones = copyFloats / kPalFloatsPerBone;
+        const uint32_t limit = envBoneCount < cmdBones ? envBoneCount : cmdBones;
+
+        // Reconstruct exact per-palette gun & mount world transforms directly from `src`
+        // so `curSlot` and `prevSlot` (and shadow-caster passes) never fight a lagging tether.
+        float localA[3][3];
+        float localB[3];
+        float localCollapse[3];
+        std::memcpy(localA, tctx.A, sizeof(localA));
+        std::memcpy(localB, tctx.b, sizeof(localB));
+        std::memcpy(localCollapse, tctx.collapsePos, sizeof(localCollapse));
+
+        int kGun = -1;
+        int kMount = -1;
+        for (uint32_t k = 0; k < limit; ++k) {
+            if (static_cast<int>(envBoneIds[k]) == tctx.gunBoneIdx)
+                kGun = static_cast<int>(k);
+            if (tctx.mountBoneIdx >= 0 && static_cast<int>(envBoneIds[k]) == tctx.mountBoneIdx)
+                kMount = static_cast<int>(k);
+        }
+
+        if (kGun >= 0 && tctx.hasGunBind) {
+            float palGunR[9] = {}, palGunPos[3] = {};
+            if (ReconstructWorldFromPal(src + kGun * kPalFloatsPerBone, tctx.gunBind, palGunR, palGunPos)) {
+                float wantGunR[9] = {};
+                float wantGunPos[3] = {};
+                bool haveWant = false;
+                if (kMount >= 0 && tctx.hasMountRel && tctx.hasMountBind) {
+                    float palMountR[9] = {}, palMountPos[3] = {};
+                    if (ReconstructWorldFromPal(src + kMount * kPalFloatsPerBone, tctx.mountBind, palMountR, palMountPos)) {
+                        for (int i = 0; i < 3; ++i) {
+                            for (int j = 0; j < 3; ++j) {
+                                wantGunR[i * 3 + j] = tctx.relGunR[i * 3 + 0] * palMountR[0 * 3 + j]
+                                    + tctx.relGunR[i * 3 + 1] * palMountR[1 * 3 + j]
+                                    + tctx.relGunR[i * 3 + 2] * palMountR[2 * 3 + j];
+                            }
+                        }
+                        for (int c = 0; c < 3; ++c) {
+                            wantGunPos[c] = palMountPos[c]
+                                + tctx.relGunPos[0] * palMountR[0 * 3 + c]
+                                + tctx.relGunPos[1] * palMountR[1 * 3 + c]
+                                + tctx.relGunPos[2] * palMountR[2 * 3 + c];
+                        }
+                        haveWant = true;
+                    }
+                }
+                if (!haveWant) {
+                    std::memcpy(wantGunR, tctx.targetGunR, sizeof(wantGunR));
+                    std::memcpy(wantGunPos, tctx.targetGunPos, sizeof(wantGunPos));
+                }
+                float moveR[9] = {};
+                for (int i = 0; i < 3; ++i) {
+                    for (int j = 0; j < 3; ++j) {
+                        moveR[i * 3 + j] = palGunR[0 * 3 + i] * wantGunR[0 * 3 + j]
+                            + palGunR[1 * 3 + i] * wantGunR[1 * 3 + j]
+                            + palGunR[2 * 3 + i] * wantGunR[2 * 3 + j];
+                    }
+                }
+                for (int r = 0; r < 3; ++r) {
+                    for (int c = 0; c < 3; ++c)
+                        localA[r][c] = moveR[c * 3 + r];
+                    localB[r] = wantGunPos[r]
+                        - (localA[r][0] * palGunPos[0] + localA[r][1] * palGunPos[1] + localA[r][2] * palGunPos[2]);
+                    localCollapse[r] = wantGunPos[r];
+                }
+            }
+        }
+
         const LONG rawIdx = InterlockedIncrement(&g_palRingCursor) - 1;
         const int slot = static_cast<int>(static_cast<unsigned long>(rawIdx) % kPalRingSlots);
         float* dst = g_palRing[slot];
         std::memcpy(dst, src, copyFloats * sizeof(float));
 
-        const uint32_t cmdBones = copyFloats / kPalFloatsPerBone;
-        const uint32_t limit = envBoneCount < cmdBones ? envBoneCount : cmdBones;
         for (uint32_t k = 0; k < limit; ++k) {
             const uint8_t bone = envBoneIds[k];
             if (bone >= 64)
                 continue;
             float* m = dst + k * kPalFloatsPerBone;
             if (tctx.isCollapse[bone]) {
-                m[0] = 0.0f; m[1] = 0.0f; m[2] = 0.0f; m[3] = tctx.collapsePos[0];
-                m[4] = 0.0f; m[5] = 0.0f; m[6] = 0.0f; m[7] = tctx.collapsePos[1];
-                m[8] = 0.0f; m[9] = 0.0f; m[10] = 0.0f; m[11] = tctx.collapsePos[2];
+                m[0] = 0.0f; m[1] = 0.0f; m[2] = 0.0f; m[3] = localCollapse[0];
+                m[4] = 0.0f; m[5] = 0.0f; m[6] = 0.0f; m[7] = localCollapse[1];
+                m[8] = 0.0f; m[9] = 0.0f; m[10] = 0.0f; m[11] = localCollapse[2];
             } else if (tctx.isDesc[bone]) {
                 for (int c = 0; c < 3; ++c) {
                     const float x0 = m[c];
                     const float y0 = m[4 + c];
                     const float z0 = m[8 + c];
-                    m[c]     = tctx.A[0][0] * x0 + tctx.A[0][1] * y0 + tctx.A[0][2] * z0;
-                    m[4 + c] = tctx.A[1][0] * x0 + tctx.A[1][1] * y0 + tctx.A[1][2] * z0;
-                    m[8 + c] = tctx.A[2][0] * x0 + tctx.A[2][1] * y0 + tctx.A[2][2] * z0;
+                    m[c]     = localA[0][0] * x0 + localA[0][1] * y0 + localA[0][2] * z0;
+                    m[4 + c] = localA[1][0] * x0 + localA[1][1] * y0 + localA[1][2] * z0;
+                    m[8 + c] = localA[2][0] * x0 + localA[2][1] * y0 + localA[2][2] * z0;
                 }
                 const float xt = m[3];
                 const float yt = m[7];
                 const float zt = m[11];
-                m[3]  = tctx.A[0][0] * xt + tctx.A[0][1] * yt + tctx.A[0][2] * zt + tctx.b[0];
-                m[7]  = tctx.A[1][0] * xt + tctx.A[1][1] * yt + tctx.A[1][2] * zt + tctx.b[1];
-                m[11] = tctx.A[2][0] * xt + tctx.A[2][1] * yt + tctx.A[2][2] * zt + tctx.b[2];
+                m[3]  = localA[0][0] * xt + localA[0][1] * yt + localA[0][2] * zt + localB[0];
+                m[7]  = localA[1][0] * xt + localA[1][1] * yt + localA[1][2] * zt + localB[1];
+                m[11] = localA[2][0] * xt + localA[2][1] * yt + localA[2][2] * zt + localB[2];
             }
         }
         g_palIsMirror[slot] = false;
@@ -3437,6 +3617,7 @@ void __fastcall DrawModelHook(void* self, void* edxUnused, void* renderCtx)
         if (ArmIk_GetTurretDrawTransform(ttx) && self == ttx.turretModel) {
             TurretDrawCtx nextCtx = {};
             if (TrySetupTurretDrawCtx(self, ttx, nextCtx)) {
+                PublishGlobalTurretCtx(nextCtx);
                 const TurretDrawCtx prevTurret = t_turretCtx;
                 t_turretCtx = nextCtx;
                 t_turretCtx.active = true;
@@ -3505,6 +3686,7 @@ bool __fastcall DrawBioModelHook(void* self, void* edxUnused, void* renderCtx, v
         if (ArmIk_GetTurretDrawTransform(ttx) && self == ttx.turretModel) {
             TurretDrawCtx nextCtx = {};
             if (TrySetupTurretDrawCtx(self, ttx, nextCtx)) {
+                PublishGlobalTurretCtx(nextCtx);
                 const TurretDrawCtx prevTurret = t_turretCtx;
                 t_turretCtx = nextCtx;
                 t_turretCtx.active = true;
@@ -3573,6 +3755,7 @@ void __stdcall DeferredAlphaDrawHook(void* drawCmd, void* renderCtx)
                 && cmdModel == ttx.turretModel) {
                 TurretDrawCtx nextCtx = {};
                 if (TrySetupTurretDrawCtx(cmdModel, ttx, nextCtx)) {
+                    PublishGlobalTurretCtx(nextCtx);
                     const TurretDrawCtx prevTurret = t_turretCtx;
                     t_turretCtx = nextCtx;
                     t_turretCtx.active = true;
@@ -3728,6 +3911,43 @@ void PatchPaletteSlotSafe(uint32_t* cmd, const uint8_t* envBoneIds, uint32_t env
 
 void OnBindBonePalettePostImpl(void* renderCtx, uint32_t handle)
 {
+    if (!t_turretCtx.active && g_turretPalActive && renderCtx && g_exeBase && handle != 0xFFFFFFFFu) {
+        TurretDrawCtx globalCtx = {};
+        AcquireSRWLockShared(&g_globalTurretLock);
+        if (g_globalTurretCtx.active)
+            globalCtx = g_globalTurretCtx;
+        ReleaseSRWLockShared(&g_globalTurretLock);
+        if (globalCtx.active && globalCtx.envTable) {
+            int matchedEnv = -1;
+            for (uint32_t e = 0; e < globalCtx.numEnv; ++e) {
+                if (globalCtx.handles[e] == handle) {
+                    matchedEnv = static_cast<int>(e);
+                    break;
+                }
+            }
+            if (matchedEnv >= 0) {
+                __try {
+                    const unsigned char* envPtr = globalCtx.envTable + matchedEnv * 0x24;
+                    const uint32_t envBoneCount = *reinterpret_cast<const uint32_t*>(envPtr);
+                    if (envBoneCount > 0 && envBoneCount <= kMaxPalBones) {
+                        const uint8_t* envBoneIds = envPtr + 4;
+                        unsigned char* rc = static_cast<unsigned char*>(renderCtx);
+                        uint32_t* const* stateArr = *reinterpret_cast<uint32_t* const* const*>(rc + 0x0C);
+                        if (stateArr) {
+                            const uint32_t curSlot = *reinterpret_cast<const uint32_t*>(g_exeBase + kOffSRenderCurPalSlot);
+                            const uint32_t prevSlot = *reinterpret_cast<const uint32_t*>(g_exeBase + kOffSRenderPrevPalSlot);
+                            TransformPaletteTurretSafe(stateArr[curSlot], envBoneIds, envBoneCount, globalCtx);
+                            if (prevSlot != curSlot)
+                                TransformPaletteTurretSafe(stateArr[prevSlot], envBoneIds, envBoneCount, globalCtx);
+                        }
+                    }
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                }
+                return;
+            }
+        }
+    }
+
     if (t_turretCtx.active && renderCtx && g_exeBase && handle != 0xFFFFFFFFu) {
         int matchedEnv = -1;
         for (uint32_t e = 0; e < t_turretCtx.numEnv; ++e) {
@@ -6280,9 +6500,22 @@ void UpdateRoomscaleCapsuleImpl(unsigned char* character)
     g_rsLastWrittenZ = pos[2];
 
     // Update matrix translation rows (+0x60 and +0xA0) immediately
+    float groundY = 0.0f;
+    bool updatedY = false;
+    if (PartnerCollision_QueryGroundY(pos[0], pos[1], pos[2], &groundY)) {
+        if (groundY > pos[1] + 0.1f && groundY <= pos[1] + 45.0f) {
+            pos[1] = groundY;
+            updatedY = true;
+        } else if (ArmIk_IsFbtActive() && groundY < pos[1] - 0.5f && groundY >= pos[1] - 45.0f) {
+            pos[1] += (groundY - pos[1]) * 0.45f;
+            updatedY = true;
+        }
+    }
     for (int t = 0; t < 2; ++t) {
         float* row3 = reinterpret_cast<float*>(character + kOffBodyTransform[t] + 0x30);
         row3[0] = pos[0];
+        if (updatedY)
+            row3[1] = pos[1];
         row3[2] = pos[2];
     }
 }
@@ -10062,7 +10295,10 @@ bool BuildHeadLockedView(void* self, float* out)
         && !StereoTest_IsInTheatre() && !CameraRigHook_IsCurrentPlayerInThirdPersonAction()
         && !FilterPatch_IsCinemaScopeActive() && !FilterPatch_IsMoviePlaying()) {
         float playYawDeg = 0.0f;
-        if (CameraRigHook_GetPlayspaceYawDeg(&playYawDeg)) {
+        const bool havePlayYaw = (CameraRigHook_IsInVehicleTurret() && XrInput_IsFirstPersonTurretsEnabled()
+            && CameraRigHook_GetTurretMountYawDeg(&playYawDeg))
+            || CameraRigHook_GetPlayspaceYawDeg(&playYawDeg);
+        if (havePlayYaw) {
             const float wantYaw = (playYawDeg - 90.0f) * (kPi / 180.0f);
             const float playFwdX = std::sin(wantYaw);
             const float playFwdZ = std::cos(wantYaw);
@@ -10605,7 +10841,7 @@ void ApplyShadowPoleGuards(float shadowDir[3], bool haveLight, const float light
 bool BuildShadowCascadeView(void* self, float* out)
 {
     if (!g_vrActive.load(std::memory_order_relaxed) || !self || !out
-        || g_inVehicleTurret.load(std::memory_order_acquire)
+        || CameraRigHook_IsThirdPersonVehicleTurret()
         || FilterPatch_IsCinemaScopeActive() || FilterPatch_IsMoviePlaying() || StereoTest_IsInTheatre())
         return false;
 
@@ -10752,7 +10988,9 @@ bool BuildShadowCascadeView(void* self, float* out)
         slot.valid = true;
     } else {
         constexpr float kPosDeadband = 15.0f; // 15 cm
-        if (posDist > kPosDeadband) {
+        if (g_inVehicleTurret.load(std::memory_order_acquire)) {
+            std::memcpy(slot.eye, eye, sizeof(slot.eye));
+        } else if (posDist > kPosDeadband) {
             const float inv = 1.0f / posDist;
             for (int i = 0; i < 3; ++i)
                 slot.eye[i] = eye[i] - dEye[i] * inv * kPosDeadband;
@@ -10960,7 +11198,23 @@ float* __fastcall GetViewMatrixHook(void* self, void* /*edx*/, float* out)
         static const DWORD s_base = static_cast<DWORD>(reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr)));
         const DWORD exeOff = ret - s_base;
         if (IsRenderViewCaller(exeOff)) {
-            if (mainCamera && IsShadowFrustumViewCaller(exeOff) && BuildShadowCascadeView(self, out))
+            bool fpTurretPlayerCam = false;
+            if (!mainCamera && g_inVehicleTurret.load(std::memory_order_acquire)
+                && XrInput_IsFirstPersonTurretsEnabled()
+                && !FilterPatch_IsCinemaScopeActive() && !FilterPatch_IsMoviePlaying()
+                && !CameraRigHook_IsDeathSequenceActive() && g_lastPlayerHead) {
+                float pivotP[3] = {}, camEye[3] = {};
+                if (TryRead(pivotP, g_lastPlayerHead + kOffJointWorldPos, sizeof(pivotP))
+                    && TryRead(camEye, static_cast<unsigned char*>(self) + 0x30, sizeof(camEye))) {
+                    const float d[3] = { camEye[0] - pivotP[0], camEye[1] - pivotP[1], camEye[2] - pivotP[2] };
+                    if (Length3(d) < 400.0f) {
+                        fpTurretPlayerCam = true;
+                        CullingPatch_NoteMainCamera(self);
+                    }
+                }
+            }
+            const bool activeCam = mainCamera || fpTurretPlayerCam;
+            if (activeCam && IsShadowFrustumViewCaller(exeOff) && BuildShadowCascadeView(self, out))
                 return out;
             if (mainCamera && BuildThirdPersonActionView(self, out)) {
                 ++g_viewFromGame;
@@ -10972,23 +11226,12 @@ float* __fastcall GetViewMatrixHook(void* self, void* /*edx*/, float* out)
                 CacheMainShadowViewFromMatrix(out);
                 return out;
             }
-            // Back to the player's own camera only (2026-09-17). Applying this
-            // to every camera the renderer asks made the view "fight itself
-            // while standing still", and the log shows why: gaps of 1780 to
-            // 1850 units, which are cameras twenty metres away being yanked
-            // onto somebody's head. Those are other views the game keeps for
-            // its own purposes, and the reach - raised to 2500 for grabs -
-            // was wide enough to catch them.
-            //
-            // So distance alone cannot tell "a camera that has run away with
-            // the player" from "a camera that was never looking at the player".
-            // Which camera it IS has to be part of the test.
-            if (mainCamera && BuildHeadLockedView(self, out)) {
+            if (activeCam && BuildHeadLockedView(self, out)) {
                 ++g_viewFromHeadLock;
                 CacheMainShadowViewFromMatrix(out);
                 return out;
             }
-            if (mainCamera) {
+            if (activeCam) {
                 ++g_viewFromGame;
                 float* r = g_origGetViewMatrix(self, out);
                 CacheMainShadowViewFromMatrix(out);
@@ -12960,9 +13203,13 @@ void __stdcall hkSMatSePlayCore(uint32_t a1, uint32_t a2, uint32_t a3, uint32_t 
         g_origSMatSePlayCore(a1, a2, a3, a4, a5);
 }
 
+std::atomic<unsigned long long> g_lastNativeWaterStepMs{ 0 };
+
 void __fastcall hkSMatSePlayMaterialSe(void* sMatSe, void* edxUnused, uint32_t matFlags, uint32_t seId, const float* hitPos)
 {
-    if (tl_suppressRoomscaleFootstepSe)
+    if ((matFlags & 0x000C0000u) != 0u)
+        g_lastNativeWaterStepMs.store(GetTickCount64(), std::memory_order_release);
+    if (tl_suppressRoomscaleFootstepSe && (matFlags & 0x000C0000u) == 0u)
         return;
     if (g_origSMatSePlayMatSe)
         g_origSMatSePlayMatSe(sMatSe, edxUnused, matFlags, seId, hitPos);
@@ -14535,13 +14782,15 @@ void CameraRigHook_OnEndScene()
                     }
                 }
             }
+            const bool fpTurretEnd = g_inVehicleTurret.load(std::memory_order_acquire)
+                && XrInput_IsFirstPersonTurretsEnabled();
             if (skelActive && !fbtCal && curBuildGen != 0
-                && curBuildGen != g_lastPumpedBuildGen.load(std::memory_order_relaxed)
-                && (nowEnd - g_lastArmIkTickMs.load(std::memory_order_relaxed) >= ikFallbackMs)
+                && (curBuildGen != g_lastPumpedBuildGen.load(std::memory_order_relaxed) || fpTurretEnd)
+                && (nowEnd - g_lastArmIkTickMs.load(std::memory_order_relaxed) >= (fpTurretEnd ? 6ull : ikFallbackMs))
                 && TryAcquireSRWLockExclusive(&g_armIkPumpLock)) {
                 unsigned char* curJoints = nullptr;
                 const unsigned long long genNow = ArmIk_GetPlayerSkeletonBuildGen();
-                if (genNow != g_lastPumpedBuildGen.load(std::memory_order_relaxed)
+                if ((genNow != g_lastPumpedBuildGen.load(std::memory_order_relaxed) || fpTurretEnd)
                     && g_haveLastPlayerIkBody && g_lastPlayerIkBody.character == rsChar
                     && TryRead(&curJoints, rsChar + kOffCharacterJoints, sizeof(curJoints))
                     && curJoints == g_lastPlayerIkBody.joints
@@ -14568,6 +14817,7 @@ void CameraRigHook_OnEndScene()
                 }
                 ReleaseSRWLockExclusive(&g_armIkPumpLock);
             }
+            headshadow::SyncGlobalTurretCtx();
         }
     }
     HeadWatchdog_Tick();
@@ -15741,6 +15991,11 @@ void CameraRigHook_SetAimViewTest(bool on)
 bool CameraRigHook_GetAimViewTest()
 {
     return g_aimViewTest.load(std::memory_order_relaxed);
+}
+
+unsigned long long CameraRigHook_GetLastNativeWaterFootstepMs()
+{
+    return roomscalewalk::g_lastNativeWaterStepMs.load(std::memory_order_acquire);
 }
 
 void CameraRigHook_DoubleHeadAim(const float f[3], float out[3])

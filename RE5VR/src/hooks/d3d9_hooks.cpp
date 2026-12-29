@@ -736,11 +736,95 @@ void EnsureSRenderExecuteHookInstalled()
     }
 }
 
+// ---- uToneMapFilter callbacks (exe+72600/72650/72660): skip HDR auto-exposure updates during PiP scope pass ----
+typedef void(__fastcall* ToneMapCb_t)(void* self, void* edxUnused, void* arg);
+ToneMapCb_t oToneMapCb0 = nullptr;
+ToneMapCb_t oToneMapCb1 = nullptr;
+ToneMapCb_t oToneMapCb2 = nullptr;
+bool g_toneMapHooked[3] = { false, false, false };
+int g_toneMapAttempts = 0;
+
+void __fastcall hkToneMapCb0(void* self, void* edxUnused, void* arg)
+{
+    if (StereoTest_IsPipScopePass())
+        return;
+    if (oToneMapCb0)
+        oToneMapCb0(self, edxUnused, arg);
+}
+
+void __fastcall hkToneMapCb1(void* self, void* edxUnused, void* arg)
+{
+    if (StereoTest_IsPipScopePass())
+        return;
+    if (oToneMapCb1)
+        oToneMapCb1(self, edxUnused, arg);
+}
+
+void __fastcall hkToneMapCb2(void* self, void* edxUnused, void* arg)
+{
+    if (StereoTest_IsPipScopePass())
+        return;
+    if (oToneMapCb2)
+        oToneMapCb2(self, edxUnused, arg);
+}
+
+void EnsureToneMapPipGuardInstalled()
+{
+    if ((g_toneMapHooked[0] && g_toneMapHooked[1] && g_toneMapHooked[2]) || g_toneMapAttempts >= 60)
+        return;
+    static ULONGLONG s_lastTryMs = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (s_lastTryMs && now - s_lastTryMs < 500)
+        return;
+    s_lastTryMs = now;
+    ++g_toneMapAttempts;
+
+    const uintptr_t exeBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (!exeBase)
+        return;
+
+    struct ToneHook {
+        uintptr_t rva;
+        const unsigned char* expected;
+        size_t len;
+        void* detour;
+        void** orig;
+        const char* label;
+    };
+    static const unsigned char kExp0[12] = { 0xA1, 0xD4, 0x45, 0x23, 0x01, 0x80, 0xB8, 0x78, 0x75, 0x01, 0x00, 0x00 };
+    static const unsigned char kExp1[13] = { 0xC7, 0x81, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC2, 0x04, 0x00 };
+    static const unsigned char kExp2[10] = { 0x83, 0xB1, 0xA8, 0x00, 0x00, 0x00, 0x01, 0xC2, 0x04, 0x00 };
+    const ToneHook kHooks[3] = {
+        { 0x72600u, kExp0, sizeof(kExp0), reinterpret_cast<void*>(&hkToneMapCb0), reinterpret_cast<void**>(&oToneMapCb0), "exe+72600" },
+        { 0x72650u, kExp1, sizeof(kExp1), reinterpret_cast<void*>(&hkToneMapCb1), reinterpret_cast<void**>(&oToneMapCb1), "exe+72650" },
+        { 0x72660u, kExp2, sizeof(kExp2), reinterpret_cast<void*>(&hkToneMapCb2), reinterpret_cast<void**>(&oToneMapCb2), "exe+72660" }
+    };
+
+    for (int i = 0; i < 3; ++i) {
+        if (g_toneMapHooked[i])
+            continue;
+        void* target = reinterpret_cast<void*>(exeBase + kHooks[i].rva);
+        unsigned char seen[16] = {};
+        if (!ReadBytesSafe(target, seen, kHooks[i].len))
+            continue;
+        if (std::memcmp(seen, kHooks[i].expected, kHooks[i].len) != 0)
+            continue;
+        MH_STATUS st = MH_CreateHook(target, kHooks[i].detour, kHooks[i].orig);
+        if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+            st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
+        if (st == MH_OK) {
+            g_toneMapHooked[i] = true;
+            Log_Printf("PipScope: uToneMapFilter guard %s enabled (attempt %d)", kHooks[i].label, g_toneMapAttempts);
+        }
+    }
+}
+
 HRESULT WINAPI hkPresent(IDirect3DDevice9* This, const RECT* pSourceRect, const RECT* pDestRect,
     HWND hDestWindowOverride, const RGNDATA* pDirtyRegion)
 {
     EnsureTimingHookInstalled();
     EnsureSRenderExecuteHookInstalled();
+    EnsureToneMapPipGuardInstalled();
     SyncVrBrightnessFromSRender(This);
 
     // How many frames a second this machine is actually drawing (2026-09-24,

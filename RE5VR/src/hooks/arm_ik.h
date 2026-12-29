@@ -484,12 +484,17 @@ struct ArmIkTurretDrawTransform {
     void* turretModel = nullptr;
     int wid = -1;
     int gunBoneIdx = -1;
+    int mountBoneIdx = -1;
+    bool hasMountRel = false;
     bool isDesc[64] = {};
     bool isCollapse[64] = {};
+    float relGunPos[3] = {};
+    float relGunR[9] = {};
     float targetGunPos[3] = {};
     float targetGunR[9] = {};
 };
 bool ArmIk_GetTurretDrawTransform(ArmIkTurretDrawTransform& out);
+float ArmIk_GetSmoothFloorShiftY();
 
 // Exact world-space whole-body shift currently applied to Chris inside the Jeep turret hole
 // so StereoTest subtracts it for zero-feedback 1:1 6DOF leaning.
