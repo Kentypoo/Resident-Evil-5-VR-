@@ -29,13 +29,20 @@
 namespace {
 
 constexpr DWORD kLaserTraceRva = 0x768E10;
+constexpr DWORD kCameraScopeTraceRva = 0x769280;
 typedef int (__thiscall *LaserTraceFn)(void* thisPtr);
 LaserTraceFn g_origLaserTrace = nullptr;
+LaserTraceFn g_origCameraScopeTrace = nullptr;
 std::atomic<bool> g_userLaserOn { true };
 std::atomic<float> g_tpAimX { 0.0f };
 std::atomic<float> g_tpAimY { 0.0f };
 std::atomic<float> g_tpAimZ { 0.0f };
 std::atomic<ULONGLONG> g_tpAimMs { 0 };
+
+bool IsSniperWid(int wid)
+{
+    return wid == 0x05 || wid == 0x1C || wid == 0x20;
+}
 
 void ClearLaserSightVisible(unsigned char* character)
 {
@@ -62,10 +69,11 @@ int __fastcall LaserTrace_Hook(void* thisPtr, void* dummyEdx)
 
         float finalOrig[3], finalDir[3], finalBack[3];
         if (ArmIk_TransformLaserRayEx(thisPtr, capcomOrig, dummyDir, finalOrig, finalDir, finalBack)) {
+            const float rayDist = IsSniperWid(ArmIk_GetWeaponGripInfo().weaponId) ? 100000.0f : 10000.0f;
             float targ[3] = {
-                finalOrig[0] + finalDir[0] * 10000.0f,
-                finalOrig[1] + finalDir[1] * 10000.0f,
-                finalOrig[2] + finalDir[2] * 10000.0f
+                finalOrig[0] + finalDir[0] * rayDist,
+                finalOrig[1] + finalDir[1] * rayDist,
+                finalOrig[2] + finalDir[2] * rayDist
             };
 
             // Raycast back-start (rear of weapon along bore line) AND visual laser emitter origin:
@@ -108,6 +116,41 @@ int __fastcall LaserTrace_Hook(void* thisPtr, void* dummyEdx)
         }
     }
     return res;
+}
+
+int __fastcall CameraScopeTrace_Hook(void* thisPtr, void* dummyEdx)
+{
+    (void)dummyEdx;
+    unsigned char* c = static_cast<unsigned char*>(thisPtr);
+    if (c) {
+        float capcomOrig[3] = {};
+        float dummyDir[3] = {};
+        std::memcpy(capcomOrig, c + 0x2710, sizeof(capcomOrig));
+        if (capcomOrig[0] == 0.0f && capcomOrig[1] == 0.0f && capcomOrig[2] == 0.0f)
+            std::memcpy(capcomOrig, c + 0x26f0, sizeof(capcomOrig));
+
+        float finalOrig[3], finalDir[3], finalBack[3];
+        if (ArmIk_TransformLaserRayEx(thisPtr, capcomOrig, dummyDir, finalOrig, finalDir, finalBack)) {
+            const float rayDist = IsSniperWid(ArmIk_GetWeaponGripInfo().weaponId) ? 100000.0f : 10000.0f;
+            float targ[3] = {
+                finalOrig[0] + finalDir[0] * rayDist,
+                finalOrig[1] + finalDir[1] * rayDist,
+                finalOrig[2] + finalDir[2] * rayDist
+            };
+
+            std::memcpy(c + 0x26f0, finalBack, sizeof(finalBack));
+            std::memcpy(c + 0x2830, finalBack, sizeof(finalBack));
+            std::memcpy(c + 0x2710, finalOrig, sizeof(finalOrig));
+            std::memcpy(c + 0x2840, targ, sizeof(targ));
+            std::memcpy(c + 0x2720, targ, sizeof(targ));
+            std::memcpy(c + 0x2730, targ, sizeof(targ));
+            std::memcpy(c + 0x2740, targ, sizeof(targ));
+            std::memcpy(c + 0x2750, finalDir, sizeof(finalDir));
+            c[0x2764] = 0;
+            *reinterpret_cast<float*>(c + 0x276c) = 0.0f;
+        }
+    }
+    return g_origCameraScopeTrace ? g_origCameraScopeTrace(thisPtr) : 0;
 }
 
 constexpr DWORD kCreateEffectRva = 0x7570E0;
@@ -259,6 +302,8 @@ void LaserPatch_Install()
             Log_Printf("LaserPatch: failed to hook %s (%d)", name, static_cast<int>(hookSt));
         }
     };
+    installHook(kCameraScopeTraceRva, reinterpret_cast<void*>(&CameraScopeTrace_Hook),
+        reinterpret_cast<void**>(&g_origCameraScopeTrace), "CameraScopeTrace");
     installHook(kCreateEffectRva, reinterpret_cast<void*>(&CreateEffect_Hook),
         reinterpret_cast<void**>(&g_origCreateEffect), "cWp::createEffect");
     installHook(kCreateEffect2Rva, reinterpret_cast<void*>(&CreateEffect2_Hook),

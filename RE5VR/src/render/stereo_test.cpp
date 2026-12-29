@@ -229,6 +229,9 @@ float g_leanRefHeadFwd[2] = { 0.0f, 1.0f };
 float g_leanWorld[3] = {};
 bool g_haveLeanWorld = false;
 float g_eyeShiftWorld[3] = {};
+float g_turretBodyShiftWorld[3] = {};
+float g_turretExtraLeanWorld[3] = {};
+bool g_haveTurretBodyShift = false;
 // What is left for his legs to do, in metres along the view's right and
 // forward.
 float g_roomStep[2] = {};
@@ -367,6 +370,284 @@ int g_stereoCachePath = kStereoPathOff;
 D3DVIEWPORT9 g_stereoCacheVp = {};
 UINT g_stereoCacheRt0W = 0;
 UINT g_stereoCacheRt0H = 0;
+float g_stereoCacheLeftEyePos[3] = {};
+float g_stereoCacheRightEyePos[3] = {};
+float g_stereoCacheHandednessSign = 1.0f;
+bool g_haveLastStereoEyePos = false;
+
+// True Picture-in-Picture (PiP) 3D sniper scope state
+IDirect3DTexture9* g_pipScopeTex = nullptr;
+IDirect3DSurface9* g_pipScopeSurf = nullptr;
+IDirect3DSurface9* g_pipScopeProbeRt = nullptr;
+IDirect3DSurface9* g_pipScopeProbeSys = nullptr;
+UINT g_pipScopeSize = 0;
+D3DFORMAT g_pipScopeFmt = D3DFMT_UNKNOWN;
+IDirect3DVertexShader9* g_pipScopeVs = nullptr;
+IDirect3DVertexDeclaration9* g_pipScopeDecl = nullptr;
+IDirect3DPixelShader9* g_pipScopePs = nullptr;
+bool g_pipScopePsTried = false;
+bool g_pipScopePassActive = false;
+RECT g_pipScopeRect = {};
+float g_pipScopeMatrix[16] = {};
+unsigned g_pipScopeTexPresentCount = 0;
+ULONGLONG g_pipScopeTexReadyMs = 0;
+unsigned g_pipScopePass13dDraws = 0;
+unsigned g_pipScopePass12dDraws = 0;
+unsigned g_pipScopePass1SkipOff = 0;
+unsigned g_pipScopePass1SkipHud = 0;
+ArmIkPipScopePose g_pipScopeFramePose = {};
+float g_pipScopeFrameZoom = 4.0f;
+
+void Cross3Vec(const float a[3], const float b[3], float out[3])
+{
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+void ReleasePipScopeAssets()
+{
+    if (g_pipScopeProbeSys) {
+        g_pipScopeProbeSys->Release();
+        g_pipScopeProbeSys = nullptr;
+    }
+    if (g_pipScopeProbeRt) {
+        g_pipScopeProbeRt->Release();
+        g_pipScopeProbeRt = nullptr;
+    }
+    if (g_pipScopeSurf) {
+        g_pipScopeSurf->Release();
+        g_pipScopeSurf = nullptr;
+    }
+    if (g_pipScopeTex) {
+        g_pipScopeTex->Release();
+        g_pipScopeTex = nullptr;
+    }
+    if (g_pipScopeVs) {
+        g_pipScopeVs->Release();
+        g_pipScopeVs = nullptr;
+    }
+    if (g_pipScopeDecl) {
+        g_pipScopeDecl->Release();
+        g_pipScopeDecl = nullptr;
+    }
+    if (g_pipScopePs) {
+        g_pipScopePs->Release();
+        g_pipScopePs = nullptr;
+    }
+    g_pipScopePsTried = false;
+    g_pipScopeSize = 0;
+    g_pipScopeFmt = D3DFMT_UNKNOWN;
+    g_pipScopeTexPresentCount = 0;
+    g_pipScopeTexReadyMs = 0;
+    g_pipScopePassActive = false;
+}
+
+bool EnsurePipScopeShaders(IDirect3DDevice9* dev)
+{
+    if (g_pipScopePs && g_pipScopeVs && g_pipScopeDecl)
+        return true;
+    if (g_pipScopePsTried || !dev)
+        return false;
+    g_pipScopePsTried = true;
+
+    struct PipShaderBlob : IUnknown {
+        virtual LPVOID STDMETHODCALLTYPE GetBufferPointer() = 0;
+        virtual SIZE_T STDMETHODCALLTYPE GetBufferSize() = 0;
+    };
+    using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const void*, void*,
+        LPCSTR, LPCSTR, UINT, UINT, PipShaderBlob**, PipShaderBlob**);
+    HMODULE mod = GetModuleHandleA("d3dcompiler_47.dll");
+    if (!mod)
+        mod = LoadLibraryA("d3dcompiler_47.dll");
+    const auto compile = mod ? reinterpret_cast<PFN_D3DCompile>(GetProcAddress(mod, "D3DCompile")) : nullptr;
+    if (!compile) {
+        Log_Printf("PipScope: d3dcompiler_47.dll unavailable - using fixed-function lens fallback");
+        return false;
+    }
+
+    auto cleanupPartial = [&]() {
+        if (g_pipScopeVs) { g_pipScopeVs->Release(); g_pipScopeVs = nullptr; }
+        if (g_pipScopeDecl) { g_pipScopeDecl->Release(); g_pipScopeDecl = nullptr; }
+        if (g_pipScopePs) { g_pipScopePs->Release(); g_pipScopePs = nullptr; }
+    };
+
+    static constexpr char kPipVsSrc[] = R"(
+struct VSIn  { float4 pos : POSITION0; float2 uv : TEXCOORD0; };
+struct VSOut { float4 pos : POSITION0; float2 uv : TEXCOORD0; };
+VSOut main(VSIn i) {
+    VSOut o;
+    o.pos = i.pos;
+    o.uv  = i.uv;
+    return o;
+}
+)";
+
+    PipShaderBlob* vsBlob = nullptr;
+    PipShaderBlob* errBlob = nullptr;
+    HRESULT hr = compile(kPipVsSrc, std::strlen(kPipVsSrc), "pip_scope_vs.hlsl", nullptr, nullptr,
+        "main", "vs_3_0", 0, 0, &vsBlob, &errBlob);
+    if (FAILED(hr) || !vsBlob) {
+        const char* msg = (errBlob && errBlob->GetBufferPointer())
+            ? static_cast<const char*>(errBlob->GetBufferPointer()) : "";
+        Log_Printf("PipScope: D3DCompile vs_3_0 failed (hr=0x%08lX): %.240s", hr, msg);
+        if (errBlob) errBlob->Release();
+        if (vsBlob) vsBlob->Release();
+        cleanupPartial();
+        return false;
+    }
+    if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+    HRESULT cr = dev->CreateVertexShader(static_cast<const DWORD*>(vsBlob->GetBufferPointer()), &g_pipScopeVs);
+    vsBlob->Release();
+    if (FAILED(cr) || !g_pipScopeVs) {
+        Log_Printf("PipScope: CreateVertexShader failed (hr=0x%08lX) - using fallback", cr);
+        cleanupPartial();
+        return false;
+    }
+
+    static const D3DVERTEXELEMENT9 kPipDecl[] = {
+        { 0, 0,  D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0 },
+        { 0, 16, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0 },
+        D3DDECL_END()
+    };
+    cr = dev->CreateVertexDeclaration(kPipDecl, &g_pipScopeDecl);
+    if (FAILED(cr) || !g_pipScopeDecl) {
+        Log_Printf("PipScope: CreateVertexDeclaration failed (hr=0x%08lX) - using fallback", cr);
+        cleanupPartial();
+        return false;
+    }
+
+    static constexpr char kPipPsSrc[] = R"(
+sampler2D sScope : register(s0);
+float4 cParams : register(c0); // xy = parallax shift, z = pupilLimit, w = reticleType
+float4 cGain   : register(c1); // x = zoomNorm, y = brightnessGain
+
+float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+    float2 p = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float r = length(p);
+    clip(1.0 - r);
+
+    // Subtle pincushion lens distortion & optical sample
+    float2 suv = 0.5 + (uv - 0.5) * (0.93 + 0.07 * r * r);
+    float3 col = tex2D(sScope, suv).rgb * cGain.y;
+
+    // Realistic eye-relief parallax scope shadow (darkens off-axis crescent)
+    float pr = length(p + cParams.xy);
+    float scopeMask = smoothstep(cParams.z, cParams.z - 0.16, pr);
+    float rim = smoothstep(1.0, 0.86, r);
+    col *= scopeMask * rim;
+
+    // Analytical per-rifle reticles
+    float3 ret = float3(0.0, 0.0, 0.0);
+    float retType = cParams.w;
+    if (retType < 0.5) {
+        // Sako S75: Duplex crosshair + mil-dots
+        float hThin = smoothstep(0.008, 0.003, abs(p.y)) * step(abs(p.x), 0.90);
+        float vThin = smoothstep(0.008, 0.003, abs(p.x)) * step(abs(p.y), 0.90);
+        float hThick = smoothstep(0.022, 0.012, abs(p.y)) * step(0.36, abs(p.x));
+        float vThick = smoothstep(0.022, 0.012, abs(p.x)) * step(0.36, abs(p.y));
+        float dots = 0.0;
+        for (int i = -3; i <= 3; ++i) {
+            if (i == 0) continue;
+            float dPos = i * 0.12;
+            dots = max(dots, smoothstep(0.018, 0.010, length(p - float2(dPos, 0.0))));
+            dots = max(dots, smoothstep(0.018, 0.010, length(p - float2(0.0, dPos))));
+        }
+        float lineMask = max(max(hThin, vThin), max(hThick, vThick));
+        col *= (1.0 - max(lineMask, dots) * 0.92 * scopeMask);
+    } else if (retType < 1.5) {
+        // Dragunov SVD PSO-1: warm amber illuminated chevron + drop chevrons + stadiametric ticks
+        float chev = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            float cy = k * 0.11;
+            float dy = p.y + cy;
+            float w = (k == 0) ? 0.055 : 0.040;
+            float dx = abs(p.x);
+            float arm = smoothstep(0.010, 0.004, abs(dy + dx * 0.85)) * step(dx, w) * step(dy, 0.004);
+            chev = max(chev, arm);
+        }
+        float hSide = smoothstep(0.008, 0.003, abs(p.y)) * step(0.10, abs(p.x)) * step(abs(p.x), 0.72);
+        float ticks = smoothstep(0.006, 0.002, abs(frac((p.x + 1.0) * 8.0) - 0.5) * 0.125) * step(abs(p.y), 0.030) * step(0.10, abs(p.x)) * step(abs(p.x), 0.62);
+        float vPost = smoothstep(0.008, 0.003, abs(p.x)) * step(-0.85, p.y) * step(p.y, -0.38);
+        float darkLine = max(max(hSide, ticks), vPost);
+        col *= (1.0 - darkLine * 0.88 * scopeMask);
+        ret = float3(1.0, 0.36, 0.06) * (chev * 0.95 * scopeMask);
+    } else {
+        // H&K PSG-1: precision crosshair + elevation ticks + red illuminated center dot
+        float hThin = smoothstep(0.007, 0.0025, abs(p.y)) * step(abs(p.x), 0.92);
+        float vThin = smoothstep(0.007, 0.0025, abs(p.x)) * step(abs(p.y), 0.92);
+        float hThick = smoothstep(0.020, 0.011, abs(p.y)) * step(0.45, abs(p.x));
+        float vThick = smoothstep(0.020, 0.011, abs(p.x)) * step(0.45, abs(p.y));
+        float eTicks = smoothstep(0.005, 0.002, abs(frac((p.y + 1.0) * 10.0) - 0.5) * 0.10) * step(abs(p.x), 0.032) * step(0.05, abs(p.y)) * step(abs(p.y), 0.45);
+        float darkLine = max(max(hThin, vThin), max(hThick, vThick));
+        darkLine = max(darkLine, eTicks);
+        col *= (1.0 - darkLine * 0.90 * scopeMask);
+        float cDot = smoothstep(0.019, 0.008, r);
+        ret = float3(1.0, 0.08, 0.05) * (cDot * 1.15 * scopeMask);
+    }
+
+    // Subtle dark bevel at the edge of the glass housing
+    float edgeRing = smoothstep(0.91, 0.985, r);
+    float3 outCol = lerp(col + ret, float3(0.02, 0.02, 0.025), edgeRing);
+    return float4(saturate(outCol), 1.0);
+}
+)";
+
+    PipShaderBlob* psBlob = nullptr;
+    hr = compile(kPipPsSrc, std::strlen(kPipPsSrc), "pip_scope.hlsl", nullptr, nullptr,
+        "main", "ps_3_0", 0, 0, &psBlob, &errBlob);
+    if (FAILED(hr) || !psBlob) {
+        const char* msg = (errBlob && errBlob->GetBufferPointer())
+            ? static_cast<const char*>(errBlob->GetBufferPointer()) : "";
+        Log_Printf("PipScope: D3DCompile ps_3_0 failed (hr=0x%08lX): %.240s", hr, msg);
+        if (errBlob) errBlob->Release();
+        if (psBlob) psBlob->Release();
+        cleanupPartial();
+        return false;
+    }
+    if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+    cr = dev->CreatePixelShader(static_cast<const DWORD*>(psBlob->GetBufferPointer()), &g_pipScopePs);
+    psBlob->Release();
+    if (FAILED(cr) || !g_pipScopePs) {
+        Log_Printf("PipScope: CreatePixelShader failed (hr=0x%08lX) - using fallback", cr);
+        cleanupPartial();
+        return false;
+    }
+    Log_Printf("PipScope: compiled vs_3_0 + ps_3_0 ocular lens & reticle shaders");
+    return true;
+}
+
+template <typename DrawFn>
+HRESULT ExecutePipScopeDraw(IDirect3DDevice9* dev, DrawFn draw)
+{
+    if (ShouldSuppressHazeRefractDraw(dev))
+        return D3D_OK;
+    if (!RenderTargetIsScreenShaped(dev)) {
+        ++g_pipScopePass1SkipOff;
+        return draw();
+    }
+    if (HudShaders_IsHudDraw(dev)) {
+        ++g_pipScopePass1SkipHud;
+        return D3D_OK;
+    }
+
+    float baseM[16] = {};
+    const bool replacedCam = ConstantProbe_GetCachedCameraMatrix(baseM) && IsPlausibleCameraMatrix(baseM);
+    if (replacedCam) {
+        ++g_pipScopePass13dDraws;
+        ConstantProbe_CallRealSetVertexShaderConstantF(dev, 0, g_pipScopeMatrix, 4);
+    } else {
+        ++g_pipScopePass12dDraws;
+    }
+
+    dev->SetScissorRect(&g_pipScopeRect);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+    HRESULT hr = draw();
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    if (replacedCam)
+        ConstantProbe_CallRealSetVertexShaderConstantF(dev, 0, baseM, 4);
+    return hr;
+}
 
 // What the draw hooks did with each draw, logged every 5 s while in VR.
 struct DrawCensus {
@@ -909,6 +1190,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     const bool deathSeq = s_frameDeathSeq;
     const bool scopedSniper = s_frameScopedSniper;
     const bool inVehicleTurret = s_frameInVehicleTurret;
+    const bool tpTurret = inVehicleTurret && CameraRigHook_IsThirdPersonVehicleTurret();
+    const bool fpTurret = inVehicleTurret && !tpTurret;
     if (!g_haveCachedViewport && SUCCEEDED(pDevice->GetViewport(&g_cachedViewport)))
         g_haveCachedViewport = true;
     const UINT rtW = g_rt0Width ? g_rt0Width : g_backBufferWidth;
@@ -1004,7 +1287,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         if (g_presentCount != s_headingFrameCount) {
             s_headingFrameCount = g_presentCount;
             s_haveFrameHeading = CameraRigHook_GetPlayspaceYawDeg(&s_frameHeadingDeg);
-            if ((inThirdPerson || inVehicleTurret) && (!s_wasInThirdPerson || CameraRigHook_IsThirdPersonHeadAiming())) {
+            if ((inThirdPerson || tpTurret) && (!s_wasInThirdPerson || CameraRigHook_IsThirdPersonHeadAiming())) {
                 const float hxRaw = leftView.rotationDelta[6] + rightView.rotationDelta[6];
                 const float hzRaw = leftView.rotationDelta[8] + rightView.rotationDelta[8];
                 const float hLen = std::sqrt(hxRaw * hxRaw + hzRaw * hzRaw);
@@ -1027,12 +1310,24 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 yawMat.m[6] = hfx;
                 yawMat.m[8] = hfz;
                 s_tpEntryInvYaw = Mat3Transpose(yawMat);
-            } else if (!inThirdPerson && !inVehicleTurret) {
+            } else if (!inThirdPerson && !tpTurret) {
                 s_tpEntryInvYaw = Mat3Identity();
             }
-            s_wasInThirdPerson = inThirdPerson || inVehicleTurret;
+            s_wasInThirdPerson = inThirdPerson || tpTurret;
         }
-        if (flatLen > 1e-4f && rgtLen > 1e-4f && s_haveFrameHeading && !inThirdPerson && !inVehicleTurret && !inCutscene && !deathSeq) {
+        if (flatLen > 1e-4f && rgtLen > 1e-4f && fpTurret && !inCutscene && !deathSeq) {
+            float mountYawDeg = 0.0f;
+            if (CameraRigHook_GetTurretMountYawDeg(&mountYawDeg)) {
+                constexpr float kPiF = 3.14159265358979f;
+                const float want = (mountYawDeg - 90.0f) * kPiF / 180.0f;
+                baseBasis.forward[0] = std::sin(want);
+                baseBasis.forward[1] = 0.0f;
+                baseBasis.forward[2] = std::cos(want);
+                baseBasis.right[0] = rgtSign * baseBasis.forward[2];
+                baseBasis.right[1] = 0.0f;
+                baseBasis.right[2] = -rgtSign * baseBasis.forward[0];
+            }
+        } else if (flatLen > 1e-4f && rgtLen > 1e-4f && s_haveFrameHeading && !inThirdPerson && !inVehicleTurret && !inCutscene && !deathSeq) {
             constexpr float kPiF = 3.14159265358979f;
             const float want = (s_frameHeadingDeg - 90.0f) * kPiF / 180.0f;
             const float have = std::atan2(baseBasis.forward[0], baseBasis.forward[2]);
@@ -1053,7 +1348,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             baseBasis.right[0] = rgtSign * baseBasis.forward[2];
             baseBasis.right[1] = 0.0f;
             baseBasis.right[2] = -rgtSign * baseBasis.forward[0];
-        } else if (inThirdPerson || inVehicleTurret) {
+        } else if (inThirdPerson || tpTurret) {
             ApplyHeadRotation(baseBasis, s_tpEntryInvYaw);
         }
     }
@@ -1172,7 +1467,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
         }
     }
     const bool tpAction = s_frameTpAction;
-    bool haveBodyEye = !tpAction && !inVehicleTurret && !inCutscene && !deathSeq && s_haveFrameBodyEye;
+    bool haveBodyEye = !tpAction && !tpTurret && !inCutscene && !deathSeq && s_haveFrameBodyEye;
     float bodyEye[3] = { s_frameBodyEye[0], s_frameBodyEye[1], s_frameBodyEye[2] };
     float awayUnits = 0.0f;
     if (haveBodyEye) {
@@ -1893,6 +2188,7 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                         const bool fbtActiveNowCheck = ArmIk_IsFbtActive();
                         const bool tpActCheck = CameraRigHook_IsCurrentPlayerInThirdPersonAction() || tpModeNow;
                         if (s_everStoodInStage && haveBodyEye && !tpModeNow && !tpActCheck && !inCutscene
+                            && !inVehicleTurret
                             && !fbtActiveNowCheck && ArmIk_GetCurrentDuckDrop() < 0.5f
                             && CameraRigHook_GetPlayerWorldPos(pPos)) {
                             const float eyeAboveFloor = bodyEye[1] - pPos[1];
@@ -1964,6 +2260,9 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
             s_prevInCutsceneLean = inCutscene;
             s_prevFbtCalibLean = fbtCalibNow;
             s_prevPurePauseLean = purePauseLean;
+            static bool s_fpTurretAnchorCaptured = false;
+            if (!fpTurret)
+                s_fpTurretAnchorCaptured = false;
             float eyeShiftWorld[3] = { 0.0f, 0.0f, 0.0f };
             if (tpMode) {
                 g_pausedLeanAnchorSet = false;
@@ -2010,6 +2309,52 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                     basis.camPos[i] += eyeShiftWorld[i];
                 }
                 g_haveTpLean.store(false, std::memory_order_release);
+            } else if (fpTurret) {
+                if (!g_pausedLeanAnchorSet || !s_fpTurretAnchorCaptured) {
+                    g_pausedLeanRefDx = neckDx;
+                    g_pausedLeanRefDy = 0.0f;
+                    g_pausedLeanRefDz = neckDz;
+                    g_pausedLeanAnchorSet = true;
+                    s_fpTurretAnchorCaptured = true;
+                }
+                const float rawRelNeckDx = neckDx - g_pausedLeanRefDx;
+                const float rawRelNeckDz = neckDz - g_pausedLeanRefDz;
+                const float relDx = std::clamp(dx - g_pausedLeanRefDx, -120.0f, 120.0f);
+                const float relDz = std::clamp(dz - g_pausedLeanRefDz, -120.0f, 120.0f);
+                const float relDy = std::clamp(dy, -100.0f, 50.0f);
+
+                float holeDx = rawRelNeckDx;
+                float holeDz = rawRelNeckDz;
+                const float holeDist = std::sqrt(holeDx * holeDx + holeDz * holeDz);
+                constexpr float kMaxJeepHoleCm = 55.0f;
+                if (holeDist > kMaxJeepHoleCm && holeDist > 1e-4f) {
+                    const float s = kMaxJeepHoleCm / holeDist;
+                    holeDx *= s;
+                    holeDz *= s;
+                }
+                const float extraDx = std::clamp(rawRelNeckDx - holeDx, -45.0f, 45.0f);
+                const float extraDz = std::clamp(rawRelNeckDz - holeDz, -45.0f, 45.0f);
+
+                float appliedShift[3] = {};
+                ArmIk_GetAppliedTurretBodyShift(appliedShift);
+                for (int i = 0; i < 3; ++i) {
+                    eyeShiftWorld[i] = (baseBasis.right[i] * relDx + baseBasis.up[i] * relDy + baseBasis.forward[i] * relDz)
+                        - appliedShift[i];
+                    basis.camPos[i] += eyeShiftWorld[i];
+                }
+                g_haveTpLean.store(false, std::memory_order_release);
+
+                if (leftEye) {
+                    AcquireSRWLockExclusive(&s_leanLock);
+                    for (int i = 0; i < 3; ++i) {
+                        g_turretBodyShiftWorld[i] = baseBasis.right[i] * holeDx + baseBasis.forward[i] * holeDz;
+                        g_turretExtraLeanWorld[i] = baseBasis.right[i] * extraDx + baseBasis.forward[i] * extraDz;
+                    }
+                    g_turretBodyShiftWorld[1] = 0.0f;
+                    g_turretExtraLeanWorld[1] = 0.0f;
+                    g_haveTurretBodyShift = true;
+                    ReleaseSRWLockExclusive(&s_leanLock);
+                }
             } else if (tpActionShift || inVehicleTurret || inCutscene || fbtCalibNow || (!capsuleLive && CameraRigHook_InScriptedCamera())) {
                 g_haveTpLean.store(false, std::memory_order_release);
                 if (!inVehicleTurret && CameraRigHook_IsCurrentPlayerAttacked()) {
@@ -2090,6 +2435,8 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
                 std::memcpy(g_leanRight, baseBasis.right, sizeof(g_leanRight));
                 std::memcpy(g_leanForward, baseBasis.forward, sizeof(g_leanForward));
                 g_haveLeanWorld = true;
+                if (!fpTurret)
+                    g_haveTurretBodyShift = false;
                 ReleaseSRWLockExclusive(&s_leanLock);
 
                 // Roomscale (2026-09-23). Second pass, and the first one was
@@ -2404,7 +2751,15 @@ bool BeginStereoDraw(IDirect3DDevice9* pDevice, StereoDrawContext& ctx)
     g_stereoCacheVp = haveVpNow ? vpNow : D3DVIEWPORT9{};
     g_stereoCacheRt0W = rtW;
     g_stereoCacheRt0H = rtH;
+    std::memcpy(g_stereoCacheLeftEyePos, leftBasis.camPos, sizeof(g_stereoCacheLeftEyePos));
+    std::memcpy(g_stereoCacheRightEyePos, rightBasis.camPos, sizeof(g_stereoCacheRightEyePos));
+    {
+        float uf[3] = {};
+        Cross3Vec(baseBasis.up, baseBasis.forward, uf);
+        g_stereoCacheHandednessSign = (Dot3(uf, baseBasis.right) < 0.0f) ? -1.0f : 1.0f;
+    }
     g_stereoCacheValid = true;
+    g_haveLastStereoEyePos = true;
     if (g_backBufferWidth > 0 && g_backBufferHeight > 0
         && (!g_sceneDepthSurface || g_sceneDepthPresentCount != g_presentCount)) {
         IDirect3DSurface9* ds = nullptr;
@@ -3158,6 +3513,8 @@ DrawPrimitive_t oDrawPrimitive = nullptr;
 
 HRESULT WINAPI hkDrawPrimitive(IDirect3DDevice9* This, D3DPRIMITIVETYPE PrimitiveType, UINT StartVertex, UINT PrimitiveCount)
 {
+    if (g_pipScopePassActive)
+        return ExecutePipScopeDraw(This, [&] { return oDrawPrimitive(This, PrimitiveType, StartVertex, PrimitiveCount); });
 #if RE5VR_DIAGNOSTICS
     HeadHideProbe_OnDrawCall(This, "DrawPrimitive", PrimitiveCount);
     PixelConstantProbe_OnDrawCall(This);
@@ -3204,6 +3561,11 @@ DrawIndexedPrimitive_t oDrawIndexedPrimitive = nullptr;
 
 HRESULT WINAPI hkDrawIndexedPrimitive(IDirect3DDevice9* This, D3DPRIMITIVETYPE Type, INT BaseVertexIndex, UINT MinVertexIndex, UINT NumVertices, UINT startIndex, UINT primCount)
 {
+    if (g_pipScopePassActive) {
+        return ExecutePipScopeDraw(This, [&] {
+            return oDrawIndexedPrimitive(This, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
+        });
+    }
 #if RE5VR_DIAGNOSTICS
     HeadHideProbe_OnDrawCall(This, "DrawIndexedPrimitive", primCount);
     PixelConstantProbe_OnDrawCall(This);
@@ -3271,6 +3633,11 @@ DrawPrimitiveUP_t oDrawPrimitiveUP = nullptr;
 
 HRESULT WINAPI hkDrawPrimitiveUP(IDirect3DDevice9* This, D3DPRIMITIVETYPE PrimitiveType, UINT PrimitiveCount, const void* pVertexStreamZeroData, UINT VertexStreamZeroStride)
 {
+    if (g_pipScopePassActive) {
+        return ExecutePipScopeDraw(This, [&] {
+            return oDrawPrimitiveUP(This, PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride);
+        });
+    }
 #if RE5VR_DIAGNOSTICS
     HeadHideProbe_OnDrawCall(This, "DrawPrimitiveUP", PrimitiveCount);
     PixelConstantProbe_OnDrawCall(This);
@@ -3322,6 +3689,12 @@ DrawIndexedPrimitiveUP_t oDrawIndexedPrimitiveUP = nullptr;
 
 HRESULT WINAPI hkDrawIndexedPrimitiveUP(IDirect3DDevice9* This, D3DPRIMITIVETYPE PrimitiveType, UINT MinVertexIndex, UINT NumVertices, UINT PrimitiveCount, const void* pIndexData, D3DFORMAT IndexDataFormat, const void* pVertexStreamZeroData, UINT VertexStreamZeroStride)
 {
+    if (g_pipScopePassActive) {
+        return ExecutePipScopeDraw(This, [&] {
+            return oDrawIndexedPrimitiveUP(This, PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount, pIndexData,
+                IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride);
+        });
+    }
 #if RE5VR_DIAGNOSTICS
     HeadHideProbe_OnDrawCall(This, "DrawIndexedPrimitiveUP", PrimitiveCount);
     PixelConstantProbe_OnDrawCall(This);
@@ -3839,7 +4212,8 @@ bool StereoTest_IsInPauseScreen()
     return g_enabled && !g_inTheatre
         && CameraRigHook_InScriptedCamera()
         && !CameraRigHook_IsRoomscaleCapsuleActive()
-        && !CameraRigHook_IsCurrentPlayerAttacked();
+        && !CameraRigHook_IsCurrentPlayerAttacked()
+        && (!CameraRigHook_IsInVehicleTurret() || !ArmIk_IsPlayerSkeletonActive(150ull));
 }
 
 void StereoTest_SetPauseMenuHidden(bool hidden)
@@ -3871,6 +4245,7 @@ void StereoTest_OnBeforeDeviceReset()
     // A default-pool render target has to be gone before Reset, or Reset fails
     // and takes the device with it.
     ReleaseTheatreCopy();
+    ReleasePipScopeAssets();
     ReleaseCapcomShellAssets();
 }
 
@@ -3882,6 +4257,7 @@ void StereoTest_OnDeviceReset()
     g_rt0Height = 0;
     g_haveCachedViewport = false;
     g_stereoCacheValid = false;
+    g_haveLastStereoEyePos = false;
 }
 
 void StereoTest_OnEndScene(IDirect3DDevice9* pDevice)
@@ -4460,6 +4836,23 @@ bool StereoTest_GetLeanWorld(float out[3])
     return StereoTest_GetLeanData(out, nullptr, nullptr, nullptr, nullptr);
 }
 
+bool StereoTest_GetTurretBodyShiftWorld(float outBodyShift[3], float outExtraLean[3])
+{
+    if (!g_headPositionTracking || !g_haveTurretBodyShift)
+        return false;
+    AcquireSRWLockShared(&s_leanLock);
+    if (!g_haveTurretBodyShift) {
+        ReleaseSRWLockShared(&s_leanLock);
+        return false;
+    }
+    if (outBodyShift)
+        std::memcpy(outBodyShift, g_turretBodyShiftWorld, sizeof(g_turretBodyShiftWorld));
+    if (outExtraLean)
+        std::memcpy(outExtraLean, g_turretExtraLeanWorld, sizeof(g_turretExtraLeanWorld));
+    ReleaseSRWLockShared(&s_leanLock);
+    return true;
+}
+
 bool StereoTest_GetEyeShiftWorld(float out[3])
 {
     if (!out || !g_headPositionTracking || !g_haveLeanWorld)
@@ -4512,6 +4905,7 @@ void StereoTest_RecentreLean()
     AcquireSRWLockExclusive(&s_leanLock);
     g_leanReferenceSet = false;
     g_haveLeanWorld = false;
+    g_haveTurretBodyShift = false;
     g_pausedLeanAnchorSet = false;
     s_resetTpEntryYaw.store(true, std::memory_order_release);
     g_resetFloorAlign.store(true, std::memory_order_release);
@@ -4576,6 +4970,220 @@ bool StereoTest_GetPanelPlacement(float distanceMeters, UINT frameWidth, UINT fr
 bool StereoTest_IsOverlayDrawing()
 {
     return g_overlayDrawing.load(std::memory_order_acquire);
+}
+
+bool StereoTest_IsPipScopePass()
+{
+    return g_pipScopePassActive;
+}
+
+bool StereoTest_BeginPipScopePass(IDirect3DDevice9* pDevice)
+{
+    g_pipScopeFramePose.valid = false;
+    if (!pDevice || !g_enabled || g_suppressed || g_inTheatre
+        || !XrInput_IsPipSniperScopesEnabled()
+        || g_backBufferWidth < 512 || g_backBufferHeight < 512
+        || !g_haveLastStereoEyePos) {
+        return false;
+    }
+
+    ArmIkPipScopePose pose = {};
+    if (!ArmIk_GetPipScopePose(pose) || !pose.valid)
+        return false;
+
+    // Only pay the PiP render pass when aiming, two-handing, or holding the scope near your eye.
+    const float midEye[3] = {
+        (g_stereoCacheLeftEyePos[0] + g_stereoCacheRightEyePos[0]) * 0.5f,
+        (g_stereoCacheLeftEyePos[1] + g_stereoCacheRightEyePos[1]) * 0.5f,
+        (g_stereoCacheLeftEyePos[2] + g_stereoCacheRightEyePos[2]) * 0.5f
+    };
+    const float toOcular[3] = {
+        pose.ocularPos[0] - midEye[0],
+        pose.ocularPos[1] - midEye[1],
+        pose.ocularPos[2] - midEye[2]
+    };
+    const float eyeDist = Length3(toOcular);
+    const bool nearEye = (eyeDist < 85.0f) && (eyeDist > 1.0f) && (Dot3(toOcular, pose.camForward) > 0.10f * eyeDist);
+    if (!XrInput_IsAimHeld() && !XrInput_GetTwoHand(nullptr) && !nearEye)
+        return false;
+
+    const UINT pipSize = (std::min)(static_cast<UINT>(512u), static_cast<UINT>(g_backBufferHeight & ~1u));
+    if (pipSize < 64u || pipSize > g_backBufferWidth)
+        return false;
+
+    g_pipScopeRect.left = static_cast<LONG>((g_backBufferWidth - pipSize) / 2u);
+    g_pipScopeRect.top = static_cast<LONG>((g_backBufferHeight - pipSize) / 2u);
+    g_pipScopeRect.right = g_pipScopeRect.left + static_cast<LONG>(pipSize);
+    g_pipScopeRect.bottom = g_pipScopeRect.top + static_cast<LONG>(pipSize);
+
+    const float zoom = std::clamp(XrInput_GetPipScopeZoom(pose.weaponId), 2.0f, 16.0f);
+    constexpr float kDegToRad = 3.14159265358979f / 180.0f;
+    const float tanHalfBase = std::tan(25.0f * kDegToRad);
+    const float scale = zoom / tanHalfBase;
+
+    CameraBasis pipCam = {};
+    std::memcpy(pipCam.forward, pose.camForward, sizeof(pipCam.forward));
+    std::memcpy(pipCam.up, pose.lensUp, sizeof(pipCam.up));
+    float cRight[3] = {};
+    Cross3Vec(pipCam.up, pipCam.forward, cRight);
+    const float crLen = Length3(cRight);
+    if (crLen < 1e-4f)
+        return false;
+    for (int k = 0; k < 3; ++k)
+        cRight[k] = (cRight[k] / crLen) * g_stereoCacheHandednessSign;
+    std::memcpy(pipCam.right, cRight, sizeof(pipCam.right));
+    std::memcpy(pose.lensRight, cRight, sizeof(pose.lensRight));
+    std::memcpy(pipCam.camPos, pose.camPos, sizeof(pipCam.camPos));
+    pipCam.scaleX = scale;
+    pipCam.scaleY = scale;
+
+    const float w3 = -Dot3(pipCam.forward, pipCam.camPos);
+    for (int i = 0; i < 3; ++i) {
+        g_pipScopeMatrix[i] = pipCam.right[i] * pipCam.scaleX;
+        g_pipScopeMatrix[4 + i] = pipCam.up[i] * pipCam.scaleY;
+        g_pipScopeMatrix[8 + i] = pipCam.forward[i];
+        g_pipScopeMatrix[12 + i] = pipCam.forward[i];
+    }
+    g_pipScopeMatrix[3] = -Dot3(pipCam.right, pipCam.camPos) * pipCam.scaleX;
+    g_pipScopeMatrix[7] = -Dot3(pipCam.up, pipCam.camPos) * pipCam.scaleY;
+    g_pipScopeMatrix[11] = w3 - pose.camNearDist;
+    g_pipScopeMatrix[15] = w3;
+
+    // Remap NDC [-1,+1]^2 directly into g_pipScopeRect inside the full backbuffer.
+    const float fBbW = static_cast<float>(g_backBufferWidth);
+    const float fBbH = static_cast<float>(g_backBufferHeight);
+    const float sx = static_cast<float>(pipSize) / fBbW;
+    const float sy = static_cast<float>(pipSize) / fBbH;
+    const float cx = (g_pipScopeRect.left + g_pipScopeRect.right) * 0.5f;
+    const float cy = (g_pipScopeRect.top + g_pipScopeRect.bottom) * 0.5f;
+    const float ox = (2.0f * cx / fBbW) - 1.0f;
+    const float oy = 1.0f - (2.0f * cy / fBbH);
+    for (int i = 0; i < 4; ++i) {
+        g_pipScopeMatrix[i] = g_pipScopeMatrix[i] * sx + ox * g_pipScopeMatrix[12 + i];
+        g_pipScopeMatrix[4 + i] = g_pipScopeMatrix[4 + i] * sy + oy * g_pipScopeMatrix[12 + i];
+    }
+
+    g_pipScopeFramePose = pose;
+    g_pipScopeFrameZoom = zoom;
+    g_pipScopePass13dDraws = 0;
+    g_pipScopePass12dDraws = 0;
+    g_pipScopePass1SkipOff = 0;
+    g_pipScopePass1SkipHud = 0;
+    g_pipScopePassActive = true;
+    g_rt0ScreenShapedValid = false;
+    g_haveCachedViewport = false;
+    return true;
+}
+
+void StereoTest_EndPipScopePass(IDirect3DDevice9* pDevice)
+{
+    g_pipScopePassActive = false;
+    HRESULT srHr = E_FAIL;
+    UINT pipSize = 0;
+    if (pDevice) {
+        IDirect3DSurface9* bb = nullptr;
+        if (SUCCEEDED(pDevice->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
+            D3DSURFACE_DESC desc = {};
+            pipSize = static_cast<UINT>(g_pipScopeRect.right - g_pipScopeRect.left);
+            if (SUCCEEDED(bb->GetDesc(&desc)) && pipSize >= 64u
+                && g_pipScopeRect.left >= 0 && g_pipScopeRect.top >= 0
+                && g_pipScopeRect.right <= static_cast<LONG>(desc.Width)
+                && g_pipScopeRect.bottom <= static_cast<LONG>(desc.Height)) {
+                if (!g_pipScopeTex || g_pipScopeSize != pipSize || g_pipScopeFmt != desc.Format) {
+                    if (g_pipScopeSurf) {
+                        g_pipScopeSurf->Release();
+                        g_pipScopeSurf = nullptr;
+                    }
+                    if (g_pipScopeTex) {
+                        g_pipScopeTex->Release();
+                        g_pipScopeTex = nullptr;
+                    }
+                    if (SUCCEEDED(pDevice->CreateTexture(pipSize, pipSize, 1, D3DUSAGE_RENDERTARGET, desc.Format,
+                        D3DPOOL_DEFAULT, &g_pipScopeTex, nullptr))
+                        && g_pipScopeTex && SUCCEEDED(g_pipScopeTex->GetSurfaceLevel(0, &g_pipScopeSurf))) {
+                        g_pipScopeSize = pipSize;
+                        g_pipScopeFmt = desc.Format;
+                        Log_Printf("PipScope: created %ux%u D3D9 render target (fmt=%d)",
+                            pipSize, pipSize, static_cast<int>(desc.Format));
+                    } else {
+                        if (g_pipScopeSurf) { g_pipScopeSurf->Release(); g_pipScopeSurf = nullptr; }
+                        if (g_pipScopeTex) { g_pipScopeTex->Release(); g_pipScopeTex = nullptr; }
+                        g_pipScopeSize = 0;
+                    }
+                }
+                srHr = g_pipScopeSurf
+                    ? pDevice->StretchRect(bb, &g_pipScopeRect, g_pipScopeSurf, nullptr, D3DTEXF_NONE)
+                    : E_FAIL;
+                if (SUCCEEDED(srHr)) {
+                    g_pipScopeTexPresentCount = g_presentCount;
+                    g_pipScopeTexReadyMs = GetTickCount64();
+                }
+            }
+            bb->Release();
+        }
+    }
+    static ULONGLONG s_lastPass1LogMs = 0;
+    const ULONGLONG nowP1 = GetTickCount64();
+    if (!s_lastPass1LogMs || nowP1 - s_lastPass1LogMs >= 5000ull || FAILED(srHr)) {
+        s_lastPass1LogMs = nowP1;
+        unsigned avgR = 0, avgG = 0, avgB = 0;
+        unsigned maxR = 0, maxG = 0, maxB = 0;
+        if (pDevice && g_pipScopeSurf && SUCCEEDED(srHr)) {
+            D3DSURFACE_DESC sDesc = {};
+            if (SUCCEEDED(g_pipScopeSurf->GetDesc(&sDesc))) {
+                constexpr UINT kProbeSz = 16u;
+                if (!g_pipScopeProbeRt || !g_pipScopeProbeSys) {
+                    if (g_pipScopeProbeRt) { g_pipScopeProbeRt->Release(); g_pipScopeProbeRt = nullptr; }
+                    if (g_pipScopeProbeSys) { g_pipScopeProbeSys->Release(); g_pipScopeProbeSys = nullptr; }
+                    if (FAILED(pDevice->CreateRenderTarget(kProbeSz, kProbeSz, sDesc.Format, D3DMULTISAMPLE_NONE, 0,
+                        FALSE, &g_pipScopeProbeRt, nullptr))) {
+                        g_pipScopeProbeRt = nullptr;
+                    }
+                    if (FAILED(pDevice->CreateOffscreenPlainSurface(kProbeSz, kProbeSz, sDesc.Format,
+                        D3DPOOL_SYSTEMMEM, &g_pipScopeProbeSys, nullptr))) {
+                        g_pipScopeProbeSys = nullptr;
+                    }
+                }
+                if (g_pipScopeProbeRt && g_pipScopeProbeSys
+                    && (sDesc.Format == D3DFMT_X8R8G8B8 || sDesc.Format == D3DFMT_A8R8G8B8)
+                    && SUCCEEDED(pDevice->StretchRect(g_pipScopeSurf, nullptr, g_pipScopeProbeRt, nullptr, D3DTEXF_LINEAR))
+                    && SUCCEEDED(pDevice->GetRenderTargetData(g_pipScopeProbeRt, g_pipScopeProbeSys))) {
+                    D3DLOCKED_RECT lr = {};
+                    if (SUCCEEDED(g_pipScopeProbeSys->LockRect(&lr, nullptr, D3DLOCK_READONLY)) && lr.pBits) {
+                        unsigned sumR = 0, sumG = 0, sumB = 0;
+                        const BYTE* base = static_cast<const BYTE*>(lr.pBits);
+                        for (UINT y = 0; y < kProbeSz; ++y) {
+                            const BYTE* row = base + y * lr.Pitch;
+                            for (UINT x = 0; x < kProbeSz; ++x) {
+                                const unsigned b = row[x * 4 + 0];
+                                const unsigned g = row[x * 4 + 1];
+                                const unsigned r = row[x * 4 + 2];
+                                sumR += r; sumG += g; sumB += b;
+                                if (r > maxR) maxR = r;
+                                if (g > maxG) maxG = g;
+                                if (b > maxB) maxB = b;
+                            }
+                        }
+                        g_pipScopeProbeSys->UnlockRect();
+                        constexpr unsigned kPixCount = kProbeSz * kProbeSz;
+                        avgR = sumR / kPixCount;
+                        avgG = sumG / kPixCount;
+                        avgB = sumB / kPixCount;
+                    }
+                }
+            }
+        }
+        Log_Printf("PipScope: pass1 wid=0x%02X zoom=%.1fx 3d=%u 2d=%u off=%u skipHud=%u size=%u stretchHr=0x%08lX avgRGB=(%u,%u,%u) maxRGB=(%u,%u,%u) cam=(%.0f,%.0f,%.0f) near=%.1f",
+            g_pipScopeFramePose.weaponId, g_pipScopeFrameZoom,
+            g_pipScopePass13dDraws, g_pipScopePass12dDraws,
+            g_pipScopePass1SkipOff, g_pipScopePass1SkipHud,
+            pipSize, srHr, avgR, avgG, avgB, maxR, maxG, maxB,
+            g_pipScopeFramePose.camPos[0], g_pipScopeFramePose.camPos[1], g_pipScopeFramePose.camPos[2],
+            g_pipScopeFramePose.camNearDist);
+    }
+    g_rt0ScreenShapedValid = false;
+    g_haveCachedViewport = false;
+    g_stereoCacheValid = false;
 }
 
 void DrawThirdPersonAimReticle(IDirect3DDevice9* dev)
@@ -5278,10 +5886,11 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         float c[3] = {}, a[3] = {}, u[3] = {}, r[3] = {};
         float upm = 85.8f;
         if (ArmIk_GetOffHandShellPose(c, a, u, r, &upm)) {
+            const bool isS75 = (ArmIk_GetWeaponGripInfo().weaponId == 0x05);
             EjectedRoundState& st = drawRounds[roundCount++];
             st.active = true;
-            st.isShotgunShell = true;
-            st.isLiveBullet = false;
+            st.isShotgunShell = !isS75;
+            st.isLiveBullet = isS75;
             st.hasFrame = true;
             std::memcpy(st.pos, c, sizeof(c));
             std::memcpy(st.axis, a, sizeof(a));
@@ -5362,7 +5971,14 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     }
     ReleaseSRWLockExclusive(&g_ejectedRoundLock);
 
-    if (roundCount == 0)
+    const bool pipTexFresh = (g_pipScopeTexPresentCount == g_presentCount)
+        || (g_pipScopeTexReadyMs != 0 && (nowMs - g_pipScopeTexReadyMs) <= 100ull);
+    const bool drawPipScope = XrInput_IsPipSniperScopesEnabled()
+        && g_pipScopeTex != nullptr
+        && pipTexFresh
+        && g_pipScopeFramePose.valid;
+
+    if (roundCount == 0 && !drawPipScope)
         return;
 
     if (!IsPlausibleCameraMatrix(g_stereoCacheBaseMatrix))
@@ -5403,7 +6019,7 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     static ShellVertex drawBuf[kMaxOverlayTris * 3];
     int triCount = 0;
 
-    const bool useCapcomShell = EnsureCapcomShellAssets(dev);
+    const bool useCapcomShell = (roundCount > 0) && EnsureCapcomShellAssets(dev);
 
     float keyDir[3] = { 0.45f, 0.80f, 0.40f };
     float fillDir[3] = { -0.50f, 0.35f, -0.55f };
@@ -5666,6 +6282,7 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     IDirect3DBaseTexture9* oldTex0 = nullptr;
     DWORD oldColorOp0 = D3DTOP_MODULATE, oldColorArg1 = D3DTA_TEXTURE, oldColorArg2 = D3DTA_CURRENT, oldAlphaOp0 = D3DTOP_SELECTARG1;
     DWORD oldMinFilter0 = D3DTEXF_POINT, oldMagFilter0 = D3DTEXF_POINT, oldCullMode = D3DCULL_CCW;
+    DWORD oldSrgbTex0 = FALSE, oldMaxMip0 = 0;
     DWORD oldZEnable = D3DZB_TRUE, oldZWrite = TRUE, oldZFunc = D3DCMP_LESSEQUAL;
     dev->GetTexture(0, &oldTex0);
     dev->GetTextureStageState(0, D3DTSS_COLOROP, &oldColorOp0);
@@ -5674,6 +6291,8 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     dev->GetTextureStageState(0, D3DTSS_ALPHAOP, &oldAlphaOp0);
     dev->GetSamplerState(0, D3DSAMP_MINFILTER, &oldMinFilter0);
     dev->GetSamplerState(0, D3DSAMP_MAGFILTER, &oldMagFilter0);
+    dev->GetSamplerState(0, D3DSAMP_SRGBTEXTURE, &oldSrgbTex0);
+    dev->GetSamplerState(0, D3DSAMP_MAXMIPLEVEL, &oldMaxMip0);
     dev->GetRenderState(D3DRS_CULLMODE, &oldCullMode);
     dev->GetRenderState(D3DRS_ZENABLE, &oldZEnable);
     dev->GetRenderState(D3DRS_ZWRITEENABLE, &oldZWrite);
@@ -5847,6 +6466,193 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
         }
     }
 
+    if (drawPipScope) {
+        const ArmIkPipScopePose& sp = g_pipScopeFramePose;
+        const bool haveShaders = EnsurePipScopeShaders(dev);
+        constexpr int kLensSegs = 32;
+        constexpr float kLensTwoPi = 6.28318530718f;
+        const float ocC[3] = {
+            sp.ocularPos[0] + sp.lensNormal[0] * 0.30f,
+            sp.ocularPos[1] + sp.lensNormal[1] * 0.30f,
+            sp.ocularPos[2] + sp.lensNormal[2] * 0.30f
+        };
+        float ringWorld[kLensSegs][3] = {};
+        float ringUv[kLensSegs][2] = {};
+        for (int s = 0; s < kLensSegs; ++s) {
+            const float ang = kLensTwoPi * static_cast<float>(s) / static_cast<float>(kLensSegs);
+            const float ca = std::cos(ang);
+            const float sa = std::sin(ang);
+            for (int k = 0; k < 3; ++k)
+                ringWorld[s][k] = ocC[k] + (sp.lensRight[k] * ca + sp.lensUp[k] * sa) * sp.ocularRadius;
+            ringUv[s][0] = 0.5f + 0.5f * ca;
+            ringUv[s][1] = 0.5f - 0.5f * sa;
+        }
+
+        IDirect3DVertexDeclaration9* oldDecl = nullptr;
+        dev->GetVertexDeclaration(&oldDecl);
+
+        dev->SetTexture(0, g_pipScopeTex);
+        dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+        dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+        dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+        dev->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
+        dev->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, 0);
+        dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+        dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        dev->SetRenderState(D3DRS_ZENABLE, useSceneDepth ? D3DZB_TRUE : D3DZB_FALSE);
+        dev->SetRenderState(D3DRS_ZWRITEENABLE, useSceneDepth ? TRUE : FALSE);
+        if (useSceneDepth)
+            dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+        if (haveShaders) {
+            dev->SetVertexDeclaration(g_pipScopeDecl);
+            dev->SetVertexShader(g_pipScopeVs);
+            dev->SetPixelShader(g_pipScopePs);
+        } else {
+            dev->SetVertexShader(nullptr);
+            dev->SetPixelShader(nullptr);
+            dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+            dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+            dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+        }
+
+        struct PipLensVertex {
+            float cx, cy, cz, cw;
+            float u, v;
+        };
+        PipLensVertex lensFanShader[kLensSegs + 2] = {};
+        ShellVertex lensFanFf[kLensSegs + 2] = {};
+        int eyesDrawn = 0;
+        float lastEyeRelief = 0.0f;
+
+        for (int eye = 0; eye < 2; ++eye) {
+            const float* eyePos = (eye == 0) ? g_stereoCacheLeftEyePos : g_stereoCacheRightEyePos;
+            const float dEye[3] = {
+                eyePos[0] - sp.ocularPos[0],
+                eyePos[1] - sp.ocularPos[1],
+                eyePos[2] - sp.ocularPos[2]
+            };
+            const float eyeRelief = Dot3(dEye, sp.lensNormal);
+            if (eyeRelief < 1.5f)
+                continue;
+
+            const float* m = (eye == 0) ? g_stereoCacheLeftMatrix : g_stereoCacheRightMatrix;
+            const float halfX0 = eye ? halfW : 0.0f;
+            RECT halfRect = {
+                static_cast<LONG>(halfX0),
+                0,
+                static_cast<LONG>(halfX0 + halfW),
+                static_cast<LONG>(fullH)
+            };
+
+            if (haveShaders) {
+                auto projClip = [&](const float wp[3], float u, float v, PipLensVertex& outV) -> bool {
+                    const float cw = m[12] * wp[0] + m[13] * wp[1] + m[14] * wp[2] + m[15];
+                    if (cw <= 0.5f)
+                        return false;
+                    const float cx = m[0] * wp[0] + m[1] * wp[1] + m[2] * wp[2] + m[3];
+                    const float cy = m[4] * wp[0] + m[5] * wp[1] + m[6] * wp[2] + m[7];
+                    const float cz = m[8] * wp[0] + m[9] * wp[1] + m[10] * wp[2] + m[11];
+                    outV.cx = cx;
+                    outV.cy = cy;
+                    outV.cz = useSceneDepth ? std::clamp(cz, 0.0f, cw) : (0.5f * cw);
+                    outV.cw = cw;
+                    outV.u = u;
+                    outV.v = v;
+                    return true;
+                };
+
+                if (!projClip(ocC, 0.5f, 0.5f, lensFanShader[0]))
+                    continue;
+                bool ok = true;
+                for (int s = 0; s < kLensSegs; ++s) {
+                    if (!projClip(ringWorld[s], ringUv[s][0], ringUv[s][1], lensFanShader[s + 1])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok)
+                    continue;
+                lensFanShader[kLensSegs + 1] = lensFanShader[1];
+
+                const float offX = Dot3(dEye, sp.lensRight);
+                const float offY = Dot3(dEye, sp.lensUp);
+                const float denom = (eyeRelief > 8.0f) ? eyeRelief : 8.0f;
+                const float shiftU = (offX / denom) * 0.85f;
+                const float shiftV = (offY / denom) * 0.85f;
+                float pupilLimit = 1.15f;
+                if (eyeRelief < 5.0f) {
+                    const float t = std::clamp((eyeRelief - 2.0f) / 3.0f, 0.0f, 1.0f);
+                    pupilLimit = 0.78f + 0.37f * t;
+                } else if (eyeRelief > 30.0f) {
+                    const float t = std::clamp((55.0f - eyeRelief) / 25.0f, 0.0f, 1.0f);
+                    pupilLimit = 0.78f + 0.37f * t;
+                }
+                const float c0[4] = { shiftU, shiftV, pupilLimit, static_cast<float>(sp.reticleType) };
+                const float c1[4] = { std::clamp((g_pipScopeFrameZoom - 3.0f) / 9.0f, 0.0f, 1.0f), 1.0f, 0.0f, 0.0f };
+                dev->SetPixelShaderConstantF(0, c0, 1);
+                dev->SetPixelShaderConstantF(1, c1, 1);
+
+                dev->SetScissorRect(&halfRect);
+                dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+                dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, kLensSegs, lensFanShader, sizeof(PipLensVertex));
+            } else {
+                auto projPt = [&](const float wp[3], float u, float v, ShellVertex& outV) -> bool {
+                    const float cw = m[12] * wp[0] + m[13] * wp[1] + m[14] * wp[2] + m[15];
+                    if (cw <= 0.5f)
+                        return false;
+                    const float cx = m[0] * wp[0] + m[1] * wp[1] + m[2] * wp[2] + m[3];
+                    const float cy = m[4] * wp[0] + m[5] * wp[1] + m[6] * wp[2] + m[7];
+                    const float cz = m[8] * wp[0] + m[9] * wp[1] + m[10] * wp[2] + m[11];
+                    outV.x = (cx / cw + 1.0f) * 0.5f * fullW - 0.5f;
+                    outV.y = (1.0f - cy / cw) * 0.5f * fullH - 0.5f;
+                    outV.z = useSceneDepth ? std::clamp(cz / cw, 0.0f, 1.0f) : 0.5f;
+                    outV.rhw = 1.0f / cw;
+                    outV.color = 0xFFFFFFFFu;
+                    outV.u = u;
+                    outV.v = v;
+                    return true;
+                };
+
+                if (!projPt(ocC, 0.5f, 0.5f, lensFanFf[0]))
+                    continue;
+                bool ok = true;
+                for (int s = 0; s < kLensSegs; ++s) {
+                    if (!projPt(ringWorld[s], ringUv[s][0], ringUv[s][1], lensFanFf[s + 1])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok)
+                    continue;
+                lensFanFf[kLensSegs + 1] = lensFanFf[1];
+
+                dev->SetScissorRect(&halfRect);
+                dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+                dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, kLensSegs, lensFanFf, sizeof(ShellVertex));
+            }
+            ++eyesDrawn;
+            lastEyeRelief = eyeRelief;
+        }
+
+        dev->SetVertexShader(nullptr);
+        dev->SetPixelShader(nullptr);
+        if (oldDecl) {
+            dev->SetVertexDeclaration(oldDecl);
+            oldDecl->Release();
+        }
+
+        static ULONGLONG s_lastLensLogMs = 0;
+        if (!s_lastLensLogMs || nowMs - s_lastLensLogMs >= 5000ull) {
+            s_lastLensLogMs = nowMs;
+            Log_Printf("PipScope: drew lens wid=0x%02X zoom=%.1fx eyes=%d relief=%.1f cm depth=%d shader=%d",
+                sp.weaponId, g_pipScopeFrameZoom, eyesDrawn, lastEyeRelief,
+                useSceneDepth ? 1 : 0, haveShaders ? 1 : 0);
+        }
+    }
+
     dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
     if (began)
         dev->EndScene();
@@ -5862,6 +6668,8 @@ void StereoTest_DrawOverlays(IDirect3DDevice9* dev)
     dev->SetTextureStageState(0, D3DTSS_ALPHAOP, oldAlphaOp0);
     dev->SetSamplerState(0, D3DSAMP_MINFILTER, oldMinFilter0);
     dev->SetSamplerState(0, D3DSAMP_MAGFILTER, oldMagFilter0);
+    dev->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, oldSrgbTex0);
+    dev->SetSamplerState(0, D3DSAMP_MAXMIPLEVEL, oldMaxMip0);
     dev->SetRenderState(D3DRS_CULLMODE, oldCullMode);
     dev->SetRenderState(D3DRS_ZENABLE, oldZEnable);
     dev->SetRenderState(D3DRS_ZWRITEENABLE, oldZWrite);

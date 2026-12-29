@@ -516,6 +516,8 @@ void ApplySettings(const AllSettings& in)
     X("VR", "GunBashEnemies", xrInput.gunBashEnemies)                \
     X("VR", "IkMirror", xrInput.ikMirror)                            \
     X("VR", "SteamFrameProTubeFingers", xrInput.steamFrameProTubeFingers) \
+    X("VR", "PipSniperScopes", xrInput.pipSniperScopes)                   \
+    X("VR", "FirstPersonTurrets", xrInput.firstPersonTurrets)             \
     X("VR", "ReachAllowance", xrInput.armIkReachAllowanceM)          \
     X("VR", "CharacterLeftHanded", xrInput.characterLeftHanded)      \
     X("VR", "StickPitch", xrInput.stickPitch)                        \
@@ -2037,6 +2039,12 @@ void DrawVrTab(AllSettings& s, bool& changed)
         changed |= ImGui::Checkbox("Steam Frame ProTube cups finger boost", &s.xrInput.steamFrameProTubeFingers);
         HelpMarker("Boosts ring and pinky finger curl sensitivity on Steam Frame controllers "
                    "when using ProTube gunstock cups that partially shield the lower handle sensors.");
+        changed |= ImGui::Checkbox("3D Picture-in-Picture sniper scopes", &s.xrInput.pipSniperScopes);
+        HelpMarker("Renders live magnified 3D optics directly on sniper scopes with per-rifle reticles "
+                   "and eye-relief parallax. Push right stick up/down while aiming to change zoom.");
+        changed |= ImGui::Checkbox("First-person two-handed vehicle turrets", &s.xrInput.firstPersonTurrets);
+        HelpMarker("Keeps mounted and Humvee turrets in first-person VR and lets you hold and aim the "
+                   "turret with both hands like an MP5/rifle.");
         changed |= ImGui::Checkbox("Holsters", &s.xrInput.holsters);
         HelpMarker("Reach to a spot on your body and squeeze the gun hand's grip to draw from it. Over your "
                    "left shoulder is the knife; right shoulder is d-pad up, right hip is d-pad right, left hip "
